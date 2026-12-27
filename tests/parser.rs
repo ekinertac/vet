@@ -181,6 +181,7 @@ fn nesting_limit_covers_every_recursive_path() {
         ("else if", format!("fn f() {{ if a {{ }} {} }}", "else if a { } ".repeat(n))),
         ("chain", format!("fn f() {{ let x = a{}; }}", ".b".repeat(n))),
         ("binary chain", format!("fn f() {{ let x = 1{}; }}", " + 1".repeat(n))),
+        ("compound assignment", format!("fn f() {{ {}1; }}", "a += ".repeat(n))),
         ("catch", format!("fn f() {{ let x = {}1{}; }}", "g() catch { A.B => ".repeat(n), ",}".repeat(n))),
         ("match", format!("fn f() {{ let x = {}1{}; }}", "match a { _ => ".repeat(n), ",}".repeat(n))),
     ];
@@ -306,6 +307,26 @@ fn assert_c001(text: &str) -> Report {
     let r = errs(text);
     assert_eq!(r[0].code, "C001", "{text}");
     r.into_iter().next().unwrap()
+}
+
+/// Agents know these from other languages, so the report says what to write.
+#[test]
+fn compound_assignment_names_the_long_form() {
+    for (text, message, fix) in [
+        ("a += 1;", "Vet has no `+=`", "write `a = a + 1`"),
+        ("a -= b - 1;", "Vet has no `-=`", "write `a = a - (b - 1)`"),
+        ("a[i + 1] *= 2;", "Vet has no `*=`", "write `a[i + 1] = a[i + 1] * 2`"),
+        ("p.x /= f(2)?;", "Vet has no `/=`", "write `p.x = p.x / f(2)?`"),
+        ("a %= 2;", "Vet has no `%=`", "write `a = a % 2`"),
+        ("let b = a += 1;", "Vet has no `+=`", "write `a = a + 1`"),
+    ] {
+        let r = assert_c001(&format!("fn f() {{ {text} }}"));
+        assert_eq!((r.message.as_str(), r.fix.as_deref()), (message, Some(fix)), "{text}");
+    }
+    // Without a target or a value there is no long form to show.
+    for text in ["1 += 1;", "a += ;"] {
+        assert_c001(&format!("fn f() {{ {text} }}"));
+    }
 }
 
 #[test]

@@ -99,7 +99,7 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         eof: Span { start: end, end },
         depth: 0,
         no_struct: false,
-        ast: Ast::default(),
+        ast: Ast { text: src.text.clone(), ..Ast::default() },
         heights: Vec::new(),
         reports: Vec::new(),
     };
@@ -118,7 +118,6 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         p.ast.line_starts = std::iter::once(0)
             .chain(src.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1))
             .collect();
-        p.ast.text = src.text.clone();
         Ok(p.ast)
     } else {
         Err(p.reports)
@@ -732,6 +731,31 @@ impl<'a> Parser<'a> {
         self.binary(op, lhs, rhs, start)
     }
 
+    /// Called after an operator such as `+`. An `=` there is the `+=` of other
+    /// languages, which agents write often, so the report shows the long form.
+    fn no_compound_assignment(&mut self, target: ExprId) -> R<()> {
+        if !self.at(&T::Eq) {
+            return Ok(());
+        }
+        let op = self.toks[self.pos - 1].span;
+        let at = Span { start: op.start, end: self.here().end };
+        self.pos += 1;
+        let value = self.expr()?;
+        let text = |span: Span| &self.ast.text[span.start as usize..span.end as usize];
+        let sign = text(op);
+        let target = &self.ast.exprs[target as usize];
+        let is_target = matches!(target.kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+        let fix = is_target.then(|| {
+            let value = &self.ast.exprs[value as usize];
+            let (name, right) = (text(target.span), text(value.span));
+            // `a -= b - 1` means `a - (b - 1)`.
+            let is_binary = matches!(value.kind, ExprKind::Binary { .. });
+            let right = if is_binary { format!("({right})") } else { right.to_string() };
+            format!("write `{name} = {name} {sign} {right}`")
+        });
+        Err(c001(format!("Vet has no `{sign}=`"), at, fix))
+    }
+
     fn add_expr(&mut self) -> R<ExprId> {
         let start = self.start();
         let mut lhs = self.mul_expr()?;
@@ -742,6 +766,7 @@ impl<'a> Parser<'a> {
                 _ => return Ok(lhs),
             };
             self.pos += 1;
+            self.no_compound_assignment(lhs)?;
             let rhs = self.mul_expr()?;
             lhs = self.binary(op, lhs, rhs, start)?;
         }
@@ -758,6 +783,7 @@ impl<'a> Parser<'a> {
                 _ => return Ok(lhs),
             };
             self.pos += 1;
+            self.no_compound_assignment(lhs)?;
             let rhs = self.unary()?;
             lhs = self.binary(op, lhs, rhs, start)?;
         }
