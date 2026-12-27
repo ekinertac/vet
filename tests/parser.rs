@@ -420,6 +420,45 @@ fn double_colon_names_the_form_with_a_point() {
     assert!(messages("fn f() { if x == R { a: 1 } { } }")[0].0.contains("needs parentheses"));
 }
 
+/// Each place takes another form of a name. The third text is the program with the
+/// fix applied, and it goes through the type checker.
+#[test]
+fn double_colon_advice_fits_the_place() {
+    let types = "error E { A, B }\nenum Color { Red }\nstruct P { x: Int }\n";
+    let general = "write a variant as `Type.Variant`, and call a function by its plain name";
+    for (wrong, fix, right) in [
+        // `errors` and `effects` take only the name of a type or an effect.
+        ("fn g() -> Int errors E::A { fail E.A; }", "write only `E`, one time for all its variants", "fn g() -> Int errors E { fail E.A; }"),
+        ("fn g() errors E::A, E::B { fail E.B; }", "write only `E`, one time for all its variants", "fn g() errors E { fail E.B; }"),
+        ("fn g() errors errs::E { fail E.A; }", "write only `E`, one time for all its variants", "fn g() errors E { fail E.A; }"),
+        ("fn g() errors ::E { fail E.A; }", "write only `E`, one time for all its variants", "fn g() errors E { fail E.A; }"),
+        ("fn g() errors ::E::A { fail E.A; }", "write only `E`, one time for all its variants", "fn g() errors E { fail E.A; }"),
+        ("fn g() effects std::Console { print(1); }", "write only `Console`", "fn g() effects Console { print(1); }"),
+        ("fn g() effects Console::Print { print(1); }", "write only `Console`", "fn g() effects Console { print(1); }"),
+        ("fn g() effects ::Console { print(1); }", "write only `Console`", "fn g() effects Console { print(1); }"),
+        // A declaration and a field have one name.
+        ("enum K { K::One, Two }", "write only `One`", "enum K { One, Two }"),
+        ("fn g() { let Color::Red = 1; }", "write only `Red`", "fn g() { let Red = 1; }"),
+        // A `::` at the start.
+        ("fn g() -> Color { return ::Color::Red; }", "write `Color.Red`", "fn g() -> Color { return Color.Red; }"),
+        ("fn g() -> Color { return ::colors::Color::Red; }", "write `Color.Red`", "fn g() -> Color { return Color.Red; }"),
+        ("fn g(c: ::Color) { }", "write `Color`", "fn g(c: Color) { }"),
+        ("fn g(c: [::Color; 2]) { }", "write `Color`", "fn g(c: [Color; 2]) { }"),
+        ("fn g() -> ::colors::Color { return Color.Red; }", "write `Color`", "fn g() -> Color { return Color.Red; }"),
+        ("fn g(c: Color) { match c { ::Color::Red => { } } }", "write `Color.Red`", "fn g(c: Color) { match c { Color.Red => { } } }"),
+        ("fn g() errors E example g() fails ::E::A { fail E.A; }", "write `E.A`", "fn g() errors E example g() fails E.A { fail E.A; }"),
+        ("fn h() { } fn g() { ::h(); }", "write `h`", "fn h() { } fn g() { h(); }"),
+        ("fn g() -> P { return ::P { x: 1 }; }", "write `P`", "fn g() -> P { return P { x: 1 }; }"),
+        ("fn g() -> Color { return ::Red; }", general, "fn g() -> Color { return Color.Red; }"),
+        ("fn g(c: ::Color::Red) { }", "write only the name of the type", "fn g(c: Color) { }"),
+    ] {
+        assert_eq!(messages(&format!("{types}{wrong}")), [("Vet has no `::`".to_string(), Some(fix.to_string()))], "{wrong}");
+        let r = vet::types::check_types(&ok(&format!("{types}{right}")));
+        assert!(r.is_ok(), "{right}: {:?}", r.err());
+    }
+    assert_eq!(messages("fn f() { let a = :: # b; }"), [("unexpected character `#`".to_string(), None)]);
+}
+
 #[test]
 fn increment_names_the_long_form() {
     for (text, message, fix, right) in [

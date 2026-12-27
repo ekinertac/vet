@@ -22,6 +22,7 @@
 //   over type declarations has no such limit, so it uses its own stack.
 
 use crate::ast::*;
+use crate::format::float_text;
 use crate::lexer::Span;
 use crate::report::Report;
 use crate::rules::check_rules;
@@ -1164,7 +1165,7 @@ impl<'a> Checker<'a> {
             (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),
             // Below 2^53 each whole Float is exactly that Int.
             (FLOAT, INT, ExprKind::Float(f)) if f.fract() == 0.0 && *f < 9e15 => Some(format!("write `{f}`")),
-            (FLOAT, INT, ExprKind::Float(f)) => Some(format!("write `to_int({f:?})`")),
+            (FLOAT, INT, ExprKind::Float(f)) => Some(format!("write `to_int({})`", float_text(*f))),
             (FLOAT, INT, _) => Some(format!("write `to_int({})`", self.label(id))),
             _ => None,
         }

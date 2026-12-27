@@ -1,7 +1,7 @@
 // Formatter: prints a syntax tree back as the one canonical text of a program,
 // and puts every comment back.
 //
-// Called by: `cli.rs` (`vet fmt`) and tests. Depends on: `ast.rs` only. It works
+// Called by: `cli.rs` (`vet fmt`), `types.rs` (`float_text`) and tests. Depends on: `ast.rs` only. It works
 // from the tree and `Ast::line_starts`, and never copies from `Ast::text`.
 // Related: `parser.rs` (`dump` is the test of meaning: format, parse again,
 // compare the dumps) and `design.md` "Language" (the reference layout).
@@ -62,7 +62,8 @@ fn in_any(pos: u32, ranges: &[(u32, u32)]) -> bool {
 }
 
 /// Digits only, never an exponent, and always a `.`: the lexer has no exponent form.
-fn float_text(f: f64) -> String {
+/// Also for a `fix` that shows a Float. The one in `value.rs` is for output.
+pub fn float_text(f: f64) -> String {
     let s = format!("{f}");
     if s.contains('.') { s } else { format!("{s}.0") }
 }

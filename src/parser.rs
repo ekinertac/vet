@@ -72,6 +72,18 @@ fn is_item_start(k: &T) -> bool {
     matches!(k, T::Fn | T::Pub | T::Struct | T::Enum | T::Error)
 }
 
+/// Where a name stands. It decides which form of a name is right there.
+#[derive(Clone, Copy)]
+enum NamePlace {
+    /// An expression, a pattern, or the variant after `fails`.
+    Value,
+    Type,
+    Effects,
+    Errors,
+    /// A declaration or a field: always one name.
+    Plain,
+}
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -198,25 +210,31 @@ impl<'a> Parser<'a> {
     }
 
     fn ident(&mut self) -> R<Ident> {
+        self.ident_at(NamePlace::Plain)
+    }
+
+    fn ident_at(&mut self, place: NamePlace) -> R<Ident> {
         if let Some(T::Ident(n)) = self.peek() {
             let name = n.clone();
             let span = self.here();
             self.pos += 1;
-            self.no_double_colon(false)?;
+            self.no_double_colon(place)?;
             Ok(Ident { name, span })
         } else {
+            self.no_double_colon(place)?;
             Err(self.expected("a name"))
         }
     }
 
-    /// Called after a name. Agents know `Color::Red` from other languages, so the
-    /// report shows the names as Vet writes them.
-    fn no_double_colon(&self, is_type: bool) -> R<()> {
+    /// Called after a name, and where a name is missing, because of `::Color`. Agents
+    /// know `Color::Red` from other languages, so the report shows the names as Vet
+    /// writes them at this place.
+    fn no_double_colon(&self, place: NamePlace) -> R<()> {
         if !self.is_double(0, &T::Colon) {
             return Ok(());
         }
         let at = Span { start: self.here().start, end: self.toks[self.pos + 1].span.end };
-        // The names around each `::`.
+        // The names around each `::`. No name can stand before a `::` at the start.
         let mut names = vec![];
         let mut n = 0;
         if let T::Ident(first) = &self.toks[self.pos - 1].kind {
@@ -231,21 +249,31 @@ impl<'a> Parser<'a> {
             n += 3;
         }
         let is_upper = |name: &str| name.starts_with(char::is_uppercase);
-        let has_variants = |name: &str| {
-            self.toks.windows(2).any(|t| matches!(t[0].kind, T::Enum | T::Error) && matches!(&t[1].kind, T::Ident(n) if n == name))
+        let is_declared = |name: &str, has_kind: fn(&T) -> bool| {
+            self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
-        let fix = match names[..] {
-            [.., module, name] if is_type && !is_upper(module) && is_upper(name) => format!("write `{name}`"),
-            _ if is_type => "write only the name of the type".to_string(),
+        let has_variants = |name: &str| is_declared(name, |k| matches!(k, T::Enum | T::Error));
+        let fix = match (place, &names[..]) {
+            (NamePlace::Type, [name]) if is_upper(name) => format!("write `{name}`"),
+            (NamePlace::Type, [.., module, name]) if !is_upper(module) && is_upper(name) => format!("write `{name}`"),
+            (NamePlace::Type, _) => "write only the name of the type".to_string(),
+            // The only effect.
+            (NamePlace::Effects, _) => "write only `Console`".to_string(),
+            (NamePlace::Errors, [.., ty, _]) if has_variants(ty) || is_upper(ty) => format!("write only `{ty}`, one time for all its variants"),
+            (NamePlace::Errors, [.., ty]) => format!("write only `{ty}`, one time for all its variants"),
+            (NamePlace::Plain, [.., name]) => format!("write only `{name}`"),
+            (NamePlace::Errors | NamePlace::Plain, []) => "write one name without `::`".to_string(),
+            // `::Red` alone does not say which type it belongs to.
+            (NamePlace::Value, [name]) if !is_upper(name) || is_declared(name, is_item_start) => format!("write `{name}`"),
             // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
-            [.., ty, variant] if has_variants(ty) && is_upper(variant) => {
+            (NamePlace::Value, [.., ty, variant]) if has_variants(ty) && is_upper(variant) => {
                 if self.peek_at(n) == Some(&T::LParen) {
                     format!("write `{ty}.{variant} {{ .. }}` with the name of each field")
                 } else {
                     format!("write `{ty}.{variant}`")
                 }
             }
-            _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
+            (NamePlace::Value, _) => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
         };
         Err(c001("Vet has no `::`".to_string(), at, Some(fix)))
     }
@@ -459,9 +487,10 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let clause = match rank {
                 0 | 1 => {
-                    let mut names = vec![self.ident()?];
+                    let place = if rank == 0 { NamePlace::Effects } else { NamePlace::Errors };
+                    let mut names = vec![self.ident_at(place)?];
                     while self.eat(&T::Comma) {
-                        names.push(self.ident()?);
+                        names.push(self.ident_at(place)?);
                     }
                     let span = self.span_from(cstart);
                     if rank == 0 { Clause::Effects { names, span } } else { Clause::Errors { names, span } }
@@ -484,7 +513,7 @@ impl<'a> Parser<'a> {
 
     fn variant_path(&mut self) -> R<VariantPath> {
         let start = self.start();
-        let ty = self.ident()?;
+        let ty = self.ident_at(NamePlace::Value)?;
         self.expect(&T::Dot)?;
         let variant = self.ident()?;
         Ok(VariantPath { ty, variant, span: self.span_from(start) })
@@ -498,7 +527,7 @@ impl<'a> Parser<'a> {
             let kind = match p.peek().cloned() {
                 Some(T::Ident(n)) => {
                     p.pos += 1;
-                    p.no_double_colon(true)?;
+                    p.no_double_colon(NamePlace::Type)?;
                     TypeKind::Named(n)
                 }
                 Some(T::LBracket) => {
@@ -509,7 +538,10 @@ impl<'a> Parser<'a> {
                     p.expect(&T::RBracket)?;
                     TypeKind::Array { elem, len }
                 }
-                _ => return Err(p.expected("a type")),
+                _ => {
+                    p.no_double_colon(NamePlace::Type)?;
+                    return Err(p.expected("a type"));
+                }
             };
             p.ast.types.push(Type { kind, span: p.span_from(start) });
             Ok(p.ast.types.len() as u32 - 1)
@@ -711,7 +743,10 @@ impl<'a> Parser<'a> {
                 }
                 PatternKind::Variant { path, fields }
             }
-            _ => return Err(self.expected("a pattern (`Type.Variant`, a number, `true`, `false` or `_`)")),
+            _ => {
+                self.no_double_colon(NamePlace::Value)?;
+                return Err(self.expected("a pattern (`Type.Variant`, a number, `true`, `false` or `_`)"));
+            }
         };
         Ok(Pattern { kind, span: self.span_from(start) })
     }
@@ -1010,7 +1045,7 @@ impl<'a> Parser<'a> {
             }
             Some(T::Ident(n)) => {
                 self.pos += 1;
-                self.no_double_colon(false)?;
+                self.no_double_colon(NamePlace::Value)?;
                 self.mk(ExprKind::Name(n), span, &[])
             }
             Some(T::LParen) => {
@@ -1058,7 +1093,10 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 self.mk(ExprKind::Match { scrutinee, arms }, span, &kids)
             }
-            _ => Err(self.expected("an expression")),
+            _ => {
+                self.no_double_colon(NamePlace::Value)?;
+                Err(self.expected("an expression"))
+            }
         }
     }
 }

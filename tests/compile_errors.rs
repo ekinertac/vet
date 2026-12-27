@@ -234,7 +234,9 @@ fn c011_says_where_the_return_goes() {
 #[test]
 fn remainder_with_a_float_is_converted_to_int() {
     let f = |sum: &str| format!("fn f(n: Int, x: Float) -> Int {{\n  return {sum};\n}}\n");
-    for (wrong, old, new) in [("n % 2.0", "2.0", "2"), ("n % 2.5", "2.5", "to_int(2.5)"), ("n % x", "x", "to_int(x)"), ("x % n", "x", "to_int(x)")] {
+    for (wrong, old, new) in [("n % 2.0", "2.0", "2"), ("n % 2.5", "2.5", "to_int(2.5)"), ("n % 0.000001", "0.000001", "to_int(0.000001)"),
+        // Vet has no exponents, so a large number has all its digits.
+        ("n % 10000000000000000000.0", "10000000000000000000.0", "to_int(10000000000000000000.0)"),("n % x", "x", "to_int(x)"), ("x % n", "x", "to_int(x)")] {
         let fix = one(&f(wrong), "C003", 2).fix;
         assert_eq!(fix, Some(format!("write `{new}`")), "{wrong}");
         ok(&f(&wrong.replace(old, new)));
