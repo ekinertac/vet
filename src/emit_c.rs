@@ -850,6 +850,10 @@ impl<'a> Emitter<'a> {
     /// Clang does this itself for a plain `+`, but not when the overflow check adds a
     /// branch. Without it, counting is slow when the processor cannot guess `cond`. The
     /// check stays: adding 0 never overflows, so it stops for the same values as before.
+    ///
+    /// The cost: a short loop with a condition that is almost never true became 12%
+    /// slower, because the processor guesses that branch well. With a random condition
+    /// a loop became 44% faster. `bench/RESULTS.md` has the numbers.
     fn add_if(&mut self, cond: &str, then: &'a [StmtId]) -> bool {
         let p = self.p;
         let [only] = then else { return false };

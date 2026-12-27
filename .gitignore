@@ -1,3 +1,6 @@
 /target
 /.scratchpad
 /.superpowers
+
+# mkdown artifacts (auto-managed)
+bench/RESULTS.html
