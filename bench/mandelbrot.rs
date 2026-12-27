@@ -16,9 +16,9 @@ fn steps(cx: f64, cy: f64, limit: i64) -> i64 {
 }
 
 fn main() {
-    let size = 1400;
+    let size: i64 = 1400;
     let limit = 200;
-    let mut inside = 0;
+    let mut inside: i64 = 0;
     let mut total = 0;
     for row in 0..size {
         let cy = 2.0 * row as f64 / size as f64 - 1.0;

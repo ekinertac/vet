@@ -8,7 +8,7 @@ Two of four programs reach the target. The compiler is the one of commit 0d0e422
 
 | Program | Vet | Rust | Ratio | Ratio of user time | Spread of Vet and Rust |
 | --- | --- | --- | --- | --- | --- |
-| fib | 0.353 s | 0.359 s | 0.98 | 0.98 | 1.09, 1.09 |
-| sieve | 0.272 s | 0.155 s | **1.76** | 1.76 | 1.02, 1.05 |
-| nbody | 0.396 s | 0.247 s | **1.60** | 1.61 | 1.01, 1.02 |
-| mandelbrot | 0.297 s | 0.298 s | 1.00 | 1.00 | 1.03, 1.01 |
+| fib | 0.356 s | 0.355 s | 1.00 | 1.00 | 1.07, 1.06 |
+| sieve | 0.269 s | 0.153 s | **1.76** | 1.77 | 1.01, 1.03 |
+| nbody | 0.396 s | 0.247 s | **1.60** | 1.61 | 1.00, 1.01 |
+| mandelbrot | 0.294 s | 0.295 s | 1.00 | 1.00 | 1.01, 1.01 |
