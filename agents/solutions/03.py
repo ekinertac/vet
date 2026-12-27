@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/03. Run by agents/test_run.py, never shown to a model.
 circle = list(range(1, 31))
 k = 3
 start = 0

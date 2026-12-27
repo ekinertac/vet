@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/11. Run by agents/test_run.py, never shown to a model.
 # Each set is a list of [block, dirty], and the last one was used last.
 sets = [[] for _ in range(4)]
 count = {(write, hit): 0 for write in (0, 1) for hit in (0, 1)}

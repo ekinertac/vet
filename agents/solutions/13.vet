@@ -1,3 +1,4 @@
+// Second solution of agents/tasks/13. Run by agents/test_run.py, never shown to a model.
 // All times are minutes since day 0, 0:00.
 fn at(day: Int, hour: Int, minute: Int) -> Int
   requires day >= 0 && day <= 10

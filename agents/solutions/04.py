@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/04. Run by agents/test_run.py, never shown to a model.
 room, on, last = 180, False, None
 minutes_on = switched_on = 0
 history = []

@@ -139,10 +139,10 @@ total
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
-- Values are copied on assignment, in calls and on return. There are no references. To change an array in a function, copy it into a `var`, change it and return it.
+- Values are copied on assignment, in calls and on return. There are no references: a function changes a `var` copy of an array and returns it.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
 - A literal names every field: `Point { x: 1, y: 2 }`. A variant without fields has no braces.
-- A text exists only directly inside `print`: `print("done");`. Its escapes are `\n`, `\t`, `\"` and `\\`.
+- A text exists only directly inside `print`: `print("done");`. Escapes: `\n`, `\t`, `\"` and `\\`.
 
 ## Expressions
 
@@ -190,7 +190,7 @@ Clauses come after the result type, always in this order:
 | `example f(1) == 2` | A call with its expected result. |
 | `example f(0) fails A.Empty` | A call with its expected error. |
 
-You can write several `requires`, `ensures` and `example` lines. They are checked from top to bottom, so put `i < len(items)` above a clause that reads `items[i]`. They cannot print, and `requires` and `ensures` cannot call a function that can fail.
+You can write several `requires`, `ensures` and `example` lines. Order matters: put `i < len(items)` above a clause that reads `items[i]`. They cannot print, and `requires` and `ensures` cannot call a function that can fail.
 
 A missing `effects` or `errors` means none. One that is declared but not needed is an error too.
 
@@ -198,7 +198,7 @@ A missing `effects` or `errors` means none. One that is declared but not needed 
 
 ## Errors and bugs
 
-An **error** is an expected failure. A call that can fail must be followed by one of these:
+An **error** is an expected failure. A call that can fail needs one of these, and on any other call they give C003:
 
 - `?` passes the error to the caller. The function with the `?` declares the error too.
 - `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, so it cannot contain `return` or `fail`.
@@ -226,7 +226,7 @@ fn take_two(stock: Int) -> Int
 
 The last line must be `return take(take(stock)?)?;`.
 
-A **bug** is a broken rule, such as overflow, a bad index or a broken contract. Nothing can catch it. It stops the program with exit code 101.
+A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the program, with exit code 101.
 
 ## How to pass `vet check`
 
@@ -261,7 +261,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 ```
 
 - Limit numbers that you multiply or add often: `requires n >= 0 && n <= 20`.
-- Limit the parameter of a recursion or a long loop, but not a sum that the recursion passes on: that gives R012.
+- Limit the parameter of a recursion or a long loop, but not a sum that it passes on (R012).
 - Each caller must then satisfy the `requires`, or it gets R012. Repeat the `requires` there, or check the value first.
 - For a struct, write a function such as `is_valid` above.
 
@@ -285,12 +285,12 @@ Compile errors stop the check before any code runs, so correct them first.
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout. `--check` only tests it. |
 
-`vet check` also has `--seed N` for other inputs and `--json` for one JSON object per report. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns the exit code of the program.
+`vet check` also has `--seed N` for other inputs and `--json` for one JSON object per report. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns the exit code of the program. A native bug report goes to stderr, without `created`, `fix` and `replay`.
 
 ## Limits
 
 - No lists, no text values, no input, no files, no modules.
-- `vet check` tries about 250 inputs per function, so it can miss a rare case. It does not find bugs that need `nan`, `inf` or a huge `Float`.
+- `vet check` tries about 250 inputs per function, so it misses rare cases. It does not find bugs that need `nan`, `inf` or a huge `Float`.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls. A native program does it only when its stack is full, and an endless recursion can also run forever there.
 
@@ -310,7 +310,7 @@ Compile errors stop the check before any code runs, so correct them first.
 | C010 | Name already used, or case repeated | Rename or remove it |
 | C011 | A path has no `return` | Return on each path |
 | C012 | Contract prints or can fail | Call another function |
-| C013 | Type contains itself or is too large | Use an index, or a smaller array |
+| C013 | Type contains itself, is too large or too deep | Use an index, or a smaller array |
 | C014 | Clause in the wrong order | See Signatures |
 | C015 | Bad or missing `main` | `pub fn main()` |
 | R001 | `Int` overflow | Limit the inputs |

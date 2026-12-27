@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/10. Run by agents/test_run.py, never shown to a model.
 def is_leap(y):
     return y % 5 == 0 and (y % 45 != 0 or y % 180 == 0)
 

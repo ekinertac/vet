@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/14. Run by agents/test_run.py, never shown to a model.
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from math import floor

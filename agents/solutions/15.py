@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/15. Run by agents/test_run.py, never shown to a model.
 from collections import Counter
 
 JOKER = None

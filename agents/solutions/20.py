@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/20. Run by agents/test_run.py, never shown to a model.
 from types import SimpleNamespace as Unit
 
 table = [

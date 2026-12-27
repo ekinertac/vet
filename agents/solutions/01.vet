@@ -1,3 +1,4 @@
+// Second solution of agents/tasks/01. Run by agents/test_run.py, never shown to a model.
 fn distance(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 100
   requires b >= 0 && b <= 100

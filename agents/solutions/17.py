@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/17. Run by agents/test_run.py, never shown to a model.
 PROGRAM = """SET 0 1
 SET 1 0
 SET 2 3

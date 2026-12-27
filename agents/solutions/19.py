@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/19. Run by agents/test_run.py, never shown to a model.
 import heapq
 
 ROADS = [

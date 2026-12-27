@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/06. Run by agents/test_run.py, never shown to a model.
 walls = {(0, 4), (1, 1), (2, 5), (3, 2), (3, 3), (4, 6), (5, 0), (6, 3), (6, 4), (7, 7)}
 steps = [(-1, 0), (0, 1), (1, 0), (0, -1)]
 program = "F3 R F4 L J F2 L B3 R F5 J R F1".split()

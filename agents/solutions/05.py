@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/05. Run by agents/test_run.py, never shown to a model.
 rows = [[(r * 37 + c * 53 + r * c * 11) % 100 for c in range(7)] for r in range(5)]
 walk = []
 while rows:

@@ -1,3 +1,4 @@
+// Second solution of agents/tasks/05. Run by agents/test_run.py, never shown to a model.
 // Walks forward and turns right when the next cell is outside or already visited.
 fn is_free(seen: [[Bool; 7]; 5], row: Int, column: Int) -> Bool {
   return row >= 0 && row < 5 && column >= 0 && column < 7 && !seen[row][column];

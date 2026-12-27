@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/01. Run by agents/test_run.py, never shown to a model.
 at = 0
 moved = seconds = changes = 0
 last = None

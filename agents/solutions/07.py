@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/07. Run by agents/test_run.py, never shown to a model.
 balance = [500, 120, 0, 900]
 limit = [0, 50, 0, 200]
 frozen = set()

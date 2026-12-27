@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/13. Run by agents/test_run.py, never shown to a model.
 from math import ceil
 
 BANDS = [(0, 480, "night"), (480, 1080, "day"), (1080, 1440, "evening")]

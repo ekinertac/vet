@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/02. Run by agents/test_run.py, never shown to a model.
 from functools import cache
 
 COINS = (22, 10, 7, 1)

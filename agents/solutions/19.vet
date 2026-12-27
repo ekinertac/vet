@@ -1,3 +1,4 @@
+// Second solution of agents/tasks/19. Run by agents/test_run.py, never shown to a model.
 // `times[place][battery][paid]` is the smallest number of minutes. Each round uses
 // every road and every charge once, until nothing gets faster.
 struct Road {

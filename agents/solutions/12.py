@@ -1,3 +1,4 @@
+# Reference solution of agents/tasks/12. Run by agents/test_run.py, never shown to a model.
 from itertools import product
 
 NOTHING = (0, 0, 0)

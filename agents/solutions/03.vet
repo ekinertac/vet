@@ -1,3 +1,4 @@
+// Second solution of agents/tasks/03. Run by agents/test_run.py, never shown to a model.
 // Walks over the circle one place at a time and skips the players that are out.
 pub fn main()
   effects Console
