@@ -17,6 +17,9 @@
 //   typed tree at the position of the bug, and left out when nothing true is known.
 //   It must never suggest a change that hides the bug (ruling P25): when a
 //   `requires` already limits the value, the text says that the two disagree.
+//   Ruling P27: this also holds when the value is calculated from parameters,
+//   directly or through locals; then the text names the `requires` line and the
+//   parameter values it allows, after the advice to correct the calculation.
 
 use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
@@ -180,7 +183,7 @@ impl Checker<'_> {
             let text = example_text(self.p, example);
             let report = match run_example(self.p, func, i as u32, &LIMITS, &mut String::new()) {
                 Outcome::Bug(mut report) => {
-                    report.fix = fix(self.p, &report);
+                    report.fix = fix(self.p, &report, &[]);
                     if report.code != "R014" {
                         report.message.push_str(&format!(", in the example {text}"));
                     }
@@ -328,7 +331,10 @@ impl Checker<'_> {
     /// Adds what only the caller of the interpreter knows: the severity, the
     /// input, the fix and the replay command.
     fn complete(&self, func: u32, args: &[Value], mut report: Report, depth: usize) -> Report {
-        report.fix = fix(self.p, &report);
+        // The parameters are only known to be the ones of the bug when the bug is in
+        // the function that got the input, and not in a function it called.
+        let own = function_at(self.p, report.at) == Some(func);
+        report.fix = fix(self.p, &report, &if own { self.named(func, args) } else { vec![] });
         if report.code == "R001" && args.iter().any(is_wide) {
             report.severity = Severity::Warning;
             report.message.push_str(", found only with a number beyond 32 bits");
@@ -397,20 +403,33 @@ impl Checker<'_> {
 
 /// Advice for a bug, or `None` when no advice is surely true. The report must
 /// come from the interpreter, before anything is added to its message.
-fn fix(p: &Program, report: &Report) -> Option<String> {
+fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<String> {
     let func = &p.funcs[function_at(p, report.at)? as usize];
     let place = Place::of(func, report.at);
     let name = &func.name;
     let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
     let at = |wanted: fn(&TExprKind) -> bool| p.exprs.iter().find(|e| e.span == report.at && wanted(&e.kind)).map(|e| &e.kind);
     // For a value that a `requires` already limits: these two disagree.
+    // The value can also be calculated from parameters, through locals (ruling P27):
+    // then the values named are those of the parameters.
     let disagree = |found: &[ExprId], but: &str, correct: &str| {
-        let lines = limiting_lines(p, func, found, report.at);
+        let params = reaching_params(p, func, found);
+        let lines = limiting_lines(p, func, &params, report.at);
         let (last, first) = lines.split_last()?;
         let first: Vec<String> = first.iter().map(u32::to_string).collect();
         let value = |name: String| report.values.iter().find(|(n, _)| *n == name).map(|(n, v)| format!("`{n} = {v}`"));
-        let mut values: Vec<String> = found.iter().filter_map(|e| value(text(*e))).collect();
+        let direct = found.iter().all(|e| is_constant(p, *e) || from_params(p, func, *e));
+        let mut values: Vec<String> = if direct {
+            found.iter().filter_map(|e| value(text(*e))).collect()
+        } else {
+            let limited = |l: &&LocalId| func.requires.iter().any(|c| c.span.end <= report.at.start && uses_local(p, c.expr, **l));
+            let known = |name: &String| input.iter().find(|(n, _)| n == name).map(|(n, v)| format!("`{n} = {v}`"));
+            params.iter().filter(limited).filter_map(|l| known(&func.params[*l as usize].name)).collect()
+        };
         values.dedup();
+        if values.is_empty() {
+            return None;
+        }
         let values = values.join(" and ");
         Some(if first.is_empty() {
             format!("`requires` on line {last} allows {values}, but {but}: {correct}, or correct that `requires`")
@@ -432,10 +451,8 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
             }
             let names = names.join(" and ");
             let is_input = operands.iter().all(|e| is_constant(p, *e) || from_params(p, func, *e));
-            if is_input {
-                if let Some(text) = disagree(&operands, "the result does not fit in an Int", "correct the calculation") {
-                    return Some(text);
-                }
+            if let Some(text) = disagree(&operands, "the result does not fit in an Int", "correct the calculation") {
+                return Some(text);
             }
             Some(match place {
                 Place::Body if is_input => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
@@ -450,10 +467,8 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
             if is_constant(p, *rhs) {
                 return None;
             }
-            if from_params(p, func, *rhs) {
-                if let Some(text) = disagree(&[*rhs], "the divisor must not be 0", "correct the divisor") {
-                    return Some(text);
-                }
+            if let Some(text) = disagree(&[*rhs], "the divisor must not be 0", "correct the divisor") {
+                return Some(text);
             }
             Some(match place {
                 Place::Body if from_params(p, func, *rhs) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
@@ -467,12 +482,10 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
             if is_constant(p, index) {
                 return Some(format!("use an index from 0 to {last}"));
             }
-            if from_params(p, func, index) {
-                let is_low = report.values.iter().any(|(n, v)| *n == i && v.starts_with('-'));
-                let but = if is_low { "the first index is 0".to_string() } else { format!("the last index is {last}") };
-                if let Some(text) = disagree(&[index], &but, "correct the index") {
-                    return Some(text);
-                }
+            let is_low = report.values.iter().any(|(n, v)| *n == i && v.starts_with('-'));
+            let but = if is_low { "the first index is 0".to_string() } else { format!("the last index is {last}") };
+            if let Some(text) = disagree(&[index], &but, "correct the index") {
+                return Some(text);
             }
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
             // a plain parameter gets the advice to limit it.
@@ -558,10 +571,55 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     None
 }
 
-/// The lines of each `requires` that was true before `at` and uses a parameter of
-/// these expressions.
-fn limiting_lines(p: &Program, func: &Func, found: &[ExprId], at: Span) -> Vec<u32> {
-    let shared = |rule: ExprId| (0..func.params.len() as LocalId).any(|l| uses_local(p, rule, l) && found.iter().any(|e| uses_local(p, *e, l)));
+/// The parameters that these expressions use, directly or through locals: a local
+/// counts through the values that `let`, `for` and assignments give it. Simple on
+/// purpose: it follows names and does not know which assignment ran.
+fn reaching_params(p: &Program, func: &Func, found: &[ExprId]) -> Vec<LocalId> {
+    fn sources(p: &Program, body: &[StmtId], local: LocalId, out: &mut Vec<ExprId>) {
+        for s in body {
+            match &p.stmts[*s as usize].kind {
+                TStmtKind::Let { local: l, init } if *l == local => out.push(*init),
+                TStmtKind::Assign { place, value } if place.local == local => out.push(*value),
+                TStmtKind::For { local: l, start, end, body } => {
+                    if *l == local {
+                        out.extend([*start, *end]);
+                    }
+                    sources(p, body, local, out);
+                }
+                TStmtKind::If { then, otherwise, .. } => {
+                    sources(p, then, local, out);
+                    sources(p, otherwise, local, out);
+                }
+                TStmtKind::While { body, .. } => sources(p, body, local, out),
+                TStmtKind::Match { arms, .. } => arms.iter().for_each(|a| sources(p, &a.body, local, out)),
+                _ => {}
+            }
+        }
+    }
+    fn walk(p: &Program, func: &Func, e: ExprId, seen: &mut Vec<LocalId>) {
+        if let TExprKind::Local(l) = p.exprs[e as usize].kind {
+            if !seen.contains(&l) {
+                seen.push(l);
+                if l as usize >= func.params.len() {
+                    let mut from = Vec::new();
+                    sources(p, &func.body, l, &mut from);
+                    from.into_iter().for_each(|f| walk(p, func, f, seen));
+                }
+            }
+        }
+        children(p, e).into_iter().for_each(|c| walk(p, func, c, seen));
+    }
+    let mut seen = Vec::new();
+    found.iter().for_each(|e| walk(p, func, *e, &mut seen));
+    let mut params: Vec<LocalId> = seen.into_iter().filter(|l| (*l as usize) < func.params.len()).collect();
+    params.sort();
+    params
+}
+
+/// The lines of each `requires` that was true before `at` and uses one of these
+/// parameters.
+fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec<u32> {
+    let shared = |rule: ExprId| params.iter().any(|l| uses_local(p, rule, *l));
     let line = |s: Span| p.text.as_bytes()[..s.start as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1;
     let mut lines: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| line(c.span)).collect();
     lines.dedup();

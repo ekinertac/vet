@@ -301,6 +301,25 @@ fn a_fix_is_only_given_when_it_is_true() {
     assert_has(&r, 1, &["  fix       call `g` with arguments for which `n > 0` holds\n"]);
 }
 
+/// Ruling P27. The failing value is calculated from a parameter through a local
+/// or an operation that `requires` cannot repeat. The `requires` that allows the
+/// input is named, and the calculation comes first.
+#[test]
+fn a_fix_names_the_requires_when_the_value_is_calculated_from_a_parameter() {
+    // The index `score / 10` is 10 for the `score` 100 that `requires` allows.
+    let bands = "fn band_count(counts: [Int; 10], score: Int) -> Int\n  requires score >= 0 && score <= 100\n{\n  return counts[score / 10];\n}\n";
+    let r = check("p27-index", bands);
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `score = 100`, but the last index is 9: correct the index, or correct that `requires`\n"]);
+    // `total` and `i` are locals. The limit of `n` is the cause.
+    let orderings = "fn orderings(n: Int) -> Int\n  requires n >= 0\n{\n  var total = 1;\n  for i in 1..n + 1 {\n    total = total * i;\n  }\n  return total;\n}\n";
+    let r = check("p27-overflow", orderings);
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `n = 21`, but the result does not fit in an Int: correct the calculation, or correct that `requires`\n"]);
+    // A divisor from two parameters through a local: both `requires` lines are named.
+    let rate = "fn rate(wins: Int, losses: Int) -> Int\n  requires wins >= 0 && losses >= 0\n{\n  let games = wins + losses;\n  return wins * 100 / games;\n}\n";
+    let r = check("p27-division", rate);
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `wins = 0` and `losses = 0`, but the divisor must not be 0: correct the divisor, or correct that `requires`\n"]);
+}
+
 /// Ruling P25. A second `requires` would refuse December, and all other months
 /// would still give a wrong number of days without any report.
 #[test]
@@ -324,8 +343,11 @@ fn days(month: Int) -> Int
     // The contract is about another parameter, so a new one is good advice.
     let r = check("hide-other", "fn f(n: Int, count: Int) -> Int\n  requires n >= 0\n{\n  return n / count;\n}\n");
     assert_has(&r, 1, &["  fix       add `requires count != 0` to `f`"]);
-    // Through a local: first correct the number, then maybe check it.
+    // Through a local (ruling P27): the same text, with the value of the parameter.
     let r = check("hide-local", &days.replace("  return t[month];", "  let k = month;\n  return t[k];"));
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `month = 12`, but the last index is 11: correct the index, or correct that `requires`\n"]);
+    // A local that no parameter feeds has no `requires` to name.
+    let r = check("hide-nolocal", "fn f(n: Int) -> Int\n  requires n >= 0\n{\n  let k = 12;\n  let t = [0; 12];\n  return t[k];\n}\n");
     assert_has(&r, 1, &["  fix       correct the index `k`, which must be from 0 to 11, or check it before this access\n"]);
     // Neither `requires` nor a weaker `ensures` comes first.
     let r = check("hide-ensures", "fn f(n: Int) -> Int\n  ensures result > n\n{\n  return n;\n}\n");
