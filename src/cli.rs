@@ -1,13 +1,18 @@
 // Command line of the `vet` binary: picks the command and returns the exit
-// code. Has `vet check` and `vet fmt`; a later task adds `run` and `build`.
+// code: `vet check`, `vet run`, `vet build` and `vet fmt`.
 //
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
 // Depends on: `lexer.rs` (`Source`), `parser.rs` (`parse`, `dump`), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `format.rs` and `report.rs`.
+// `verify.rs` (the runs of `vet check`), `emit_c.rs` and `native.rs` (`run` and
+// `build`), `format.rs` and `report.rs`.
 //
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
-// found a file that would change), 2 wrong usage or a file that cannot be read or
-// written. With several files the worst code wins, and every file is tried.
+// found a file that would change), 2 wrong usage, a file that cannot be read or
+// written, or no Clang. With several files the worst code wins, and every file is
+// tried. After a successful build, `vet run` returns the code of the program.
+//
+// `vet run` and `vet build` do not run generated inputs. They print compile errors
+// to stderr, because stdout belongs to the program.
 //
 // `vet check` prints reports to stdout, because they are its result. Warnings and
 // notes do not change the exit code. With `--json`, stdout holds one JSON object
@@ -18,10 +23,13 @@
 // The write goes to a temporary file in the same directory and is renamed over
 // the original, so a crash cannot leave half a file.
 
+use crate::emit_c::emit_c;
 use crate::format::format;
-use crate::lexer::Source;
+use crate::lexer::{Source, Span};
+use crate::native;
 use crate::parser::{dump, parse};
 use crate::report::{to_json, to_text, Report, Severity};
+use crate::typed::Program;
 use crate::types::check_types;
 use crate::verify::{verify, CheckOptions, Checked};
 use std::io::Write;
@@ -29,12 +37,19 @@ use std::path::Path;
 
 const USAGE: &str = "\
 usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--json]
+       vet run FILE
+       vet build FILE [-o OUT] [--emit-c]
        vet fmt [--check] FILE...
   check           find compile errors, then run each function with generated inputs
                   `vet check report.build` checks only `build` in report.vet
   --seed N        generate other inputs (default 0)
   --replay TOKEN  run only the input of an earlier report; needs a function
   --json          print each report as one line of JSON
+  run             build the program, run `main` and return its exit code;
+                  a program that stops on a bug exits 101
+  build           build a native program with Clang
+  -o OUT          the file to write (default: the name of FILE without .vet)
+  --emit-c        write C text and no program (default OUT ends in .c)
   fmt             rewrite each FILE in the one canonical layout
   --check         change nothing; exit 1 if a file would change";
 
@@ -60,6 +75,8 @@ pub fn format_checked(src: &Source) -> Result<String, String> {
 pub fn run(args: Vec<String>) -> i32 {
     match args.first().map(String::as_str) {
         Some("check") => check_command(&args[1..]),
+        Some("run") => run_command(&args[1..]),
+        Some("build") => build_command(&args[1..]),
         Some("fmt") => fmt_command(&args[1..]),
         Some("-h") | Some("--help") | Some("help") => {
             println!("{USAGE}");
@@ -93,11 +110,12 @@ fn split_target(target: &str) -> Option<(String, Option<String>)> {
     Some((file, Some(func.to_string())))
 }
 
+fn usage(message: String) -> i32 {
+    eprintln!("vet: {message}\n{USAGE}");
+    2
+}
+
 fn check_command(args: &[String]) -> i32 {
-    let usage = |message: String| {
-        eprintln!("vet: {message}\n{USAGE}");
-        2
-    };
     let (mut json, mut seed, mut replay) = (false, 0, None);
     let mut targets = vec![];
     let mut args = args.iter();
@@ -183,6 +201,92 @@ fn print_end(checked: &Checked, json: bool) {
 /// The bytes of a file, or `None` after a message.
 fn read(path: &str) -> Option<Vec<u8>> {
     std::fs::read(path).map_err(|e| eprintln!("vet: cannot read {path}: {e}")).ok()
+}
+
+// -------------------------------------------------------------------- run, build
+
+fn run_command(args: &[String]) -> i32 {
+    if let Some(option) = args.iter().find(|a| a.starts_with('-')) {
+        return usage(format!("unknown option `{option}`"));
+    }
+    let [file] = args else { return usage("run needs one FILE".to_string()) };
+    let c = match c_text(file) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    native::run(&c).unwrap_or_else(|message| {
+        eprintln!("vet: {message}");
+        2
+    })
+}
+
+fn build_command(args: &[String]) -> i32 {
+    let (mut only_c, mut out) = (false, None);
+    let mut files = vec![];
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--emit-c" => only_c = true,
+            "-o" => match args.next() {
+                Some(path) => out = Some(path.clone()),
+                None => return usage("-o needs a file name".to_string()),
+            },
+            s if s.starts_with('-') => return usage(format!("unknown option `{s}`")),
+            _ => files.push(a),
+        }
+    }
+    let [file] = files[..] else { return usage("build needs one FILE".to_string()) };
+    let stem = Path::new(file).file_stem().map_or("program".to_string(), |s| s.to_string_lossy().into_owned());
+    let out = out.unwrap_or(if only_c { format!("{stem}.c") } else { stem });
+    // A slip such as `-o report.vet` must not destroy the source.
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(file), std::fs::canonicalize(&out)) {
+        if a == b {
+            return usage(format!("the output {out} would replace the source"));
+        }
+    }
+    let c = match c_text(file) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let result = if only_c { std::fs::write(&out, c).map_err(|e| format!("cannot write {out}: {e}")) } else { native::build(&c, Path::new(&out)) };
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("vet: {message}");
+            2
+        }
+    }
+}
+
+/// The program in C, or the exit code after a message.
+fn c_text(file: &str) -> Result<String, i32> {
+    if !file.ends_with(".vet") {
+        return Err(usage(format!("`{file}` is not a .vet file")));
+    }
+    let bytes = read(file).ok_or(2)?;
+    let (src, program) = match Source::from_bytes(file, bytes) {
+        Ok(src) => {
+            let program = parse(&src).and_then(|ast| check_types(&ast)).and_then(has_main);
+            (src, program)
+        }
+        Err(report) => (Source::new(file, ""), Err(vec![report])),
+    };
+    let program = program.map_err(|reports| {
+        let texts: Vec<String> = reports.iter().map(|r| to_text(r, &src)).collect();
+        eprint!("{}", texts.join("\n"));
+        1
+    })?;
+    Ok(emit_c(&program, &src))
+}
+
+/// Not a rule of the type checker, because `vet check` also takes files that only
+/// have functions for others.
+fn has_main(p: Program) -> Result<Program, Vec<Report>> {
+    if p.funcs.iter().any(|f| f.name == "main") {
+        return Ok(p);
+    }
+    let fix = "add `pub fn main() effects Console { ... }`, or use `vet check` for a file without a program".to_string();
+    Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start: 0, end: 0 }, Some(fix))])
 }
 
 // -------------------------------------------------------------------- fmt

@@ -1,0 +1,496 @@
+// C runtime of Vet programs: checked arithmetic, buffered output, bug reports, and
+// the large stack with its overflow check.
+//
+// Used by: `src/emit_c.rs`, which puts this whole file in front of the C code it
+// writes. So generated C is one file that needs only Clang.
+// Depends on: the C library and POSIX. Clang only, because of the builtins.
+//
+// Constraints:
+// - Results and texts must be the same as in the interpreter: `src/interp.rs` for
+//   the operations, `src/value.rs` for the text of a float.
+// - No undefined behaviour. A check comes before each operation that could have it.
+// - Names here start with `vet_`. Names of the user start with `v_`, or with `v`
+//   and a digit, so they never meet.
+// - A function that stops the program is cold and is never inlined. Then a check
+//   costs one branch in the hot code and nothing else.
+// - Output does not use `stdio`, because the signal handler must be able to write
+//   what is in the buffer.
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+// A program can leave functions, variables and parts of this file unused, and it
+// can have a function that always calls itself. Both are legal in Vet.
+#pragma clang diagnostic ignored "-Wunused"
+#pragma clang diagnostic ignored "-Winfinite-recursion"
+
+#define VET_INLINE static inline __attribute__((always_inline))
+#define VET_STOP static __attribute__((cold, noinline, noreturn))
+
+// ---------------------------------------------------------------- output
+
+// With a size, because a text literal can hold a zero byte.
+typedef struct {
+  const char *text;
+  size_t size;
+} vet_str;
+
+static char vet_out[1 << 16];
+static size_t vet_out_used;
+// A person who watches a terminal wants to see each line at once.
+static bool vet_out_by_line;
+
+static bool vet_write(int fd, const char *text, size_t size) {
+  while (size > 0) {
+    ssize_t n = write(fd, text, size);
+    if (n >= 0) {
+      text += n;
+      size -= (size_t)n;
+    } else if (errno == EAGAIN) {
+      // The reader made the pipe non-blocking and is slow.
+      struct pollfd wait = {fd, POLLOUT, 0};
+      poll(&wait, 1, -1);
+    } else if (errno != EINTR) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Without a reader there is nothing left to do, so the program ends quietly, as if
+// it had finished. Any other failure, such as a full disk, loses data.
+static __attribute__((cold, noinline)) void vet_flush(void) {
+  size_t used = vet_out_used;
+  vet_out_used = 0;
+  if (vet_write(1, vet_out, used)) return;
+  if (errno == EPIPE || errno == EBADF) _exit(0);
+  const char *why = strerror(errno);
+  vet_write(2, "vet: cannot write the output: ", 30);
+  vet_write(2, why, strlen(why));
+  vet_write(2, "\n", 1);
+  _exit(1);
+}
+
+static void vet_print_text(const char *text, size_t size) {
+  while (size > sizeof vet_out - vet_out_used) {
+    size_t part = sizeof vet_out - vet_out_used;
+    memcpy(vet_out + vet_out_used, text, part);
+    vet_out_used += part;
+    text += part;
+    size -= part;
+    vet_flush();
+  }
+  memcpy(vet_out + vet_out_used, text, size);
+  vet_out_used += size;
+  if (vet_out_by_line) vet_flush();
+}
+
+// Room for the lowest Int and a line end.
+enum { VET_INT_TEXT = 24, VET_FLOAT_TEXT = 40 };
+
+// Writes to the end of `buffer`, which has VET_INT_TEXT bytes.
+static vet_str vet_int_text(int64_t n, char *buffer) {
+  char *end = buffer + VET_INT_TEXT, *at = end;
+  uint64_t rest = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+  do {
+    *--at = (char)('0' + rest % 10);
+    rest /= 10;
+  } while (rest > 0);
+  if (n < 0) *--at = '-';
+  return (vet_str){at, (size_t)(end - at)};
+}
+
+static bool vet_reads_back(double f, int digits, char *text, size_t size) {
+  snprintf(text, size, "%.*e", digits, f);
+  return strtod(text, NULL) == f;
+}
+
+// The same text as `float_text` in `src/value.rs`, which explains the format.
+static vet_str vet_float_text(double f, char *out) {
+  if (f != f) return (vet_str){"nan", 3};
+  if (isinf(f)) return f > 0 ? (vet_str){"inf", 3} : (vet_str){"-inf", 4};
+  char text[32];
+  int part;
+  // The fewest digits that read back. More digits are never farther from `f`, so a
+  // binary search finds them. A power of two is the exception: the next float below
+  // it is nearer than the one above, so there each length needs its own test.
+  int digits = 0;
+  if (fabs(frexp(f, &part)) == 0.5) {
+    while (digits < 16 && !vet_reads_back(f, digits, text, sizeof text)) digits++;
+  } else {
+    int high = 16;
+    while (digits < high) {
+      int middle = (digits + high) / 2;
+      if (vet_reads_back(f, middle, text, sizeof text)) high = middle;
+      else digits = middle + 1;
+    }
+  }
+  snprintf(text, sizeof text, "%.*e", digits, f);
+  char *in = text, *at = out;
+  if (*in == '-') *at++ = *in++;
+  char *e = strchr(in, 'e');
+  int exponent = atoi(e + 1);
+  if (exponent < -5 || exponent > 16) {
+    memcpy(at, in, (size_t)(e - in));
+    at += e - in;
+    at += snprintf(at, 8, "e%d", exponent);
+    return (vet_str){out, (size_t)(at - out)};
+  }
+  // `1.25e1` has the digits 125 and the point after two of them.
+  if (exponent < 0) {
+    *at++ = '0';
+    *at++ = '.';
+    for (int i = -1; i > exponent; i--) *at++ = '0';
+  }
+  int place = 0;
+  for (; in < e; in++) {
+    if (*in == '.') continue;
+    if (exponent >= 0 && place == exponent + 1) *at++ = '.';
+    *at++ = *in;
+    place++;
+  }
+  if (exponent >= 0 && place <= exponent + 1) {
+    for (; place < exponent + 1; place++) *at++ = '0';
+    *at++ = '.';
+    *at++ = '0';
+  }
+  return (vet_str){out, (size_t)(at - out)};
+}
+
+static void vet_print_line(vet_str line) {
+  char text[VET_FLOAT_TEXT + 1];
+  memcpy(text, line.text, line.size);
+  text[line.size] = '\n';
+  vet_print_text(text, line.size + 1);
+}
+
+static void vet_print_int(int64_t n) {
+  char text[VET_INT_TEXT];
+  vet_print_line(vet_int_text(n, text));
+}
+
+static void vet_print_float(double f) {
+  char text[VET_FLOAT_TEXT];
+  vet_print_line(vet_float_text(f, text));
+}
+
+static void vet_print_bool(bool b) {
+  vet_print_line(b ? (vet_str){"true", 4} : (vet_str){"false", 5});
+}
+
+// ---------------------------------------------------------------- bug reports
+
+// The fixed parts of the report of one operation, made by the compiler. A report is
+// `head`, sometimes a number and `tail`, the values, and `end`. A name is a whole
+// start of a line, `  value     n = `, and is empty for a literal.
+typedef struct {
+  vet_str head, tail, name_a, name_b, end;
+} vet_site;
+
+static char vet_err_text[4096];
+static size_t vet_err_used;
+
+static void vet_err_flush(void) {
+  vet_write(2, vet_err_text, vet_err_used);
+  vet_err_used = 0;
+}
+
+static void vet_err(const char *text, size_t size) {
+  while (size > 0) {
+    if (vet_err_used == sizeof vet_err_text) vet_err_flush();
+    size_t room = sizeof vet_err_text - vet_err_used;
+    size_t part = size < room ? size : room;
+    memcpy(vet_err_text + vet_err_used, text, part);
+    vet_err_used += part;
+    text += part;
+    size -= part;
+  }
+}
+
+static void vet_err_str(vet_str s) {
+  vet_err(s.text, s.size);
+}
+
+static void vet_err_int(int64_t n) {
+  char text[VET_INT_TEXT];
+  vet_err_str(vet_int_text(n, text));
+}
+
+static void vet_err_float(double f) {
+  char text[VET_FLOAT_TEXT];
+  vet_err_str(vet_float_text(f, text));
+}
+
+static void vet_err_bool(bool b) {
+  if (b) vet_err("true", 4);
+  else vet_err("false", 5);
+}
+
+// The output comes first, so a reader sees what the program did before the bug. It
+// does not matter here whether anybody reads it.
+static void vet_bug_begin(vet_str head) {
+  vet_write(1, vet_out, vet_out_used);
+  vet_out_used = 0;
+  vet_err_str(head);
+}
+
+VET_STOP void vet_bug_end(vet_str end) {
+  vet_err_str(end);
+  vet_err_flush();
+  _exit(101);
+}
+
+VET_STOP void vet_bug_ints(const vet_site *site, int64_t a, int64_t b) {
+  vet_bug_begin(site->head);
+  if (site->name_a.size > 0) {
+    vet_err_str(site->name_a);
+    vet_err_int(a);
+    vet_err("\n", 1);
+  }
+  if (site->name_b.size > 0) {
+    vet_err_str(site->name_b);
+    vet_err_int(b);
+    vet_err("\n", 1);
+  }
+  vet_bug_end(site->end);
+}
+
+VET_STOP void vet_bug_index(const vet_site *site, int64_t index) {
+  vet_bug_begin(site->head);
+  vet_err_int(index);
+  vet_err_str(site->tail);
+  if (site->name_a.size > 0) {
+    vet_err_str(site->name_a);
+    vet_err_int(index);
+    vet_err("\n", 1);
+  }
+  vet_bug_end(site->end);
+}
+
+VET_STOP void vet_bug_to_int(const vet_site *site, double f) {
+  vet_bug_begin(site->head);
+  vet_err_float(f);
+  vet_err_str(site->tail);
+  if (site->name_a.size > 0) {
+    vet_err_str(site->name_a);
+    vet_err_float(f);
+    vet_err("\n", 1);
+  }
+  vet_bug_end(site->end);
+}
+
+// A place that the checks of the compiler make unreachable.
+VET_STOP void vet_never(void) {
+  vet_flush();
+  vet_write(2, "vet: internal error: the program left its code\n", 47);
+  abort();
+}
+
+// How many numbers the text of one value may still show, see `write_value` in
+// `src/value.rs`.
+static void vet_shown(int *left) {
+  if (*left > 0) *left -= 1;
+}
+
+// ---------------------------------------------------------------- operations
+
+// These are functions and not C operators in the generated code, because Clang
+// warns about operators such as `x == x` and `1 / 0`, which are legal in Vet.
+
+#define VET_RARE(condition) __builtin_expect((condition), 0)
+
+VET_INLINE int64_t vet_add(int64_t a, int64_t b, const vet_site *site) {
+  int64_t r;
+  if (VET_RARE(__builtin_add_overflow(a, b, &r))) vet_bug_ints(site, a, b);
+  return r;
+}
+
+VET_INLINE int64_t vet_sub(int64_t a, int64_t b, const vet_site *site) {
+  int64_t r;
+  if (VET_RARE(__builtin_sub_overflow(a, b, &r))) vet_bug_ints(site, a, b);
+  return r;
+}
+
+VET_INLINE int64_t vet_mul(int64_t a, int64_t b, const vet_site *site) {
+  int64_t r;
+  if (VET_RARE(__builtin_mul_overflow(a, b, &r))) vet_bug_ints(site, a, b);
+  return r;
+}
+
+VET_INLINE int64_t vet_neg(int64_t a, const vet_site *site) {
+  if (VET_RARE(a == INT64_MIN)) vet_bug_ints(site, a, 0);
+  return -a;
+}
+
+VET_INLINE void vet_check_div(int64_t a, int64_t b, const vet_site *zero, const vet_site *overflow) {
+  if (VET_RARE(b == 0)) vet_bug_ints(zero, a, b);
+  if (VET_RARE(b == -1 && a == INT64_MIN)) vet_bug_ints(overflow, a, b);
+}
+
+VET_INLINE int64_t vet_div(int64_t a, int64_t b, const vet_site *zero, const vet_site *overflow) {
+  vet_check_div(a, b, zero, overflow);
+  return a / b;
+}
+
+VET_INLINE int64_t vet_rem(int64_t a, int64_t b, const vet_site *zero, const vet_site *overflow) {
+  vet_check_div(a, b, zero, overflow);
+  return a % b;
+}
+
+VET_INLINE int64_t vet_index(int64_t index, int64_t len, const vet_site *site) {
+  if (VET_RARE((uint64_t)index >= (uint64_t)len)) vet_bug_index(site, index);
+  return index;
+}
+
+VET_INLINE int64_t vet_to_int(double f, const vet_site *site) {
+  // 2^63 is a double and the highest Int is not. A nan fails both tests.
+  if (VET_RARE(!(f >= -0x1p63 && f < 0x1p63))) vet_bug_to_int(site, f);
+  return (int64_t)f;
+}
+
+VET_INLINE bool vet_eq_int(int64_t a, int64_t b) { return a == b; }
+VET_INLINE bool vet_ne_int(int64_t a, int64_t b) { return a != b; }
+VET_INLINE bool vet_lt_int(int64_t a, int64_t b) { return a < b; }
+VET_INLINE bool vet_le_int(int64_t a, int64_t b) { return a <= b; }
+VET_INLINE bool vet_gt_int(int64_t a, int64_t b) { return a > b; }
+VET_INLINE bool vet_ge_int(int64_t a, int64_t b) { return a >= b; }
+VET_INLINE bool vet_eq_float(double a, double b) { return a == b; }
+VET_INLINE bool vet_ne_float(double a, double b) { return a != b; }
+VET_INLINE bool vet_lt_float(double a, double b) { return a < b; }
+VET_INLINE bool vet_le_float(double a, double b) { return a <= b; }
+VET_INLINE bool vet_gt_float(double a, double b) { return a > b; }
+VET_INLINE bool vet_ge_float(double a, double b) { return a >= b; }
+VET_INLINE bool vet_eq_bool(bool a, bool b) { return a == b; }
+VET_INLINE bool vet_ne_bool(bool a, bool b) { return a != b; }
+
+// ---------------------------------------------------------------- start and stack
+
+// The program runs on a thread with a stack of 1 GiB, as the interpreter does: that
+// is 100 KB for each of 10,000 nested calls. The system gives memory only for the
+// part that is used. The guard below the stack cannot be read or written. It is much
+// larger than one page, so a call with several large values cannot jump over it.
+#define VET_STACK ((size_t)1 << 30)
+#define VET_GUARD ((size_t)1 << 28)
+
+// A function that can call itself, maybe through others, with the end of its R006
+// report. `name` is the name in C.
+typedef struct {
+  const char *name;
+  vet_str end;
+} vet_recursive;
+
+static const vet_recursive *vet_recursives;
+static size_t vet_recursive_count;
+static void (*vet_main)(void);
+static char *vet_guard;
+static char vet_signal_stack[1 << 18];
+
+static const vet_recursive *vet_find_recursive(uintptr_t code) {
+  Dl_info info;
+  if (!dladdr((void *)code, &info) || info.dli_sname == NULL) return NULL;
+  for (size_t i = 0; i < vet_recursive_count; i++) {
+    size_t size = strlen(vet_recursives[i].name);
+    // Clang adds `.1` or `.specialized.1` to the name of a changed copy.
+    if (strncmp(info.dli_sname, vet_recursives[i].name, size) == 0 && (info.dli_sname[size] == 0 || info.dli_sname[size] == '.')) return &vet_recursives[i];
+  }
+  return NULL;
+}
+
+// The recursive function that ran when the stack was full. Only macOS keeps the names
+// of static functions and a frame pointer in every function. Elsewhere the report
+// has a place only if the program has just one recursive function.
+static const vet_recursive *vet_running(const ucontext_t *context) {
+  if (vet_recursive_count == 1) return vet_recursives;
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__x86_64__))
+#if defined(__arm64__)
+  uintptr_t code = __darwin_arm_thread_state64_get_pc(context->uc_mcontext->__ss);
+  uintptr_t back = __darwin_arm_thread_state64_get_lr(context->uc_mcontext->__ss);
+  uintptr_t frame = __darwin_arm_thread_state64_get_fp(context->uc_mcontext->__ss);
+#else
+  uintptr_t code = context->uc_mcontext->__ss.__rip, back = code;
+  uintptr_t frame = context->uc_mcontext->__ss.__rbp;
+#endif
+  const vet_recursive *found = vet_find_recursive(code);
+  if (found == NULL) found = vet_find_recursive(back);
+  uintptr_t low = (uintptr_t)vet_guard + VET_GUARD, high = low + VET_STACK - 2 * sizeof(uintptr_t);
+  for (int i = 0; found == NULL && i < 1000 && frame >= low && frame <= high && frame % sizeof(uintptr_t) == 0; i++) {
+    const uintptr_t *saved = (const uintptr_t *)frame;
+    found = vet_find_recursive(saved[1]);
+    if (saved[0] <= frame) break;
+    frame = saved[0];
+  }
+  return found;
+#else
+  return NULL;
+#endif
+}
+
+static void vet_on_fault(int number, siginfo_t *info, void *context) {
+  uintptr_t at = (uintptr_t)info->si_addr, guard = (uintptr_t)vet_guard;
+  if (at < guard || at >= guard + VET_GUARD) {
+    // Not the stack, so a mistake of the compiler. The instruction runs again after
+    // this handler and then ends the program in the normal way.
+    signal(number, SIG_DFL);
+    return;
+  }
+  static const char head[] = "error R006: calls are nested too deeply: the stack is full\n";
+  vet_bug_begin((vet_str){head, sizeof head - 1});
+  const vet_recursive *running = vet_running(context);
+  vet_bug_end(running == NULL ? (vet_str){"", 0} : running->end);
+}
+
+static void *vet_thread(void *unused) {
+  // Each thread has its own signal stack. The handler cannot run on the full one.
+  stack_t stack = {.ss_sp = vet_signal_stack, .ss_size = sizeof vet_signal_stack}, before;
+  sigaltstack(&stack, &before);
+  struct sigaction action = {.sa_sigaction = vet_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, NULL);
+  sigaction(SIGBUS, &action, NULL);
+  vet_main();
+  vet_flush();
+  // The address sanitizer frees the signal stack that it finds here.
+  sigaltstack(&before, NULL);
+  return NULL;
+}
+
+static int vet_start(void (*start)(void)) {
+  vet_main = start;
+  vet_out_by_line = isatty(1);
+  // A closed pipe is then an error of `write`.
+  signal(SIGPIPE, SIG_IGN);
+  int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  void *memory = mmap(NULL, VET_GUARD + VET_STACK, PROT_READ | PROT_WRITE, flags, -1, 0);
+  pthread_attr_t attributes;
+  pthread_t thread;
+  bool ok = memory != MAP_FAILED && mprotect(memory, VET_GUARD, PROT_NONE) == 0 && pthread_attr_init(&attributes) == 0;
+  if (ok) {
+    vet_guard = memory;
+    ok = pthread_attr_setstack(&attributes, vet_guard + VET_GUARD, VET_STACK) == 0 && pthread_create(&thread, &attributes, vet_thread, NULL) == 0;
+  }
+  if (!ok) {
+    vet_write(2, "vet: cannot reserve the stack\n", 30);
+    return 2;
+  }
+  pthread_join(thread, NULL);
+  return 0;
+}
+
+// ---------------------------------------------------------------- the program

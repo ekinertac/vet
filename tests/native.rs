@@ -1,0 +1,893 @@
+// Tests for native code: a program that `vet run` or `vet build` makes must print,
+// return and report exactly what the interpreter does.
+//
+// Calls the `vet` binary, and `emit_c` with `build_with` for the tests that put
+// hundreds of calls into one C program. The interpreter gives the expected text.
+//
+// How to read the helpers:
+// - `assert_same` runs one program in both engines and compares stdout, the bug
+//   report on stderr and the exit code.
+// - `compare_calls` compares single functions. It adds one Vet function `case_N` for
+//   each call to the source, which prints the whole result. So the results are
+//   compared in full, and not in the short form of a report.
+// - Native code has no contracts on private functions and no `debug` contracts.
+//   `strip` removes them for the interpreter too, so both engines do the same.
+//
+// Warnings of Clang are errors here (`-Werror`). The variable `VET_CFLAGS` adds
+// flags, for example `-fsanitize=undefined,address -fno-sanitize-recover=all`. Then
+// the tests that fill the stack do nothing, because the sanitizer owns the signal.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Condvar, Mutex};
+
+use vet::emit_c::emit_c;
+use vet::inputs::{draw, Range, Rng};
+use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
+use vet::lexer::Source;
+use vet::native::build_with;
+use vet::parser::parse;
+use vet::report::to_text;
+use vet::stack::on_big_stack;
+use vet::typed::{Program, Ty, TyId, BOOL, FLOAT, INT, UNIT};
+use vet::types::check_types;
+use vet::value::{float_text, Value};
+
+// ---------------------------------------------------------------- helpers
+
+/// Lets only as many builds run as the computer has cores. Cargo runs the tests on
+/// as many threads, and some tests start several builds.
+struct Cores {
+    free: Mutex<Option<usize>>,
+    changed: Condvar,
+}
+
+static CORES: Cores = Cores { free: Mutex::new(None), changed: Condvar::new() };
+
+struct Core;
+
+impl Core {
+    fn take() -> Core {
+        let mut free = CORES.free.lock().expect("no test panics here");
+        loop {
+            let n = free.get_or_insert_with(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+            if *n > 0 {
+                *n -= 1;
+                return Core;
+            }
+            free = CORES.changed.wait(free).expect("no test panics here");
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Some(n) = CORES.free.lock().expect("no test panics here").as_mut() {
+            *n += 1;
+        }
+        CORES.changed.notify_one();
+    }
+}
+
+fn flags() -> String {
+    format!("{} -Werror", std::env::var("VET_CFLAGS").unwrap_or_default())
+}
+
+fn sanitized() -> bool {
+    flags().contains("sanitize")
+}
+
+/// An empty folder for one test.
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the folder can be made");
+    dir
+}
+
+fn vet_command(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_vet"));
+    c.current_dir(dir).args(args).env("VET_CFLAGS", flags());
+    c
+}
+
+fn vet(dir: &Path, args: &[&str]) -> Output {
+    let _core = Core::take();
+    vet_command(dir, args).output().expect("vet runs")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).expect("UTF-8")
+}
+
+fn program(src: &Source) -> Program {
+    let ast = parse(src).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{}", src.text));
+    check_types(&ast).unwrap_or_else(|r| panic!("does not check: {r:#?}\n{}", src.text))
+}
+
+/// Removes the contracts that native code does not have.
+fn strip(p: &Program) -> Program {
+    let mut p = p.clone();
+    for f in &mut p.funcs {
+        let public = f.is_pub;
+        f.requires.retain(|c| public && !c.debug);
+        f.ensures.retain(|c| public && !c.debug);
+    }
+    p
+}
+
+fn index_of(p: &Program, name: &str) -> u32 {
+    p.funcs.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("no function {name}")) as u32
+}
+
+/// What the interpreter says: stdout, stderr and the exit code of the native
+/// program. `None` if it does not finish, or needs more calls than it allows.
+fn expected(p: &Program, src: &Source, func: u32, args: Vec<Value>, steps: u64) -> Option<(String, String, i32)> {
+    let mut out = String::new();
+    match call(p, func, args, &Limits { steps, depth: MAX_DEPTH }, &mut out) {
+        Outcome::Done(_) | Outcome::Failed(..) => Some((out, String::new(), 0)),
+        Outcome::Bug(r) if r.code == "R006" => None,
+        Outcome::Bug(mut r) => {
+            // Ruling P29: a native report has no `created` line.
+            r.created = None;
+            Some((out, to_text(&r, src), 101))
+        }
+        Outcome::NotFinished => None,
+        Outcome::Skipped => panic!("no input is skipped here"),
+    }
+}
+
+/// Runs the program with `vet run` and compares it with the interpreter. Returns
+/// stdout and stderr.
+fn assert_same(name: &str, code: &str) -> (String, String) {
+    let dir = folder(name);
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let src = Source::new("t.vet", code);
+    let want = on_big_stack(|| {
+        let p = strip(&program(&src));
+        expected(&p, &src, index_of(&p, "main"), vec![], 50_000_000).expect("the program finishes")
+    })
+    .expect("a thread");
+    let got = vet(&dir, &["run", "t.vet"]);
+    let got = (text(&got.stdout), text(&got.stderr), got.status.code().expect("no signal"));
+    assert_eq!(got, want, "native code and the interpreter differ for {name}:\n{code}");
+    (got.0, got.1)
+}
+
+fn main_with(body: &str) -> String {
+    format!("pub fn main()\n  effects Console\n{{\n{body}\n}}\n")
+}
+
+/// The report of a program with one bug, for text that is easier to read than a
+/// comparison. Also checks that the interpreter agrees.
+fn report(name: &str, code: &str) -> String {
+    let (_, err) = assert_same(name, code);
+    assert!(err.starts_with("error R"), "{name} has no bug: {err}");
+    err
+}
+
+fn vet_files(dir: &str) -> Vec<PathBuf> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs").join(dir);
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .expect("the programs folder exists")
+        .map(|e| e.expect("readable").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "vet"))
+        .collect();
+    found.sort();
+    assert!(found.len() >= 12, "found only {} programs in {dir}", found.len());
+    found
+}
+
+/// Runs `work` for every item, each on its own thread. `Core` limits the builds.
+fn for_all<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    std::thread::scope(|s| {
+        let running: Vec<_> = items.iter().map(|item| s.spawn(|| work(item))).collect();
+        for r in running {
+            if let Err(panic) = r.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- calls of single functions
+
+/// The value as a Vet expression that parses.
+fn literal(p: &Program, ty: TyId, v: &Value) -> String {
+    let braces = |fields: &[vet::typed::FieldDef], values: &[Value]| {
+        let all: Vec<String> = fields.iter().zip(values).map(|(f, v)| format!("{}: {}", f.name, literal(p, f.ty, v))).collect();
+        format!(" {{ {} }}", all.join(", "))
+    };
+    match (v, p.types[ty as usize]) {
+        (Value::Int(n, _), _) => n.to_string(),
+        (Value::Bool(b, _), _) => b.to_string(),
+        // `{}` never writes an exponent.
+        (Value::Float(f, _), _) => {
+            let t = f.to_string();
+            if t.contains('.') { t } else { format!("{t}.0") }
+        }
+        (Value::Array(items), Ty::Array { elem, .. }) => format!("[{}]", items.iter().map(|v| literal(p, elem, v)).collect::<Vec<_>>().join(", ")),
+        (Value::Struct(values), Ty::Struct(s)) => {
+            let def = &p.structs[s as usize];
+            format!("{}{}", def.name, braces(&def.fields, values))
+        }
+        (Value::Enum { variant, fields }, Ty::Enum(e) | Ty::Error(e)) => {
+            let def = &p.enums[e as usize];
+            let variant = &def.variants[*variant as usize];
+            let fields = if fields.is_empty() { String::new() } else { braces(&variant.fields, fields) };
+            format!("{}.{}{fields}", def.name, variant.name)
+        }
+        other => panic!("no literal for {other:?}"),
+    }
+}
+
+/// Vet statements that print every part of `value`.
+fn show(ty: TyId, value: &str) -> String {
+    match ty {
+        UNIT => "print(\"done\");".to_string(),
+        INT | FLOAT | BOOL => format!("print({value});"),
+        _ => format!("show_{ty}({value});"),
+    }
+}
+
+fn pattern(p: &Program, e: u32, variant: usize) -> (String, String) {
+    let def = &p.enums[e as usize];
+    let v = &def.variants[variant];
+    let names: Vec<&str> = v.fields.iter().map(|f| f.name.as_str()).collect();
+    let fields = if names.is_empty() { String::new() } else { format!(" {{ {} }}", names.join(", ")) };
+    (format!("{}.{}{fields}", def.name, v.name), names.join(", "))
+}
+
+/// `show_N` for each type of the program.
+fn show_functions(p: &Program) -> String {
+    let mut out = String::new();
+    for (i, ty) in p.types.iter().enumerate() {
+        let body = match *ty {
+            Ty::Array { elem, .. } => format!("  for place in 0..len(all) {{\n    {}\n  }}\n", show(elem, "all[place]")),
+            Ty::Struct(s) => p.structs[s as usize].fields.iter().map(|f| format!("  {}\n", show(f.ty, &format!("all.{}", f.name)))).collect(),
+            Ty::Enum(e) => {
+                let mut arms = String::new();
+                for (n, v) in p.enums[e as usize].variants.iter().enumerate() {
+                    let fields: String = v.fields.iter().map(|f| format!("      {}\n", show(f.ty, &f.name))).collect();
+                    let _ = write!(arms, "    {} => {{\n      print(\"{}\");\n{fields}    }}\n", pattern(p, e, n).0, v.name);
+                }
+                format!("  match all {{\n{arms}  }}\n")
+            }
+            _ => continue,
+        };
+        let _ = write!(out, "fn show_{i}(all: {})\n  effects Console\n{{\n{body}}}\n", p.type_name(i as TyId));
+    }
+    out
+}
+
+/// `failed_F_E_V` for each error that function `f` can fail with: prints the error
+/// and gives a value for the `catch`.
+fn failure_functions(p: &Program, f: u32, rng: &mut Rng) -> String {
+    let func = &p.funcs[f as usize];
+    let mut out = String::new();
+    for e in &func.errors {
+        for (n, v) in p.enums[*e as usize].variants.iter().enumerate() {
+            let params: Vec<String> = v.fields.iter().map(|f| format!("{}: {}", f.name, p.type_name(f.ty))).collect();
+            let fields: String = v.fields.iter().map(|f| format!("  {}\n", show(f.ty, &f.name))).collect();
+            let (ret, end) = if func.ret == UNIT {
+                (String::new(), String::new())
+            } else {
+                (format!(" -> {}", p.type_name(func.ret)), format!("  return {};\n", literal(p, func.ret, &draw(p, func.ret, Range::Small, rng))))
+            };
+            let _ = write!(out, "fn failed_{f}_{e}_{n}({}){ret}\n  effects Console\n{{\n  print(\"{}\");\n{fields}{end}}}\n", params.join(", "), v.name);
+        }
+    }
+    out
+}
+
+/// Calls every function of the file that prints nothing with `inputs` random
+/// inputs, in native code and in the interpreter. Returns the numbers of compared
+/// calls and of bugs among them.
+fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
+    // More steps find no more inputs, only slower ones.
+    const STEPS: u64 = 60_000;
+    let name = path.file_stem().expect("a name").to_string_lossy().into_owned();
+    let mut code = std::fs::read_to_string(path).expect("readable");
+    let p = program(&Source::new("t.vet", &code));
+    let stripped = strip(&p);
+    let mut rng = Rng::new(p.funcs.len() as u64);
+    if p.funcs.iter().all(|f| f.name != "main") {
+        code.push_str("fn main() {\n}\n");
+    }
+    code.push_str(&show_functions(&p));
+    let mut cases = 0;
+    for (i, f) in p.funcs.iter().enumerate().filter(|(_, f)| !f.uses_console && f.name != "main") {
+        code.push_str(&failure_functions(&p, i as u32, &mut rng));
+        let wanted = if f.params.is_empty() { 1 } else { inputs };
+        let mut found = 0;
+        for round in 0..40 * inputs {
+            if found == wanted {
+                break;
+            }
+            let range = if round % 4 == 3 { Range::Full } else { Range::Small };
+            let args: Vec<Value> = f.params.iter().map(|l| draw(&p, l.ty, range, &mut rng)).collect();
+            let given: Vec<String> = f.params.iter().zip(&args).map(|(l, v)| literal(&p, l.ty, v)).collect();
+            // Native code has no step limit, so an endless call must not get into it.
+            match call(&stripped, i as u32, args, &Limits { steps: STEPS, depth: MAX_DEPTH }, &mut String::new()) {
+                Outcome::NotFinished => continue,
+                Outcome::Bug(r) if r.code == "R006" => continue,
+                _ => {}
+            }
+            let mut arms = String::new();
+            for e in &f.errors {
+                for n in 0..p.enums[*e as usize].variants.len() {
+                    let (pattern, names) = pattern(&p, *e, n);
+                    let _ = writeln!(arms, "    {pattern} => failed_{i}_{e}_{n}({names}),");
+                }
+            }
+            let catch = if arms.is_empty() { String::new() } else { format!(" catch {{\n{arms}  }}") };
+            let run = format!("{}({}){catch}", f.name, given.join(", "));
+            let body = if f.ret == UNIT { format!("  {run};\n  print(\"done\");\n") } else { format!("  let got = {run};\n  {}\n", show(f.ret, "got")) };
+            let _ = write!(code, "fn case_{cases}()\n  effects Console\n{{\n{body}}}\n");
+            cases += 1;
+            found += 1;
+        }
+        assert_eq!(found, wanted, "{name}: too few inputs of `{}` finish", f.name);
+    }
+    if cases == 0 {
+        return (0, 0);
+    }
+
+    let src = Source::new("t.vet", &code);
+    let p = program(&src);
+    let stripped = strip(&p);
+    let mut batch = vec![];
+    let mut want = String::new();
+    let mut bugs = vec![];
+    for i in 0..cases {
+        let (out, err, status) = expected(&stripped, &src, index_of(&p, &format!("case_{i}")), vec![], 2 * STEPS).expect("the call finished before");
+        if status == 0 {
+            batch.push(i.to_string());
+            let _ = write!(want, "{i}\n{out}");
+        } else {
+            bugs.push((i, out, err));
+        }
+    }
+    // Without an argument the program runs all calls that end well. A bug ends the
+    // program, so each of the others needs its own run.
+    let c = emit_c(&p, &src);
+    let (c, _) = c.rsplit_once("int main(void)").expect("the start of the program");
+    let names: Vec<String> = (0..cases).map(|i| format!("v_case_{i}")).collect();
+    batch.push("-1".to_string());
+    let c = format!(
+        "{c}static void (*const cases[])(void) = {{{}}};\nstatic const int batch[] = {{{}}};\nstatic int only = -1;\n\
+         static void selected(void) {{\n  if (only >= 0) {{\n    cases[only]();\n    return;\n  }}\n  for (int i = 0; batch[i] >= 0; i++) {{\n    \
+         vet_print_int(batch[i]);\n    cases[batch[i]]();\n  }}\n}}\n\
+         int main(int argc, char **argv) {{\n  if (argc > 1) only = atoi(argv[1]);\n  return vet_start(selected);\n}}\n",
+        names.join(", "),
+        batch.join(", "),
+    );
+    let exe = folder(&format!("calls-{}-{name}", path.parent().and_then(Path::file_name).expect("a folder").to_string_lossy())).join("t");
+    let _core = Core::take();
+    build_with(&c, &exe, &flags()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got = Command::new(&exe).output().expect("the program starts");
+    assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code()), (want, String::new(), Some(0)), "{name}");
+    for (i, out, err) in &bugs {
+        let got = Command::new(&exe).arg(i.to_string()).output().expect("the program starts");
+        let at = code.find(&format!("fn case_{i}(")).expect("the case");
+        assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code()), (out.clone(), err.clone(), Some(101)), "{name}: {}", &code[at..code.len().min(at + 300)]);
+    }
+    (cases, bugs.len())
+}
+
+/// `compare_calls` for a whole folder.
+fn compare_folder(dir: &str, inputs: usize) -> (usize, usize) {
+    let total = Mutex::new((0, 0));
+    for_all(&vet_files(dir), |path| {
+        let (calls, bugs) = compare_calls(path, inputs);
+        let mut t = total.lock().expect("no panic");
+        t.0 += calls;
+        t.1 += bugs;
+    });
+    let total = total.into_inner().expect("no panic");
+    println!("{dir}: compared {} calls, {} of them end with a bug", total.0, total.1);
+    total
+}
+
+// ---------------------------------------------------------------- programs
+
+#[test]
+fn ok_programs_match_interpreter() {
+    let dir = folder("ok");
+    for_all(&vet_files("ok"), |path| {
+        let name = path.file_stem().expect("a name").to_string_lossy().into_owned();
+        let want = std::fs::read_to_string(path.with_extension("out")).expect("an .out file");
+        let made = vet(&dir, &["build", &path.to_string_lossy(), "-o", &name]);
+        assert_eq!((text(&made.stdout), text(&made.stderr), made.status.code()), (String::new(), String::new(), Some(0)), "{name}");
+        let got = Command::new(dir.join(&name)).output().expect("the program starts");
+        assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code()), (want, String::new(), Some(0)), "{name}");
+    });
+}
+
+#[test]
+fn random_calls_match() {
+    let (calls, _) = compare_folder("ok", 50);
+    assert!(calls >= 500, "only {calls} calls");
+}
+
+#[test]
+fn fixed_programs_match_interpreter() {
+    let (calls, _) = compare_folder("fixed", 30);
+    assert!(calls >= 600, "only {calls} calls");
+}
+
+#[test]
+fn planted_bugs_match_interpreter() {
+    let (_, bugs) = compare_folder("bugs", 30);
+    assert!(bugs >= 100, "only {bugs} bugs");
+}
+
+// ---------------------------------------------------------------- order and names
+
+#[test]
+fn argument_order() {
+    let code = "fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\n\
+        fn three(a: Int, b: Int, c: Int) -> Int {\n  return a - b * c;\n}\n\
+        struct P {\n  a: Int,\n  b: [Int; 2],\n}\n";
+    let body = "  print(three(say(1), say(2), three(say(3), say(4), say(5))));\n  \
+        let p = P { b: [say(6), say(7)], a: say(8) };\n  print(p.a + p.b[0]);\n  \
+        var g = [[0; 3]; 3];\n  g[say(1)][say(2)] = say(9) + g[say(0)][say(1)];\n  print(g[1][2]);\n  \
+        print(say(1) < say(2) && say(3) > say(4) || say(5) == say(5));\n  \
+        for i in say(1)..say(3) {\n    print(i * 100);\n  }";
+    let (out, _) = assert_same("order", &format!("{code}{}", main_with(body)));
+    assert!(out.starts_with("1\n2\n3\n4\n5\n"), "{out}");
+    // An index is checked before the value is evaluated.
+    let err = report("order-bug", &format!("{code}{}", main_with("  var a = [1, 2];\n  a[say(2)] = say(3) / say(0);")));
+    assert!(err.starts_with("error R003"), "{err}");
+}
+
+#[test]
+fn c_names_are_safe() {
+    let code = "struct struct_ {\n  double: Int,\n  int: Int,\n  tag: Int,\n  u: Int,\n  a: [Int; 2],\n}\n\
+        enum union {\n  void,\n  static { register: Int, tag: Int },\n  u,\n}\n\
+        error errno {\n  EOF { NULL: Int },\n}\n\
+        fn double(int: Int) -> Int {\n  return int * 2;\n}\n\
+        fn printf(char: Int) -> Int\n  errors errno\n{\n  if char > 3 {\n    fail errno.EOF { NULL: char };\n  }\n  return char;\n}\n\
+        fn sqrt_(short: Float) -> Float {\n  return sqrt(short);\n}\n\
+        fn v_x(v_y: Int) -> Int {\n  let vet_out = v_y;\n  let t1 = vet_out + 1;\n  let t2 = t1 + 1;\n  return t2;\n}\n\
+        fn vet_start(site: Int) -> Int {\n  return site;\n}\n\
+        fn write(s: Int) -> Int {\n  return vet_start(s) + v_x(s);\n}\n\
+        fn i_3(i: Int) -> Int {\n  return i;\n}\n\
+        fn long(goto: struct_) -> Int {\n  return goto.double + goto.int + goto.tag + goto.u + goto.a[1];\n}\n\
+        fn exit(inline: union) -> Int {\n  return match inline {\n    union.void => 1,\n    union.static { register, tag } => register + tag,\n    union.u => 3,\n  };\n}\n\
+        fn malloc() {\n}\n";
+    let body = "  let signed = 4;\n  let memcpy = double(signed);\n  print(memcpy);\n  \
+        print(printf(3) catch {\n    errno.EOF { NULL } => -NULL,\n  });\n  print(printf(4) catch {\n    errno.EOF { NULL } => -NULL,\n  });\n  \
+        print(sqrt_(16.0));\n  print(write(5));\n  let i = 1;\n  let z = 2;\n  let y = i_3(i) + z;\n  print(y);\n  \
+        print(long(struct_ { double: 1, int: 2, tag: 3, u: 4, a: [5, 6] }));\n  print(exit(union.void));\n  print(exit(union.static { register: 5, tag: 6 }));\n  \
+        print(exit(union.u));\n  print(union.u == union.u);\n  malloc();\n  \
+        if y > 0 {\n    let auto = 1;\n    print(auto);\n  }\n  if y > 1 {\n    let auto = 2.5;\n    print(auto);\n  }";
+    assert_same("names", &format!("{code}{}", main_with(body)));
+}
+
+#[test]
+fn text_is_escaped() {
+    let quote = "\"";
+    let body = format!(
+        "  print({quote}100% %s %n %d{quote});\n  print({quote}\\{quote}q\\{quote} back\\\\slash \\t tab \\n line{quote});\n  \
+         print({quote}??/ ??= ??( ??' /* x */ // y{quote});\n  print({quote}çöğüş 漢字 🙂 1\u{1}2{quote});\n  \
+         print({quote}nul \u{0} after{quote});\n  print({quote}{quote});\n  print({quote}\\\\{quote});\n  print({quote}é1f{quote});"
+    );
+    let (out, _) = assert_same("text", &main_with(&body));
+    assert!(out.contains("??/ ??= ??(") && out.contains("nul \0 after\n\n\\\né1f\n"), "{out:?}");
+    // The `at` line shows the first line of the source, with its comment.
+    let code = "fn f(a: Int) -> Int {\n  return a / // 100% \"ö\" ??/ \\\n    0;\n}\n";
+    let err = report("text-report", &format!("{code}{}", main_with("  print(f(1));")));
+    assert!(err.contains("line 2: a / // 100% \"ö\" ??/ \\\n"), "{err}");
+}
+
+// ---------------------------------------------------------------- numbers
+
+#[test]
+fn lowest_int() {
+    let body = "  let low = -9223372036854775808;\n  print(low);\n  print(low + 9223372036854775807);\n  print(low == -9223372036854775808);\n  \
+        print(low / 2);\n  print(low % 10);\n  print(low / 1);\n  print(to_int(-9223372036854775808.0) == low);\n  print(to_float(low));\n  \
+        match low {\n    -9223372036854775808 => {\n      print(\"lowest\");\n    }\n    9223372036854775807 => {\n      print(\"highest\");\n    }\n    _ => {\n      print(\"other\");\n    }\n  }\n  \
+        for i in 9223372036854775805..9223372036854775807 {\n    print(i);\n  }\n  for i in low..-9223372036854775806 {\n    print(i);\n  }\n  \
+        for i in 9223372036854775807..low {\n    print(i);\n  }";
+    let (out, _) = assert_same("lowest", &main_with(body));
+    assert!(out.starts_with("-9223372036854775808\n-1\ntrue\n"), "{out}");
+}
+
+#[test]
+fn overflow_exits_101() {
+    let one = |e: &str| format!("fn f(a: Int, b: Int) -> Int {{\n  return {e};\n}}\n");
+    let run = |name: &str, e: &str, a: &str, b: &str| report(name, &format!("{}{}", one(e), main_with(&format!("  print(\"before\");\n  print(f({a}, {b}));"))));
+    let (max, min) = ("9223372036854775807", "-9223372036854775808");
+    let err = run("over-add", "a + b", max, "1");
+    assert_eq!(
+        err,
+        "error R001: overflow: the result of a + b does not fit in an Int\n  at        t.f, line 2: a + b\n  \
+         value     a = 9223372036854775807\n  value     b = 1\n  blame     f\n"
+    );
+    let cases = [
+        ("a - 1", min, "1"),
+        ("a * a", max, "1"),
+        ("-a", min, "1"),
+        ("a / -1", min, "1"),
+        ("a % b", min, "-1"),
+        ("a / b", "7", "0"),
+        ("(a + 1) % (b - 1)", "7", "1"),
+        ("10 / 0", "7", "1"),
+        ("-9223372036854775808 / -1", "7", "1"),
+        ("9223372036854775807 + 1", "7", "1"),
+    ];
+    let numbered: Vec<_> = cases.iter().enumerate().collect();
+    for_all(&numbered, |(i, (e, a, b))| {
+        run(&format!("over-{i}"), e, a, b);
+    });
+}
+
+#[test]
+fn index_and_conversion_bugs() {
+    let code = "struct S {\n  g: [[Int; 3]; 2],\n}\nfn at(s: S, i: Int, j: Int) -> Int {\n  return s.g[i][j];\n}\n\
+        fn put(i: Int) -> S {\n  var s = S { g: [[0; 3]; 2] };\n  s.g[1][i] = 4;\n  return s;\n}\nfn whole(f: Float) -> Int {\n  return to_int(f / 1.0);\n}\n";
+    let cases = [
+        "at(put(1), 1, 3)",
+        "at(put(1), -1, 3)",
+        "at(put(1), 0, 9223372036854775807)",
+        "put(3).g[0][0]",
+        "at(put(1), 0, -9223372036854775808)",
+        "put(0).g[2][0]",
+        "[1, 2][len([1, 2])]",
+        "whole(9223372036854775808.0)",
+        "whole(-9223372036854777856.0)",
+        "whole(0.0 / 0.0)",
+        "whole(-1.0 / 0.0)",
+        "to_int(10000000000000000000000.0)",
+    ];
+    let numbered: Vec<_> = cases.iter().enumerate().collect();
+    for_all(&numbered, |(i, e)| {
+        report(&format!("index-{i}"), &format!("{code}{}", main_with(&format!("  print(\"before\");\n  print({e});"))));
+    });
+    let body = "  print(whole(9223372036854774784.0));\n  print(whole(-9223372036854775808.0));\n  print(whole(-0.9));";
+    assert_same("whole", &format!("{code}{}", main_with(body)));
+}
+
+/// The C runtime makes the text of a float in its own way, so many are compared.
+#[test]
+fn floats_print_the_same() {
+    let mut values = vec![0.0, -0.0, 0.5, 1.0, 0.1, 1e15, 1e16, 1e17, 123456789012345680.0, 1e-5, 9.5e-5, 1e-6, 5e-324, f64::MIN_POSITIVE, f64::MAX, f64::MIN];
+    values.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+    values.extend((-1074..1024).map(|e| 2f64.powi(e)));
+    values.extend((-320..309).map(|e| format!("1e{e}").parse::<f64>().expect("a float")));
+    let mut rng = Rng::new(7);
+    values.extend((0..20_000).map(|_| f64::from_bits(rng.next())));
+    values.extend((0..5_000).map(|_| (rng.next() % 1_000_000) as f64 / 1000.0));
+    let want: String = values.iter().map(|f| format!("{}\n", float_text(*f))).collect();
+    let src = Source::new("t.vet", "fn main() {\n}\n");
+    let c = emit_c(&program(&src), &src);
+    let (c, _) = c.rsplit_once("int main(void)").expect("the start of the program");
+    let bits: Vec<String> = values.iter().map(|f| format!("{}ULL", f.to_bits())).collect();
+    let c = format!(
+        "{c}static const uint64_t bits[] = {{{}}};\nstatic void all(void) {{\n  for (size_t i = 0; i < sizeof bits / sizeof *bits; i++) {{\n    \
+         double f;\n    memcpy(&f, &bits[i], sizeof f);\n    vet_print_float(f);\n  }}\n}}\nint main(void) {{\n  return vet_start(all);\n}}\n",
+        bits.join(", ")
+    );
+    let exe = folder("floats").join("t");
+    let _core = Core::take();
+    build_with(&c, &exe, &flags()).unwrap_or_else(|e| panic!("{e}"));
+    let got = Command::new(&exe).output().expect("the program starts");
+    for (i, (a, b)) in text(&got.stdout).lines().zip(want.lines()).enumerate() {
+        assert_eq!(a, b, "{:e}", values[i]);
+    }
+    assert_eq!(text(&got.stdout).lines().count(), values.len());
+}
+
+// ---------------------------------------------------------------- contracts
+
+#[test]
+fn public_contract_is_kept() {
+    let code = "pub fn half(n: Int) -> Int\n  requires n >= 0\n  ensures result < 100\n{\n  return n / 2;\n}\n\
+        fn use_it(k: Int) -> Int {\n  return half(k - 1);\n}\n";
+    let err = report("public-requires", &format!("{code}{}", main_with("  print(use_it(5));\n  print(use_it(0));")));
+    assert_eq!(err, "error R012: contract broken: n >= 0\n  at        t.use_it, line 8: half(k - 1)\n  value     n = -1\n  blame     caller\n");
+    let err = report("public-ensures", &format!("{code}{}", main_with("  print(use_it(500));")));
+    assert_eq!(err, "error R013: contract broken: result < 100\n  at        t.half, line 3: result < 100\n  value     result = 249\n  blame     half\n");
+}
+
+#[test]
+fn private_contract_is_removed() {
+    let code = "fn half(n: Int) -> Int\n  requires n >= 0\n  ensures result < 100\n{\n  return n / 2;\n}\n";
+    let (out, _) = assert_same("private", &format!("{code}{}", main_with("  print(half(-4));\n  print(half(1000));")));
+    assert_eq!(out, "-2\n500\n");
+}
+
+#[test]
+fn debug_contract_is_removed() {
+    let code = "pub fn half(n: Int) -> Int\n  debug requires n >= 0\n  requires n > -10\n  debug ensures result < 100\n  ensures result < 1000\n{\n  return n / 2;\n}\n";
+    let (out, _) = assert_same("debug", &format!("{code}{}", main_with("  print(half(-4));\n  print(half(1000));")));
+    assert_eq!(out, "-2\n500\n");
+    let err = report("debug-other", &format!("{code}{}", main_with("  print(half(-10));")));
+    assert!(err.contains("contract broken: n > -10"), "{err}");
+}
+
+/// Values of every type, names from a `match` in the contract that did or did not
+/// run, bugs inside a contract, and a contract that breaks another one.
+#[test]
+fn contract_reports_match() {
+    let code = "struct P {\n  x: Int,\n  f: Float,\n  ok: Bool,\n}\n\
+        enum E {\n  None,\n  One { n: Int },\n  Two { p: P, list: [Int; 12] },\n}\n\
+        struct Big {\n  e: E,\n  rows: [[Int; 9]; 9],\n}\n\
+        fn all(b: Big) -> Bool {\n  return b.rows[0][0] == 1;\n}\n\
+        pub fn big(b: Big) -> Int\n  requires all(b)\n{\n  return 1;\n}\n\
+        pub fn kept(b: Big) -> Big\n  ensures result.e == E.None && result.rows[1][1] == 5\n{\n  return b;\n}\n\
+        pub fn pick(e: E, k: Int) -> Int\n  requires match e {\n    E.None => k > 0,\n    E.One { n } => n > k,\n    E.Two { p, list } => p.x > k && list[k] == 0,\n  }\n{\n  return k;\n}\n\
+        pub fn low(p: P, q: P) -> Int\n  requires p.x > 0 && p.x > q.x || p.ok\n{\n  return p.x;\n}\n\
+        pub fn outer(n: Int) -> Int\n  requires low(P { x: n, f: 0.5, ok: false }, P { x: 0, f: 0.0, ok: false }) > 0\n  ensures low(P { x: result, f: 0.5, ok: false }, P { x: 0, f: 0.0, ok: false }) > 0\n{\n  return n - 5;\n}\n";
+    let p = "P { x: 1, f: 2.5, ok: true }";
+    let two = format!("E.Two {{ p: {p}, list: [7; 12] }}");
+    let cases = [
+        "big(Big { e: E.None, rows: [[0; 9]; 9] })".to_string(),
+        format!("big(Big {{ e: {two}, rows: [[0; 9]; 9] }})"),
+        format!("kept(Big {{ e: {two}, rows: [[3; 9]; 9] }}).rows[0][0]"),
+        "kept(Big { e: E.None, rows: [[3; 9]; 9] }).rows[0][0]".to_string(),
+        "pick(E.None, 0)".to_string(),
+        "pick(E.One { n: 3 }, 4)".to_string(),
+        format!("pick({two}, 4)"),
+        format!("pick({two}, 0)"),
+        format!("pick({two}, -4)"),
+        "low(P { x: 0, f: 1.5, ok: false }, P { x: 1, f: 1.5, ok: false })".to_string(),
+        "outer(0)".to_string(),
+        "outer(5)".to_string(),
+    ];
+    let numbered: Vec<_> = cases.iter().enumerate().collect();
+    for_all(&numbered, |(i, e)| {
+        report(&format!("contract-{i}"), &format!("{code}{}", main_with(&format!("  print({e});"))));
+    });
+    let body = format!("  print(pick(E.One {{ n: 5 }}, 4));\n  print(outer(6));\n  print(low({p}, {p}));");
+    assert_same("contract-ok", &format!("{code}{}", main_with(&body)));
+}
+
+/// Nothing calls `main`, so its contract names `main` itself.
+#[test]
+fn contract_on_main() {
+    let dir = folder("main-contract");
+    std::fs::write(dir.join("t.vet"), "pub fn main()\n  requires 1 > 2\n{\n}\n").expect("writable");
+    let got = vet(&dir, &["run", "t.vet"]);
+    assert_eq!(text(&got.stderr), "error R012: contract broken: 1 > 2\n  at        t.main, line 1: main\n  blame     caller\n");
+    assert_eq!(got.status.code(), Some(101));
+}
+
+// ---------------------------------------------------------------- statements and values
+
+/// Legal programs that a careless translation gets wrong or that make Clang warn.
+#[test]
+fn odd_programs() {
+    let code = "enum Color {\n  Red,\n  Green,\n  Blue,\n}\n\
+        fn swap(a: [Int; 2]) -> [Int; 2] {\n  return [a[1], a[0]];\n}\n\
+        fn nothing() {\n}\n\
+        fn early(n: Int) {\n  if n > 0 {\n    return;\n  }\n  nothing();\n}\n\
+        fn forever() -> Int {\n  while true {\n    return 3;\n  }\n}\n\
+        fn never(n: Int) -> Int {\n  return never(n);\n}\n\
+        fn both(b: Bool) -> Int {\n  match b {\n    false => {\n      return 0;\n    }\n    true => {\n      return 1;\n    }\n  }\n}\n\
+        fn name(c: Color) -> Int {\n  return match c {\n    Color.Blue => 3,\n    _ => 0,\n  };\n}\n\
+        fn one(c: Color) -> Int {\n  return match c {\n    _ => 9,\n  };\n}\n";
+    let body = "  var a = [1, 2];\n  a = a;\n  a = [a[1], a[0]];\n  print(a[0]);\n  a = swap(a);\n  print(a[0]);\n  a[0] = a[0];\n  a[0] = a[1];\n  print(a[0]);\n  \
+        var x = 5;\n  x = x;\n  print(x == x);\n  print(x < x);\n  print(5 == 5);\n  print(1.5 != 1.5);\n  print(true == true);\n  \
+        let unused = 1;\n  var unread = 1;\n  unread = 2;\n  while false {\n    print(1);\n  }\n  nothing();\n  early(1);\n  early(0);\n  print(forever());\n  \
+        if false {\n    print(never(1));\n  }\n  print(both(true));\n  print(both(false));\n  print(name(Color.Blue) + name(Color.Red) + one(Color.Green));\n  \
+        for i in 0..5 {\n    match i {\n      1 => {\n        continue;\n      }\n      3 => {\n        break;\n      }\n      _ => {\n      }\n    }\n    print(i);\n  }\n  \
+        var n = 0;\n  while true {\n    n = n + 1;\n    match n > 3 {\n      true => {\n        for j in 0..3 {\n          match j {\n            1 => {\n              break;\n            }\n            _ => {\n              print(j);\n            }\n          }\n        }\n        break;\n      }\n      _ => {\n        continue;\n      }\n    }\n  }\n  print(n);\n  \
+        var grid = [[1, 2], [3, 4]];\n  grid = [grid[1], grid[0]];\n  print(grid[0][0]);\n  grid[1] = grid[0];\n  print(grid[1][1]);\n  print(grid == [[3, 4], [3, 4]]);\n  \
+        let k = 1;\n  let kk = match k {\n    0 => [0, 0],\n    1 => grid[0],\n    _ => [9, 9],\n  };\n  print(kk[1]);\n  \
+        var c = Color.Red;\n  match c {\n    Color.Red => {\n      c = Color.Blue;\n    }\n    Color.Blue => {\n      print(\"wrong\");\n    }\n    Color.Green => {\n    }\n  }\n  print(c == Color.Blue);\n  \
+        for i in 0..1 {\n  }\n  print([1.0, 0.0 / 0.0] == [1.0, 0.0 / 0.0]);\n  return;";
+    assert_same("odd", &format!("{code}{}", main_with(body)));
+}
+
+#[test]
+fn errors_match() {
+    let code = "error A {\n  One,\n  Two { list: [Int; 5], n: Int },\n}\nerror B {\n  Three { ok: Bool },\n  Four,\n}\n\
+        fn low(n: Int) -> [Int; 3]\n  errors A, B\n{\n  if n == 1 {\n    fail A.One;\n  }\n  if n == 2 {\n    fail A.Two { list: [n; 5], n: n };\n  }\n  if n == 3 {\n    fail B.Three { ok: n > 0 };\n  }\n  if n == 4 {\n    fail B.Four;\n  }\n  return [n, n, n];\n}\n\
+        fn mid(n: Int) -> Int\n  errors B, A\n{\n  return low(n)?[2] + low(n + 1)?[0];\n}\n\
+        pub fn unit(n: Int)\n  errors B, A\n  requires n < 9\n{\n  let x = mid(n)?;\n  if x > 14 {\n    let e = B.Four;\n    fail e;\n  }\n}\n\
+        pub fn checked(n: Int) -> [Int; 3]\n  errors A, B\n  ensures result[0] < 7\n{\n  return low(n)?;\n}\n\
+        fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\n";
+    let body = "  for i in -1..9 {\n    print(mid(i) catch {\n      B.Four => 104,\n      A.One => 101,\n      B.Three { ok } => match ok {\n        true => 103,\n        false => 0,\n      },\n      A.Two { n, list } => say(n) + list[4],\n    });\n    \
+        print(mid(i) catch {\n      B.Four => 4,\n      _ => 0,\n    });\n    unit(i) catch {\n      A.One => nothing(),\n      _ => nothing(),\n    };\n  }\n  \
+        let got = checked(3) catch {\n    A.One => [0, 0, 0],\n    A.Two { list } => [list[0], 0, 0],\n    B.Three { ok } => [5, 5, 5],\n    B.Four => [1, 1, 1],\n  };\n  print(got[2]);\n  \
+        print(checked(0) catch {\n    _ => [1, 1, 1],\n  } == [0, 0, 0]);\n  let bad = checked(7) catch {\n    _ => [1, 1, 1],\n  };\n  print(bad[0]);";
+    let err = report("errors", &format!("{code}fn nothing() {{\n}}\n{}", main_with(body)));
+    assert!(err.starts_with("error R013: contract broken: result[0] < 7"), "{err}");
+}
+
+/// 200 levels of parentheses, operators, blocks and accesses pass Clang's own limits.
+#[test]
+fn deep_nesting() {
+    let deep = |n: usize, open: &str, inner: &str, close: &str| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+    let mut body = String::from("  var a = 1;\n  let t = true;\n");
+    let _ = writeln!(body, "  print({});", deep(90, "(1 + ", "a", ")"));
+    let _ = writeln!(body, "  print({}1);", "a - ".repeat(190));
+    let _ = writeln!(body, "  print({});", deep(90, "(t && ", "t", ")"));
+    let _ = writeln!(body, "  print({}t);", "t && ".repeat(190));
+    let _ = writeln!(body, "{}", deep(190, "if t {\n", "a = a + 1;\n", "}\n"));
+    let _ = writeln!(body, "  if a == 0 {{\n    print(0);\n  }}{} else {{\n    print(a);\n  }}", " else if a == 1 {\n    print(1);\n  }".repeat(180));
+    let nested = deep(60, "match a {\n0 => 0,\n_ => ", "a", ",\n}");
+    let _ = writeln!(body, "  print({nested});");
+    let _ = writeln!(body, "  let list = {};\n  print(list{});", deep(150, "[", "7", "]"), "[0]".repeat(150));
+    assert_same("deep", &main_with(&body));
+}
+
+/// Values of 1 MiB, several in one function, and in 50 nested calls.
+#[test]
+fn large_values() {
+    let code = "struct Big {\n  a: [Int; 130000],\n}\n\
+        fn fill(n: Int) -> Big {\n  var b = Big { a: [n; 130000] };\n  b.a[n] = -1;\n  return b;\n}\n\
+        fn sum(b: Big) -> Int {\n  var s = 0;\n  for i in 0..len(b.a) {\n    s = s + b.a[i];\n  }\n  return s;\n}\n\
+        fn nest(b: Big, n: Int) -> Int {\n  if n == 0 {\n    return b.a[0];\n  }\n  var c = b;\n  c.a[0] = c.a[0] + 1;\n  return nest(c, n - 1) + c.a[n];\n}\n";
+    let body = "  let x = fill(1);\n  let y = fill(2);\n  var z = x;\n  z.a[5] = 9;\n  print(sum(x) + sum(y) + sum(z));\n  print(x == y);\n  print(x == x);\n  \
+        z = fill(3);\n  print(sum(fill(4)) + z.a[3]);\n  print(nest(x, 50));";
+    assert_same("large", &format!("{code}{}", main_with(body)));
+}
+
+// ---------------------------------------------------------------- the stack
+
+/// Runs a program whose calls fill the stack. The text of R006 is not that of the
+/// interpreter, because the limit is another one (ruling P28).
+fn stack_report(name: &str, code: &str) -> Option<String> {
+    if sanitized() {
+        return None;
+    }
+    let dir = folder(name);
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let got = vet(&dir, &["run", "t.vet"]);
+    assert_eq!((text(&got.stdout).as_str(), got.status.code()), ("before\n", Some(101)), "{}", text(&got.stderr));
+    Some(text(&got.stderr))
+}
+
+#[test]
+fn deep_recursion_is_r006() {
+    let code = "fn down(n: Int) -> Int {\n  return 1 + down(n + 1) % 7;\n}\n";
+    let Some(err) = stack_report("stack", &format!("{code}{}", main_with("  print(\"before\");\n  print(down(0));"))) else { return };
+    assert_eq!(err, "error R006: calls are nested too deeply: the stack is full\n  at        t.down, line 2: down(n + 1)\n  blame     down\n");
+}
+
+/// Two functions call each other, and the report names one of them. A third one is
+/// recursive too, but does not run.
+#[test]
+fn deep_mutual_recursion() {
+    let code = "fn ping(n: Int) -> Int {\n  return 1 + pong(n + 1) % 7;\n}\nfn pong(n: Int) -> Int {\n  return 2 + ping(n + 1) % 5;\n}\n\
+        fn other(n: Int) -> Int {\n  if n == 0 {\n    return 0;\n  }\n  return 1 + other(n - 1) % 3;\n}\n";
+    let Some(err) = stack_report("stack-two", &format!("{code}{}", main_with("  print(\"before\");\n  print(other(5) + ping(0));"))) else { return };
+    let (ping, pong) = ("  at        t.ping, line 2: pong(n + 1)\n  blame     ping\n", "  at        t.pong, line 5: ping(n + 1)\n  blame     pong\n");
+    assert!(err.ends_with(ping) || err.ends_with(pong) || err.lines().count() == 1, "{err}");
+    if cfg!(target_os = "macos") {
+        assert!(err.lines().count() == 3, "{err}");
+    }
+}
+
+/// One call uses several MiB, so it can jump over a small guard page.
+#[test]
+fn deep_recursion_with_large_frames() {
+    let code = "fn down(n: Int) -> Int {\n  var a = [n; 130000];\n  var b = [n + 1; 130000];\n  var c = [n + 2; 130000];\n  \
+        a[n % 1000] = 1;\n  b[a[n % 7]] = 2;\n  c[b[n % 9]] = 3;\n  let r = down(n + 1);\n  return a[r % 5] + b[r % 6] + c[r % 7];\n}\n";
+    let Some(err) = stack_report("stack-large", &format!("{code}{}", main_with("  print(\"before\");\n  print(down(0));"))) else { return };
+    assert!(err.starts_with("error R006") && err.contains("line 8: down(n + 1)"), "{err}");
+}
+
+#[test]
+fn ten_thousand_calls_with_a_few_values_fit() {
+    let code = "fn down(n: Int, list: [Int; 100]) -> Int {\n  if n == 0 {\n    return list[3];\n  }\n  var next = list;\n  next[n % 100] = n;\n  return down(n - 1, next) + next[n % 7] % 2;\n}\n";
+    assert_same("stack-fits", &format!("{code}{}", main_with("  print(down(9000, [1; 100]));")));
+}
+
+// ---------------------------------------------------------------- output
+
+#[test]
+fn much_output_arrives_complete() {
+    let (out, err) = assert_same("much", &main_with("  for i in 0..50000 {\n    print(i);\n  }\n  let zero = 0;\n  print(1 / zero);"));
+    assert_eq!(out.lines().count(), 50_000);
+    assert!(err.starts_with("error R002"), "{err}");
+}
+
+#[test]
+fn closed_stdout_is_quiet() {
+    let dir = folder("pipe");
+    std::fs::write(dir.join("t.vet"), main_with("  while true {\n    print(1);\n  }")).expect("writable");
+    let _core = Core::take();
+    let mut child = vet_command(&dir, &["run", "t.vet"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
+    let mut first = [0; 2];
+    std::io::Read::read_exact(child.stdout.as_mut().expect("a pipe"), &mut first).expect("output");
+    drop(child.stdout.take());
+    let end = child.wait_with_output().expect("it ends");
+    assert_eq!((text(&end.stderr).as_str(), end.status.code()), ("", Some(0)));
+    assert_eq!(&first, b"1\n");
+}
+
+/// The report of a bug still arrives when nobody reads stdout.
+#[test]
+fn bug_with_closed_stdout() {
+    let dir = folder("pipe-bug");
+    std::fs::write(dir.join("t.vet"), main_with("  print(1);\n  let zero = 0;\n  print(1 / zero);")).expect("writable");
+    let made = vet(&dir, &["build", "t.vet", "-o", "t"]);
+    assert_eq!(made.status.code(), Some(0), "{}", text(&made.stderr));
+    let got = Command::new("sh").current_dir(&dir).args(["-c", "exec ./t >&-"]).output().expect("sh runs");
+    assert!(text(&got.stderr).starts_with("error R002"), "{}", text(&got.stderr));
+    assert_eq!(got.status.code(), Some(101));
+}
+
+// ---------------------------------------------------------------- command line
+
+#[test]
+fn missing_clang_is_exit_2() {
+    let dir = folder("no-clang");
+    std::fs::write(dir.join("t.vet"), main_with("  print(1);")).expect("writable");
+    for args in [&["run", "t.vet"][..], &["build", "t.vet", "-o", "t"]] {
+        let got = vet_command(&dir, args).env("PATH", "").output().expect("vet runs");
+        assert_eq!(got.status.code(), Some(2), "{args:?}");
+        assert!(text(&got.stderr).contains("Clang"), "{}", text(&got.stderr));
+        assert!(got.stdout.is_empty());
+    }
+    // C text needs no Clang.
+    let got = vet_command(&dir, &["build", "t.vet", "-o", "t.c", "--emit-c"]).env("PATH", "").output().expect("vet runs");
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr));
+    assert!(std::fs::read_to_string(dir.join("t.c")).expect("the C file").contains("int main(void)"));
+}
+
+#[test]
+fn compile_errors_come_first() {
+    let dir = folder("errors-first");
+    std::fs::write(dir.join("bad.vet"), "pub fn main()\n  effects Console\n{\n  print(x);\n}\n").expect("writable");
+    std::fs::write(dir.join("syntax.vet"), "fn main( {\n}\n").expect("writable");
+    std::fs::write(dir.join("none.vet"), "fn f() -> Int {\n  return 1;\n}\n").expect("writable");
+    for command in ["run", "build"] {
+        for (file, words) in [("bad.vet", "error C002"), ("syntax.vet", "error C001"), ("none.vet", "`main`")] {
+            // Without Clang, so the test also shows that Clang was not needed.
+            let got = vet_command(&dir, &[command, file]).env("PATH", "").output().expect("vet runs");
+            assert_eq!(got.status.code(), Some(1), "{command} {file}");
+            assert!(text(&got.stderr).contains(words), "{command} {file}: {}", text(&got.stderr));
+            assert!(got.stdout.is_empty(), "{command} {file}");
+        }
+        let got = vet(&dir, &[command, "missing.vet"]);
+        assert_eq!(got.status.code(), Some(2), "{command}");
+    }
+}
+
+#[test]
+fn build_writes_where_it_is_told() {
+    let dir = folder("build");
+    let source = main_with("  print(1);");
+    std::fs::create_dir(dir.join("sub")).expect("a folder");
+    std::fs::write(dir.join("sub/t.vet"), &source).expect("writable");
+    // The default is the name of the program, in the current folder.
+    assert_eq!(vet(&dir, &["build", "sub/t.vet"]).status.code(), Some(0));
+    let got = Command::new(dir.join("t")).output().expect("the program starts");
+    assert_eq!(text(&got.stdout), "1\n");
+    assert_eq!(vet(&dir, &["build", "sub/t.vet", "--emit-c"]).status.code(), Some(0));
+    assert!(dir.join("t.c").exists());
+    // The source is never overwritten.
+    for out in ["sub/t.vet", "./sub/../sub/t.vet"] {
+        assert_eq!(vet(&dir, &["build", "sub/t.vet", "-o", out]).status.code(), Some(2));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("sub/t.vet")).expect("readable"), source);
+    for args in [&["build"][..], &["run"], &["run", "--fast", "sub/t.vet"], &["build", "sub/t.vet", "-o"], &["run", "sub/t.vet", "sub/t.vet"], &["run", "sub/t"]] {
+        assert_eq!(vet(&dir, args).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(vet(&dir, &["build", "sub/t.vet", "-o", "no/such/folder/t"]).status.code(), Some(2));
+}
+
+#[test]
+fn run_cleans_up() {
+    let dir = folder("clean");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir(&tmp).expect("a folder");
+    std::fs::write(dir.join("ok.vet"), main_with("  print(1);")).expect("writable");
+    std::fs::write(dir.join("bug.vet"), main_with("  let zero = 0;\n  print(1 / zero);")).expect("writable");
+    for (file, code, path) in [("ok.vet", 0, None), ("bug.vet", 101, None), ("ok.vet", 2, Some(""))] {
+        let mut c = vet_command(&dir, &["run", file]);
+        c.env("TMPDIR", &tmp);
+        if let Some(path) = path {
+            c.env("PATH", path);
+        }
+        assert_eq!(c.output().expect("vet runs").status.code(), Some(code), "{file}");
+        let left: Vec<_> = std::fs::read_dir(&tmp).expect("readable").collect();
+        assert!(left.is_empty(), "{file} left {left:?}");
+    }
+}

@@ -89,13 +89,17 @@ impl Value {
 /// `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`.
 pub fn value_text(p: &Program, ty: TyId, v: &Value) -> String {
     let mut out = String::new();
-    // Arrays inside arrays can be long although each one is short.
-    write_value(p, ty, v, &mut 50, &mut out);
+    let mut left = SHOWN_NUMBERS;
+    write_value(p, ty, v, &mut left, &mut out);
     out
 }
 
 /// The most elements of one array that a report shows.
-const SHOWN: usize = 8;
+pub(crate) const SHOWN: usize = 8;
+
+/// The most numbers that the text of one value shows. Arrays inside arrays can be
+/// long although each one is short.
+pub(crate) const SHOWN_NUMBERS: u32 = 50;
 
 /// `left` is how many numbers the text may still show.
 fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut String) {

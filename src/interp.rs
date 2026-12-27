@@ -1074,13 +1074,18 @@ impl<'a> Machine<'a, '_> {
         self.p.text.get(from..to).is_some_and(|t| !t.contains('\n'))
     }
 
-    /// A number or Bool as written, also `-1.5`, which is a negated literal.
     fn is_literal(&self, id: ExprId) -> bool {
-        match self.expr(id).kind {
-            TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) => true,
-            TExprKind::Unary { op: UnOp::Neg, operand } => matches!(self.expr(operand).kind, TExprKind::Float(_)),
-            _ => false,
-        }
+        is_literal(self.p, id)
+    }
+}
+
+/// A number or Bool as written, also `-1.5`, which is a negated literal. A report
+/// does not list it, because the source line shows it.
+pub(crate) fn is_literal(p: &Program, id: ExprId) -> bool {
+    match p.exprs[id as usize].kind {
+        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) => true,
+        TExprKind::Unary { op: UnOp::Neg, operand } => matches!(p.exprs[operand as usize].kind, TExprKind::Float(_)),
+        _ => false,
     }
 }
 
