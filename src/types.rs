@@ -1162,6 +1162,9 @@ impl<'a> Checker<'a> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
             (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
             (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),
+            // Below 2^53 each whole Float is exactly that Int.
+            (FLOAT, INT, ExprKind::Float(f)) if f.fract() == 0.0 && *f < 9e15 => Some(format!("write `{f}`")),
+            (FLOAT, INT, ExprKind::Float(f)) => Some(format!("write `to_int({f:?})`")),
             (FLOAT, INT, _) => Some(format!("write `to_int({})`", self.label(id))),
             _ => None,
         }

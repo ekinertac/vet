@@ -234,12 +234,13 @@ fn c011_says_where_the_return_goes() {
 #[test]
 fn remainder_with_a_float_is_converted_to_int() {
     let f = |sum: &str| format!("fn f(n: Int, x: Float) -> Int {{\n  return {sum};\n}}\n");
-    for (wrong, right) in [("n % 2.0", "to_int(..)"), ("n % x", "to_int(x)"), ("x % n", "to_int(x)"), ("(x + 1.0) % n", "to_int(..)")] {
+    for (wrong, old, new) in [("n % 2.0", "2.0", "2"), ("n % 2.5", "2.5", "to_int(2.5)"), ("n % x", "x", "to_int(x)"), ("x % n", "x", "to_int(x)")] {
         let fix = one(&f(wrong), "C003", 2).fix;
-        assert_eq!(fix, Some(format!("write `{right}`")), "{wrong}");
+        assert_eq!(fix, Some(format!("write `{new}`")), "{wrong}");
+        ok(&f(&wrong.replace(old, new)));
     }
-    ok(&f("n % to_int(2.0)"));
-    ok(&f("to_int(x) % n"));
+    // `..` stands for a longer expression.
+    one_fix(&f("(x + 1.0) % n"), "C003", 2, "write `to_int(..)`");
     ok(&f("to_int(x + 1.0) % n"));
     // The other operators still go to `Float`.
     one_fix(&f("to_int(n * x)"), "C003", 2, "write `to_float(n)`");

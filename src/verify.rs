@@ -17,6 +17,8 @@
 //   typed tree at the position of the bug, and left out when nothing true is known.
 //   It must never suggest a change that hides the bug (ruling P25): when a
 //   `requires` already limits the value, the text says that the two disagree.
+//   R013 is the exception: a correct body can break its `ensures` for an input that
+//   no caller passes, so its last advice is a `requires`, with that condition.
 //   Ruling P27: when the value is calculated from parameters, the text also names
 //   the `requires` line and the parameter values it allows, after the advice to
 //   correct the calculation. A parameter is named only after an experiment

@@ -16,6 +16,8 @@
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these
 //   there is none, so the reports would be false alarms.
+// - `verify.rs` asks for related numbers in half of the rounds (`Inputs::args`).
+//   `draw` never relates them.
 // - The functions here recurse over types, which have at most 200 levels.
 
 use crate::lexer::Span;

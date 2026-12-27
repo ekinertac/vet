@@ -7,12 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vet::inputs::{decode, draw, encode, shrink, Range, Rng};
-use vet::lexer::{Source, Span};
+use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Severity;
 use vet::typed::Program;
 use vet::types::check_types;
-use vet::value::{Origin, Value, INPUT};
+use vet::value::{Value, NOWHERE};
 use vet::verify::{verify, CheckOptions};
 
 // ---------------------------------------------------------------- helpers
@@ -78,8 +78,6 @@ fn program(text: &str) -> Program {
     let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("{r:?}\n{text}"));
     check_types(&ast).unwrap_or_else(|r| panic!("{r:#?}\n{text}"))
 }
-
-const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
 
 fn int(n: i64) -> Value {
     Value::Int(n, NOWHERE)
