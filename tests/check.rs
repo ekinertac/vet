@@ -383,7 +383,52 @@ fn days(month: Int) -> Int
     assert_has(&r, 1, &["  fix       correct the index `k`, which must be from 0 to 11, or check it before this access\n"]);
     // Neither `requires` nor a weaker `ensures` comes first.
     let r = check("hide-ensures", "fn f(n: Int) -> Int\n  ensures result > n\n{\n  return n;\n}\n");
-    assert_has(&r, 1, &["  fix       correct the body so that `result > n` holds; change this `ensures` only if the rule itself is wrong\n"]);
+    assert_has(&r, 1, &["  fix       correct the body so that `result > n` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`\n"]);
+}
+
+/// The third part of the advice for R013 needs an input that a `requires` can exclude.
+#[test]
+fn r013_names_a_requires_only_for_parameters() {
+    let two = "correct the body so that `result > 0` holds; change this `ensures` only if the rule itself is wrong\n";
+    let r = check("ensures-none", "fn f() -> Int\n  ensures result > 0\n{\n  return 0;\n}\n");
+    assert_has(&r, 1, &[two]);
+    // The input goes to `g`, and the bug is in `f`.
+    let r = check("ensures-other", "fn f() -> Int\n  ensures result > 0\n{\n  return 0;\n}\nfn g(n: Int) -> Int {\n  return n + f() - n;\n}\n");
+    assert_has(&r, 1, &[two]);
+    let r = check("ensures-example", "fn f(n: Int) -> Int\n  ensures result > 0\n  example f(0) == 0\n{\n  return 0;\n}\n");
+    assert_has(&r, 1, &[two]);
+    // The advice works: an input that callers never pass is excluded, and `f` is right.
+    let text = "fn half(n: Int) -> Int\n  ensures result * 2 == n\n{\n  return n / 2;\n}\n";
+    assert_has(&check("ensures-odd", text), 1, &["error R013", "if callers must never pass this input, exclude it with a `requires`\n"]);
+    assert_has(&check("ensures-even", &text.replace("  ensures", "  requires n % 2 == 0\n  ensures")), 0, &["no problems"]);
+}
+
+/// A clause has no place for a check "before the call". Each program is also run
+/// with the advice followed.
+#[test]
+fn r012_in_a_clause_has_advice_for_a_clause() {
+    let inverse = "fn inverse(n: Int) -> Int\n  requires n != 0\n{\n  return 100 / n;\n}\n";
+    let check = |name: &str, text: &str| check(name, &format!("{inverse}{text}"));
+    let clean = |name: &str, text: &str| {
+        let r = check(name, text);
+        assert_eq!(count(&r, "error"), 0, "{}", r.out);
+    };
+    let text = "fn f(n: Int) -> Int\n  ensures result == inverse(n)\n{\n  if n == 0 {\n    return 0;\n  }\n  return 100 / n;\n}\n";
+    assert_has(&check("clause-same", text), 1, &["  fix       add `requires n != 0` above this clause\n"]);
+    clean("clause-same-2", &text.replace("  ensures", "  requires n != 0\n  ensures"));
+    let text = "fn f(k: Int) -> Int\n  requires inverse(k) < 1000\n{\n  return 0;\n}\n";
+    assert_has(&check("clause-other", text), 1, &["  fix       add a `requires` above this clause so that `n != 0` holds, where `n` is `k`\n"]);
+    clean("clause-other-2", &text.replace("  requires", "  requires k != 0\n  requires"));
+    // The result is no input, so only the clause itself can check it.
+    let text = "fn f(k: Int) -> Int\n  ensures inverse(result) < 1000\n{\n  if k > 5 {\n    return 1;\n  }\n  return 0;\n}\n";
+    assert_has(&check("clause-result", text), 1, &["  fix       check `n != 0` before the call in this clause, with `&&` or `||`, where `n` is `result`\n"]);
+    clean("clause-result-2", &text.replace("ensures inverse", "ensures result == 0 || inverse"));
+    // An earlier `requires` allows the input (ruling P25).
+    let text = "fn f(k: Int) -> Int\n  requires k >= 0\n  ensures inverse(k) < 1000\n{\n  return 0;\n}\n";
+    assert_has(&check("clause-limited", text), 1, &["  fix       `requires` on line 7 allows `k = 0`, but this call breaks `n != 0`, where `n` is `k`: correct the call, or correct that `requires`\n"]);
+    clean("clause-limited-2", &text.replace("k >= 0", "k > 0"));
+    let text = "fn zero() -> Int {\n  return 0;\n}\nfn f(k: Int) -> Int\n  example f(1) == inverse(zero())\n{\n  return k;\n}\n";
+    assert_has(&check("clause-example", text), 1, &["  fix       call `inverse` with arguments for which `n != 0` holds, where `n` is `zero()`\n"]);
 }
 
 // ---------------------------------------------------------------- examples
@@ -467,11 +512,17 @@ fn unfinished_inputs_are_n001() {
     let r = check("endless", "fn f(n: Int) {\n  while n > 3 {\n  }\n}\nfn g() {\n  while true {\n  }\n}\n");
     assert_has(&r, 0, &[
         "note N001: 20 of ",
-        " inputs did not finish in 100000 steps; after the first 10, only small numbers were tried, and 10 more did not finish, so no more were tried\n",
+        " inputs did not finish in 100000 steps; after the first 10, only small numbers were tried, and 10 more did not finish, so no more were tried; the loop probably never ends\n",
         "note N001: the run did not finish in 100000 steps\n",
         "no errors",
     ]);
     assert_eq!(count(&r, "note"), 2, "{}", r.out);
+    // A run without parameters can be a long `main`, so nothing is said about its end.
+    assert_eq!(r.out.matches("never ends").count(), 1, "{}", r.out);
+    // Small inputs finish here.
+    let r = check("endless-large", "fn f(n: Int) {\n  while n > 1000 {\n  }\n}\n");
+    assert_has(&r, 0, &["note N001: "]);
+    assert!(!r.out.contains("never ends"), "{}", r.out);
 }
 
 const DRAW: &str = "\

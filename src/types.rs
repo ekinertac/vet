@@ -28,8 +28,8 @@ use crate::rules::check_rules;
 use crate::typed::{self, *};
 use std::collections::{HashMap, HashSet};
 
-/// The most bytes one type can use.
-const MAX_SIZE: u64 = 1 << 20;
+/// The most bytes one type can use. `docs/reference.md` names it.
+pub const MAX_SIZE: u64 = 1 << 20;
 /// The most levels one type can have. `Int` has 1, `[Int; 2]` has 2. Later stages
 /// recurse over types, and arrays inside arrays can grow without limit through
 /// `let`, where the parser cannot see it.
@@ -655,7 +655,7 @@ impl<'a> Checker<'a> {
             wrong.push("declared errors");
         }
         if !wrong.is_empty() {
-            let fix = "write `fn main()` without `->` and `errors`; handle errors with `catch`".to_string();
+            let fix = "`fn main()` is enough: no parameters, no `->` and no `errors`; handle errors with `catch`".to_string();
             self.report("C015", format!("`main` cannot have {}", wrong.join(" or ")), f.span, Some(fix));
         }
     }
@@ -1516,7 +1516,14 @@ impl<'a> Checker<'a> {
         let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         let mut ty = if lt == UNKNOWN { rt } else { lt };
         if lt != UNKNOWN && rt != UNKNOWN && lt != rt {
-            let fix = if lt == INT { self.convert(lhs, INT, rt) } else if rt == INT { self.convert(rhs, INT, lt) } else { None };
+            let fix = match (lt, rt) {
+                // `%` works only on `Int`, so here the `Float` side changes.
+                (INT, _) if op == BinOp::Rem => self.convert(rhs, rt, INT),
+                (_, INT) if op == BinOp::Rem => self.convert(lhs, lt, INT),
+                (INT, _) => self.convert(lhs, INT, rt),
+                (_, INT) => self.convert(rhs, INT, lt),
+                _ => None,
+            };
             let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`", op.symbol(), self.p.type_name(lt), self.p.type_name(rt));
             self.report("C003", message, at, fix);
             ty = UNKNOWN;

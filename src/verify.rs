@@ -36,8 +36,8 @@ use crate::value::{value_text, Origin, Value, INPUT};
 /// The origin of a value that the experiment of ruling P27 puts in an input.
 const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
 
-/// The limit for one run.
-const STEPS: u64 = 100_000;
+/// The limit for one run. `docs/reference.md` names it.
+pub const STEPS: u64 = 100_000;
 const LIMITS: Limits = Limits { steps: STEPS, depth: MAX_DEPTH };
 
 /// The inputs of one function: how many, and how much work they may take
@@ -274,10 +274,10 @@ impl Checker<'_> {
         };
         if let Some(first) = unfinished.first() {
             let rest = match (before == MOST_UNFINISHED, gave_up) {
-                (true, true) => format!("; after the first {before}, only small numbers were tried, and {MOST_UNFINISHED} more did not finish, so no more were tried"),
+                (true, true) => format!("; after the first {before}, only small numbers were tried, and {MOST_UNFINISHED} more did not finish, so no more were tried; the loop probably never ends"),
                 (true, false) if tiny.ran == 0 => "; no input with small numbers that satisfies `requires` was found".to_string(),
                 (true, false) => format!("; after the first {before}, {} inputs had small numbers only", tiny.ran),
-                (false, true) => ", so no more were tried".to_string(),
+                (false, true) => ", so no more were tried; the loop probably never ends".to_string(),
                 (false, false) => String::new(),
             };
             let message = match ran {
@@ -482,7 +482,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         let first: Vec<String> = first.iter().map(u32::to_string).collect();
         let value = |name: String| report.values.iter().find(|(n, _)| *n == name).map(|(n, v)| format!("`{n} = {v}`"));
         let direct = found.iter().all(|e| is_constant(p, *e) || from_params(p, func, *e));
-        let mut values: Vec<String> = if direct {
+        // The values of R012 have the names of the called function.
+        let mut values: Vec<String> = if direct && report.code != "R012" {
             found.iter().filter_map(|e| value(text(*e))).collect()
         } else {
             let known = |name: &String| input.iter().find(|(n, _)| n == name).map(|(n, v)| format!("`{n} = {v}`"));
@@ -564,25 +565,43 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
         "R012" => {
             let rule = report.message.strip_prefix("contract broken: ")?;
-            let TExprKind::Call { func, args } = at(|k| matches!(k, TExprKind::Call { .. }))? else { return None };
-            let callee = &p.funcs[*func as usize];
+            let TExprKind::Call { func: called, args } = at(|k| matches!(k, TExprKind::Call { .. }))? else { return None };
+            let callee = &p.funcs[*called as usize];
             if args.iter().all(|a| is_constant(p, *a)) {
                 return Some(format!("call `{}` with arguments for which `{rule}` holds", callee.name));
             }
             // The rule uses the names of the called function. The caller may not
             // have them, or may use them for other values.
             let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
-            let names: Vec<String> = callee.params.iter().zip(args).enumerate()
-                .filter(|(i, (l, a))| uses_local(p, broken, *i as LocalId) && text(**a) != l.name)
-                .map(|(_, (l, a))| format!("`{}` is `{}`", l.name, text(*a)))
+            let used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
+            let names: Vec<String> = callee.params.iter().zip(args)
+                .filter(|(l, a)| used.contains(a) && text(**a) != l.name)
+                .map(|(l, a)| format!("`{}` is `{}`", l.name, text(*a)))
                 .collect();
             let meaning = if names.is_empty() { String::new() } else { format!(", where {}", names.join(" and ")) };
-            Some(format!("check `{rule}` before the call{meaning}"))
+            Some(match place {
+                Place::Body => format!("check `{rule}` before the call{meaning}"),
+                Place::Example => format!("call `{}` with arguments for which `{rule}` holds{meaning}", callee.name),
+                // A clause has no statement before the call.
+                Place::Contract => {
+                    if let Some(text) = disagree(&used, &format!("this call breaks `{rule}`{meaning}"), "correct the call") {
+                        text
+                    } else if !used.iter().all(|a| is_constant(p, *a) || from_params(p, func, *a)) || !may_help(&used) {
+                        format!("check `{rule}` before the call in this clause, with `&&` or `||`{meaning}")
+                    } else if names.is_empty() {
+                        format!("add `requires {rule}` above this clause")
+                    } else {
+                        format!("add a `requires` above this clause so that `{rule}` holds{meaning}")
+                    }
+                }
+            })
         }
         "R013" => {
             let rule = report.message.strip_prefix("contract broken: ")?;
-            // No word about `requires`: it can refuse any input with a wrong result.
-            Some(format!("correct the body so that `{rule}` holds; change this `ensures` only if the rule itself is wrong"))
+            // A `requires` can refuse any input with a wrong result, so it comes last
+            // and with its condition. Without an input there is nothing to exclude.
+            let exclude = if input.is_empty() { "" } else { "; if callers must never pass this input, exclude it with a `requires`" };
+            Some(format!("correct the body so that `{rule}` holds; change this `ensures` only if the rule itself is wrong{exclude}"))
         }
         "R014" => Some(format!("correct `{name}`, or the example if it states the wrong result")),
         _ => None,

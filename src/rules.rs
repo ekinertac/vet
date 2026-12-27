@@ -96,7 +96,13 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
         r.unused_errors(i as u32, &bodies[i]);
         // A `main` with a result has its C015 already.
         if func.ret != UNIT && func.name != "main" && !ends(p, &func.body) {
-            r.report("C011", format!("`{}` can reach its end without a `return`", func.name), func.span, None);
+            let place = match func.body.last().map(|s| &p.stmts[*s as usize].kind) {
+                Some(TStmtKind::If { .. }) => "after the last `if`",
+                Some(TStmtKind::Match { .. }) => "after the last `match`",
+                Some(TStmtKind::While { .. } | TStmtKind::For { .. }) => "after the last loop",
+                _ => "at the end of the body",
+            };
+            r.report("C011", format!("`{}` can reach its end without a `return`", func.name), func.span, Some(format!("add a `return` {place}")));
         }
     }
     reports

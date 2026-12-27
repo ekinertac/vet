@@ -285,7 +285,7 @@ fn has_main(p: Program) -> Result<Program, Vec<Report>> {
     if p.funcs.iter().any(|f| f.name == "main") {
         return Ok(p);
     }
-    let fix = "add `pub fn main() effects Console { ... }`, or use `vet check` for a file without a program".to_string();
+    let fix = "add `fn main()`, with `effects Console` if it prints, or use `vet check` for a file without a program".to_string();
     Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start: 0, end: 0 }, Some(fix))])
 }
 

@@ -211,6 +211,40 @@ fn c011_path_without_return() {
     one("fn f(b: Bool) -> Int {\n  match b {\n    true => { return 1; }\n    false => { }\n  }\n}\n", "C011", 1);
 }
 
+/// Every text says where a `return` goes, and with one at that place it compiles.
+#[test]
+fn c011_says_where_the_return_goes() {
+    for (body, fix) in [
+        ("", "add a `return` at the end of the body"),
+        ("  let a = 1;\n", "add a `return` at the end of the body"),
+        ("  if b {\n    return 1;\n  }\n", "add a `return` after the last `if`"),
+        ("  if b {\n    return 1;\n  } else {\n    let a = 1;\n  }\n", "add a `return` after the last `if`"),
+        ("  while b {\n    return 1;\n  }\n", "add a `return` after the last loop"),
+        ("  while true {\n    break;\n  }\n", "add a `return` after the last loop"),
+        ("  for i in 0..3 {\n    if i == 2 {\n      return 1;\n    }\n  }\n", "add a `return` after the last loop"),
+        ("  match b {\n    true => {\n      return 1;\n    }\n    false => {\n    }\n  }\n", "add a `return` after the last `match`"),
+    ] {
+        let text = |end: &str| format!("fn f(b: Bool) -> Int {{\n{body}{end}}}\n");
+        assert_eq!(one(&text(""), "C011", 1).fix.as_deref(), Some(fix), "{body}");
+        ok(&text("  return 0;\n"));
+    }
+}
+
+/// `%` works only on `Int`, so the advice must not lead to `Float`.
+#[test]
+fn remainder_with_a_float_is_converted_to_int() {
+    let f = |sum: &str| format!("fn f(n: Int, x: Float) -> Int {{\n  return {sum};\n}}\n");
+    for (wrong, right) in [("n % 2.0", "to_int(..)"), ("n % x", "to_int(x)"), ("x % n", "to_int(x)"), ("(x + 1.0) % n", "to_int(..)")] {
+        let fix = one(&f(wrong), "C003", 2).fix;
+        assert_eq!(fix, Some(format!("write `{right}`")), "{wrong}");
+    }
+    ok(&f("n % to_int(2.0)"));
+    ok(&f("to_int(x) % n"));
+    ok(&f("to_int(x + 1.0) % n"));
+    // The other operators still go to `Float`.
+    one_fix(&f("to_int(n * x)"), "C003", 2, "write `to_float(n)`");
+}
+
 #[test]
 fn c012_contract_with_effects() {
     let g = "fn g(n: Int) -> Bool\n  effects Console\n{\n  print(n);\n  return true;\n}\n";
@@ -254,6 +288,8 @@ fn c015_bad_main() {
     one("fn main() -> Int {\n  return 0;\n}\n", "C015", 1);
     one("fn main() -> Int {\n}\n", "C015", 1);
     one("error E { A }\nfn main()\n  errors E\n{\n}\n", "C015", 2);
+    ok("fn main() {\n}\n");
+    ok("pub fn main() {\n}\n");
 }
 
 // ---------------------------------------------------------------- required by name
