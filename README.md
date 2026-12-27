@@ -1,0 +1,53 @@
+# Vet
+
+A small, strict programming language for AI agents. `vet check` runs every function with generated inputs and reports each bug it finds with the input, the place, the function to correct and a suggested fix. Programs compile to C and then to native code.
+
+```text
+$ target/release/vet check programs/bugs/06_win_rate.vet
+error R002: division by zero: wins * 100 / games
+  at        programs/bugs/06_win_rate.win_rate, line 9: wins * 100 / games
+  value     wins * 100 = 0
+  value     games = 0
+  value     wins = 0
+  value     losses = 0
+  created   programs/bugs/06_win_rate.win_rate, line 8: games = wins + losses
+  blame     win_rate
+  fix       `requires` on lines 4 and 5 allow `wins = 0` and `losses = 0`, but the divisor must not be 0: correct the divisor, or correct the `requires`
+  replay    vet check programs/bugs/06_win_rate.win_rate --replay r1_9d842f75
+```
+
+## Setup
+
+You need Rust and Clang.
+
+```text
+cargo build --release
+target/release/vet check programs/bugs/06_win_rate.vet
+```
+
+## Language
+
+[docs/reference.md](docs/reference.md) is the complete language in fewer than 2,500 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+
+## Results
+
+**Bugs.** `programs/bugs` has 20 programs with one planted bug each, written before the generator was tuned. The first run found 19. A bug counts as found only if the report has the expected code and names the function with the bug. The missed one needs one exact number out of 2^64. We planted these bugs ourselves, so the number says little about bugs in other programs.
+
+**Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target was at most 1.10.
+
+| Program | Ratio | |
+| --- | --- | --- |
+| fib | 0.96 | equal within the noise |
+| sieve | 1.32 | misses the target |
+| nbody | 0.95 | |
+| mandelbrot | 0.99 | |
+
+The sieve is slower because Vet has no slices and checks each index, and because Clang finds a slower form of one loop. The method and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
+
+**Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same 20 tasks in the three languages, and only one task has run so far.
+
+## What is missing
+
+- Lists, text values, input, files and modules. A program is one file that works with numbers, structs, enums and arrays of a fixed size.
+- `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
+- Tested on macOS only.

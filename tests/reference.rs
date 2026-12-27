@@ -10,7 +10,8 @@
 // - `wrong CODE`: a complete file. `vet check` prints errors with this code only.
 // - `report`: the exact text of `vet check shelf.vet` for the `wrong` block before it.
 // - `text`: not a program and not tested.
-// Depends on: `docs/reference.md`, the source files in `src/` (for the codes).
+// One more test compares the report in `README.md`.
+// Depends on: `docs/reference.md`, `README.md`, `programs/bugs/06_win_rate.vet`, the source files in `src/` (for the codes).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -108,6 +109,16 @@ fn reference_report_is_real() {
     for pair in reports {
         assert_eq!(vet("report", &pair[0].text, &["check"]), (1, pair[1].text.clone()), "the report on line {}", pair[1].line);
     }
+}
+
+/// The README shows one report. It must be what a reader gets from the same command.
+#[test]
+fn readme_report_is_real() {
+    let readme = std::fs::read_to_string(root().join("README.md")).expect("README.md exists");
+    let file = "programs/bugs/06_win_rate.vet";
+    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(["check", file]).current_dir(root()).output().expect("vet runs");
+    let want = format!("```text\n$ target/release/vet check {file}\n{}```\n", String::from_utf8(out.stdout).expect("UTF-8"));
+    assert!(readme.contains(&want), "the README does not show this report:\n{want}");
 }
 
 #[test]
