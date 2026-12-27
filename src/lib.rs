@@ -3,3 +3,6 @@
 
 pub mod lexer;
 pub mod report;
+
+pub mod ast;
+pub mod parser;

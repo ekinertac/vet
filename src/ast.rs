@@ -1,0 +1,326 @@
+// Syntax tree: the shape of a parsed Vet program, with every fact the source
+// holds that a later stage may need (visibility, clause order, `debug`, the
+// `fails` form of `example`, comments with positions).
+//
+// Built by: `parser.rs`. Read by: the formatter (Task 3, prints the tree back
+// to code), the type checker (Task 4) and `dump` (tests).
+// Depends on: `lexer.rs` for `Span` and `Comment`.
+//
+// Constraints:
+// - Expressions and statements live in `Ast::exprs` and `Ast::stmts` and refer
+//   to each other by index, so the code can be ported to Vet later. Only types
+//   and patterns are nested by value (`Box`), because the `Ast` interface of the
+//   plan has no arena for them; the parser limits their depth.
+// - Parentheses have no node. The shape of the tree is the grouping, so the
+//   formatter must add parentheses from operator precedence (see `BinOp::prec`).
+// - Integer literals hold a u64 magnitude. `-9223372036854775808` is
+//   `Unary(Neg, Int(9223372036854775808))`; the parser never folds the sign.
+//   The type checker decides whether a literal fits an `Int` (R004/C003).
+// - `Name.Variant` is NOT a separate node. A dotted path in an expression is
+//   always `Field { base: Name(..), name }`. Only the type checker knows if
+//   `Name` is a variable (field access) or a type (enum or error variant), so it
+//   resolves this. The exception is a struct literal: `Name { .. }` and
+//   `Name.Variant { .. }` are `StructLit` with a path of one or two names,
+//   because the braces settle what they are.
+// - Calls are by plain name only: `Call { callee, .. }`. There are no methods.
+// - Clauses of a function keep the order they were written in, so a stage can
+//   report or print them as written. The parser already reports a wrong order
+//   (C014).
+
+use crate::lexer::{Comment, Span};
+
+pub type ExprId = u32;
+pub type StmtId = u32;
+
+#[derive(Clone, Debug, Default)]
+pub struct Ast {
+    pub items: Vec<Item>,
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+    /// All `//` comments, in source order.
+    pub comments: Vec<Comment>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- items
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    /// An `error` declaration has the shape of an enum.
+    Error(EnumDecl),
+    Fn(FnDecl),
+}
+
+impl Item {
+    pub fn span(&self) -> Span {
+        match self {
+            Item::Struct(s) => s.span,
+            Item::Enum(e) | Item::Error(e) => e.span,
+            Item::Fn(f) => f.span,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: Ident,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+/// `fields` is empty for a plain variant. The parser refuses `Name {}`, so an
+/// empty list always means "no braces".
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    /// `None` when there is no `->`.
+    pub ret: Option<Type>,
+    /// In the order written.
+    pub clauses: Vec<Clause>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Clause {
+    Effects { names: Vec<Ident>, span: Span },
+    Errors { names: Vec<Ident>, span: Span },
+    Requires { debug: bool, expr: ExprId, span: Span },
+    Ensures { debug: bool, expr: ExprId, span: Span },
+    Example { expr: ExprId, fails: Option<VariantPath>, span: Span },
+}
+
+impl Clause {
+    pub fn span(&self) -> Span {
+        match self {
+            Clause::Effects { span, .. }
+            | Clause::Errors { span, .. }
+            | Clause::Requires { span, .. }
+            | Clause::Ensures { span, .. }
+            | Clause::Example { span, .. } => *span,
+        }
+    }
+}
+
+/// `MathError.Empty`: an enum or error name and one of its variants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantPath {
+    pub ty: Ident,
+    pub variant: Ident,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- types
+
+#[derive(Clone, Debug)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    /// `Int`, `Float`, `Bool`, a struct, an enum. The checker resolves the name.
+    Named(String),
+    /// `[T; N]`. `len` is the number literal as written.
+    Array { elem: Box<Type>, len: u64 },
+}
+
+// ---------------------------------------------------------------- statements
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<StmtId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    /// `let` (`is_var` false) or `var`. There is no type annotation: types are inferred.
+    Let { is_var: bool, name: Ident, init: ExprId },
+    /// `target` is a `Name`, `Field` or `Index` expression (checked by the parser).
+    Assign { target: ExprId, value: ExprId },
+    /// A call, possibly followed by `?` or `catch`, used as a statement.
+    Expr(ExprId),
+    If { cond: ExprId, then: Block, otherwise: Option<Else> },
+    While { cond: ExprId, body: Block },
+    /// `for var in start..end`
+    For { var: Ident, start: ExprId, end: ExprId, body: Block },
+    /// A `match` statement: every arm has a block.
+    Match { scrutinee: ExprId, arms: Vec<StmtArm> },
+    Return(Option<ExprId>),
+    /// `fail Error.Variant;` or `fail Error.Variant { .. };`
+    Fail(ExprId),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug)]
+pub enum Else {
+    Block(Block),
+    /// `else if ..`: the statement is a `StmtKind::If`.
+    If(StmtId),
+}
+
+#[derive(Clone, Debug)]
+pub struct StmtArm {
+    pub pat: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExprArm {
+    pub pat: Pattern,
+    pub value: ExprId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum PatternKind {
+    Wildcard,
+    /// `negative` is true for `-5`. The magnitude is kept as written.
+    Int { negative: bool, magnitude: u64 },
+    Bool(bool),
+    /// `Shape.Circle` or `Shape.Circle { radius }`. Each name in `fields` is a
+    /// field of the variant and binds a local of the same name.
+    Variant { path: VariantPath, fields: Vec<Ident> },
+}
+
+// ---------------------------------------------------------------- expressions
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Or, And,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    Add, Sub, Mul, Div, Rem,
+}
+
+impl BinOp {
+    /// Binding strength, higher binds tighter. Comparisons share one level and
+    /// do not chain. The formatter uses this to decide where parentheses go.
+    pub fn prec(self) -> u8 {
+        match self {
+            BinOp::Or => 1,
+            BinOp::And => 2,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
+            BinOp::Add | BinOp::Sub => 4,
+            BinOp::Mul | BinOp::Div | BinOp::Rem => 5,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Or => "||", BinOp::And => "&&",
+            BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<",
+            BinOp::Le => "<=", BinOp::Gt => ">", BinOp::Ge => ">=",
+            BinOp::Add => "+", BinOp::Sub => "-",
+            BinOp::Mul => "*", BinOp::Div => "/", BinOp::Rem => "%",
+        }
+    }
+}
+
+impl UnOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(u64),
+    Float(f64),
+    Bool(bool),
+    /// Only valid as an argument of `print`; the checker enforces it.
+    Text(String),
+    Name(String),
+    /// `[a, b, c]`, never empty.
+    Array(Vec<ExprId>),
+    /// `[elem; len]`
+    Repeat { elem: ExprId, len: u64 },
+    /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names).
+    StructLit { path: Vec<Ident>, fields: Vec<FieldInit> },
+    Unary { op: UnOp, operand: ExprId },
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
+    /// `base.name`. Also the form of `Name.Variant`; see the file header.
+    Field { base: ExprId, name: Ident },
+    Index { base: ExprId, index: ExprId },
+    Call { callee: Ident, args: Vec<ExprId> },
+    /// `operand?`
+    Try(ExprId),
+    /// `call catch { Pat => value, .. }`
+    Catch { call: ExprId, arms: Vec<ExprArm> },
+    /// `match x { Pat => value, .. }` as a value.
+    Match { scrutinee: ExprId, arms: Vec<ExprArm> },
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldInit {
+    pub name: Ident,
+    pub value: ExprId,
+    pub span: Span,
+}
