@@ -530,6 +530,96 @@ fn slow_inputs_leave_work_for_small_ones() {
     assert!(!r.out.contains("N001"), "{}", r.out);
 }
 
+/// With `from == to`, the second assignment uses the old balance and creates money.
+/// Nothing in the source names the case, so only equal arguments show it.
+const TRANSFER: &str = "\
+struct Bank {
+  cents: [Int; 8],
+}
+
+error TransferError {
+  BadBank,
+  NoAccount,
+  BadAmount,
+  TooLittle,
+}
+
+fn is_valid(bank: Bank) -> Bool {
+  for i in 0..len(bank.cents) {
+    if bank.cents[i] < 0 || bank.cents[i] > 1000000000000 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn has_account(bank: Bank, id: Int) -> Bool {
+  return id >= 0 && id < len(bank.cents);
+}
+
+fn total(bank: Bank) -> Int
+  requires is_valid(bank)
+{
+  var sum = 0;
+  for i in 0..len(bank.cents) {
+    sum = sum + bank.cents[i];
+  }
+  return sum;
+}
+
+fn transfer(bank: Bank, from: Int, to: Int, cents: Int) -> Bank
+  errors TransferError
+  ensures total(result) == total(bank)
+{
+  if !is_valid(bank) {
+    fail TransferError.BadBank;
+  }
+  if !has_account(bank, from) || !has_account(bank, to) {
+    fail TransferError.NoAccount;
+  }
+  if cents <= 0 {
+    fail TransferError.BadAmount;
+  }
+  if bank.cents[from] < cents {
+    fail TransferError.TooLittle;
+  }
+  let left = bank.cents[from] - cents;
+  let right = bank.cents[to] + cents;
+  var out = bank;
+  out.cents[from] = left;
+  out.cents[to] = right;
+  return out;
+}
+";
+
+#[test]
+fn a_bug_with_equal_parameters_is_found() {
+    // Before the generator repeated numbers, 47 of these 50 seeds missed it.
+    let missed = seeds_without_an_error(TRANSFER);
+    assert!(missed.len() <= 5, "missed with {} of 50 seeds: {missed:?}", missed.len());
+    // Large ids, which small numbers and literals never make equal.
+    let ids = "fn f(from: Int, to: Int, cents: Int) -> Int\n  requires from >= 100000 && from <= 999999 && to >= 100000 && to <= 999999\n{\n  return cents / (from - to);\n}\n";
+    assert_eq!(seeds_without_an_error(ids), Vec::<u64>::new());
+    let fixed = TRANSFER.replace("  if cents <= 0 {", "  if from == to {\n    return bank;\n  }\n  if cents <= 0 {");
+    assert_eq!(seeds_without_an_error(&fixed).len(), 50);
+}
+
+#[test]
+fn a_bug_with_different_parameters_is_still_found() {
+    // `requires` refuses most inputs with different numbers and few with equal ones,
+    // so equal numbers in all rounds would leave almost no input for this bug.
+    let text = "fn f(a: Int, b: Int, c: Int, d: Int) -> Int\n  requires a >= 0 && a < 4 && b >= 0 && b < 4 && c >= 0 && c < 4 && d >= 0 && d < 4\n{\n  if a != b && a != c && a != d && b != c && b != d && c != d {\n    let zero = 0;\n    return 1 / zero;\n  }\n  return 0;\n}\n";
+    let missed = seeds_without_an_error(text);
+    assert!(missed.len() <= 5, "missed with {} of 50 seeds: {missed:?}", missed.len());
+}
+
+/// Tokens in bug reports and notes outlive a change of the generator.
+#[test]
+fn a_token_of_an_older_version_still_works() {
+    let r = check_with("old-token", "fn shelf_count(shelves: [Int; 4], place: Int) -> Int {\n  return shelves[place];\n}\n", &["t.shelf_count", "--replay", "r1_52c30004084548"]);
+    assert_has(&r, 1, &["error R003", "  value     place = 4\n", "--replay r1_52c30004084548\n"]);
+}
+
 #[test]
 fn an_endless_loop_ends_quickly() {
     let start = std::time::Instant::now();

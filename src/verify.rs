@@ -224,7 +224,7 @@ impl Checker<'_> {
         let mut round = |range, left: &mut u64, tally: &mut Tally, unfinished: &mut Vec<Vec<Value>>| {
             tally.rounds += 1;
             for _ in 0..TRIES {
-                let args = inputs.args(func, range);
+                let args = inputs.args(func, range, tally.rounds % 2 == 0);
                 let run = self.run(func, &args);
                 let size: u64 = args.iter().map(Value::size).sum();
                 *left = left.saturating_sub(run.steps + size);

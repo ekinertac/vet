@@ -31,7 +31,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 ## Results
 
-**Bugs.** `programs/bugs` has 20 programs with one planted bug each, written before the generator was tuned. The first run found 19. A bug counts as found only if the report has the expected code and names the function with the bug. The missed one needs one exact number out of 2^64. We planted these bugs ourselves, so the number says little about bugs in other programs.
+**Bugs.** `programs/bugs` has 20 programs with one planted bug each, written before the generator was tuned. The first run found 19. That run used an older generator, which did not yet repeat a number within one input. A bug counts as found only if the report has the expected code and names the function with the bug. The missed one needs one exact number out of 2^64. We planted these bugs ourselves, so the number says little about bugs in other programs.
 
 **Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target was at most 1.10.
 

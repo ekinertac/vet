@@ -168,7 +168,8 @@ pub fn function_at(p: &Program, span: Span) -> Option<u32> {
 /// One random value of a type, with the literals of the whole program.
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
-    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns: [rng.below(1 << 32) as usize; 3], rng: Rng::new(rng.next()) };
+    let turns = [rng.below(1 << 32) as usize; 3];
+    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns, is_related: false, earlier: vec![], rng: Rng::new(rng.next()) };
     inputs.value(ty, range)
 }
 
@@ -180,21 +181,50 @@ pub struct Inputs<'a> {
     /// The next literal of `own` to use, for each range. Taking turns uses every
     /// literal, and random choice can miss one.
     turns: [usize; 3],
+    /// The Ints of this input can repeat each other.
+    is_related: bool,
+    /// The Ints of a related input so far.
+    earlier: Vec<i64>,
     rng: Rng,
 }
 
 impl<'a> Inputs<'a> {
     pub fn new(p: &'a Program, literals: &'a Literals, func: u32, rng: Rng) -> Inputs<'a> {
-        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], rng }
+        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], is_related: false, earlier: vec![], rng }
     }
 
     /// Arguments for the function.
-    pub fn args(&mut self, func: u32, range: Range) -> Vec<Value> {
-        self.p.funcs[func as usize].params.iter().map(|l| self.value(l.ty, range)).collect()
+    ///
+    /// Two parameters that name the same thing are a common bug, as in
+    /// `transfer(bank, from, to, cents)` with `from == to`, and independent numbers
+    /// are almost never equal. So in a related input every Int parameter is often one
+    /// shared number, and an Int inside a value often repeats an earlier one.
+    ///
+    /// The caller asks for that in only half of the rounds. `requires` lets equal
+    /// numbers through more easily than different ones, so in every round they would
+    /// push out the inputs with different numbers.
+    pub fn args(&mut self, func: u32, range: Range, is_related: bool) -> Vec<Value> {
+        self.is_related = is_related;
+        self.earlier.clear();
+        let shared = if is_related && self.rng.below(3) < 2 { Some(self.int(range)) } else { None };
+        let mut args = vec![];
+        for l in &self.p.funcs[func as usize].params {
+            args.push(match shared {
+                Some(n) if l.ty == INT => int(n),
+                _ => self.value(l.ty, range),
+            });
+        }
+        args
     }
 
     fn value(&mut self, ty: TyId, range: Range) -> Value {
         match self.p.types[ty as usize] {
+            Ty::Int if self.is_related => {
+                let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
+                let n = if repeats { self.earlier[self.rng.below(self.earlier.len() as u64) as usize] } else { self.int(range) };
+                self.earlier.push(n);
+                int(n)
+            }
             Ty::Int => int(self.int(range)),
             Ty::Float => float(self.float(range)),
             Ty::Bool => bool_value(self.rng.below(2) == 1),
