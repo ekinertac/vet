@@ -9,9 +9,11 @@ use std::process::Command;
 use vet::inputs::{decode, draw, encode, shrink, Range, Rng};
 use vet::lexer::{Source, Span};
 use vet::parser::parse;
+use vet::report::Severity;
 use vet::typed::Program;
 use vet::types::check_types;
 use vet::value::{Origin, Value, INPUT};
+use vet::verify::{verify, CheckOptions};
 
 // ---------------------------------------------------------------- helpers
 
@@ -199,7 +201,7 @@ fn finds_an_index_one_past_the_end() {
         "error R003: index 40 is outside an array of length 40\n",
         "  value     i = 40\n",
         "  value     items = [0, 0, 0, 0, 0, 0, 0, 0, ... 32 more]\n",
-        "  fix       add `requires i >= 0 && i < 40` to `get`, or check `i` before this access\n",
+        "  fix       `requires` on line 2 allows `i = 40`, but the last index is 39: correct the index, or correct that `requires`\n",
     ]);
 }
 
@@ -299,6 +301,37 @@ fn a_fix_is_only_given_when_it_is_true() {
     assert_has(&r, 1, &["  fix       call `g` with arguments for which `n > 0` holds\n"]);
 }
 
+/// Ruling P25. A second `requires` would refuse December, and all other months
+/// would still give a wrong number of days without any report.
+#[test]
+fn a_fix_never_hides_the_bug() {
+    let days = "\
+fn days(month: Int) -> Int
+  requires month >= 1 && month <= 12
+{
+  let t = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return t[month];
+}
+";
+    let r = check("hide-days", days);
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `month = 12`, but the last index is 11: correct the index, or correct that `requires`\n"]);
+    let r = check("hide-low", "fn f(a: [Int; 3], i: Int) -> Int\n  requires i < 3\n  requires i >= -1\n{\n  return a[i];\n}\n");
+    assert_has(&r, 1, &["  fix       `requires` on lines 2 and 3 allow `i = -1`, but the first index is 0: correct the index, or correct the `requires`\n"]);
+    let r = check("hide-divide", "fn f(n: Int, count: Int) -> Int\n  requires count >= 0\n{\n  return n / count;\n}\n");
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `count = 0`, but the divisor must not be 0: correct the divisor, or correct that `requires`\n"]);
+    let r = check("hide-overflow", "fn f(n: Int) -> Int\n  requires n > 5\n{\n  return n * 5000000000;\n}\n");
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `n = 1844674408`, but the result does not fit in an Int: correct the calculation, or correct that `requires`\n"]);
+    // The contract is about another parameter, so a new one is good advice.
+    let r = check("hide-other", "fn f(n: Int, count: Int) -> Int\n  requires n >= 0\n{\n  return n / count;\n}\n");
+    assert_has(&r, 1, &["  fix       add `requires count != 0` to `f`"]);
+    // Through a local: first correct the number, then maybe check it.
+    let r = check("hide-local", &days.replace("  return t[month];", "  let k = month;\n  return t[k];"));
+    assert_has(&r, 1, &["  fix       correct the index `k`, which must be from 0 to 11, or check it before this access\n"]);
+    // Neither `requires` nor a weaker `ensures` comes first.
+    let r = check("hide-ensures", "fn f(n: Int) -> Int\n  ensures result > n\n{\n  return n;\n}\n");
+    assert_has(&r, 1, &["  fix       correct the body so that `result > n` holds; change this `ensures` only if the rule itself is wrong\n"]);
+}
+
 // ---------------------------------------------------------------- examples
 
 #[test]
@@ -378,8 +411,78 @@ fn a_bug_in_an_example_is_that_bug() {
 #[test]
 fn unfinished_inputs_are_n001() {
     let r = check("endless", "fn f(n: Int) {\n  while n > 3 {\n  }\n}\nfn g() {\n  while true {\n  }\n}\n");
-    assert_has(&r, 0, &["note N001: 10 of ", " inputs did not finish in 100000 steps, so no more were tried\n", "note N001: the run did not finish in 100000 steps\n", "no errors"]);
+    assert_has(&r, 0, &[
+        "note N001: 20 of ",
+        " inputs did not finish in 100000 steps; after the first 10, only small numbers were tried, and 10 more did not finish, so no more were tried\n",
+        "note N001: the run did not finish in 100000 steps\n",
+        "no errors",
+    ]);
     assert_eq!(count(&r, "note"), 2, "{}", r.out);
+}
+
+const DRAW: &str = "\
+enum Mode {
+  Off,
+  Slow,
+  Fast,
+}
+
+fn draw(mode: Mode, count: Int, gap: Int) -> Int
+  requires count >= 0
+{
+  var s = 0;
+  var i = 0;
+  while i < count {
+    s = s + i % 7;
+    i = i + 1;
+  }
+  return match mode {
+    Mode.Off => s,
+    Mode.Slow => s / 2,
+    Mode.Fast => s / gap,
+  };
+}
+";
+
+/// The seeds from 0 to 49 that find no error. In parallel, because each one takes
+/// about 0.2 seconds in a debug build.
+fn seeds_without_an_error(text: &str) -> Vec<u64> {
+    let p = program(text);
+    let found = |seed: &u64| {
+        let opts = CheckOptions { file: "t.vet".to_string(), seed: *seed, only: None, replay: None };
+        verify(&p, &opts).expect("the options are right").reports.iter().any(|r| r.severity == Severity::Error)
+    };
+    let found = &found;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..5u64).map(|part| scope.spawn(move || (part * 10..part * 10 + 10).filter(|s| !found(s)).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().expect("no panic")).collect()
+    })
+}
+
+#[test]
+fn unfinished_inputs_do_not_hide_an_easy_bug() {
+    assert_eq!(seeds_without_an_error(DRAW), Vec::<u64>::new());
+    let r = check("draw", &DRAW.replace("s / gap", "s"));
+    assert_has(&r, 0, &["note N001: 10 of ", " inputs did not finish in 100000 steps; after the first 10, ", " inputs had small numbers only\n"]);
+}
+
+#[test]
+fn slow_inputs_leave_work_for_small_ones() {
+    // No input is unfinished: a large `count` needs about 90,000 steps.
+    let slow = DRAW.replace("while i < count {", "while i < count && i < 11000 {");
+    assert_eq!(seeds_without_an_error(&slow), Vec::<u64>::new());
+    let r = check("slow-draw", &slow.replace("s / gap", "s"));
+    assert_has(&r, 0, &["note N003: only ", " of 250 inputs were tried with numbers of any size, because each run takes many steps; ", " more had small numbers only\n"]);
+    assert!(!r.out.contains("N001"), "{}", r.out);
+}
+
+#[test]
+fn an_endless_loop_ends_quickly() {
+    let start = std::time::Instant::now();
+    let r = check("endless-all", "fn f(n: Int) -> Int {\n  while true {\n  }\n  return n;\n}\n");
+    assert_has(&r, 0, &["note N001: 20 of 20 inputs did not finish"]);
+    // 20 runs take well below a second. The margin is for a busy computer.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -434,13 +537,13 @@ fn c(items: [Int; 8], n: Int)
 fn slow_functions_get_fewer_inputs() {
     let slow = "fn f(n: Int) -> Int {\n  var sum = 0;\n  for i in 0..20000 {\n    sum = sum + i % 3;\n  }\n  return sum;\n}\n";
     let r = check("slow", slow);
-    assert_has(&r, 0, &["note N003: only ", " of 250 inputs were tried, because each run takes many steps\n"]);
+    assert_has(&r, 0, &["note N003: only ", " of 250 inputs were tried with numbers of any size, because each run takes many steps; "]);
     let large = "fn f(items: [Int; 100000], i: Int) -> Int {\n  return items[i];\n}\n";
     let start = std::time::Instant::now();
     let r = check("large", large);
     assert_has(&r, 1, &["error R003"]);
     let r2 = check("large-ok", &large.replace("items[i]", "items[0]"));
-    assert_has(&r2, 0, &["note N003: only ", " of 250 inputs were tried, because the parameters are large\n"]);
+    assert_has(&r2, 0, &["note N003: only ", " of 250 inputs were tried with numbers of any size, because the parameters are large; "]);
     // Minutes without the limit. The margin is for a busy computer.
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
@@ -510,6 +613,41 @@ fn replay_of_a_warning_and_from_another_folder() {
     assert_has(&again, 0, &["warning R001"]);
     assert_eq!(first.out.split("\n\n").next().map(str::trim_end), Some(again.out.trim_end()));
     std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+/// Ruling P26: a token of many thousand characters helps nobody.
+#[test]
+fn a_long_token_becomes_a_seed() {
+    let text = "\
+fn all_positive(items: [Int; 300]) -> Bool {
+  for i in 0..len(items) {
+    if items[i] <= 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn first(items: [Int; 300], n: Int) -> Int
+  requires all_positive(items)
+{
+  return items[0] / n;
+}
+";
+    let dir = folder("long-token", text);
+    for (args, seed) in [(vec!["check", "t.vet"], "0"), (vec!["check", "t.vet", "--seed", "7"], "7")] {
+        let first = vet(&dir, &args);
+        let line = format!("  replay    vet check t.first --seed {seed}\n");
+        assert_has(&first, 1, &["error R002", &line]);
+        assert!(first.out.lines().all(|l| l.len() < 300), "{}", first.out);
+        let again = replay_args(&first.out);
+        let again = vet(&dir, &again.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_has(&again, 1, &[first.out.split("\n\n").next().expect("a report").trim_end()]);
+    }
+    std::fs::remove_dir_all(&dir).expect("removable");
+    // Below the limit, the token stays.
+    let r = check("short-token", &text.replace("300", "8"));
+    assert_has(&r, 1, &["--replay r1_"]);
 }
 
 #[test]

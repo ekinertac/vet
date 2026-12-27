@@ -12,9 +12,11 @@
 // - A generated report depends only on the function and the arguments. So the
 //   replay of a token prints the same report as the run that made the token.
 // - Work is counted in steps and never in time, or the output would depend on the
-//   computer. `WORK` is the limit that keeps slow functions from taking minutes.
+//   computer. `ROUNDS` has the limits that keep slow functions from taking minutes.
 // - A `fix` is an instruction that an agent follows literally. It is read from the
 //   typed tree at the position of the bug, and left out when nothing true is known.
+//   It must never suggest a change that hides the bug (ruling P25): when a
+//   `requires` already limits the value, the text says that the two disagree.
 
 use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
@@ -37,8 +39,16 @@ const ALL_ROUNDS: u32 = ROUNDS[0].1 + ROUNDS[1].1;
 /// How often one round draws again when the input breaks `requires`.
 const TRIES: u32 = 100;
 
-/// After so many unfinished inputs a function gets no more (ruling P21).
-const MOST_UNFINISHED: u32 = 10;
+/// After so many unfinished inputs, the other rounds use only small numbers. After
+/// as many again, the function gets no more inputs (ruling P21).
+const MOST_UNFINISHED: usize = 10;
+
+/// The work kept for rounds with small numbers. Slow inputs cannot use it, so a
+/// function that loops up to a parameter still gets its easy inputs.
+const TINY_WORK: u64 = 1_000_000;
+
+/// A longer token is not printed (ruling P26).
+const LONGEST_TOKEN: usize = 200;
 
 /// The work that making one input smaller may take.
 const SHRINK_WORK: u64 = 3_000_000;
@@ -66,7 +76,7 @@ pub struct Checked {
 /// Runs the checks. The error is about the options: an unknown function or a bad
 /// token.
 pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
-    let c = Checker { p, file: &opts.file };
+    let c = Checker { p, file: &opts.file, seed: opts.replay.is_none().then_some(opts.seed) };
     let only = match &opts.only {
         Some(name) => {
             let found = p.funcs.iter().position(|f| f.name == *name);
@@ -127,6 +137,19 @@ fn same_bug(a: &Report, b: &Report) -> bool {
 struct Checker<'a> {
     p: &'a Program,
     file: &'a str,
+    /// `None` in a replay, whose input can come from any seed.
+    seed: Option<u64>,
+}
+
+/// What the rounds of one function did.
+#[derive(Default)]
+struct Tally {
+    rounds: u32,
+    /// Inputs that satisfied `requires`, at most one for each round.
+    ran: u32,
+    drawn: u64,
+    steps: u64,
+    data: u64,
 }
 
 impl Checker<'_> {
@@ -182,36 +205,50 @@ impl Checker<'_> {
         let f = self.func(func);
         let mut bugs: Vec<Report> = vec![];
         let mut unfinished: Vec<Vec<Value>> = vec![];
-        let (mut rounds, mut drawn, mut ran) = (0u32, 0u64, 0u32);
-        let (mut steps, mut data) = (0u64, 0u64);
-        'all: for (range, count, work) in ROUNDS {
+        let mut round = |range, left: &mut u64, tally: &mut Tally, unfinished: &mut Vec<Vec<Value>>| {
+            tally.rounds += 1;
+            for _ in 0..TRIES {
+                let args = inputs.args(func, range);
+                let run = self.run(func, &args);
+                let size: u64 = args.iter().map(Value::size).sum();
+                *left = left.saturating_sub(run.steps + size);
+                tally.steps += run.steps;
+                tally.data += size;
+                tally.drawn += 1;
+                match run.outcome {
+                    Outcome::Skipped if *left > 0 => continue,
+                    Outcome::Skipped => return,
+                    Outcome::Done(_) | Outcome::Failed(..) => {}
+                    Outcome::NotFinished => unfinished.push(args),
+                    Outcome::Bug(bug) => self.add_bug(func, args, &bug, &mut bugs),
+                }
+                tally.ran += 1;
+                return;
+            }
+        };
+        let (mut any, mut tiny) = (Tally::default(), Tally::default());
+        'any: for (range, count, work) in ROUNDS {
             let mut left = work;
             for n in 0..count {
                 if left == 0 && n > 0 {
                     break;
                 }
-                rounds += 1;
-                for _ in 0..TRIES {
-                    let args = inputs.args(func, range);
-                    let run = self.run(func, &args);
-                    let size: u64 = args.iter().map(Value::size).sum();
-                    left = left.saturating_sub(run.steps + size);
-                    (steps, data, drawn) = (steps + run.steps, data + size, drawn + 1);
-                    match run.outcome {
-                        Outcome::Skipped if left > 0 => continue,
-                        Outcome::Skipped => break,
-                        Outcome::Done(_) | Outcome::Failed(..) => {}
-                        Outcome::NotFinished => unfinished.push(args),
-                        Outcome::Bug(bug) => self.add_bug(func, args, &bug, &mut bugs),
-                    }
-                    ran += 1;
-                    break;
-                }
-                if f.params.is_empty() || unfinished.len() as u32 == MOST_UNFINISHED {
-                    break 'all;
+                round(range, &mut left, &mut any, &mut unfinished);
+                if f.params.is_empty() || unfinished.len() == MOST_UNFINISHED {
+                    break 'any;
                 }
             }
         }
+        // The rounds that are left, also when only the work was used up.
+        let before = unfinished.len();
+        if !f.params.is_empty() {
+            let mut left = TINY_WORK;
+            while any.rounds + tiny.rounds < ALL_ROUNDS && left > 0 && unfinished.len() < before + MOST_UNFINISHED {
+                round(Range::Tiny, &mut left, &mut tiny, &mut unfinished);
+            }
+        }
+        let gave_up = unfinished.len() == before + MOST_UNFINISHED;
+        let ran = any.ran + tiny.ran;
 
         let mut note = |code, message: String, values, fix: Option<String>| {
             let mut report = self.note(code, func, f.span, message);
@@ -220,18 +257,27 @@ impl Checker<'_> {
             found.push(self.found(report, func, false));
         };
         if let Some(first) = unfinished.first() {
-            let stopped = if unfinished.len() as u32 == MOST_UNFINISHED { ", so no more were tried" } else { "" };
+            let rest = match (before == MOST_UNFINISHED, gave_up) {
+                (true, true) => format!("; after the first {before}, only small numbers were tried, and {MOST_UNFINISHED} more did not finish, so no more were tried"),
+                (true, false) if tiny.ran == 0 => "; no input with small numbers that satisfies `requires` was found".to_string(),
+                (true, false) => format!("; after the first {before}, {} inputs had small numbers only", tiny.ran),
+                (false, true) => ", so no more were tried".to_string(),
+                (false, false) => String::new(),
+            };
             let message = match ran {
                 _ if f.params.is_empty() => self.one_unfinished(),
                 1 => format!("the only input that ran did not finish in {STEPS} steps"),
-                _ => format!("{} of {ran} inputs did not finish in {STEPS} steps{stopped}", unfinished.len()),
+                _ => format!("{} of {ran} inputs did not finish in {STEPS} steps{rest}", unfinished.len()),
             };
             note("N001", message, self.named(func, first), None);
         }
         // Counted in rounds. That most single tries break `requires` is normal, and
-        // does not matter when another try finds an input.
-        if (rounds - ran) * 2 > rounds {
+        // does not matter when another try finds an input. Small numbers can all
+        // break it, so they alone do not cause the note.
+        let mostly_skipped = |rounds: u32, ran: u32| (rounds - ran) * 2 > rounds;
+        if mostly_skipped(any.rounds, any.ran) && mostly_skipped(any.rounds + tiny.rounds, ran) {
             let count = if ran == 0 { "none".to_string() } else { format!("only {ran}") };
+            let drawn = any.drawn + tiny.drawn;
             let message = format!("{count} of {drawn} generated inputs satisfy the `requires` of `{}`, so it is not tested well", f.name);
             let fix = f.examples.is_empty().then(|| "add an `example` with arguments that satisfy `requires`".to_string());
             note("N002", message, vec![], fix);
@@ -240,9 +286,10 @@ impl Checker<'_> {
         // next to an error: a recursion that never ends uses up the work, and the
         // number of inputs says nothing new then.
         let has_error = bugs.iter().any(|b| b.severity == Severity::Error);
-        if !f.params.is_empty() && rounds * 2 < ALL_ROUNDS && (unfinished.len() as u32) < MOST_UNFINISHED && !has_error {
-            let reason = if data > steps { "the parameters are large" } else { "each run takes many steps" };
-            note("N003", format!("only {rounds} of {ALL_ROUNDS} inputs were tried, because {reason}"), vec![], None);
+        if !f.params.is_empty() && any.rounds * 2 < ALL_ROUNDS && before < MOST_UNFINISHED && !has_error {
+            let reason = if any.data > any.steps { "the parameters are large" } else { "each run takes many steps" };
+            let message = format!("only {} of {ALL_ROUNDS} inputs were tried with numbers of any size, because {reason}; {} more had small numbers only", any.rounds, tiny.ran);
+            note("N003", message, vec![], None);
         }
         found.extend(bugs.into_iter().map(|b| self.found(b, func, false)));
         ran as u64
@@ -295,7 +342,14 @@ impl Checker<'_> {
                 _ => report.values.push((format!("{name} (input of {})", self.func(func).name), value)),
             }
         }
-        report.replay = Some(format!("vet check {} --replay {}", self.quoted_target(func), encode(self.p, func, args)));
+        let token = encode(self.p, func, args);
+        let how = if token.len() <= LONGEST_TOKEN {
+            Some(format!("--replay {token}"))
+        } else {
+            // One function draws the same inputs alone, so the seed finds this again.
+            self.seed.map(|seed| format!("--seed {seed}"))
+        };
+        report.replay = how.map(|how| format!("vet check {} {how}", self.quoted_target(func)));
         report
     }
 
@@ -349,6 +403,21 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
     let name = &func.name;
     let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
     let at = |wanted: fn(&TExprKind) -> bool| p.exprs.iter().find(|e| e.span == report.at && wanted(&e.kind)).map(|e| &e.kind);
+    // For a value that a `requires` already limits: these two disagree.
+    let disagree = |found: &[ExprId], but: &str, correct: &str| {
+        let lines = limiting_lines(p, func, found, report.at);
+        let (last, first) = lines.split_last()?;
+        let first: Vec<String> = first.iter().map(u32::to_string).collect();
+        let value = |name: String| report.values.iter().find(|(n, _)| *n == name).map(|(n, v)| format!("`{n} = {v}`"));
+        let mut values: Vec<String> = found.iter().filter_map(|e| value(text(*e))).collect();
+        values.dedup();
+        let values = values.join(" and ");
+        Some(if first.is_empty() {
+            format!("`requires` on line {last} allows {values}, but {but}: {correct}, or correct that `requires`")
+        } else {
+            format!("`requires` on lines {} and {last} allow {values}, but {but}: {correct}, or correct the `requires`", first.join(", "))
+        })
+    };
     match report.code {
         "R001" => {
             let operands: Vec<ExprId> = match at(|k| matches!(k, TExprKind::Binary { .. } | TExprKind::Unary { .. }))? {
@@ -363,6 +432,11 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
             }
             let names = names.join(" and ");
             let is_input = operands.iter().all(|e| is_constant(p, *e) || from_params(p, func, *e));
+            if is_input {
+                if let Some(text) = disagree(&operands, "the result does not fit in an Int", "correct the calculation") {
+                    return Some(text);
+                }
+            }
             Some(match place {
                 Place::Body if is_input => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
                 Place::Contract if is_input => format!("add a `requires` above this clause that limits {names}"),
@@ -376,6 +450,11 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
             if is_constant(p, *rhs) {
                 return None;
             }
+            if from_params(p, func, *rhs) {
+                if let Some(text) = disagree(&[*rhs], "the divisor must not be 0", "correct the divisor") {
+                    return Some(text);
+                }
+            }
             Some(match place {
                 Place::Body if from_params(p, func, *rhs) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
                 Place::Contract if from_params(p, func, *rhs) => format!("add `requires {divisor} != 0` above this clause"),
@@ -385,11 +464,22 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
         "R003" => {
             let (index, len) = indexed(p, report.at)?;
             let (i, last) = (text(index), len - 1);
+            if is_constant(p, index) {
+                return Some(format!("use an index from 0 to {last}"));
+            }
+            if from_params(p, func, index) {
+                let is_low = report.values.iter().any(|(n, v)| *n == i && v.starts_with('-'));
+                let but = if is_low { "the first index is 0".to_string() } else { format!("the last index is {last}") };
+                if let Some(text) = disagree(&[index], &but, "correct the index") {
+                    return Some(text);
+                }
+            }
+            // A calculated index can be wrong itself, as in `items[n + 1]`, so only
+            // a plain parameter gets the advice to limit it.
             Some(match place {
-                _ if is_constant(p, index) => format!("use an index from 0 to {last}"),
-                Place::Body if from_params(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` to `{name}`, or check `{i}` before this access"),
-                Place::Contract if from_params(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` above this clause"),
-                _ => format!("check that `{i}` is from 0 to {last} before this access"),
+                Place::Body if is_param_path(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` to `{name}`, or check `{i}` before this access"),
+                Place::Contract if is_param_path(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` above this clause"),
+                _ => format!("correct the index `{i}`, which must be from 0 to {last}, or check it before this access"),
             })
         }
         "R004" => {
@@ -416,8 +506,8 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
         }
         "R013" => {
             let rule = report.message.strip_prefix("contract broken: ")?;
-            let refuse = if func.params.is_empty() { "" } else { " refuse this input with `requires`," };
-            Some(format!("change the body so that `{rule}` holds,{refuse} or correct this `ensures`"))
+            // No word about `requires`: it can refuse any input with a wrong result.
+            Some(format!("correct the body so that `{rule}` holds; change this `ensures` only if the rule itself is wrong"))
         }
         "R014" => Some(format!("correct `{name}`, or the example if it states the wrong result")),
         _ => None,
@@ -466,6 +556,25 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
         }
     }
     None
+}
+
+/// The lines of each `requires` that was true before `at` and uses a parameter of
+/// these expressions.
+fn limiting_lines(p: &Program, func: &Func, found: &[ExprId], at: Span) -> Vec<u32> {
+    let shared = |rule: ExprId| (0..func.params.len() as LocalId).any(|l| uses_local(p, rule, l) && found.iter().any(|e| uses_local(p, *e, l)));
+    let line = |s: Span| p.text.as_bytes()[..s.start as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1;
+    let mut lines: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| line(c.span)).collect();
+    lines.dedup();
+    lines
+}
+
+/// A parameter or a field of one.
+fn is_param_path(p: &Program, func: &Func, e: ExprId) -> bool {
+    match p.exprs[e as usize].kind {
+        TExprKind::Local(l) => (l as usize) < func.params.len(),
+        TExprKind::Field { base, .. } => is_param_path(p, func, base),
+        _ => false,
+    }
 }
 
 fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {

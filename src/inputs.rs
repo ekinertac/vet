@@ -70,12 +70,18 @@ impl Rng {
     }
 }
 
-/// `Small` keeps every Int inside 32 bits. `Full` adds the 64-bit limits.
+/// `Small` keeps every Int inside 32 bits. `Full` adds the 64-bit limits. `Tiny`
+/// has only -10 to 10 and literals up to `TINY`, for functions that loop up to a
+/// parameter (ruling P21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
     Small,
     Full,
+    Tiny,
 }
+
+/// A loop inside a loop up to this number still finishes in 100,000 steps.
+const TINY: i64 = 100;
 
 fn is_small(n: i64) -> bool {
     i32::try_from(n).is_ok()
@@ -162,7 +168,7 @@ pub fn function_at(p: &Program, span: Span) -> Option<u32> {
 /// One random value of a type, with the literals of the whole program.
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
-    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns: [rng.below(1 << 32) as usize; 2], rng: Rng::new(rng.next()) };
+    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns: [rng.below(1 << 32) as usize; 3], rng: Rng::new(rng.next()) };
     inputs.value(ty, range)
 }
 
@@ -173,13 +179,13 @@ pub struct Inputs<'a> {
     all: &'a Pool,
     /// The next literal of `own` to use, for each range. Taking turns uses every
     /// literal, and random choice can miss one.
-    turns: [usize; 2],
+    turns: [usize; 3],
     rng: Rng,
 }
 
 impl<'a> Inputs<'a> {
     pub fn new(p: &'a Program, literals: &'a Literals, func: u32, rng: Rng) -> Inputs<'a> {
-        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 2], rng }
+        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], rng }
     }
 
     /// Arguments for the function.
@@ -231,7 +237,10 @@ impl<'a> Inputs<'a> {
 
     fn int(&mut self, range: Range) -> i64 {
         match (range, self.rng.below(4)) {
-            (Range::Small, 0 | 1) => self.rng.between(-10, 10),
+            // These are few inputs, and 0 and 1 are the most common rare cases.
+            (Range::Tiny, 0) => self.rng.between(-1, 1),
+            (Range::Tiny, 1) => self.tiny_literal(),
+            (Range::Small, 0 | 1) | (Range::Tiny, _) => self.rng.between(-10, 10),
             (Range::Full, 0) => {
                 let from_limit = if self.rng.below(2) == 0 { 0 } else { self.rng.between(1, 10) };
                 if self.rng.below(2) == 0 { i64::MIN + from_limit } else { i64::MAX - from_limit }
@@ -250,6 +259,25 @@ impl<'a> Inputs<'a> {
         self.rng.next() as i64 >> shift
     }
 
+    /// A small literal of the function, or the number before or after it.
+    fn tiny_literal(&mut self) -> i64 {
+        let own: Vec<i64> = self.own.ints.iter().copied().filter(|n| n.unsigned_abs() <= TINY as u64).collect();
+        if own.is_empty() {
+            return self.rng.between(-10, 10);
+        }
+        self.next_literal(&own, Range::Tiny).expect("a small number")
+    }
+
+    /// Each literal in turn, then each plus 1, then each minus 1. `None` if that is
+    /// not an Int.
+    fn next_literal(&mut self, own: &[i64], range: Range) -> Option<i64> {
+        let turn = &mut self.turns[range as usize];
+        let literal = own[*turn % own.len()];
+        let offset = [0, 1, -1][*turn / own.len() % 3];
+        *turn = turn.wrapping_add(1);
+        literal.checked_add(offset)
+    }
+
     fn near_int(&mut self, range: Range) -> i64 {
         // The small ones had their turn in the `Small` inputs.
         let mut own: Vec<i64> = self.own.ints.iter().copied().filter(|n| is_small(*n) == (range == Range::Small)).collect();
@@ -266,13 +294,7 @@ impl<'a> Inputs<'a> {
                 let offset = self.rng.between(-10, 10);
                 self.rng.pick(&self.all.ints).checked_add(offset)
             }
-            _ if !own.is_empty() => {
-                let turn = &mut self.turns[range as usize];
-                let literal = own[*turn % own.len()];
-                let offset = [0, 1, -1][*turn / own.len() % 3];
-                *turn = turn.wrapping_add(1);
-                literal.checked_add(offset)
-            }
+            _ if !own.is_empty() => self.next_literal(&own, range),
             _ => None,
         };
         found.filter(|n| range == Range::Full || is_small(*n)).unwrap_or_else(|| self.any_int(range))
@@ -280,6 +302,14 @@ impl<'a> Inputs<'a> {
 
     fn float(&mut self, range: Range) -> f64 {
         match (range, self.rng.below(8)) {
+            (Range::Tiny, n) => {
+                let small: Vec<f64> = self.own.floats.iter().copied().filter(|f| f.abs() <= TINY as f64).collect();
+                match n {
+                    0 | 1 => self.rng.between(-1, 1) as f64,
+                    2 | 3 if !small.is_empty() => self.rng.pick(&small),
+                    _ => self.rng.between(-100, 100) as f64 / 10.0,
+                }
+            }
             (Range::Full, 0) => -0.0,
             (Range::Full, 1) => self.rng.between(-10, 10) as f64 / 1e9,
             (_, 0 | 1) => self.rng.between(-10, 10) as f64,
