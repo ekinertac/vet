@@ -68,7 +68,7 @@ fn assert_fmt(input: &str, expected: &str) {
 
 fn comments(text: &str) -> Vec<String> {
     let mut v: Vec<String> =
-        lex(&Source::new("t.vet", text)).expect("lexes").comments.into_iter().map(|c| c.text.trim_end().to_string()).collect();
+        lex(&Source::new("t.vet", text)).comments.into_iter().map(|c| c.text.trim_end().to_string()).collect();
     v.sort();
     v
 }
@@ -671,6 +671,32 @@ fn fmt_writes_the_file() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), NEAT);
 }
 
+/// The mark is not in the text that the formatter sees, so a file that has no other
+/// difference must still count as changed.
+#[test]
+fn fmt_removes_a_byte_order_mark() {
+    let file = temp_dir("mark").join("a.vet");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, format!("\u{feff}{NEAT}")).unwrap();
+    assert_eq!(run(args(&["fmt", "--check", path])), 1);
+    assert_eq!(run(args(&["check", path])), 0);
+    assert_eq!(run(args(&["fmt", path])), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), NEAT);
+    assert_eq!(run(args(&["fmt", "--check", path])), 0);
+}
+
+/// Without this a file with old Mac line ends became one comment, and all its
+/// functions were gone.
+#[test]
+fn fmt_refuses_a_file_with_only_cr() {
+    let file = temp_dir("cr").join("a.vet");
+    let text = "// note\rfn f() {\r}\r";
+    std::fs::write(&file, text).unwrap();
+    assert_eq!(run(args(&["check", file.to_str().unwrap()])), 1);
+    assert_eq!(run(args(&["fmt", file.to_str().unwrap()])), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+}
+
 #[test]
 fn fmt_check_reports_without_writing() {
     let dir = temp_dir("check");
@@ -740,7 +766,7 @@ fn a_comment_after_any_token_is_kept() {
         "fn f() { for i in 0..3 { if !(i < 2) && true { break; } else if i == 1 { continue; } } while false { } match 1 { -5 => { } true => { } E.A { x, y } => { } _ => { } } }",
     ];
     for text in programs {
-        let tokens = lex(&Source::new("t.vet", text)).expect("lexes").tokens;
+        let tokens = lex(&Source::new("t.vet", text)).tokens;
         for (n, t) in tokens.iter().enumerate() {
             let at = t.span.end as usize;
             let mut with = String::new();

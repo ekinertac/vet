@@ -11,7 +11,12 @@
 // - An integer token holds a u64, not an i64. The literal 9223372036854775808
 //   must lex, so a later stage can accept the lowest Int as a negated literal.
 //   Whether a number fits an Int is not the lexer's decision.
-// - `\r` is whitespace, so CRLF and LF files give the same tokens.
+// - `\r` before `\n` is whitespace, so CRLF and LF files give the same tokens. Any
+//   other `\r` is an error: a comment ends at `\n`, so in a file with only `\r` the
+//   first comment would hide the rest of the program.
+// - `Source` drops a byte order mark at the start of a file, so no position counts it.
+// - An error stops the lexer, but the tokens before it stay. The parser uses them to
+//   report the errors that come first in the file.
 
 use crate::report::{Report, Severity};
 
@@ -27,15 +32,18 @@ pub struct Source {
     pub text: String,
 }
 
+/// Some editors on Windows write this at the start of a UTF-8 file.
+pub const BYTE_ORDER_MARK: &str = "\u{feff}";
+
 impl Source {
     pub fn new(name: &str, text: &str) -> Source {
-        Source { name: name.to_string(), text: text.to_string() }
+        Source { name: name.to_string(), text: text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).to_string() }
     }
 
     /// A file that is not UTF-8 is a syntax error (C001), not a crash.
     pub fn from_bytes(name: &str, bytes: Vec<u8>) -> Result<Source, Report> {
         match String::from_utf8(bytes) {
-            Ok(text) => Ok(Source { name: name.to_string(), text }),
+            Ok(text) => Ok(Source::new(name, &text)),
             Err(e) => Err(Report {
                 code: "C001",
                 severity: Severity::Error,
@@ -107,6 +115,8 @@ pub struct Comment {
 pub struct Lexed {
     pub tokens: Vec<Token>,
     pub comments: Vec<Comment>,
+    /// What stopped the lexer. The tokens and comments are the ones before it.
+    pub error: Option<Report>,
 }
 
 fn keyword(word: &str) -> Option<TokenKind> {
@@ -138,11 +148,46 @@ fn c001(message: String, start: usize, end: usize) -> Report {
     }
 }
 
-pub fn lex(src: &Source) -> Result<Lexed, Report> {
-    let text = src.text.as_str();
+/// `None` when a line feed follows, as in a file from Windows.
+fn lone_cr(bytes: &[u8], i: usize) -> Option<Report> {
+    if bytes[i] != b'\r' || bytes.get(i + 1) == Some(&b'\n') {
+        return None;
+    }
+    let mut report = c001("a line ends with CR and not with LF or CRLF".into(), i, i + 1);
+    report.fix = Some("save the file with LF line ends".into());
+    Some(report)
+}
+
+/// Whether a value can end with this token, so that an operator can follow.
+fn ends_value(kind: &TokenKind) -> bool {
+    use TokenKind::*;
+    matches!(kind, Ident(_) | Int(_) | Float(_) | Text(_) | True | False | RParen | RBracket | RBrace | Question)
+}
+
+/// What to write in place of `&` and `|`, which other languages have. `rest` is the
+/// text after the character.
+fn single_operator_fix(c: char, before: Option<&Token>, rest: &str) -> Option<String> {
+    let is_operator = before.is_some_and(|t| ends_value(&t.kind));
+    match c {
+        '&' if is_operator => Some("for two conditions write `&&`; Vet has no operators on bits".to_string()),
+        '&' => {
+            let is_mut = rest.strip_prefix("mut").is_some_and(|r| r.starts_with(' '));
+            let sign = if is_mut { "&mut" } else { "&" };
+            Some(format!("remove the `{sign}`: Vet has no references, and a function gets a copy"))
+        }
+        '|' if is_operator => Some("for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits".to_string()),
+        _ => None,
+    }
+}
+
+pub fn lex(src: &Source) -> Lexed {
+    let mut out = Lexed { tokens: Vec::new(), comments: Vec::new(), error: None };
+    out.error = lex_into(src.text.as_str(), &mut out.tokens, &mut out.comments).err();
+    out
+}
+
+fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) -> Result<(), Report> {
     let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut comments = Vec::new();
     let mut i = 0;
 
     while i < bytes.len() {
@@ -151,11 +196,17 @@ pub fn lex(src: &Source) -> Result<Lexed, Report> {
         let span = |end: usize| Span { start: start as u32, end: end as u32 };
 
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if let Some(report) = lone_cr(bytes, i) {
+                return Err(report);
+            }
             i += 1;
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
+                if let Some(report) = lone_cr(bytes, i) {
+                    return Err(report);
+                }
                 i += 1;
             }
             // Keep a trailing `\r` out of the comment text.
@@ -213,7 +264,10 @@ pub fn lex(src: &Source) -> Result<Lexed, Report> {
                 let Some(c) = text[i..].chars().next() else {
                     return Err(c001("text is not closed".into(), start, i));
                 };
-                if c == '\n' {
+                if let Some(report) = lone_cr(bytes, i) {
+                    return Err(report);
+                }
+                if c == '\n' || c == '\r' {
                     return Err(c001("text is not closed".into(), start, i));
                 }
                 i += c.len_utf8();
@@ -268,12 +322,14 @@ pub fn lex(src: &Source) -> Result<Lexed, Report> {
             b'=' => Eq, b'<' => Lt, b'>' => Gt, b'!' => Bang,
             _ => {
                 let c = text[i..].chars().next().expect("i is inside the text");
-                return Err(c001(format!("unexpected character `{c}`"), i, i + c.len_utf8()));
+                let mut report = c001(format!("unexpected character `{c}`"), i, i + c.len_utf8());
+                report.fix = single_operator_fix(c, tokens.last(), &text[i + c.len_utf8()..]);
+                return Err(report);
             }
         };
         i += 1;
         tokens.push(Token { kind: one, span: span(i) });
     }
 
-    Ok(Lexed { tokens, comments })
+    Ok(())
 }

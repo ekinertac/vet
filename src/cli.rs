@@ -25,7 +25,7 @@
 
 use crate::emit_c::emit_c;
 use crate::format::format;
-use crate::lexer::{Source, Span};
+use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
 use crate::native;
 use crate::parser::{dump, parse};
 use crate::report::{to_json, to_text, Report, Severity};
@@ -317,6 +317,8 @@ fn fmt_command(args: &[String]) -> i32 {
 
 fn fmt_file(path: &str, check: bool) -> i32 {
     let Some(bytes) = read(path) else { return 2 };
+    // `Source` drops the mark, so the comparison below cannot see it.
+    let has_mark = bytes.starts_with(BYTE_ORDER_MARK.as_bytes());
     let src = match Source::from_bytes(path, bytes) {
         Ok(s) => s,
         Err(report) => {
@@ -331,7 +333,7 @@ fn fmt_file(path: &str, check: bool) -> i32 {
             return 1;
         }
     };
-    if new == src.text {
+    if new == src.text && !has_mark {
         return 0;
     }
     if check {

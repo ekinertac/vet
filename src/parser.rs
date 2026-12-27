@@ -19,11 +19,16 @@
 //   Any bracket pair turns the rule off again: `f(R { a: 1 })` is fine.
 // - A wrong clause order (C014) is recorded and parsing goes on, so the
 //   function still gets its other checks.
+// - A bad character ends the tokens. The errors before it are reported too, but not
+//   an error that depends on what follows (`looked_past_end`). So a look at a token
+//   goes through `peek_at`.
 // - Reports have no `func`: the parser does not know the function for a
 //   syntax error, and the lexer's C001 has none either.
 // - Layout of `dump`: one top-level form per item; a function has its clauses
 //   and one line per statement inside `(body ..)`; the closing `)` of the body
 //   is alone on a line. Everything below statement level is on one line.
+
+use std::cell::Cell;
 
 use crate::ast::*;
 use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
@@ -88,10 +93,12 @@ struct Parser<'a> {
     /// Height of each expression, parallel to `ast.exprs`.
     heights: Vec<u32>,
     reports: Vec<Report>,
+    /// A decision needed a token after the last one.
+    looked_past_end: Cell<bool>,
 }
 
 pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
-    let lexed = lex(src).map_err(|r| vec![r])?;
+    let lexed = lex(src);
     let end = src.text.len() as u32;
     let mut p = Parser {
         toks: &lexed.tokens,
@@ -102,17 +109,22 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         ast: Ast { text: src.text.clone(), ..Ast::default() },
         heights: Vec::new(),
         reports: Vec::new(),
+        looked_past_end: Cell::new(false),
     };
     while p.pos < p.toks.len() {
         let start = p.pos;
         match p.item() {
             Ok(item) => p.ast.items.push(item),
+            // The tokens end at a bad character, not at the end of the program. An
+            // error that depends on that end would be false.
+            Err(_) if lexed.error.is_some() && p.looked_past_end.get() => break,
             Err(r) => {
                 p.reports.push(*r);
                 p.recover(start);
             }
         }
     }
+    p.reports.extend(lexed.error);
     if p.reports.is_empty() {
         p.ast.comments = lexed.comments;
         p.ast.line_starts = std::iter::once(0)
@@ -128,11 +140,26 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ tokens
 
     fn peek(&self) -> Option<&T> {
-        self.toks.get(self.pos).map(|t| &t.kind)
+        self.peek_at(0)
     }
 
     fn peek_at(&self, n: usize) -> Option<&T> {
-        self.toks.get(self.pos + n).map(|t| &t.kind)
+        let token = self.toks.get(self.pos + n);
+        if token.is_none() {
+            self.looked_past_end.set(true);
+        }
+        token.map(|t| &t.kind)
+    }
+
+    /// Two equal tokens without a space between them, such as `::` and `++`, which
+    /// are one operator in other languages. `n` is the place of the first one.
+    /// Not through `peek_at`: a bad character between the two also separates them, so
+    /// the answer does not depend on the missing tokens.
+    fn is_double(&self, n: usize, k: &T) -> bool {
+        match self.toks.get(self.pos + n..self.pos + n + 2) {
+            Some([a, b]) => a.kind == *k && b.kind == *k && a.span.end == b.span.start,
+            _ => false,
+        }
     }
 
     fn here(&self) -> Span {
@@ -186,10 +213,52 @@ impl<'a> Parser<'a> {
             let name = n.clone();
             let span = self.here();
             self.pos += 1;
+            self.no_double_colon(false)?;
             Ok(Ident { name, span })
         } else {
             Err(self.expected("a name"))
         }
+    }
+
+    /// Called after a name. Agents know `Color::Red` from other languages, so the
+    /// report shows the names as Vet writes them.
+    fn no_double_colon(&self, is_type: bool) -> R<()> {
+        if !self.is_double(0, &T::Colon) {
+            return Ok(());
+        }
+        let at = Span { start: self.here().start, end: self.toks[self.pos + 1].span.end };
+        // The names around each `::`.
+        let mut names = vec![];
+        let mut n = 0;
+        if let T::Ident(first) = &self.toks[self.pos - 1].kind {
+            names.push(first.as_str());
+        }
+        while self.is_double(n, &T::Colon) {
+            let Some(T::Ident(name)) = self.peek_at(n + 2) else {
+                names.clear();
+                break;
+            };
+            names.push(name);
+            n += 3;
+        }
+        let is_upper = |name: &str| name.starts_with(char::is_uppercase);
+        let has_variants = |name: &str| {
+            self.toks.windows(2).any(|t| matches!(t[0].kind, T::Enum | T::Error) && matches!(&t[1].kind, T::Ident(n) if n == name))
+        };
+        let fix = match names[..] {
+            [.., module, name] if is_type && !is_upper(module) && is_upper(name) => format!("write `{name}`"),
+            _ if is_type => "write only the name of the type".to_string(),
+            // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
+            [.., ty, variant] if has_variants(ty) && is_upper(variant) => {
+                if self.peek_at(n) == Some(&T::LParen) {
+                    format!("write `{ty}.{variant} {{ .. }}` with the name of each field")
+                } else {
+                    format!("write `{ty}.{variant}`")
+                }
+            }
+            _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
+        };
+        Err(c001("Vet has no `::`".to_string(), at, Some(fix)))
     }
 
     fn int_literal(&mut self) -> R<u64> {
@@ -440,6 +509,7 @@ impl<'a> Parser<'a> {
             let kind = match p.peek().cloned() {
                 Some(T::Ident(n)) => {
                     p.pos += 1;
+                    p.no_double_colon(true)?;
                     TypeKind::Named(n)
                 }
                 Some(T::LBracket) => {
@@ -756,6 +826,36 @@ impl<'a> Parser<'a> {
         Err(c001(format!("Vet has no `{sign}=`"), at, fix))
     }
 
+    /// Called at a `+` or `-` after a value. `a++` and `a--` end there, but `a--b` is
+    /// `a - (-b)` and stays valid.
+    fn no_increment(&self, target: ExprId) -> R<()> {
+        let sign = if self.at(&T::Plus) { T::Plus } else { T::Minus };
+        if !self.is_double(0, &sign) {
+            return Ok(());
+        }
+        let next = self.peek_at(2);
+        let has_value = matches!(
+            next,
+            Some(T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::True | T::False | T::LParen | T::LBracket | T::Match | T::Minus | T::Bang)
+        );
+        if next.is_none() || (has_value && sign == T::Minus) {
+            return Ok(());
+        }
+        let target = &self.ast.exprs[target as usize];
+        let is_target = matches!(target.kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+        let fix = (is_target && !has_value).then(|| {
+            let name = &self.ast.text[target.span.start as usize..target.span.end as usize];
+            let sign = if sign == T::Plus { '+' } else { '-' };
+            let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < target.span.start).map(|t| &t.kind);
+            let is_statement = matches!(before, Some(T::LBrace | T::RBrace | T::Semi)) && next == Some(&T::Semi);
+            let place = if is_statement { "" } else { " as a statement of its own" };
+            format!("write `{name} = {name} {sign} 1`{place}")
+        });
+        let at = Span { start: self.here().start, end: self.toks[self.pos + 1].span.end };
+        let double = if sign == T::Plus { "++" } else { "--" };
+        Err(c001(format!("Vet has no `{double}`"), at, fix))
+    }
+
     fn add_expr(&mut self) -> R<ExprId> {
         let start = self.start();
         let mut lhs = self.mul_expr()?;
@@ -765,6 +865,7 @@ impl<'a> Parser<'a> {
                 Some(T::Minus) => BinOp::Sub,
                 _ => return Ok(lhs),
             };
+            self.no_increment(lhs)?;
             self.pos += 1;
             self.no_compound_assignment(lhs)?;
             let rhs = self.mul_expr()?;
@@ -868,7 +969,8 @@ impl<'a> Parser<'a> {
                     let Some(path) = self.path_of(e) else { break };
                     if self.no_struct {
                         // `{ name :` cannot start a block, so the writer meant a literal.
-                        if matches!(self.peek_at(1), Some(T::Ident(_))) && self.peek_at(2) == Some(&T::Colon) {
+                        // But `match c { Color::Red` is a block with a wrong pattern.
+                        if matches!(self.peek_at(1), Some(T::Ident(_))) && self.peek_at(2) == Some(&T::Colon) && !self.is_double(2, &T::Colon) {
                             let at = self.ast.exprs[e as usize].span;
                             return Err(c001(
                                 "a struct literal here needs parentheses, because `{` starts a block".to_string(),
@@ -919,6 +1021,7 @@ impl<'a> Parser<'a> {
             }
             Some(T::Ident(n)) => {
                 self.pos += 1;
+                self.no_double_colon(false)?;
                 self.mk(ExprKind::Name(n), span, &[])
             }
             Some(T::LParen) => {

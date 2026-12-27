@@ -288,11 +288,155 @@ fn unclosed_input_is_c001_not_a_panic() {
     assert_eq!(errs("struct S { a: ")[0].code, "C001");
 }
 
+/// Message and fix of each report.
+fn messages(text: &str) -> Vec<(String, Option<String>)> {
+    errs(text).into_iter().map(|r| (r.message, r.fix)).collect()
+}
+
 #[test]
-fn lexer_error_is_returned_as_one_report() {
-    let r = errs("fn f() { let a = #; }");
-    assert_eq!(r.len(), 1);
-    assert_eq!(r[0].code, "C001");
+fn a_bad_character_does_not_hide_the_errors_before_it() {
+    let bad = "unexpected character `#`";
+    let r = errs("fn a() { let = 1; }\nfn b() { return 1 # 2; }\nfn c() { let = 1; }");
+    assert_eq!(r.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), ["expected a name, found `=`", bad]);
+    assert!(r[0].at.start < r[1].at.start);
+    // Two errors before it, one of them about the order of clauses.
+    let r = errs("fn a() requires true effects Console { }\nstruct S { }\nfn b() { # }");
+    assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C014", "C001", "C001"]);
+    assert_eq!(r[2].message, bad);
+    // The error is complete before the bad character that follows at once.
+    for text in ["struct S { } #", "fn f(a: [Int; 0 # ]) { }", "fn f() { let a: # Int = 1; }"] {
+        let r = errs(text);
+        assert_eq!((r.len(), r[1].message.as_str()), (2, bad), "{text}");
+    }
+}
+
+/// The text ends at the bad character, and no report may be about that end.
+#[test]
+fn a_bad_character_causes_no_other_report() {
+    for text in [
+        "# fn f() { }",
+        "#",
+        "fn f() { return # 1; }",
+        "fn f() { }\n#",
+        "fn # f() { }",
+        "fn f(a: # Int) { }",
+        "fn f(a: [Int; 1 # ]) { }",
+        "fn f() { a++ # c; }",
+        "fn f() { a += b # c; }",
+        "fn f() { let a = E # ::A; }",
+        "fn f() -> # Int { }",
+        "fn f() requires # true { }",
+        "fn f() { total # 2; }",
+        "fn f() { total.x # 2; }",
+        "fn f() { let a = b # c; }",
+        "fn f() { let a = b + # c; }",
+        "fn f() { a -- # c; }",
+        "fn f() { a - # c; }",
+        "fn f() { if a # b { } }",
+        "fn f() { if a { b # } }",
+        "fn f() { if a { b # } else { } }",
+        "fn f() { g(1, # 2); }",
+        "fn f() { let a = [ # ]; }",
+        "fn f() { let a = P { x # : 1 }; }",
+        "fn f() { let a = P { # }; }",
+        "fn f() { match a { # } }",
+        "fn f() { match a { E.A # } }",
+        "fn f() { match a { E.A { # } } }",
+        "fn f() { match a { 1 => # } }",
+        "fn f() { let x = match a { 1 => # }; }",
+        "fn f() { g() catch # { }; }",
+        "fn f() { for i # in 0..3 { } }",
+        "struct S { # }",
+        "struct S { a: Int, # }",
+        "enum E { # }",
+        "enum E { A { # } }",
+        "pub # fn f() { }",
+        "fn a() { }\nfn b() { }\nfn last() { return 1 # 2; }",
+    ] {
+        assert_eq!(messages(text), [("unexpected character `#`".to_string(), None)], "{text}");
+    }
+}
+
+/// The advice for characters of other languages is checked by following it.
+#[test]
+fn single_and_double_characters_have_a_fix() {
+    let and = "for two conditions write `&&`; Vet has no operators on bits";
+    let or = "for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits";
+    for (wrong, fix, right) in [
+        ("if a & b { }", and, "if a && b { }"),
+        ("if g(a) & b { }", and, "if g(a) && b { }"),
+        ("if x[0] & true { }", and, "if x[0] && true { }"),
+        ("if a | b { }", or, "if a || b { }"),
+        ("match n { 1 | 2 => { } _ => { } }", or, "match n { 1 => { } 2 => { } _ => { } }"),
+        ("g(&a);", "remove the `&`: Vet has no references, and a function gets a copy", "g(a);"),
+        ("g(&mut a);", "remove the `&mut`: Vet has no references, and a function gets a copy", "g(a);"),
+        ("let c = &a;", "remove the `&`: Vet has no references, and a function gets a copy", "let c = a;"),
+    ] {
+        let r = messages(&format!("fn f() {{ {wrong} }}"));
+        assert_eq!((r.len(), r[0].1.as_deref()), (1, Some(fix)), "{wrong}: {r:?}");
+        ok(&format!("fn f() {{ {right} }}"));
+    }
+    assert_eq!(messages("fn f(a: &[Int; 3]) { }")[0].1.as_deref(), Some("remove the `&`: Vet has no references, and a function gets a copy"));
+    // A closure is neither.
+    assert_eq!(messages("fn f() { g(|x| x + 1); }")[0].1, None);
+}
+
+const COLORS: &str = "enum Color { Red, Green }\nenum Shape { Circle { r: Int }, Dot }\n";
+
+/// `::` has a report of its own in every place, with the names of the source.
+#[test]
+fn double_colon_names_the_form_with_a_point() {
+    for (item, fix) in [
+        ("fn f(c: Color) -> Int { return match c { Color::Red => 1, Color::Green => 2, }; }", "write `Color.Red`"),
+        ("fn f(c: Color) { match c { Color::Red => { } Color::Green => { } } }", "write `Color.Red`"),
+        ("fn f() -> Color { return Color::Red; }", "write `Color.Red`"),
+        ("fn f() { let c = Color::Red; }", "write `Color.Red`"),
+        ("fn f(c: Color) { if c == Color::Red { } }", "write `Color.Red`"),
+        ("fn f(c: Color) { while c == Color::Red { } }", "write `Color.Red`"),
+        ("fn f() { g(1, Color::Red); }", "write `Color.Red`"),
+        ("fn f() { let s = Shape::Circle { r: 1 }; }", "write `Shape.Circle`"),
+        ("fn f(s: Shape) { match s { Shape::Circle { r } => { } _ => { } } }", "write `Shape.Circle`"),
+        ("fn f(s: Shape) { if true { Shape::Dot; } }", "write `Shape.Dot`"),
+        ("fn f(c: colors::Color) { }", "write `Color`"),
+        ("fn f() errors E example f() fails Color::Red { }", "write `Color.Red`"),
+        ("fn f() -> Color { return colors::Color::Red; }", "write `Color.Red`"),
+    ] {
+        let r = messages(&format!("{COLORS}{item}"));
+        assert_eq!(r, [("Vet has no `::`".to_string(), Some(fix.to_string()))], "{item}");
+        // Following the fix at each place gives a program that parses, except for a
+        // statement that is only a value.
+        if !item.contains("Dot;") {
+            ok(&format!("{COLORS}{}", item.replace("colors::", "").replace("::", ".")));
+        }
+    }
+    let r = messages(&format!("{COLORS}fn f() {{ let s = Shape::Circle(1); }}"));
+    assert_eq!(r[0].1.as_deref(), Some("write `Shape.Circle { .. }` with the name of each field"));
+    // No point makes these right.
+    let other = "write a variant as `Type.Variant`, and call a function by its plain name";
+    for item in ["fn f() { let a = i64::MAX; }", "fn f() { let a = Int::MAX; }", "fn f() { let c = Color::new(1); }", "fn f() { math::go(1); }", "fn f() { let a = g::<Int>(1); }"] {
+        assert_eq!(messages(item), [("Vet has no `::`".to_string(), Some(other.to_string()))], "{item}");
+    }
+    // The other meaning of `{ name :` stays.
+    assert!(messages("fn f() { if x == R { a: 1 } { } }")[0].0.contains("needs parentheses"));
+}
+
+#[test]
+fn increment_names_the_long_form() {
+    for (text, message, fix, right) in [
+        ("a++;", "Vet has no `++`", "write `a = a + 1`", "a = a + 1;"),
+        ("a--;", "Vet has no `--`", "write `a = a - 1`", "a = a - 1;"),
+        ("p.x[i]++;", "Vet has no `++`", "write `p.x[i] = p.x[i] + 1`", "p.x[i] = p.x[i] + 1;"),
+        ("if b { a++; }", "Vet has no `++`", "write `a = a + 1`", "if b { a = a + 1; }"),
+        ("x[i++] = 2;", "Vet has no `++`", "write `i = i + 1` as a statement of its own", "i = i + 1; x[i] = 2;"),
+        ("let b = a--;", "Vet has no `--`", "write `a = a - 1` as a statement of its own", "let b = a; a = a - 1;"),
+    ] {
+        assert_eq!(messages(&format!("fn f() {{ {text} }}")), [(message.to_string(), Some(fix.to_string()))], "{text}");
+        ok(&format!("fn f() {{ {right} }}"));
+    }
+    assert_eq!(messages("fn f() { 1++; }")[0].1, None);
+    // Two signs with a value after them are two operators.
+    assert_eq!(expr_dump("a--b"), "(- a (neg b))");
+    assert_eq!(expr_dump("a - -1"), "(- a (neg 1))");
 }
 
 #[test]
