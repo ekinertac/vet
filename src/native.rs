@@ -15,9 +15,15 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-const FLAGS: [&str; 7] = [
+const FLAGS: [&str; 9] = [
     "-std=c11",
     "-O3",
+    // Twice the normal limit for the code of a loop with a small fixed count that Clang
+    // writes out completely. Values are copied when they are passed or returned, and
+    // Clang removes the copies of an array only after such a loop is gone. Clang 17
+    // stops too early for a loop over an array of structs; newer ones do not.
+    "-mllvm",
+    "-unroll-threshold=600",
     // One operation on floats at a time, as in the interpreter.
     "-ffp-contract=off",
     // Without it Clang may remove an endless loop.

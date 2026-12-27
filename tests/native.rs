@@ -715,6 +715,23 @@ fn deep_nesting() {
     assert_same("deep", &main_with(&body));
 }
 
+/// Clang writes these loops out completely and removes the copies of the array. The
+/// results must stay the same, and so must the place and the values of a bug that only
+/// one pair of elements has.
+#[test]
+fn small_loops_over_structs() {
+    let code = "struct Item {\n  a: Int,\n  b: Int,\n  c: Float,\n}\n\
+        fn step(items: [Item; 5]) -> [Item; 5] {\n  var next = items;\n  for i in 0..len(next) {\n    for j in i + 1..len(next) {\n      \
+        let d = next[i].a - next[j].a;\n      next[i].b = next[i].b + d * next[j].b;\n      next[j].b = next[j].b - d;\n      next[j].c = next[j].c + next[i].c / to_float(d);\n    }\n  }\n  \
+        for i in 0..len(next) {\n    next[i].a = next[i].a * 3 + next[i].b;\n  }\n  return next;\n}\n";
+    let start = "  var items = [Item { a: 1, b: 2, c: 0.5 }; 5];\n  for i in 0..5 {\n    items[i].a = i * i;\n  }\n";
+    let show = "  for i in 0..5 {\n    print(items[i].a);\n    print(items[i].b);\n    print(items[i].c);\n  }";
+    let (out, err) = assert_same("small_loops", &format!("{code}{}", main_with(&format!("{start}  for n in 0..3 {{\n    items = step(items);\n  }}\n{show}"))));
+    assert_eq!((out.lines().count(), err.as_str()), (15, ""));
+    let err = report("small_loops_bug", &format!("{code}{}", main_with(&format!("{start}  for n in 0..100 {{\n    items = step(items);\n  }}\n{show}"))));
+    assert!(err.starts_with("error R001"), "{err}");
+}
+
 /// Values of 1 MiB, several in one function, and in 50 nested calls.
 #[test]
 fn large_values() {
