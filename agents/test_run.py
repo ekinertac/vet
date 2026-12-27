@@ -32,6 +32,9 @@ import json, sys
 from pathlib import Path
 folder, flags = Path(sys.argv[1]), sys.argv[2:]
 setup = json.loads((folder / "replies.json").read_text())
+if flags == ["--version"]:
+    print(setup.get("version", "1.0"))
+    sys.exit()
 system = flags[flags.index("--system-prompt") + 1]
 model = flags[flags.index("--model") + 1]
 language = next(k for k, v in {"python": "in Python 3.", "rust": "in Rust.", "vet": "in Vet."}.items() if v in system)
@@ -177,19 +180,50 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(text, (run.TASKS / "01" / "task.md").read_text())
 
     def test_each_condition_changes_the_hash(self):
-        base = run.conditions("m", "01", "vet")
-        self.assertEqual(base, run.conditions("m", "01", "vet"))
-        self.assertNotEqual(base, run.conditions("n", "01", "vet"))
-        self.assertNotEqual(base, run.conditions("m", "02", "vet"))
+        base = run.conditions("1.0", "m", "01", "vet")
+        self.assertEqual(base, run.conditions("1.0", "m", "01", "vet"))
+        self.assertNotEqual(base, run.conditions("1.1", "m", "01", "vet"))
+        self.assertNotEqual(base, run.conditions("1.0", "n", "01", "vet"))
+        self.assertNotEqual(base, run.conditions("1.0", "m", "02", "vet"))
         other = self.folder / "tasks" / "01"
         other.mkdir(parents=True)
         (other / "task.md").write_text((run.TASKS / "01" / "task.md").read_text())
         (other / "expected.txt").write_text("another output\n")
         with mock.patch.object(run, "TASKS", self.folder / "tasks"):
-            self.assertNotEqual(base, run.conditions("m", "01", "vet"))
+            self.assertNotEqual(base, run.conditions("1.0", "m", "01", "vet"))
         (self.folder / "vet").write_text("another binary")
         with mock.patch.object(run, "VET", self.folder / "vet"):
-            self.assertNotEqual(base, run.conditions("m", "01", "vet"))
+            self.assertNotEqual(base, run.conditions("1.0", "m", "01", "vet"))
+
+    def test_clang_is_a_condition_of_vet_only(self):
+        """Vet programs are built with the Clang of `compiler_environment`."""
+        def hashes():
+            run.tool_version.cache_clear()
+            return {k: run.conditions("1.0", "m", "01", k) for k in run.LANGUAGES}
+
+        self.addCleanup(run.tool_version.cache_clear)
+        base = hashes()
+        clang = self.folder / "clang"
+        clang.write_text("#!/bin/sh\necho another clang\n")
+        clang.chmod(0o755)
+        real = run.compiler_environment()
+        with mock.patch.object(run, "compiler_environment", lambda: real | {"PATH": f"{self.folder}:{real['PATH']}"}):
+            other = hashes()
+        self.assertEqual([k for k in base if base[k] != other[k]], ["vet"])
+
+    def test_version_of_the_model_command_is_a_condition(self):
+        only = ("--tasks", "01", "--language", "python")
+        replies = {"python": [solution("01", "py")]}
+        self.assertEqual(self.start(replies, *only)[0], 0)
+        self.assertEqual(self.start(replies, *only)[0], 0)
+        code, text = self.start(replies | {"version": "1.1"}, *only)
+        self.assertEqual((code, "other conditions" in text), (1, True), text)
+        self.assertIn("other conditions", self.start(replies | {"version": "1.1"}, "--summary")[1])
+        # The table can also be read where the command is not installed.
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            code = run.main(["--model-command", str(self.folder / "missing"), "--results", str(self.folder / "results"), "--model", "fake", "--summary"])
+        self.assertEqual((code, "1/1" in text.getvalue()), (0, True))
 
     def test_summary_ignores_the_folder_with_old_results(self):
         self.start({"python": [solution("01", "py")]}, "--tasks", "01", "--language", "python")

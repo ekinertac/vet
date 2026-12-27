@@ -387,30 +387,43 @@ TOO_SLOW = "The reply took too long and was stopped. Return the source text of t
 @functools.cache
 def tool_version(language, vet):
     if language == "vet":
-        return hashlib.sha256(vet.read_bytes()).hexdigest()
+        # `vet run` builds with this Clang, and its errors and speed reach the model too.
+        clang = subprocess.run(["clang", "--version"], env=compiler_environment(), capture_output=True, text=True, check=True).stdout
+        return hashlib.sha256(vet.read_bytes()).hexdigest() + clang
     if language == "rust":
         return subprocess.run(["rustc", "--version"], capture_output=True, text=True, check=True).stdout
     return sys.version
 
 
-def conditions(model, task, language):
+def model_command_version(command):
+    """The version of `claude`, which decides what the model reads besides our prompt. Not
+    cached, because `claude` can update itself during a long run."""
+    try:
+        return subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        # `--summary` also works without the command. A session would fail at its start.
+        return "unknown"
+
+
+def conditions(command_version, model, task, language):
     """A hash of everything that decides the result of a session, except chance.
 
-    The reference and the `vet` binary count only for Vet, so a change in them keeps the
-    results of the other languages.
+    The reference, the `vet` binary and Clang count only for Vet, so a change in them keeps
+    the results of the other languages.
     """
     parts = [
-        HARNESS, model, ATTEMPTS, COMMAND_LIMIT, REPLY_LIMIT, OUTPUT_LIMIT, FEEDBACK_LIMIT, SCHEMA,
+        HARNESS, command_version, model, ATTEMPTS, COMMAND_LIMIT, REPLY_LIMIT, OUTPUT_LIMIT, FEEDBACK_LIMIT, SCHEMA,
         system_prompt(language), tool_version(language, VET),
         (TASKS / task / "task.md").read_text(), (TASKS / task / "expected.txt").read_text(),
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
-def other_conditions(results):
+def other_conditions(command, results):
     """The result files that do not belong to the conditions of today."""
+    version = model_command_version(command)
     files = [(p, json.loads(p.read_text())) for p in sorted(results.glob("*.json"))]
-    return [p for p, r in files if r.get("conditions") != conditions(r["model"], r["task"], r["language"])]
+    return [p for p, r in files if r.get("conditions") != conditions(version, r["model"], r["task"], r["language"])]
 
 
 def run_session(command, model, task, language, results):
@@ -418,7 +431,7 @@ def run_session(command, model, task, language, results):
     text = (TASKS / task / "task.md").read_text()
     expected = (TASKS / task / "expected.txt").read_text()
     # Before the session, so a change during it does not hide.
-    hash_ = conditions(model, task, language)
+    hash_ = conditions(model_command_version(command), model, task, language)
     attempts = []
     started = time.time()
     with open(results / f"{task}-{language}.raw.jsonl", "a") as raw:
@@ -484,7 +497,7 @@ def run_all(command, model, pairs, jobs, results):
     return failed.is_set()
 
 
-def summary(results):
+def summary(command, results):
     """The table for all sessions with a result."""
     records = [json.loads(p.read_text()) for p in sorted(results.glob("*.json"))]
     lines = ["language  solved  first try  attempts  no program  too slow  input tokens  output tokens  cost USD"]
@@ -508,7 +521,7 @@ def summary(results):
     if vet:
         wrong = sum(r["programs"][-1]["runs"][0]["exit"] != 0 for r in vet)
         lines.append(f"{wrong} of {len(vet)} correct Vet programs still had errors from `vet check`.")
-    old = other_conditions(results)
+    old = other_conditions(command, results)
     if old:
         lines.append(f"WARNING: these results have other conditions than today: {', '.join(p.name for p in old)}")
     lines += ["", "attempts per task (x = not solved)", "task  " + "  ".join(f"{name:>6}" for name in LANGUAGES)]
@@ -542,8 +555,9 @@ def main(arguments=None):
     parser.add_argument("--model-command", default="claude", help="another command with the interface of `claude -p`")
     options = parser.parse_args(arguments)
     results = options.results.resolve() / options.model
+    command = shlex.split(options.model_command)
     if options.summary:
-        print(summary(results))
+        print(summary(command, results))
         return 0
     if not options.tasks and not options.all:
         parser.error("choose tasks with --tasks, or use --all")
@@ -551,15 +565,15 @@ def main(arguments=None):
         parser.error(f"--jobs must be 1 to {MAX_JOBS}")
     if not VET.exists():
         parser.error(f"{VET} is missing, run `cargo build --release` first")
-    old = other_conditions(results)
+    old = other_conditions(command, results)
     if old:
         print("These results come from other conditions (prompt, reference, task, tools, model or harness):", file=sys.stderr)
         print("\n".join(f"  {p}" for p in old), file=sys.stderr)
         print("Move them to agents/results/old/ and start again. Nothing was run.", file=sys.stderr)
         return 1
     pairs = [(t, name) for t in (all_tasks if options.all else options.tasks) for name in options.language or LANGUAGES]
-    is_failed = run_all(shlex.split(options.model_command), options.model, pairs, options.jobs, results)
-    print("\n" + summary(results))
+    is_failed = run_all(command, options.model, pairs, options.jobs, results)
+    print("\n" + summary(command, results))
     return 1 if is_failed else 0
 
 
