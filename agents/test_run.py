@@ -188,6 +188,18 @@ class Sandbox(unittest.TestCase):
         self.assertLessEqual(len(got["stdout"]), run.OUTPUT_LIMIT)
         self.assertLess(len(run.feedback([got])), run.FEEDBACK_LIMIT * 3)
 
+    def test_sandbox_adds_no_messages(self):
+        # The model would read them as messages about its program.
+        programs = {
+            "python": "print(1)",
+            "rust": 'fn main() { println!("1"); }',
+            "vet": "pub fn main()\n  effects Console\n{\n  print(1);\n}\n",
+        }
+        for language, program in programs.items():
+            runs = run.run_program(language, program)
+            self.assertEqual([r["stderr"] for r in runs], [""] * len(runs), language)
+            self.assertEqual(runs[-1]["stdout"], "1\n")
+
     def test_rust_overflow_is_an_error(self):
         program = "fn main() { let mut x = 1i32; for _ in 0..40 { x *= 2; } println!(\"{x}\"); }"
         self.assertIn("overflow", run.run_program("rust", program)[-1]["stderr"])

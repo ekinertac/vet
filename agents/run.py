@@ -22,6 +22,7 @@ session with a result file is not started again, so a stopped run continues.
 """
 
 import argparse
+import functools
 import json
 import os
 import shlex
@@ -199,6 +200,18 @@ def sandbox_profile(folder):
     ])
 
 
+@functools.cache
+def compiler_environment():
+    """The real compiler and its SDK. `/usr/bin/cc` only looks them up with `xcrun`, which
+    writes a cache outside the folder. In the sandbox, that puts warnings into the output of
+    `rustc`, and the model would read them as messages about its program."""
+    find = lambda *what: subprocess.run(["xcrun", *what], capture_output=True, text=True, check=True).stdout.strip()
+    return {
+        "PATH": f"{Path(find('-f', 'clang')).parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "SDKROOT": find("--show-sdk-path"),
+    }
+
+
 def run_command(command, shown, folder):
     """Runs one command in the sandbox. `shown` is how the model sees the command."""
     # A file and not a pipe holds the output: `ulimit` stops a program that floods it, and
@@ -207,7 +220,7 @@ def run_command(command, shown, folder):
     # one process group. The time limit is short, which is enough for these small tasks.
     blocks = OUTPUT_LIMIT * 20 // 512
     limited = ["/bin/sh", "-c", f'ulimit -f {blocks}; exec "$@"', "sh", *command]
-    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(folder), "TMPDIR": str(folder), "LANG": "en_US.UTF-8"}
+    env = compiler_environment() | {"HOME": str(folder), "TMPDIR": str(folder), "LANG": "en_US.UTF-8"}
     is_late = False
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = subprocess.Popen(
