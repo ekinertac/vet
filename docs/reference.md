@@ -119,7 +119,7 @@ total
 
 - There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
-- Always write `return`. The last expression is not the result.
+- Return a result with `return`: the last expression is not the result.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
 - Only a `var` can change. Copy a parameter, a loop counter or a name from a pattern first: `var rest = amount;`.
 - A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
@@ -174,7 +174,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 - A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
 - A `match` covers all cases. On `Int` it needs `_`. Put `_` last.
 
-Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only. `vet run` needs `pub fn main()` without parameters, result or errors.
+Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only. `vet run` needs `fn main()` without parameters, result or errors.
 
 ## Signatures
 
@@ -311,7 +311,7 @@ Correct compile errors first: before that, no code runs.
 | C012 | Contract prints or can fail | Call another function |
 | C013 | Type contains itself, is too large or too deep | Use an index, or a smaller array |
 | C014 | Clause in the wrong order | See Signatures |
-| C015 | Bad or missing `main` | `pub fn main()` |
+| C015 | Bad or missing `main` | Write `fn main()` |
 | R001 | `Int` overflow | Limit the inputs |
 | R002 | `Int` division by zero | Check the divisor |
 | R003 | Index out of range | Correct or limit it |
@@ -320,6 +320,6 @@ Correct compile errors first: before that, no code runs.
 | R012 | `requires` broken | Correct the caller |
 | R013 | `ensures` broken | Correct the function |
 | R014 | `example` broken | Correct the function or the example |
-| N001 | Input did not finish | Limit the loop, or ignore it |
+| N001 | Input did not finish | Correct, limit or ignore the loop |
 | N002 | Most inputs broke `requires` | Add an `example` |
 | N003 | Slow function, so fewer inputs ran | Ignore it |

@@ -10,7 +10,8 @@
 // - `wrong CODE`: a complete file. `vet check` prints errors with this code only.
 // - `report`: the exact text of `vet check shelf.vet` for the `wrong` block before it.
 // - `text`: not a program and not tested.
-// One more test compares the report in `README.md`.
+// Other tests compare the report in `README.md`, and the limits in the text with the
+// constants in the code.
 // Depends on: `docs/reference.md`, `README.md`, `programs/bugs/06_win_rate.vet`, the source files in `src/` (for the codes).
 
 use std::collections::BTreeSet;
@@ -54,6 +55,35 @@ fn vet(test: &str, text: &str, args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).arg("shelf.vet").current_dir(&dir).output().expect("vet runs");
     std::fs::remove_dir_all(Path::new(&dir)).expect("remove");
     (out.status.code().expect("no signal"), String::from_utf8(out.stdout).expect("UTF-8"))
+}
+
+/// A number such as 131,072.
+fn with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The numbers in the text come from the code. `vet check` cannot test them, because
+/// no sample is so large.
+#[test]
+fn limits_are_the_ones_of_the_code() {
+    let text = reference();
+    let bytes = |ty: usize| with_commas(vet::types::MAX_SIZE / ty as u64);
+    for expected in [
+        format!("stops after {} steps with N001", with_commas(vet::verify::STEPS)),
+        format!("R006 at more than {} nested calls", with_commas(vet::interp::MAX_DEPTH as u64)),
+        format!("at most {} MiB: {} `Int` or {} `Bool`", vet::types::MAX_SIZE >> 20, bytes(8), bytes(1)),
+    ] {
+        assert_eq!(text.matches(&expected).count(), 1, "the reference must say: {expected}");
+    }
+    assert_eq!(with_commas(131_072), "131,072");
 }
 
 /// All codes in `text`, such as `C001`.
