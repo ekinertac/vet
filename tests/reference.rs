@@ -101,6 +101,46 @@ fn wrong_samples_give_the_named_code() {
     }
 }
 
+/// Forms that agents bring from other languages. The text names each one, and the tool
+/// refuses it.
+#[test]
+fn refused_forms_are_named_and_refused() {
+    let types = "enum Kind {\n  A,\n}\n\nstruct Point {\n  x: Int,\n}\n\n";
+    let main = |body: &str| format!("{types}pub fn main()\n  effects Console\n{{\n  var x = 1;\n  print(x);\n  {body}\n}}\n");
+    let text = reference();
+    for (named, body, code) in [
+        ("`for _ in", "for _ in 0..3 {\n  }", "C001"),
+        ("`let _ =", "let _ = 1;", "C001"),
+        ("`Point { x }`", "let p = Point { x };", "C001"),
+        ("block alone", "{\n    print(2);\n  }", "C001"),
+        ("`;` after a `match` statement", "match Kind.A {\n    Kind.A => {\n    }\n  };", "C001"),
+        ("`^`", "print(1 ^ 2);", "C001"),
+        ("`<<`", "print(1 << 2);", "C001"),
+        ("`+=`", "x += 1;", "C001"),
+    ] {
+        assert!(text.contains(named), "the reference does not name {named}");
+        let (exit, out) = vet("refused", &main(body), &["check"]);
+        assert!(exit == 1 && out.starts_with(&format!("error {code}")), "{named}:\n{out}");
+    }
+    assert!(text.contains("parameter named `result`"));
+    let (exit, out) = vet("refused", "fn f(result: Int) -> Int {\n  return result;\n}\n", &["check"]);
+    assert!(exit == 1 && out.starts_with("error C010"), "{out}");
+}
+
+/// A `catch` on a call without a result, and a bug that only `vet check` stops.
+#[test]
+fn claims_about_catch_and_contracts_are_true() {
+    let catch = "error E {\n  A,\n}\n\nfn f(n: Int)\n  errors E\n{\n  if n > 0 {\n    fail E.A;\n  }\n}\n\npub fn main()\n  effects Console\n{\n  f(1) catch {\n    E.A => print(\"empty\"),\n  };\n}\n";
+    assert!(reference().contains("On a call without a result, each case is such a call too: `E.A => print(\"empty\"),`"));
+    assert_eq!(vet("claims", catch, &["run"]), (0, "empty\n".to_string()));
+    assert_eq!(vet("claims", &catch.replace("print(\"empty\")", "0"), &["check"]).0, 1);
+    let private = "fn small(n: Int) -> Int\n  requires n < 10\n{\n  return n;\n}\n\npub fn main()\n  effects Console\n{\n  print(small(50));\n}\n";
+    assert_eq!(vet("claims", private, &["run"]), (0, "50\n".to_string()));
+    let (exit, out) = vet("claims", private, &["check"]);
+    assert!(exit == 1 && out.starts_with("error R012"), "{out}");
+    assert!(reference().contains("It always stops the run in `vet check`."));
+}
+
 #[test]
 fn reference_report_is_real() {
     let all = blocks();

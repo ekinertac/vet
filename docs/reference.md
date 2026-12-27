@@ -117,17 +117,17 @@ total
 
 ## Differences from Rust that cause mistakes
 
-- There is no `+=`, `as`, `&`, `|`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro or method. Write `x = x + 1;`, `Kind.Retail` and `len(items)`.
+- There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
-- `return` is always written. The last expression of a function is not its result.
+- Always write `return`. The last expression is not the result.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
-- Only a `var` can change. For a parameter, a loop counter or a name from a pattern, make a copy: `var rest = amount;`.
-- A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name.
+- Only a `var` can change. Copy a parameter, a loop counter or a name from a pattern first: `var rest = amount;`.
+- A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
 - A pattern binds a field under its own name: `Kind.Bulk { percent_off: p }` is an error, and nothing else with the name `percent_off` can be visible there.
-- `print` takes one value and always adds a newline. The function needs `effects Console`, and so does each function that calls it.
+- `print` takes one value and always adds a newline. The function and all its callers need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
-- An index is an `Int`. There are no other integer types.
-- Reserved words: `struct enum error fn pub effects errors requires ensures example fails debug let var if else while for in match return fail break continue catch true false`.
+- `Int` is the only integer type, also for an index.
+- More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch`.
 
 ## Types and values
 
@@ -141,14 +141,14 @@ total
 
 - Values are copied on assignment, in calls and on return. There are no references: a function changes a `var` copy of an array and returns it.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
-- A literal names every field: `Point { x: 1, y: 2 }`. A variant without fields has no braces.
+- A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
 - A text exists only directly inside `print`: `print("done");`. Escapes: `\n`, `\t`, `\"` and `\\`.
 
 ## Expressions
 
 From weak to strong: `||`, `&&`, comparisons, `+ -`, `* / %`, unary `- !`, then calls, `[i]`, `.field`, `?` and `catch`.
 
-- Both sides of an operator have the same type. Nothing is converted: write `to_float(count) * 1.5`.
+- Both sides of an operator have the same type: write `to_float(count) * 1.5`.
 - `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int` and `Float`. Comparisons do not chain: `0 <= i && i < n`.
 - `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right. An assignment checks the index of its target before it calculates the value.
@@ -167,10 +167,9 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 ## Statements
 
 - `let`, `var`, `x = value;`, `items[i].field = value;`, and calls such as `show(3);`.
-- `if a { .. } else if b { .. } else { .. }`. A condition is a `Bool`.
-- `while condition { .. }`.
-- `for i in low..high { .. }` counts up by 1 and excludes `high`. Both limits are calculated once. If `low >= high`, it does nothing. It cannot loop over elements or count down.
-- `break;`, `continue;`, `return value;`, and `return;` in a function without a result.
+- `if`, `else if`, `else` and `while` as in Rust, with a `Bool` condition.
+- `for i in low..high { .. }` as in Rust: it counts up and excludes `high`. It cannot loop over elements or count down.
+- `break;`, `continue;`, `return value;` and, without a result, `return;`.
 - `match` works on `Int`, `Bool`, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
 - A `match` covers all cases. On `Int` it needs `_`. Put `_` last.
@@ -192,7 +191,7 @@ Clauses come after the result type, always in this order:
 
 You can write several `requires`, `ensures` and `example` lines. Order matters: put `i < len(items)` above a clause that reads `items[i]`. They cannot print, and `requires` and `ensures` cannot call a function that can fail.
 
-A missing `effects` or `errors` means none. One that is declared but not needed is an error too.
+A missing `effects` or `errors` means none. An unused one is an error.
 
 `vet check` checks all contracts. Native programs check only those on `pub` functions, and none marked `debug` (`debug requires`, `debug ensures`).
 
@@ -201,7 +200,7 @@ A missing `effects` or `errors` means none. One that is declared but not needed 
 An **error** is an expected failure. A call that can fail needs one of these, and on any other call they give C003:
 
 - `?` passes the error to the caller. The function with the `?` declares the error too.
-- `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, so it cannot contain `return` or `fail`.
+- `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, without `return` or `fail`. On a call without a result, each case is such a call too: `E.A => print("empty"),`.
 
 ```wrong C006
 error StockError {
@@ -226,11 +225,11 @@ fn take_two(stock: Int) -> Int
 
 The last line must be `return take(take(stock)?)?;`.
 
-A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the program, with exit code 101.
+A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the run in `vet check`. A native program stops with exit code 101, but checks fewer contracts (see above).
 
 ## How to pass `vet check`
 
-`vet check` calls every function alone, also private ones, with values that your program may never pass:
+`vet check` calls every function alone, also with values that your program never passes:
 
 ```wrong R003
 fn shelf_count(shelves: [Int; 4], place: Int) -> Int {
@@ -262,7 +261,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 - Limit numbers that you multiply or add often: `requires n >= 0 && n <= 20`.
 - Limit the parameter of a recursion or a long loop, but not a sum that it passes on (R012).
-- Each caller must then satisfy the `requires`, or it gets R012. Repeat the `requires` there, or check the value first.
+- Each caller must satisfy the `requires`, or it gets R012. Repeat it there, or check the value first.
 - For a struct, write a function such as `is_valid` above.
 
 ## Reading a report
@@ -273,7 +272,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 - A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
 - A **note** (N codes) means that something was not tested well.
 
-Compile errors stop the check before any code runs, so correct them first.
+Correct compile errors first: before that, no code runs.
 
 ## Commands
 
