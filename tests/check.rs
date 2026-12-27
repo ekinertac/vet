@@ -1007,6 +1007,44 @@ fn compile_errors_come_alone() {
 }
 
 #[test]
+fn each_command_has_help() {
+    let dir = folder("help", "fn f() {\n}\n");
+    let full = vet(&dir, &["--help"]);
+    assert!(full.out.starts_with("usage: vet check FILE"), "{}", full.out);
+    for args in [
+        &["-h"][..],
+        &["help"],
+        &["check", "--help"],
+        &["check", "-h"],
+        &["run", "--help"],
+        &["build", "--help"],
+        &["fmt", "--help"],
+        &["check", "t.vet", "--help"],
+        // Help changes no file, also after options.
+        &["fmt", "t.vet", "--help"],
+        &["build", "t.vet", "-o", "out", "-h"],
+    ] {
+        let r = vet(&dir, args);
+        assert_eq!((r.code, r.out.as_str(), r.err.as_str()), (0, full.out.as_str(), ""), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).expect("readable").count(), 1);
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+#[test]
+#[cfg(unix)]
+fn an_argument_that_is_not_utf8_is_wrong_usage() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"\xff.vet");
+    for command in ["check", "run", "build", "fmt"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_vet")).arg(command).arg(bad).output().expect("vet runs");
+        let err = String::from_utf8(o.stderr).expect("UTF-8");
+        assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "{err}");
+        assert!(err.starts_with("vet: an argument is not UTF-8 text: \u{fffd}.vet\nusage: vet check"), "{err}");
+    }
+}
+
+#[test]
 fn wrong_usage_is_exit_2() {
     let text = "fn f(n: Int) {\n}\nfn vet(n: Int) -> Int {\n  return 1 / n;\n}\n";
     let cases: [(&[&str], &str); 11] = [

@@ -4,8 +4,9 @@
 // which owns the commands and exit codes.
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = vet::stack::on_big_stack(move || vet::cli::run(args)).unwrap_or_else(|e| {
+    // `args` would panic on an argument that is not UTF-8.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let code = vet::stack::on_big_stack(move || vet::cli::run_os(args)).unwrap_or_else(|e| {
         eprintln!("vet: cannot start the worker thread: {e}");
         2
     });

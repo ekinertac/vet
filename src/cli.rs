@@ -32,6 +32,7 @@ use crate::report::{to_json, to_text, Report, Severity};
 use crate::typed::Program;
 use crate::types::check_types;
 use crate::verify::{verify, CheckOptions, Checked};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
@@ -72,8 +73,22 @@ pub fn format_checked(src: &Source) -> Result<String, String> {
     Ok(text)
 }
 
+/// `run` for the arguments of the process, which can be any bytes.
+pub fn run_os(args: Vec<OsString>) -> i32 {
+    match args.into_iter().map(OsString::into_string).collect() {
+        Ok(args) => run(args),
+        Err(bad) => usage(format!("an argument is not UTF-8 text: {}", bad.to_string_lossy())),
+    }
+}
+
 pub fn run(args: Vec<String>) -> i32 {
+    // Also after a command, where people and agents try it first.
+    let has_help = args.iter().any(|a| a == "-h" || a == "--help");
     match args.first().map(String::as_str) {
+        Some("check" | "run" | "build" | "fmt") if has_help => {
+            println!("{USAGE}");
+            0
+        }
         Some("check") => check_command(&args[1..]),
         Some("run") => run_command(&args[1..]),
         Some("build") => build_command(&args[1..]),
