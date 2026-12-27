@@ -375,6 +375,8 @@ fn random_expressions_keep_their_meaning() {
             format!("fn f() {{ match {e} {{ _ => {{ return; }} }} }}"),
             format!("fn f() requires {e} {{ return {e}; }}"),
             format!("fn f() {{ g({e}, [{e}; 3]); }}"),
+            // Long enough to break lines: a broken header, clauses and statements.
+            format!("pub fn f(alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int) -> Int errors E requires {e} && {e} ensures {e} example g({e}, {e}) == {e} {{ let x = h({e}, {e}, {e}); let y = [{e}, {e}, {e}]; if {e} || {e} {{ return {e} + {e}; }} return x; }}"),
         ];
         for text in contexts {
             let tree = parsed(&text);
@@ -574,6 +576,34 @@ pub fn a_function_with_a_long_name(
 }
 ";
     assert_fmt(input, expected);
+}
+
+/// Output that spans several lines must not look different to the next run:
+/// no blank line may appear after a broken header, item, clause or statement.
+#[test]
+fn multi_line_output_is_stable() {
+    let long = "alpha_parameter_name && beta_parameter_name && gamma_parameter_name && delta_parameter_name && epsilon_name";
+    let params = "alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int, eps_parameter: Int";
+    let cases = [
+        format!("fn f({params}) -> Int requires {long} {{ return 1; }}"),
+        format!("fn f({params}) effects Console {{ return; }}"),
+        format!("fn f({params}) {{ return; }}"),
+        format!("fn f() -> Int requires {long} ensures {long} example g({long}) == 1 {{ return 1; }}"),
+        format!("enum E {{ A {{ alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int }}, B }}"),
+        format!("fn f() {{ let x = g({long}); let y = 1; }}"),
+        format!("fn f() {{ g({long}, {long}); return; }}"),
+        format!("fn f() {{ if {long} {{ return; }} else if {long} {{ return; }} return; }}"),
+        format!("fn f() {{ let v = g() catch {{ E.A => {long}, _ => 1, }}; return; }}"),
+        format!("fn f() {{ let a = [{long}, {long}]; let r = R {{ a: {long}, b: {long} }}; return; }}"),
+        format!("fn f() {{ match a {{ 1 => {{ g({long}, {long}); }} _ => {{ }} }} return; }}"),
+    ];
+    for text in cases {
+        let once = fmt_checked(&text);
+        assert!(!once.contains("\n\n\n"), "{once}");
+        // Blank lines only where the input had none to keep: between items.
+        let blanks = once.lines().filter(|l| l.is_empty()).count();
+        assert_eq!(blanks, parsed(&text).items.len() - 1, "extra blank line in:\n{once}");
+    }
 }
 
 #[test]

@@ -323,6 +323,10 @@ impl<'a> Fmt<'a> {
         let has_clauses = !f.clauses.is_empty();
         if has_clauses {
             self.put(header, f.span.start, f.span.start);
+            // The header can take several output lines (a broken parameter
+            // list), so the source line of its start says nothing about where
+            // it ends. Nothing separates it from the first clause.
+            self.last_end = None;
             self.trailing(header_end, first_inner);
             for (i, c) in f.clauses.iter().enumerate() {
                 let next = f.clauses.get(i + 1).map_or(f.body.span.start, |n| n.span().start);
