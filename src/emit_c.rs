@@ -789,6 +789,9 @@ impl<'a> Emitter<'a> {
             }),
             TStmtKind::If { cond, then, otherwise } => {
                 let cond = self.value(*cond);
+                if otherwise.is_empty() && self.add_if(&cond, then) {
+                    return;
+                }
                 self.open(&format!("if ({cond}) {{"));
                 self.block(then);
                 if !otherwise.is_empty() {
@@ -839,6 +842,33 @@ impl<'a> Emitter<'a> {
             }
             TStmtKind::Continue => self.line("continue;"),
         }
+    }
+
+    /// Writes `if cond { x = x + n; }` as `x = x + (cond ? n : 0);`, also for `-`, if
+    /// `n` is an Int literal or variable. Otherwise writes nothing and returns false.
+    ///
+    /// Clang does this itself for a plain `+`, but not when the overflow check adds a
+    /// branch. Without it, counting is slow when the processor cannot guess `cond`. The
+    /// check stays: adding 0 never overflows, so it stops for the same values as before.
+    fn add_if(&mut self, cond: &str, then: &'a [StmtId]) -> bool {
+        let p = self.p;
+        let [only] = then else { return false };
+        let TStmtKind::Assign { place, value } = &p.stmts[*only as usize].kind else { return false };
+        let sum = &p.exprs[*value as usize];
+        let TExprKind::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs } = &sum.kind else { return false };
+        let same = place.steps.is_empty() && matches!(p.exprs[*lhs as usize].kind, TExprKind::Local(l) if l == place.local);
+        let plain = matches!(p.exprs[*rhs as usize].kind, TExprKind::Int(_) | TExprKind::Local(_));
+        if sum.ty != INT || !same || !plain {
+            return false;
+        }
+        self.scoped(|e| {
+            let target = e.local(place.local);
+            let n = e.value(*rhs);
+            let n = e.temp(INT, &format!("{cond} ? {n} : 0"));
+            let new = e.binary(*value, *op, (*lhs, &target), (*rhs, &n));
+            e.line(&format!("{target} = {new};"));
+        });
+        true
     }
 
     /// The rest of a loop that is open. Closes it.

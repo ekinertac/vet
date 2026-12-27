@@ -715,6 +715,25 @@ fn deep_nesting() {
     assert_same("deep", &main_with(&body));
 }
 
+/// `if cond { x = x + n; }` has no branch in C. It must still add only when `cond` is
+/// true, and an overflow must stop the program only then, with the same report.
+#[test]
+fn conditional_add() {
+    let max = "9223372036854775807";
+    let body = format!(
+        "  var x = 0;\n  let n = 7;\n  var f = -0.0;\n  for i in 0..10 {{\n    if i % 3 == 0 {{\n      x = x + 1;\n    }}\n    if i % 2 == 0 {{\n      x = x - n;\n    }}\n    if x < -20 {{\n      x = x + x;\n    }}\n    \
+         if i > 100 {{\n      f = f + 0.0;\n    }}\n    if i == 9 {{\n      x = n - x;\n    }}\n    if i == 8 {{\n      x = x + i;\n    }} else {{\n      x = x - 1;\n    }}\n    print(x);\n  }}\n  print(f);\n  \
+         if true {{\n    x = x + 1;\n  }}\n  if false {{\n    x = x + 1;\n  }}\n  print(x);\n  \
+         var high = {max};\n  var low = -{max} - 1;\n  for i in 0..3 {{\n    if i == 7 {{\n      high = high + 1;\n    }}\n    if i == 8 {{\n      low = low - n;\n    }}\n  }}\n  print(high);\n  print(low);"
+    );
+    let (_, err) = assert_same("add_if", &main_with(&body));
+    assert_eq!(err, "");
+    let err = report("add_if_high", &main_with(&format!("  var x = {max} - 2;\n  for i in 0..9 {{\n    if i % 2 == 1 {{\n      x = x + 1;\n    }}\n    print(i);\n  }}")));
+    assert!(err.starts_with("error R001") && err.contains(&format!("value     x = {max}\n")), "{err}");
+    let err = report("add_if_low", &main_with(&format!("  var x = 5 - {max};\n  let n = 4;\n  for i in 0..9 {{\n    if i > 5 {{\n      x = x - n;\n    }}\n    print(i);\n  }}")));
+    assert!(err.starts_with("error R001") && err.contains("value     n = 4\n"), "{err}");
+}
+
 /// Clang writes these loops out completely and removes the copies of the array. The
 /// results must stay the same, and so must the place and the values of a bug that only
 /// one pair of elements has.
