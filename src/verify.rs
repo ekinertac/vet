@@ -17,9 +17,12 @@
 //   typed tree at the position of the bug, and left out when nothing true is known.
 //   It must never suggest a change that hides the bug (ruling P25): when a
 //   `requires` already limits the value, the text says that the two disagree.
-//   Ruling P27: this also holds when the value is calculated from parameters,
-//   directly or through locals; then the text names the `requires` line and the
-//   parameter values it allows, after the advice to correct the calculation.
+//   Ruling P27: when the value is calculated from parameters, the text also names
+//   the `requires` line and the parameter values it allows, after the advice to
+//   correct the calculation. A parameter is named only after an experiment
+//   (`Checker::matters`): with only it changed, the same bug goes away. Names in
+//   the source are never followed, because a branch, an assignment or a call can
+//   cut the link. The same test limits advice to add a new `requires` (P25).
 
 use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
@@ -28,7 +31,10 @@ use crate::lexer::Span;
 use crate::report::{target, Report, Severity};
 use crate::rules::children;
 use crate::typed::*;
-use crate::value::{value_text, Value};
+use crate::value::{value_text, Origin, Value, INPUT};
+
+/// The origin of a value that the experiment of ruling P27 puts in an input.
+const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
 
 /// The limit for one run.
 const STEPS: u64 = 100_000;
@@ -38,6 +44,13 @@ const LIMITS: Limits = Limits { steps: STEPS, depth: MAX_DEPTH };
 /// together. A step and a generated number each count as 1.
 const ROUNDS: [(Range, u32, u64); 2] = [(Range::Small, 200, 1_600_000), (Range::Full, 50, 400_000)];
 const ALL_ROUNDS: u32 = ROUNDS[0].1 + ROUNDS[1].1;
+
+/// The experiment of ruling P27: how many other values it tries for one number,
+/// how many numbers of one parameter it changes, and how many runs it makes for
+/// one parameter. Each run has the step limit, so the work has a ceiling.
+const MOST_ALTERNATIVES: usize = 14;
+const MOST_LEAVES: usize = 12;
+const MOST_EXPERIMENTS: u32 = 40;
 
 /// How often one round draws again when the input breaks `requires`.
 const TRIES: u32 = 100;
@@ -183,7 +196,7 @@ impl Checker<'_> {
             let text = example_text(self.p, example);
             let report = match run_example(self.p, func, i as u32, &LIMITS, &mut String::new()) {
                 Outcome::Bug(mut report) => {
-                    report.fix = fix(self.p, &report, &[]);
+                    report.fix = fix(self.p, &report, &[], &[]);
                     if report.code != "R014" {
                         report.message.push_str(&format!(", in the example {text}"));
                     }
@@ -334,7 +347,8 @@ impl Checker<'_> {
         // The parameters are only known to be the ones of the bug when the bug is in
         // the function that got the input, and not in a function it called.
         let own = function_at(self.p, report.at) == Some(func);
-        report.fix = fix(self.p, &report, &if own { self.named(func, args) } else { vec![] });
+        let (input, matters) = if own { (self.named(func, args), self.matters(func, args, &report)) } else { (vec![], vec![]) };
+        report.fix = fix(self.p, &report, &input, &matters);
         if report.code == "R001" && args.iter().any(is_wide) {
             report.severity = Severity::Warning;
             report.message.push_str(", found only with a number beyond 32 bits");
@@ -357,6 +371,40 @@ impl Checker<'_> {
         };
         report.replay = how.map(|how| format!("vet check {} {how}", self.quoted_target(func)));
         report
+    }
+
+    /// The experiment of ruling P27, for each parameter: keep the failing input,
+    /// change only this parameter to other values, and run again. `Some(true)`
+    /// when for some value that `requires` allows the same bug is gone, so the
+    /// parameter matters; `Some(false)` when the bug stays for all values tried;
+    /// `None` when no other value ran to its end. A run that does not finish or
+    /// breaks `requires` tells nothing. The values are a fixed short list, so a
+    /// replay prints the same text as the first report.
+    fn matters(&self, func: u32, args: &[Value], bug: &Report) -> Vec<Option<bool>> {
+        let literals: Vec<i64> = self.p.exprs.iter().filter(|e| function_at(self.p, e.span) == Some(func)).filter_map(|e| match e.kind {
+            TExprKind::Int(n) => Some(n),
+            _ => None,
+        }).collect();
+        (0..args.len()).map(|i| {
+            let (mut ran, mut left) = (false, MOST_EXPERIMENTS);
+            for n in 0..leaf_count(&args[i]).min(MOST_LEAVES) {
+                let Some(old) = leaf(&args[i], n) else { continue };
+                for new in alternatives(old, &literals) {
+                    if left == 0 {
+                        return ran.then_some(false);
+                    }
+                    left -= 1;
+                    let mut changed = args.to_vec();
+                    changed[i] = with_leaf(&args[i], n, &new);
+                    match self.run(func, &changed).outcome {
+                        Outcome::Skipped | Outcome::NotFinished => {}
+                        Outcome::Bug(ref b) if same_bug(b, bug) => ran = true,
+                        _ => return Some(true),
+                    }
+                }
+            }
+            ran.then_some(false)
+        }).collect()
     }
 
     /// The parameters with their values.
@@ -403,18 +451,33 @@ impl Checker<'_> {
 
 /// Advice for a bug, or `None` when no advice is surely true. The report must
 /// come from the interpreter, before anything is added to its message.
-fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<String> {
+///
+/// `input` holds the parameters of the failing input and `matters` the result of
+/// the experiment of ruling P27 for each of them: `Some(true)` when another value
+/// that `requires` allows makes the bug go away, `Some(false)` when it stays,
+/// `None` when no other value could be tried. Both are empty when the input is
+/// not known, as in an example, and then no `requires` is named or advised.
+fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Option<bool>]) -> Option<String> {
     let func = &p.funcs[function_at(p, report.at)? as usize];
     let place = Place::of(func, report.at);
     let name = &func.name;
     let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
     let at = |wanted: fn(&TExprKind) -> bool| p.exprs.iter().find(|e| e.span == report.at && wanted(&e.kind)).map(|e| &e.kind);
-    // For a value that a `requires` already limits: these two disagree.
-    // The value can also be calculated from parameters, through locals (ruling P27):
-    // then the values named are those of the parameters.
+    // A new `requires` on a parameter that the experiment cleared would not help
+    // (ruling P25). Without an experiment nothing is known, so the advice stays.
+    let may_help = |exprs: &[ExprId]| {
+        matters.is_empty() || (0..func.params.len()).any(|i| matters[i] != Some(false) && exprs.iter().any(|e| uses_local(p, *e, i as LocalId)))
+    };
+    // The parameters that a `requires` limits and that matter, at most two.
+    let causes: Vec<LocalId> = (0..func.params.len() as LocalId)
+        .filter(|i| matters.get(*i as usize) == Some(&Some(true)))
+        .filter(|i| func.requires.iter().any(|c| c.span.end <= report.at.start && uses_local(p, c.expr, *i)))
+        .take(2)
+        .collect();
+    // For a value that a `requires` already limits: these two disagree. Only a
+    // parameter that matters is named (ruling P27), so it is true.
     let disagree = |found: &[ExprId], but: &str, correct: &str| {
-        let params = reaching_params(p, func, found);
-        let lines = limiting_lines(p, func, &params, report.at);
+        let lines = limiting_lines(p, func, &causes, report.at);
         let (last, first) = lines.split_last()?;
         let first: Vec<String> = first.iter().map(u32::to_string).collect();
         let value = |name: String| report.values.iter().find(|(n, _)| *n == name).map(|(n, v)| format!("`{n} = {v}`"));
@@ -422,9 +485,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<Strin
         let mut values: Vec<String> = if direct {
             found.iter().filter_map(|e| value(text(*e))).collect()
         } else {
-            let limited = |l: &&LocalId| func.requires.iter().any(|c| c.span.end <= report.at.start && uses_local(p, c.expr, **l));
             let known = |name: &String| input.iter().find(|(n, _)| n == name).map(|(n, v)| format!("`{n} = {v}`"));
-            params.iter().filter(limited).filter_map(|l| known(&func.params[*l as usize].name)).collect()
+            causes.iter().filter_map(|l| known(&func.params[*l as usize].name)).collect()
         };
         values.dedup();
         if values.is_empty() {
@@ -455,8 +517,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<Strin
                 return Some(text);
             }
             Some(match place {
-                Place::Body if is_input => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
-                Place::Contract if is_input => format!("add a `requires` above this clause that limits {names}"),
+                Place::Body if is_input && may_help(&operands) => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
+                Place::Contract if is_input && may_help(&operands) => format!("add a `requires` above this clause that limits {names}"),
                 _ => format!("check the size of {names} before this operation"),
             })
         }
@@ -471,8 +533,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<Strin
                 return Some(text);
             }
             Some(match place {
-                Place::Body if from_params(p, func, *rhs) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
-                Place::Contract if from_params(p, func, *rhs) => format!("add `requires {divisor} != 0` above this clause"),
+                Place::Body if from_params(p, func, *rhs) && may_help(&[*rhs]) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
+                Place::Contract if from_params(p, func, *rhs) && may_help(&[*rhs]) => format!("add `requires {divisor} != 0` above this clause"),
                 _ => format!("check `{divisor} != 0` before the division"),
             })
         }
@@ -490,8 +552,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)]) -> Option<Strin
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
             // a plain parameter gets the advice to limit it.
             Some(match place {
-                Place::Body if is_param_path(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` to `{name}`, or check `{i}` before this access"),
-                Place::Contract if is_param_path(p, func, index) => format!("add `requires {i} >= 0 && {i} < {len}` above this clause"),
+                Place::Body if is_param_path(p, func, index) && may_help(&[index]) => format!("add `requires {i} >= 0 && {i} < {len}` to `{name}`, or check `{i}` before this access"),
+                Place::Contract if is_param_path(p, func, index) && may_help(&[index]) => format!("add `requires {i} >= 0 && {i} < {len}` above this clause"),
                 _ => format!("correct the index `{i}`, which must be from 0 to {last}, or check it before this access"),
             })
         }
@@ -571,49 +633,77 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     None
 }
 
-/// The parameters that these expressions use, directly or through locals: a local
-/// counts through the values that `let`, `for` and assignments give it. Simple on
-/// purpose: it follows names and does not know which assignment ran.
-fn reaching_params(p: &Program, func: &Func, found: &[ExprId]) -> Vec<LocalId> {
-    fn sources(p: &Program, body: &[StmtId], local: LocalId, out: &mut Vec<ExprId>) {
-        for s in body {
-            match &p.stmts[*s as usize].kind {
-                TStmtKind::Let { local: l, init } if *l == local => out.push(*init),
-                TStmtKind::Assign { place, value } if place.local == local => out.push(*value),
-                TStmtKind::For { local: l, start, end, body } => {
-                    if *l == local {
-                        out.extend([*start, *end]);
-                    }
-                    sources(p, body, local, out);
-                }
-                TStmtKind::If { then, otherwise, .. } => {
-                    sources(p, then, local, out);
-                    sources(p, otherwise, local, out);
-                }
-                TStmtKind::While { body, .. } => sources(p, body, local, out),
-                TStmtKind::Match { arms, .. } => arms.iter().for_each(|a| sources(p, &a.body, local, out)),
-                _ => {}
-            }
-        }
+/// How many numbers and booleans a value holds, in the order of `with_leaf`.
+fn leaf_count(v: &Value) -> usize {
+    match v {
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) => 1,
+        Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => parts.iter().map(leaf_count).sum(),
+        Value::Unit => 0,
     }
-    fn walk(p: &Program, func: &Func, e: ExprId, seen: &mut Vec<LocalId>) {
-        if let TExprKind::Local(l) = p.exprs[e as usize].kind {
-            if !seen.contains(&l) {
-                seen.push(l);
-                if l as usize >= func.params.len() {
-                    let mut from = Vec::new();
-                    sources(p, &func.body, l, &mut from);
-                    from.into_iter().for_each(|f| walk(p, func, f, seen));
+}
+
+/// The number or boolean with this position inside a value.
+fn leaf(v: &Value, n: usize) -> Option<&Value> {
+    match v {
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) => (n == 0).then_some(v),
+        Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => {
+            let mut n = n;
+            for part in parts {
+                let size = leaf_count(part);
+                if n < size {
+                    return leaf(part, n);
                 }
+                n -= size;
             }
+            None
         }
-        children(p, e).into_iter().for_each(|c| walk(p, func, c, seen));
+        Value::Unit => None,
     }
-    let mut seen = Vec::new();
-    found.iter().for_each(|e| walk(p, func, *e, &mut seen));
-    let mut params: Vec<LocalId> = seen.into_iter().filter(|l| (*l as usize) < func.params.len()).collect();
-    params.sort();
-    params
+}
+
+/// The value with one number or boolean replaced.
+fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
+    let rebuild = |parts: &[Value]| {
+        let mut n = n;
+        parts
+            .iter()
+            .map(|part| {
+                let size = leaf_count(part);
+                let out = if n < size { with_leaf(part, n, new) } else { part.clone() };
+                n = n.saturating_sub(size);
+                out
+            })
+            .collect::<Vec<Value>>()
+    };
+    match v {
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) => new.clone(),
+        Value::Array(parts) => Value::Array(rebuild(parts)),
+        Value::Struct(parts) => Value::Struct(rebuild(parts)),
+        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: rebuild(fields) },
+        Value::Unit => Value::Unit,
+    }
+}
+
+/// The few other values that the experiment of ruling P27 tries for one number:
+/// small numbers, the neighbours of the value, and the whole numbers written in
+/// the function. A fixed list, so the same input always gives the same result.
+fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
+    match v {
+        Value::Int(n, _) => {
+            let mut all: Vec<i64> = vec![0, 1, -1, 2, 3, 10, 100];
+            all.extend(n.checked_sub(1).into_iter().chain(n.checked_add(1)));
+            all.extend(literals);
+            let mut seen = vec![*n];
+            all.retain(|x| !seen.contains(x) && {
+                seen.push(*x);
+                true
+            });
+            all.into_iter().take(MOST_ALTERNATIVES).map(|x| Value::Int(x, NOWHERE)).collect()
+        }
+        Value::Float(f, _) => [0.0, 1.0, -1.0, f - 1.0, f + 1.0].into_iter().filter(|x| x != f).map(|x| Value::Float(x, NOWHERE)).collect(),
+        Value::Bool(b, _) => vec![Value::Bool(!b, NOWHERE)],
+        _ => vec![],
+    }
 }
 
 /// The lines of each `requires` that was true before `at` and uses one of these

@@ -320,6 +320,38 @@ fn a_fix_names_the_requires_when_the_value_is_calculated_from_a_parameter() {
     assert_has(&r, 1, &["  fix       `requires` on line 2 allows `wins = 0` and `losses = 0`, but the divisor must not be 0: correct the divisor, or correct that `requires`\n"]);
 }
 
+/// Ruling P27 (addition). A parameter is named only when an experiment shows that
+/// it matters: with only this parameter changed to another value that `requires`
+/// allows, the same bug goes away. Names in the source are not followed.
+#[test]
+fn a_parameter_is_named_only_when_changing_it_removes_the_bug() {
+    let index_of_k = "  fix       correct the index `k`, which must be from 0 to 2, or check it before this access\n";
+    // A branch sets the index to 9 whatever `n` is.
+    let r = check("p27-branch-const", "fn f(a: [Int; 3], n: Int, flag: Bool) -> Int\n  requires n >= 0 && n <= 2\n{\n  var k = n;\n  if flag {\n    k = 9;\n  }\n  return a[k];\n}\n");
+    assert_has(&r, 1, &[index_of_k]);
+    // An assignment overwrites `n`.
+    let r = check("p27-overwrite", "fn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 2\n{\n  var k = n;\n  k = 7;\n  return a[k];\n}\n");
+    assert_has(&r, 1, &[index_of_k]);
+    // A call that always returns 9.
+    let r = check("p27-constant-call", "fn nine(n: Int) -> Int {\n  return 9;\n}\n\nfn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 2\n{\n  let k = nine(n);\n  return a[k];\n}\n");
+    assert_has(&r, 1, &["error R003", "  at        t.f, line 9", index_of_k]);
+    // `n * 0` removes `n`: the cause is `d`, which no `requires` limits.
+    let r = check("p27-times-zero", "fn f(a: Int, n: Int, d: Int) -> Int\n  requires n >= 1 && n <= 5\n{\n  let q = n * 0 + d;\n  return a / q;\n}\n");
+    assert_has(&r, 1, &["  fix       check `q != 0` before the division\n"]);
+    // The parameter acts through a call, a branch and a loop bound.
+    let r = check("p27-call", "fn half(x: Int) -> Int {\n  return x / 2;\n}\n\nfn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 9\n{\n  let k = half(n);\n  return a[k];\n}\n");
+    assert_has(&r, 1, &["error R003", "  at        t.f, line 9", "  fix       `requires` on line 6 allows `n = 6`, but the last index is 2: correct the index, or correct that `requires`\n"]);
+    let r = check("p27-branch", "fn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 9\n{\n  var k = 0;\n  if n > 4 {\n    k = 3;\n  }\n  return a[k];\n}\n");
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `n = 5`, but the last index is 2: correct the index, or correct that `requires`\n"]);
+    let r = check("p27-loop", "fn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 9\n{\n  var k = 0;\n  for i in 0..n {\n    k = k + 1;\n  }\n  return a[k];\n}\n");
+    assert_has(&r, 1, &["  fix       `requires` on line 2 allows `n = 3`, but the last index is 2: correct the index, or correct that `requires`\n"]);
+    // The replay prints the same text.
+    let first = r.out.lines().find(|l| l.starts_with("  fix")).expect("a fix").to_string();
+    let token = r.out.lines().find_map(|l| l.strip_prefix("  replay    vet check t.f --replay ")).expect("a replay line").to_string();
+    let again = check_with("p27-replay", "fn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 9\n{\n  var k = 0;\n  for i in 0..n {\n    k = k + 1;\n  }\n  return a[k];\n}\n", &["t.f", "--replay", &token]);
+    assert!(again.out.contains(&first), "{}", again.out);
+}
+
 /// Ruling P25. A second `requires` would refuse December, and all other months
 /// would still give a wrong number of days without any report.
 #[test]
