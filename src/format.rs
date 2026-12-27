@@ -289,13 +289,10 @@ impl<'a> Fmt<'a> {
         s + &format!("\n{}}}", pad(2))
     }
 
-    /// A struct, enum or error: header, one member per line, `}`.
+    /// A struct, enum or error: header, one member per line, `}`. The parser
+    /// refuses a declaration without members.
     fn braced(&mut self, header: String, name_end: u32, span: Span, members: Vec<(String, Span)>) {
         self.lead(0, span.start, &[(span.start, name_end)], &[]);
-        if members.is_empty() && !self.has_pending(span.end) {
-            self.put(format!("{header} {{}}"), span.start, span.end);
-            return;
-        }
         self.open(format!("{header} {{"), span.start);
         let close = span.end - 1;
         self.trailing(name_end, members.first().map_or(close, |m| m.1.start));

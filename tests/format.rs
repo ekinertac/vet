@@ -142,7 +142,7 @@ fn f(a: Int, b: Int) -> Int {
     assert_eq!(fmt_checked(STATEMENTS_IN), expected);
 }
 
-const DECLS_IN: &str = "struct  S{a:Int,b:[Int;3]} enum Shape{Circle{radius:Float},Square{side:Float,},None} error E{A,B{code:Int}} pub fn g(){} fn h()->[Int;2]{return [0;2];} struct Empty{}";
+const DECLS_IN: &str = "struct  S{a:Int,b:[Int;3]} enum Shape{Circle{radius:Float},Square{side:Float,},None} error E{A,B{code:Int}} pub fn g(){} fn h()->[Int;2]{return [0;2];}";
 
 #[test]
 fn formats_declarations() {
@@ -168,8 +168,6 @@ pub fn g() {}
 fn h() -> [Int; 2] {
   return [0; 2];
 }
-
-struct Empty {}
 ";
     assert_eq!(fmt_checked(DECLS_IN), expected);
 }
@@ -475,7 +473,6 @@ fn comments_in_empty_blocks_and_declarations() {
     assert_fmt(text, text);
     let text = "enum E {\n  // first\n  A, // a\n  B { c: Int }, // b\n}\n";
     assert_fmt(text, text);
-    assert_fmt("struct S {\n  // nothing yet\n}\n", "struct S {\n  // nothing yet\n}\n");
 }
 
 #[test]
@@ -491,7 +488,7 @@ fn no_comment_is_lost_in_unusual_places() {
         "fn f() {\n  let x = R { // c1\n    a: 1, // c2\n  };\n}",
         "fn f(a: Int, // c1\n  b: Int, // c2\n) -> Int // c3\n  // c4\n  effects X // c5\n  // c6\n{ // c7\n  return 1; // c8\n  // c9\n} // c10\n// c11",
         "enum E { // c1\n  A { // c2\n    x: Int, // c3\n  }, // c4\n} // c5",
-        "// c1\n// c2\n\n\n// c3\nstruct S {} // c4\n// c5\nstruct T {}\n// c6",
+        "// c1\n// c2\n\n\n// c3\nstruct S { a: Int } // c4\n// c5\nstruct T { a: Int }\n// c6",
         "fn f() {\n  return; // c1\n  // c2\n  // c3\n}\n// c4",
         "fn f() {\n  while a // c1\n  {\n    // c2\n  }\n}",
         "fn f() { /* not a comment */ }",

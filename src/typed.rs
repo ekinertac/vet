@@ -9,9 +9,12 @@
 // Constraints:
 // - Everything lives in the `Vec`s of `Program` and is named by index. Equal
 //   types have equal `TyId`s, so types are compared by number.
-// - A finished `Program` has no holes. While there are errors, the checker puts
-//   the type `UNKNOWN` where it does not know better; `check_types` then
-//   returns the reports and not the program.
+// - A `Program` that `check_types` returns as `Ok` never contains a `Hole` node
+//   or the type `UNKNOWN`. They exist only while a program with errors is
+//   checked; then `check_types` returns the reports and not the program.
+// - Every array has at least one element, every struct a field and every enum a
+//   variant (the parser refuses the others). A type has at most 200 levels, so
+//   recursion over types is safe.
 // - Evaluation is left to right. Fields of a struct literal are kept in source
 //   order for this reason, each with its field number. An assignment evaluates
 //   and range-checks each index of its place from left to right, then
@@ -47,7 +50,7 @@ pub enum Ty {
     Text,
     /// The result of a function without `->`. No local, field or argument has it.
     Unit,
-    /// `len` can be 0.
+    /// `len` is at least 1.
     Array { elem: TyId, len: u32 },
     /// Index into `Program::structs`.
     Struct(u32),
@@ -246,7 +249,7 @@ pub enum TExprKind {
     /// The returned value, only inside `ensures`.
     Result,
     Array(Vec<ExprId>),
-    /// `elem` is evaluated once, also when `len` is 0.
+    /// `elem` is evaluated once. `len` is at least 1.
     Repeat { elem: ExprId, len: u32 },
     /// All fields of the struct, in source order.
     Struct { id: u32, fields: Vec<FieldValue> },
@@ -266,6 +269,10 @@ pub enum TExprKind {
     /// `call` is always a `Call`. The arms cover all its errors.
     Catch { call: ExprId, arms: Vec<TExprArm> },
     Match { scrutinee: ExprId, arms: Vec<TExprArm> },
+    /// An expression with a mistake that has its report. Holds the checked
+    /// parts, so the rules still see the calls inside. Never in a program that
+    /// `check_types` returns, so later stages can treat it as unreachable.
+    Hole(Vec<ExprId>),
 }
 
 #[derive(Clone, Copy, Debug)]

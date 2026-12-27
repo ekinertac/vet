@@ -7,8 +7,9 @@
 //
 // Constraints:
 // - Also runs on programs with errors, so one run reports as much as possible.
-//   Then the tree has holes with the type `UNKNOWN`, and `Func::errors` can hold
-//   `UNKNOWN`. A rule stays silent when a hole could be the reason.
+//   Then the tree has `Hole` nodes and the type `UNKNOWN`, and `Func::errors`
+//   can hold `UNKNOWN`. A rule stays silent when a hole could be the reason, but
+//   the expressions inside a hole follow all rules.
 // - A function that forgot a clause gets the report, and its callers do not:
 //   `Facts` holds what a function really does next to what it declares.
 // - An effect or error that arrives only through a callee counts as used. A call
@@ -56,6 +57,8 @@ struct Found {
 /// What a function does, declared or not.
 struct Facts {
     prints: bool,
+    /// Also the errors of bare calls: the writer can still add `?` there, so the
+    /// callers must not hear that this function cannot fail.
     raises: Vec<u32>,
 }
 
@@ -122,7 +125,7 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
                     facts[i].prints = true;
                     changed = true;
                 }
-                if matches!(u.kind, Kind::Try(_)) && callee as usize != i {
+                if matches!(u.kind, Kind::Try(_) | Kind::Bare(_)) && callee as usize != i {
                     for e in facts[callee as usize].raises.clone() {
                         if !facts[i].raises.contains(&e) {
                             facts[i].raises.push(e);
@@ -142,7 +145,7 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
 fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     match &p.exprs[id as usize].kind {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result => vec![],
-        TExprKind::Array(items) => items.clone(),
+        TExprKind::Array(items) | TExprKind::Hole(items) => items.clone(),
         TExprKind::Repeat { elem, .. } => vec![*elem],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
         TExprKind::Unary { operand, .. } => vec![*operand],
@@ -186,8 +189,10 @@ fn find_in_block(p: &Program, stmts: &[StmtId], out: &mut Found) {
             find_in_expr(p, *e, out);
         }
         if let TStmtKind::Fail(e) = p.stmts[*s as usize].kind {
-            if let Some(Ty::Error(id)) = p.types.get(p.exprs[e as usize].ty as usize) {
-                out.uses.push(Use { kind: Kind::Fail(*id), expr: e });
+            match p.types.get(p.exprs[e as usize].ty as usize) {
+                Some(Ty::Error(id)) => out.uses.push(Use { kind: Kind::Fail(*id), expr: e }),
+                // `fail` with a wrong value: the writer meant some error.
+                _ => out.hole = true,
             }
         }
         for b in blocks {
@@ -198,7 +203,7 @@ fn find_in_block(p: &Program, stmts: &[StmtId], out: &mut Found) {
 
 fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
     let e = &p.exprs[id as usize];
-    out.hole |= e.ty == UNKNOWN;
+    out.hole |= e.ty == UNKNOWN || matches!(e.kind, TExprKind::Hole(_));
     let mut inside = children(p, id);
     let handled = match &e.kind {
         TExprKind::Try(call) => callee(p, *call).map(|f| (Kind::Try(f), *call)),
@@ -495,7 +500,8 @@ impl<'a> Rules<'a> {
         let used = |e: u32| {
             e == UNKNOWN || found.uses.iter().any(|u| match u.kind {
                 Kind::Fail(x) => x == e,
-                Kind::Try(f) => f != index && (self.facts[f as usize].raises.contains(&e) || self.p.funcs[f as usize].errors.contains(&UNKNOWN)),
+                // A bare call has its C006, and `?` is one of the fixes.
+                Kind::Try(f) | Kind::Bare(f) => f != index && (self.facts[f as usize].raises.contains(&e) || self.p.funcs[f as usize].errors.contains(&UNKNOWN)),
                 _ => false,
             })
         };

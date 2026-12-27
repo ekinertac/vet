@@ -171,7 +171,7 @@ pub struct Type {
 pub enum TypeKind {
     /// `Int`, `Float`, `Bool`, a struct, an enum. The checker resolves the name.
     Named(String),
-    /// `[T; N]`. `len` is the number literal as written.
+    /// `[T; N]`. `len` is the number literal as written, never 0.
     Array { elem: TypeId, len: u64 },
 }
 
@@ -312,7 +312,7 @@ pub enum ExprKind {
     Name(String),
     /// `[a, b, c]`, never empty.
     Array(Vec<ExprId>),
-    /// `[elem; len]`
+    /// `[elem; len]`, `len` is never 0.
     Repeat { elem: ExprId, len: u64 },
     /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names).
     StructLit { path: Vec<Ident>, fields: Vec<FieldInit> },

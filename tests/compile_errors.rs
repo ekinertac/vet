@@ -46,8 +46,11 @@ fn check(text: &str) -> Result<Program, Vec<Report>> {
     check_types(&ast)
 }
 
+/// A program without errors. It must not hold any trace of a mistake.
 fn ok(text: &str) -> Program {
-    check(text).unwrap_or_else(|r| panic!("expected no errors, got {r:#?}\n{text}"))
+    let p = check(text).unwrap_or_else(|r| panic!("expected no errors, got {r:#?}\n{text}"));
+    assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN && !matches!(e.kind, TExprKind::Hole(_))), "a hole in\n{text}");
+    p
 }
 
 fn errs(text: &str) -> Vec<Report> {
@@ -243,7 +246,6 @@ fn c013_too_large() {
     // 2^64 elements in total: a size that wraps around would look like 0.
     one("fn f(a: [[[[Int; 65536]; 65536]; 65536]; 65536]) {\n}\n", "C013", 1);
     one("fn f(a: [Int; 18446744073709551615]) {\n}\n", "C013", 1);
-    one("fn f(a: [[Int; 0]; 18446744073709551615]) {\n}\n", "C013", 1);
 }
 
 #[test]
@@ -351,6 +353,45 @@ fn calls_inside_a_wrong_expression_still_count_as_used() {
     one(&format!("{g}  let q = len([1], g()?);\n}}\n"), "C003", 11);
 }
 
+/// `g` can fail with `E`. The next line is line 6.
+const FAILING_G: &str = "error E { A, B }\nfn g() -> Int\n  errors E\n{ fail E.A; }\n\n";
+
+#[test]
+fn a_forgotten_question_mark_is_not_an_unused_error() {
+    one_fix(&format!("{FAILING_G}fn f() -> Int\n  errors E\n{{\n  return g();\n}}\n"), "C006", 9, "add `?`");
+    // The callers of `f` are right too, because `f` will declare the error.
+    one(&format!("{FAILING_G}fn f() -> Int {{\n  return g();\n}}\nfn h() -> Int\n  errors E\n{{\n  return f()?;\n}}\n"), "C006", 7);
+    // A call of itself still proves nothing.
+    assert_eq!(codes("error E { A }\nfn f()\n  errors E\n{\n  f();\n}\n"), vec![("C008", 3), ("C006", 5)]);
+}
+
+#[test]
+fn a_hole_keeps_its_children() {
+    one("error E { A }\nfn g(n: Int) -> Int\n  effects Console\n  errors E\n  example g(1) fails E.A\n{\n  print(n);\n  fail E.A;\n}\n", "C012", 5);
+    let f = |ret: &str, body: &str| format!("{FAILING_G}enum C {{ Red {{ x: Int }} }}\nstruct P {{ x: Int }}\nfn f(p: P, n: Int) -> {ret}\n  errors E\n{{\n{body}\n}}\n");
+    one(&f("C", "  return C.Rad { x: g()? };"), "C002", 11);
+    one(&f("Float", "  return sqrt(2.0) catch { _ => g()? };"), "C003", 11);
+    // Every other place that gives up on an expression.
+    one(&f("Int", "  return nope(g()?);"), "C002", 11);
+    one(&f("Int", "  return len([1], g()?);"), "C003", 11);
+    one(&f("Int", "  return [0; 2][g()?].x;"), "C003", 11);
+    one(&f("Int", "  return g()?.x;"), "C003", 11);
+    one(&f("Int", "  return n[g()?];"), "C003", 11);
+    one(&f("Int", "  return n catch { _ => g()? };"), "C003", 11);
+    one(&f("Int", "  return match g()? { };"), "C004", 11);
+    one(&f("Int", "  let a = [g()?; 200000];\n  return 1;"), "C013", 11);
+    one(&f("Int", "  let a = Q { x: g()? };\n  return 1;"), "C002", 11);
+    one(&f("Int", "  match to_float(g()?) { _ => { } }\n  return 1;"), "C003", 11);
+    one(&f("Int", "  nope[g()?] = 1;\n  return 1;"), "C002", 11);
+    one(&f("Int", "  fail 5;"), "C003", 11);
+}
+
+#[test]
+fn mistakes_inside_a_hole_are_still_reported() {
+    let text = format!("{FAILING_G}fn f() {{\n  nope[g()] = 1;\n  nope2(g());\n}}\n");
+    assert_eq!(codes(&text), vec![("C002", 7), ("C006", 7), ("C002", 8), ("C006", 8)]);
+}
+
 #[test]
 fn a_repeated_name_suggests_var_only_for_a_let() {
     one_fix(&body("  let a = 1;\n  let a = 2;"), "C010", 3, "`a = ..`");
@@ -442,6 +483,14 @@ fn result_is_only_for_ensures() {
     one("fn f(n: Int) -> Int {\n  return result;\n}\n", "C002", 2);
     one("fn f(n: Int)\n  ensures result == n\n{\n}\n", "C003", 2);
     ok("fn f(n: Int) -> Int {\n  var result = 0;\n  result = n;\n  return result;\n}\n");
+}
+
+#[test]
+fn a_pattern_cannot_shadow_result_in_ensures() {
+    let e = "enum E { A { result: Int }, B }\n";
+    one_fix(&format!("{e}fn f(e: E) -> E\n  ensures match result {{ E.A {{ result }} => result > 0, E.B => true }}\n{{\n  return e;\n}}\n"), "C010", 3, "rename the field");
+    // `result` means nothing in a body or in `requires`, so there it is free.
+    ok(&format!("{e}fn f(e: E) -> Int\n  requires match e {{ E.A {{ result }} => result > 0, E.B => true }}\n{{\n  return match e {{ E.A {{ result }} => result, E.B => 0 }};\n}}\n"));
 }
 
 #[test]
@@ -542,14 +591,38 @@ fn sibling_blocks_can_reuse_a_name() {
     ok(&body("  for i in 0..n {\n    let a = i;\n  }\n  for i in 0..n {\n    let a = true;\n  }\n  let a = 1.0;"));
 }
 
-#[test]
-fn long_chain_of_types_does_not_overflow_the_stack() {
+/// `n` structs, each inside the one before it. The last holds an Int, so the
+/// first has `n + 1` levels.
+fn struct_chain(n: usize) -> String {
     let mut text = String::new();
-    for i in 0..50_000 {
+    for i in 1..n {
         text.push_str(&format!("struct S{i} {{ next: S{} }}\n", i + 1));
     }
-    text.push_str("struct S50000 { x: Int }\n");
-    ok(&text);
+    text + &format!("struct S{n} {{ x: Int }}\n")
+}
+
+/// `n` arrays, each inside the next, so the last has `n + 1` levels.
+fn array_chain(n: usize) -> String {
+    let mut text = "fn f() {\n  let a0 = [1];\n".to_string();
+    for i in 1..n {
+        text.push_str(&format!("  let a{i} = [a{}];\n", i - 1));
+    }
+    text + "}\n"
+}
+
+#[test]
+fn types_have_at_most_200_levels() {
+    ok(&struct_chain(199));
+    let r = one(&struct_chain(200), "C013", 1);
+    assert!(r.message.contains("200 levels"), "{}", r.message);
+    // Only the first type that is too deep, and no stack overflow.
+    one(&struct_chain(50_000), "C013", 49_801);
+    ok(&array_chain(199));
+    one(&array_chain(200), "C013", 201);
+    one(&array_chain(5_000), "C013", 201);
+    // Arrays and declared types count together.
+    one(&format!("{}fn f(a: [S1; 1]) {{\n}}\n", struct_chain(199)), "C013", 200);
+    one(&format!("{}enum E {{ A {{ s: S1 }} }}\n", struct_chain(199)), "C013", 200);
 }
 
 #[test]

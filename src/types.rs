@@ -10,10 +10,10 @@
 // Constraints:
 // - Two passes: all declarations first, then contracts and bodies, so the order
 //   of items in the file does not matter.
-// - One mistake gives one report. After a mistake an expression becomes a hole:
-//   an `Int(0)` node whose type is `UNKNOWN`, or the type it must have when that
-//   is certain. Every check accepts `UNKNOWN` in silence. `rules.rs` relies on
-//   this too, because it also runs on programs with errors.
+// - One mistake gives one report. After a mistake an expression becomes a `Hole`
+//   that keeps its checked parts. Its type is `UNKNOWN`, or the type it must have
+//   when that is certain. Every check accepts `UNKNOWN` in silence. `rules.rs`
+//   relies on this too, because it also runs on programs with errors.
 // - C012 is found here and not in `rules.rs`: a contract that calls `print`
 //   would otherwise also get a C003, because `print` gives no `Bool`.
 // - Types, functions and built-in names share one namespace, and a local cannot
@@ -30,6 +30,10 @@ use std::collections::{HashMap, HashSet};
 
 /// The most bytes one type can use.
 const MAX_SIZE: u64 = 1 << 20;
+/// The most levels one type can have. `Int` has 1, `[Int; 2]` has 2. Later stages
+/// recurse over types, and arrays inside arrays can grow without limit through
+/// `let`, where the parser cannot see it.
+const MAX_LEVELS: u32 = 200;
 const MAX_INT: u64 = i64::MAX as u64;
 
 const TYPE_NAMES: [&str; 4] = ["Int", "Float", "Bool", "Text"];
@@ -73,15 +77,24 @@ struct Seen {
     variants: HashSet<(u32, u32)>,
 }
 
+/// What the limits for one type (C013) need to know. Sizes are in bytes, laid
+/// out as a C compiler does it.
+#[derive(Clone, Copy)]
+struct Layout {
+    size: u64,
+    align: u64,
+    levels: u32,
+}
+
 struct Checker<'a> {
     ast: &'a Ast,
     p: Program,
     reports: Vec<Report>,
     arrays: HashMap<(TyId, u32), TyId>,
     names: HashMap<&'a str, (Sym, Span)>,
-    /// Size and alignment of each struct, enum and error, by `TyId`. `None`
-    /// means that the type is refused and was reported.
-    layouts: HashMap<TyId, Option<(u64, u64)>>,
+    /// Each struct, enum and error, by `TyId`. `None` means that the type is
+    /// refused and was reported.
+    layouts: HashMap<TyId, Option<Layout>>,
     /// Unknown names that already have a report, so each gets only one.
     unknown: HashSet<String>,
 
@@ -122,7 +135,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     let Checker { p, mut reports, .. } = c;
     reports.extend(check_rules(&p));
     if reports.is_empty() {
-        debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN), "a hole without a report");
+        debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN && !matches!(e.kind, TExprKind::Hole(_))), "a hole without a report");
         debug_assert!(p.funcs.iter().all(|f| f.locals.iter().all(|l| l.ty != UNKNOWN)), "an untyped local without a report");
         return Ok(p);
     }
@@ -183,9 +196,6 @@ fn list(names: impl IntoIterator<Item = String>) -> String {
 
 /// `{ x: .., y: .. }`, the shape of a literal with these fields.
 fn braces(fields: &[FieldDef]) -> String {
-    if fields.is_empty() {
-        return "{ }".to_string();
-    }
     format!("{{ {} }}", fields.iter().map(|f| format!("{}: ..", f.name)).collect::<Vec<_>>().join(", "))
 }
 
@@ -379,7 +389,7 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------ sizes
 
     fn too_large(&mut self, name: &str, elem: Option<TyId>, at: Span) {
-        let fits = elem.and_then(|e| self.layout(e)).map_or(0, |(size, _)| MAX_SIZE / size);
+        let fits = elem.and_then(|e| self.layout(e)).map_or(0, |l| MAX_SIZE / l.size);
         let fix = match elem {
             Some(e) if fits > 0 => format!("use at most {fits} elements of `{}`", self.p.type_name(e)),
             _ => "use shorter arrays".to_string(),
@@ -387,17 +397,21 @@ impl<'a> Checker<'a> {
         self.report("C013", format!("`{name}` is larger than 1 MiB, the limit for one type"), at, Some(fix));
     }
 
-    /// Size and alignment in bytes, laid out as a C compiler does it, but at
-    /// least 1 byte. `None` for a type that was already refused. Struct and enum
-    /// layouts must be in `layouts` already.
-    fn layout(&self, ty: TyId) -> Option<(u64, u64)> {
+    fn too_deep(&mut self, at: Span) {
+        let fix = "use fewer types inside each other, or keep the inner values in a separate array".to_string();
+        self.report("C013", format!("this type has more than {MAX_LEVELS} levels of types inside each other"), at, Some(fix));
+    }
+
+    /// `None` for a type that was already refused. Struct and enum layouts must
+    /// be in `layouts` already.
+    fn layout(&self, ty: TyId) -> Option<Layout> {
         match self.p.types.get(ty as usize)? {
-            Ty::Int | Ty::Float => Some((8, 8)),
-            Ty::Bool => Some((1, 1)),
+            Ty::Int | Ty::Float => Some(Layout { size: 8, align: 8, levels: 1 }),
+            Ty::Bool => Some(Layout { size: 1, align: 1, levels: 1 }),
             Ty::Text | Ty::Unit => None,
             Ty::Array { elem, len } => {
-                let (size, align) = self.layout(*elem)?;
-                Some((size.saturating_mul(*len as u64).max(1), align))
+                let e = self.layout(*elem)?;
+                Some(Layout { size: e.size.saturating_mul(*len as u64), align: e.align, levels: e.levels + 1 })
             }
             Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => self.layouts.get(&ty).copied().flatten(),
         }
@@ -405,7 +419,13 @@ impl<'a> Checker<'a> {
 
     /// The type of an array or a written type, `UNKNOWN` after a C013.
     fn sized(&mut self, ty: TyId, at: Span) -> TyId {
-        if self.layout(ty).is_some_and(|(size, _)| size > MAX_SIZE) {
+        // A refused type has no layout, and its report exists.
+        let Some(layout) = self.layout(ty) else { return ty };
+        if layout.levels > MAX_LEVELS {
+            self.too_deep(at);
+            return UNKNOWN;
+        }
+        if layout.size > MAX_SIZE {
             let elem = match self.p.types[ty as usize] {
                 Ty::Array { elem, .. } => Some(elem),
                 _ => None,
@@ -417,20 +437,22 @@ impl<'a> Checker<'a> {
     }
 
     /// Fields placed one after another. `None` if one of them is refused.
-    fn sequence(&mut self, fields: &[FieldDef]) -> Option<(u64, u64)> {
-        let (mut size, mut align) = (0u64, 1u64);
+    fn sequence(&mut self, fields: &[FieldDef]) -> Option<Layout> {
+        let mut all = Layout { size: 0, align: 1, levels: 1 };
         for f in fields {
             if self.sized(f.ty, f.span) == UNKNOWN {
                 return None;
             }
-            let (s, a) = self.layout(f.ty)?;
-            size = size.next_multiple_of(a) + s;
-            align = align.max(a);
+            let field = self.layout(f.ty)?;
+            all.size = all.size.next_multiple_of(field.align) + field.size;
+            all.align = all.align.max(field.align);
+            all.levels = all.levels.max(field.levels + 1);
         }
-        Some((size.next_multiple_of(align).max(1), align))
+        all.size = all.size.next_multiple_of(all.align);
+        Some(all)
     }
 
-    fn definition_layout(&mut self, ty: TyId) -> Option<(u64, u64)> {
+    fn definition_layout(&mut self, ty: TyId) -> Option<Layout> {
         let (name, span, layout) = match self.p.types[ty as usize] {
             Ty::Struct(i) => {
                 let s = self.p.structs[i as usize].clone();
@@ -439,17 +461,23 @@ impl<'a> Checker<'a> {
             Ty::Enum(i) | Ty::Error(i) => {
                 let e = self.p.enums[i as usize].clone();
                 // A 4-byte number for the variant, then the largest variant.
-                let (mut size, mut align) = (0, 4);
-                for v in e.variants.iter().filter(|v| !v.fields.is_empty()) {
-                    let (s, a) = self.sequence(&v.fields)?;
-                    size = size.max(s);
-                    align = align.max(a);
+                let mut all = Layout { size: 0, align: 4, levels: 1 };
+                for v in &e.variants {
+                    let variant = self.sequence(&v.fields)?;
+                    all.size = all.size.max(variant.size);
+                    all.align = all.align.max(variant.align);
+                    all.levels = all.levels.max(variant.levels);
                 }
-                (e.name, e.span, ((align + size).next_multiple_of(align), align))
+                all.size = (all.align + all.size).next_multiple_of(all.align);
+                (e.name, e.span, all)
             }
             _ => return None,
         };
-        if layout.0 > MAX_SIZE {
+        if layout.levels > MAX_LEVELS {
+            self.too_deep(span);
+            return None;
+        }
+        if layout.size > MAX_SIZE {
             self.too_large(&name, None, span);
             return None;
         }
@@ -714,6 +742,8 @@ impl<'a> Checker<'a> {
                 let line = self.ast.line_of(self.locals[l as usize].span.start);
                 Some(format!("the name `{}` is already used on line {line}", name.name))
             }
+            // Only a pattern can declare a name inside `ensures`.
+            None if name.name == "result" && self.part == Part::Ensures => Some("`result` is the returned value in `ensures`, so a pattern cannot use this name".to_string()),
             None => self.taken(&name.name),
         };
         if let Some(message) = taken {
@@ -765,16 +795,18 @@ impl<'a> Checker<'a> {
                 TStmtKind::Let { local: self.add_local(name, ty, *is_var, &fix), init }
             }
             StmtKind::Assign { target, value } => {
-                let place = self.place(*target);
+                let mut inside = vec![];
+                let place = self.place(*target, &mut inside);
                 let (v, got) = self.value(*value);
                 match place {
                     Some((place, want)) => {
                         self.expect(*value, got, want);
                         TStmtKind::Assign { place, value: v }
                     }
-                    // Keep the value, so the rules see its calls, in a node that
-                    // is also a hole, because the place itself is lost.
-                    None => TStmtKind::Expr(self.add(TExprKind::Array(vec![v]), UNKNOWN, s.span)),
+                    None => {
+                        inside.push(v);
+                        TStmtKind::Expr(self.hole(UNKNOWN, s.span, inside))
+                    }
                 }
             }
             StmtKind::Expr(e) => TStmtKind::Expr(self.expr(*e)),
@@ -856,14 +888,15 @@ impl<'a> Checker<'a> {
     }
 
     /// The target of an assignment and its type. `None` after a mistake.
-    fn place(&mut self, id: typed::ExprId) -> Option<(Place, TyId)> {
+    /// `inside` gets every expression in it, for the hole that replaces it then.
+    fn place(&mut self, id: typed::ExprId, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
         let ast = self.ast;
         let e = &ast.exprs[id as usize];
         let (base, step) = match &e.kind {
             ExprKind::Name(n) => {
                 let Some(l) = self.lookup(n) else {
                     // Gives the report that fits this name.
-                    self.expr(id);
+                    inside.push(self.expr(id));
                     return None;
                 };
                 self.check_var(l, e.span);
@@ -871,15 +904,17 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
             _ => {
+                inside.push(self.expr(id));
                 self.report("C009", "this value is temporary, so an assignment to it has no effect".to_string(), e.span, Some("store it in a `var` first".to_string()));
                 return None;
             }
         };
-        let place = self.place(base);
+        let place = self.place(base, inside);
         let (kind, ty) = match step {
             ExprKind::Index { index, .. } => {
                 // The index is checked also when the base is wrong.
                 let (i, it) = self.value(*index);
+                inside.push(i);
                 self.expect(*index, it, INT);
                 let ty = self.element(base, place.as_ref()?.1)?;
                 (StepKind::Index(i), ty)
@@ -929,7 +964,7 @@ impl<'a> Checker<'a> {
         }
         let message = format!("`match` works on `Int`, `Bool`, enums and errors, not on `{}`", self.p.type_name(ty));
         self.report("C003", message, self.span(id), None);
-        (self.hole(UNKNOWN, self.span(id)), UNKNOWN)
+        (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN)
     }
 
     /// `MathError.Empty` as enum number and variant number.
@@ -1044,7 +1079,8 @@ impl<'a> Checker<'a> {
                 (Some((_, fields)), Some(i)) => fields[i].ty,
                 _ => UNKNOWN,
             };
-            let local = self.add_local(n, ty, false, "a pattern uses the name of the field, so rename the other one");
+            let fix = if self.is_local(&n.name) { "a pattern uses the name of the field, so rename the other one" } else { "rename the field, or leave it out of the pattern" };
+            let local = self.add_local(n, ty, false, fix);
             out.push(Bind { field: field.unwrap_or(0) as u32, local });
         }
         out
@@ -1076,8 +1112,9 @@ impl<'a> Checker<'a> {
     }
 
     /// Stands for an expression with a mistake that already has a report.
-    fn hole(&mut self, ty: TyId, span: Span) -> typed::ExprId {
-        self.add(TExprKind::Int(0), ty, span)
+    /// `inside` holds its checked parts, so no call in them gets lost.
+    fn hole(&mut self, ty: TyId, span: Span, inside: Vec<typed::ExprId>) -> typed::ExprId {
+        self.add(TExprKind::Hole(inside), ty, span)
     }
 
     fn ty(&self, e: typed::ExprId) -> TyId {
@@ -1145,13 +1182,13 @@ impl<'a> Checker<'a> {
         match &ast.exprs[id as usize].kind {
             ExprKind::Int(n) => match self.int(false, *n, at) {
                 Some(n) => self.add(TExprKind::Int(n), INT, at),
-                None => self.hole(INT, at),
+                None => self.hole(INT, at, vec![]),
             },
             ExprKind::Float(f) => self.add(TExprKind::Float(*f), FLOAT, at),
             ExprKind::Bool(b) => self.add(TExprKind::Bool(*b), BOOL, at),
             ExprKind::Text(_) => {
                 self.report("C003", "a text can only be written directly inside `print`".to_string(), at, None);
-                self.hole(UNKNOWN, at)
+                self.hole(UNKNOWN, at, vec![])
             }
             ExprKind::Name(n) => self.name(n, at),
             ExprKind::Array(items) => {
@@ -1168,7 +1205,7 @@ impl<'a> Checker<'a> {
                 let (e, t) = self.value(*elem);
                 let ty = self.array(t, *len, at);
                 match self.sized(ty, at) {
-                    UNKNOWN => self.hole(UNKNOWN, at),
+                    UNKNOWN => self.hole(UNKNOWN, at, vec![e]),
                     ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
                 }
             }
@@ -1187,7 +1224,7 @@ impl<'a> Checker<'a> {
                 let (b, t) = self.value(*base);
                 match self.field(*base, t, name) {
                     Some((field, ty)) => self.add(TExprKind::Field { base: b, field }, ty, at),
-                    None => self.hole(UNKNOWN, at),
+                    None => self.hole(UNKNOWN, at, vec![b]),
                 }
             }
             ExprKind::Index { base, index } => {
@@ -1196,18 +1233,18 @@ impl<'a> Checker<'a> {
                 self.expect(*index, it, INT);
                 match self.element(*base, t) {
                     Some(ty) => self.add(TExprKind::Index { base: b, index: i }, ty, at),
-                    None => self.hole(UNKNOWN, at),
+                    None => self.hole(UNKNOWN, at, vec![b, i]),
                 }
             }
             ExprKind::Call { callee, args } => self.call(callee, args, at),
             ExprKind::Try(call) => {
                 let c = self.expr(*call);
                 if !self.can_handle(*call, c, "?", at) {
-                    return c;
+                    return self.hole(self.ty(c), at, vec![c]);
                 }
                 if self.part == Part::Example {
                     self.report("C012", "an example has no caller that `?` can pass the error to".to_string(), at, Some("remove the `?`; an error already breaks the example".to_string()));
-                    return c;
+                    return self.hole(self.ty(c), at, vec![c]);
                 }
                 self.add(TExprKind::Try(c), self.ty(c), at)
             }
@@ -1215,9 +1252,11 @@ impl<'a> Checker<'a> {
                 let c = self.expr(*call);
                 let ok = self.can_handle(*call, c, "catch", at);
                 let ty = self.ty(c);
-                let (arms, _) = self.arms(arms, None, Some(ty));
+                // The types of the arms do not matter when the `catch` must go.
+                let (arms, _) = self.arms(arms, None, Some(if ok { ty } else { UNKNOWN }));
                 if !ok {
-                    return c;
+                    let inside = std::iter::once(c).chain(arms.iter().map(|a| a.value)).collect();
+                    return self.hole(ty, at, inside);
                 }
                 self.add(TExprKind::Catch { call: c, arms }, ty, at)
             }
@@ -1226,7 +1265,7 @@ impl<'a> Checker<'a> {
                 if arms.is_empty() {
                     // Without a case there is no type for the value.
                     self.report("C004", "a `match` that gives a value needs at least one case".to_string(), at, None);
-                    return self.hole(UNKNOWN, at);
+                    return self.hole(UNKNOWN, at, vec![s]);
                 }
                 let (arms, ty) = self.arms(arms, Some(t), None);
                 self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
@@ -1265,8 +1304,8 @@ impl<'a> Checker<'a> {
                 self.report("C003", message, at, Some(format!("remove the `{word}`")));
                 false
             }
-            // A call with a mistake that has its report.
-            (ExprKind::Call { .. }, _) => false,
+            // A mistake that has its report.
+            (_, TExprKind::Hole(_)) => false,
             _ => {
                 if self.ty(checked) != UNKNOWN {
                     self.report("C003", format!("`{word}` must directly follow a call"), at, None);
@@ -1288,7 +1327,7 @@ impl<'a> Checker<'a> {
             } else if ret != UNKNOWN {
                 return self.add(TExprKind::Result, ret, at);
             }
-            return self.hole(UNKNOWN, at);
+            return self.hole(UNKNOWN, at, vec![]);
         }
         let key = format!("value {} {n}", self.func);
         if n == "result" {
@@ -1317,7 +1356,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.hole(UNKNOWN, at)
+        self.hole(UNKNOWN, at, vec![])
     }
 
     /// Number and type of the field `name` of the value `base`.
@@ -1364,8 +1403,10 @@ impl<'a> Checker<'a> {
         }
         if let Some(Sym::Struct(i)) = self.sym(&name.name) {
             let def = self.p.structs[i as usize].clone();
-            let fields = self.field_values(&def.name, &def.fields, inits, at);
-            return self.add(TExprKind::Struct { id: i, fields }, def.ty, at);
+            return match self.field_values(&def.name, &def.fields, inits, at) {
+                Ok(fields) => self.add(TExprKind::Struct { id: i, fields }, def.ty, at),
+                Err(inside) => self.hole(def.ty, at, inside),
+            };
         }
         if let Some(Sym::Enum(i)) = self.sym(&name.name) {
             let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{}.{}`", name.name, v.name));
@@ -1375,21 +1416,21 @@ impl<'a> Checker<'a> {
         } else {
             self.unknown_type(&name.name, name.span);
         }
-        self.values(&inits.iter().map(|f| f.value).collect::<Vec<_>>());
-        self.hole(UNKNOWN, at)
+        let inside = inits.iter().map(|f| self.value(f.value).0).collect();
+        self.hole(UNKNOWN, at, inside)
     }
 
     /// `E.V`, or `E.V { .. }` when `lit` holds the fields and the whole span.
     fn variant_value(&mut self, path: &VariantPath, lit: Option<(&[FieldInit], Span)>) -> typed::ExprId {
         let (inits, at) = lit.unwrap_or((&[], path.span));
         let Some((id, variant)) = self.variant(path) else {
-            self.values(&inits.iter().map(|f| f.value).collect::<Vec<_>>());
+            let inside = inits.iter().map(|f| self.value(f.value).0).collect();
             // The type is certain when only the variant is wrong.
             let ty = match self.sym(&path.ty.name) {
                 Some(Sym::Enum(e)) => self.p.enums[e as usize].ty,
                 _ => UNKNOWN,
             };
-            return self.hole(ty, at);
+            return self.hole(ty, at, inside);
         };
         let ty = self.p.enums[id as usize].ty;
         let fields = self.p.enums[id as usize].variants[variant as usize].fields.clone();
@@ -1397,25 +1438,28 @@ impl<'a> Checker<'a> {
         if lit.is_some() && inits.is_empty() && fields.is_empty() {
             self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(format!("write `{name}`")));
         }
-        let fields = self.field_values(&name, &fields, inits, at);
-        self.add(TExprKind::Variant { id, variant, fields }, ty, at)
+        match self.field_values(&name, &fields, inits, at) {
+            Ok(fields) => self.add(TExprKind::Variant { id, variant, fields }, ty, at),
+            Err(inside) => self.hole(ty, at, inside),
+        }
     }
 
-    fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span) -> Vec<FieldValue> {
+    /// The fields of a literal. `Err` holds all the values, when the fields are
+    /// not exactly those of the type.
+    fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span) -> Result<Vec<FieldValue>, Vec<typed::ExprId>> {
         let mut out: Vec<FieldValue> = vec![];
+        let mut all = vec![];
         let mut wrong_name = false;
         for init in inits {
             let (value, ty) = self.value(init.value);
+            all.push(value);
             let Some(i) = defs.iter().position(|f| f.name == init.name.name) else {
                 wrong_name = true;
                 self.unknown_field(owner, defs, &init.name);
-                // Kept under no field, so the rules still see its calls.
-                out.push(FieldValue { field: u32::MAX, value });
                 continue;
             };
             if out.iter().any(|f| f.field == i as u32) {
                 self.report("C010", format!("the field `{}` appears twice", init.name.name), init.name.span, None);
-                out.push(FieldValue { field: u32::MAX, value });
                 continue;
             }
             self.expect(init.value, ty, defs[i].ty);
@@ -1428,7 +1472,7 @@ impl<'a> Checker<'a> {
             let word = if missing.len() == 1 { "field" } else { "fields" };
             self.report("C003", format!("`{owner}` needs the {word} {}", list(missing.into_iter().map(|f| f.name))), at, Some(fix));
         }
-        out
+        if out.len() == defs.len() && all.len() == defs.len() { Ok(out) } else { Err(all) }
     }
 
     // ------------------------------------------------------------ operators
@@ -1437,7 +1481,7 @@ impl<'a> Checker<'a> {
         if let (UnOp::Neg, ExprKind::Int(n)) = (op, &self.ast.exprs[operand as usize].kind) {
             return match self.int(true, *n, at) {
                 Some(n) => self.add(TExprKind::Int(n), INT, at),
-                None => self.hole(INT, at),
+                None => self.hole(INT, at, vec![]),
             };
         }
         let (e, ty) = self.value(operand);
@@ -1515,7 +1559,7 @@ impl<'a> Checker<'a> {
                     self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);
                 }
             }
-            return self.hole(UNKNOWN, at);
+            return self.hole(UNKNOWN, at, values.into_iter().map(|(e, _)| e).collect());
         };
         let func = &self.p.funcs[f as usize];
         let (ret, params) = (func.ret, func.params.clone());
@@ -1537,7 +1581,7 @@ impl<'a> Checker<'a> {
         };
         if let Some(problem) = problem {
             self.report("C012", format!("a contract cannot call `{name}`, because it {problem}"), at, None);
-            return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at);
+            return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
         }
         self.add(TExprKind::Call { func: f, args: values.into_iter().map(|(e, _)| e).collect() }, ret, at)
     }
@@ -1549,13 +1593,14 @@ impl<'a> Checker<'a> {
             Builtin::Sqrt | Builtin::ToFloat => FLOAT,
         };
         let [arg] = args else {
+            let mut inside = vec![];
             for a in args {
                 if !matches!(self.ast.exprs[*a as usize].kind, ExprKind::Text(_)) {
-                    self.value(*a);
+                    inside.push(self.value(*a).0);
                 }
             }
             self.report("C003", format!("`{name}` takes 1 argument, found {}", args.len()), at, None);
-            return self.hole(UNKNOWN, at);
+            return self.hole(UNKNOWN, at, inside);
         };
         let arg = *arg;
         let (e, ty) = match &self.ast.exprs[arg as usize].kind {
@@ -1570,7 +1615,7 @@ impl<'a> Checker<'a> {
                 }
                 if self.part != Part::Body {
                     self.report("C012", "a contract cannot call `print`, because it has the effect `Console`".to_string(), at, None);
-                    return self.hole(UNKNOWN, at);
+                    return self.hole(UNKNOWN, at, vec![e]);
                 }
             }
             Builtin::Len => {

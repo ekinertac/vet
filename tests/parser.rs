@@ -330,6 +330,22 @@ fn empty_array_is_c001() {
 }
 
 #[test]
+fn types_without_values_or_content_are_c001() {
+    for text in [
+        "fn f(a: [Int; 0]) { }",
+        "struct S { a: [[Int; 0]; 2] }",
+        "fn f() { let x = [1; 0]; }",
+        "enum E { }",
+        "error E { }",
+        "struct S { }",
+    ] {
+        let r = errs(text);
+        assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), vec!["C001"], "{text}: {r:?}");
+        assert!(r[0].message.contains("at least one"), "{}", r[0].message);
+    }
+}
+
+#[test]
 fn arm_form_must_match_the_kind_of_match() {
     assert_c001("fn f() { let x = match a { _ => { 1 } }; }");
     assert_c001("fn f() { match a { _ => 1, } }");

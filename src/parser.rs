@@ -202,6 +202,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The `N` of `[T; N]` and `[value; N]`.
+    fn array_len(&mut self) -> R<u64> {
+        let at = self.here();
+        match self.int_literal()? {
+            0 => Err(c001("an array needs at least one element".to_string(), at, None)),
+            n => Ok(n),
+        }
+    }
+
     /// Skip to the next item start. Always moves past the item that failed, so
     /// the loop in `parse` ends.
     fn recover(&mut self, item_start: usize) {
@@ -282,6 +291,9 @@ impl<'a> Parser<'a> {
                 let name = self.ident()?;
                 self.expect(&T::LBrace)?;
                 let fields = self.delimited(&T::RBrace, |p| p.field_decl())?;
+                if fields.is_empty() {
+                    return Err(c001("a struct needs at least one field".to_string(), self.span_from(start), None));
+                }
                 Ok(Item::Struct(StructDecl { name, fields, span: self.span_from(start) }))
             }
             Some(T::Enum) | Some(T::Error) => {
@@ -290,6 +302,10 @@ impl<'a> Parser<'a> {
                 let name = self.ident()?;
                 self.expect(&T::LBrace)?;
                 let variants = self.delimited(&T::RBrace, |p| p.variant_decl())?;
+                if variants.is_empty() {
+                    let what = if is_error { "error" } else { "enum" };
+                    return Err(c001(format!("an {what} needs at least one variant"), self.span_from(start), None));
+                }
                 let decl = EnumDecl { name, variants, span: self.span_from(start) };
                 Ok(if is_error { Item::Error(decl) } else { Item::Enum(decl) })
             }
@@ -430,7 +446,7 @@ impl<'a> Parser<'a> {
                     p.pos += 1;
                     let elem = p.ty()?;
                     p.expect(&T::Semi)?;
-                    let len = p.int_literal()?;
+                    let len = p.array_len()?;
                     p.expect(&T::RBracket)?;
                     TypeKind::Array { elem, len }
                 }
@@ -895,7 +911,7 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.expr()?;
                 let id = if self.eat(&T::Semi) {
-                    let len = self.int_literal()?;
+                    let len = self.array_len()?;
                     self.expect(&T::RBracket)?;
                     let span = self.span_from(start);
                     self.mk(ExprKind::Repeat { elem: first, len }, span, &[first])?
