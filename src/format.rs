@@ -418,31 +418,29 @@ impl<'a> Fmt<'a> {
         match &s.kind {
             StmtKind::Let { is_var, name, init } => {
                 let prefix = format!("{} {} = ", if *is_var { "var" } else { "let" }, name.name);
-                self.leaf(ind, span, &[*init], |f| {
-                    let e = f.render(*init, ind, ind + width(&prefix), 1, false);
-                    format!("{prefix}{e};")
-                });
+                self.leaf_comments(ind, span, &[*init]);
+                let e = self.render(*init, ind, ind + width(&prefix), 1, false);
+                self.leaf(ind, span, &format!("{prefix}{e};"));
             }
             StmtKind::Assign { target, value } => {
-                self.leaf(ind, span, &[*target, *value], |f| {
-                    let t = f.render(*target, ind, ind, 3, false);
-                    let col = ind + width(t.lines().last().unwrap_or("")) + 3;
-                    let v = f.render(*value, ind, col, 1, false);
-                    format!("{t} = {v};")
-                });
+                self.leaf_comments(ind, span, &[*target, *value]);
+                let t = self.render(*target, ind, ind, 3, false);
+                let col = ind + width(t.lines().last().unwrap_or("")) + 3;
+                let v = self.render(*value, ind, col, 1, false);
+                self.leaf(ind, span, &format!("{t} = {v};"));
             }
-            StmtKind::Expr(e) => {
-                self.leaf(ind, span, &[*e], |f| format!("{};", f.render(*e, ind, ind, 1, false)));
+            StmtKind::Expr(e) => self.leaf_with(ind, span, "", *e),
+            StmtKind::Return(Some(e)) => self.leaf_with(ind, span, "return ", *e),
+            StmtKind::Fail(e) => self.leaf_with(ind, span, "fail ", *e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {
+                let text = match &s.kind {
+                    StmtKind::Break => "break;",
+                    StmtKind::Continue => "continue;",
+                    _ => "return;",
+                };
+                self.leaf_comments(ind, span, &[]);
+                self.leaf(ind, span, text);
             }
-            StmtKind::Return(None) => self.leaf(ind, span, &[], |_| "return;".to_string()),
-            StmtKind::Return(Some(e)) => {
-                self.leaf(ind, span, &[*e], |f| format!("return {};", f.render(*e, ind, ind + 7, 1, false)));
-            }
-            StmtKind::Fail(e) => {
-                self.leaf(ind, span, &[*e], |f| format!("fail {};", f.render(*e, ind, ind + 5, 1, false)));
-            }
-            StmtKind::Break => self.leaf(ind, span, &[], |_| "break;".to_string()),
-            StmtKind::Continue => self.leaf(ind, span, &[], |_| "continue;".to_string()),
             StmtKind::If { .. } => self.if_stmt(sid, ind),
             StmtKind::While { cond, body } => {
                 let mut exempt = Vec::new();
@@ -468,17 +466,27 @@ impl<'a> Fmt<'a> {
         self.trailing(span.end, limit);
     }
 
-    /// A statement printed as one entry. Comments inside it move above it,
-    /// except the ones between the arms of a `match` or `catch`, which `render`
-    /// places itself.
-    fn leaf(&mut self, ind: usize, span: Span, exprs: &[ExprId], text: impl FnOnce(&mut Self) -> String) {
+    /// Call this before `render` of the parts of a statement that `leaf` prints.
+    /// Comments inside it move above it, except the ones between the arms of a
+    /// `match` or `catch`, which `render` places itself.
+    fn leaf_comments(&mut self, ind: usize, span: Span, exprs: &[ExprId]) {
         let mut exempt = Vec::new();
         for e in exprs {
             self.arm_gaps(*e, &mut exempt);
         }
         self.lead(ind, span.start, &[(span.start, span.end)], &exempt);
-        let t = text(self);
-        self.put(format!("{}{t}", pad(ind)), span.start, span.end);
+    }
+
+    /// A statement printed as one entry.
+    fn leaf(&mut self, ind: usize, span: Span, text: &str) {
+        self.put(format!("{}{text}", pad(ind)), span.start, span.end);
+    }
+
+    /// A statement that is a keyword, or nothing, and one expression.
+    fn leaf_with(&mut self, ind: usize, span: Span, keyword: &str, e: ExprId) {
+        self.leaf_comments(ind, span, &[e]);
+        let e = self.render(e, ind, ind + width(keyword), 1, false);
+        self.leaf(ind, span, &format!("{keyword}{e};"));
     }
 
     fn if_stmt(&mut self, sid: StmtId, ind: usize) {
@@ -565,8 +573,8 @@ impl<'a> Fmt<'a> {
     fn arm_gaps(&self, id: ExprId, out: &mut Vec<(u32, u32)>) {
         let ast = self.ast;
         let e = &ast.exprs[id as usize];
-        let mut gaps = |first: ExprId, arms: &[ExprArm]| {
-            let mut lo = ast.exprs[first as usize].span.end;
+        if let ExprKind::Catch { call: first, arms } | ExprKind::Match { scrutinee: first, arms } = &e.kind {
+            let mut lo = ast.exprs[*first as usize].span.end;
             for a in arms {
                 out.push((lo, a.span.start));
                 lo = a.span.end;
@@ -574,11 +582,6 @@ impl<'a> Fmt<'a> {
             if !arms.is_empty() {
                 out.push((lo, e.span.end));
             }
-        };
-        match &e.kind {
-            ExprKind::Catch { call, arms } => gaps(*call, arms),
-            ExprKind::Match { scrutinee, arms } => gaps(*scrutinee, arms),
-            _ => {}
         }
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Name(_) => {}
