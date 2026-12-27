@@ -20,9 +20,7 @@
 
 use crate::lexer::Span;
 use crate::typed::*;
-use crate::value::{Origin, Value, INPUT};
-
-const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
+use crate::value::{Value, NOWHERE};
 
 fn int(n: i64) -> Value {
     Value::Int(n, NOWHERE)

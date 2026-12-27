@@ -25,6 +25,9 @@ pub struct Origin {
 /// `Origin::func` of a generated input. The span has no meaning then.
 pub const INPUT: u32 = u32::MAX;
 
+/// The origin of a value that no source line made, such as a generated input.
+pub const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
+
 /// The type is not stored: the typed tree knows it everywhere.
 #[derive(Clone, Debug)]
 pub enum Value {

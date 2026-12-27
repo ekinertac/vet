@@ -136,6 +136,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     c.check_layouts();
     c.declare_signatures();
     c.check_functions();
+    c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).map_or(0, |l| l.size)).collect();
     let Checker { p, mut reports, .. } = c;
     reports.extend(check_rules(&p));
     if reports.is_empty() {

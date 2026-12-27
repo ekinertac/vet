@@ -425,6 +425,17 @@ fn planted_bugs_match_interpreter() {
 
 // ---------------------------------------------------------------- order and names
 
+/// C adds gaps, so these types use 24 bytes for 10 bytes of data, and their
+/// arguments are pointers. Their parts must still arrive and compare as values.
+#[test]
+fn types_with_gaps_are_passed_as_values() {
+    let types = "struct Gap {\n  a: Bool,\n  n: Int,\n  b: Bool,\n}\nenum Kind {\n  A,\n  B { on: Bool, n: Int, off: Bool },\n}\n";
+    let functions = "fn sum(g: Gap, k: Kind) -> Int {\n  var h = g;\n  h.n = h.n + 1;\n  return match k {\n    Kind.A => h.n,\n    Kind.B { on, n, off } => match on && !off && g.a && !g.b {\n      true => h.n * n,\n      false => 0,\n    },\n  };\n}\nfn same(x: Gap, y: Gap, k: Kind, l: Kind) -> Bool {\n  return x == y && k == l;\n}\n";
+    let body = "  let g = Gap { a: true, n: 6, b: false };\n  let k = Kind.B { on: true, n: 5, off: false };\n  print(sum(g, k));\n  print(g.n);\n  print(sum(g, Kind.A));\n  print(same(g, g, k, k));\n  print(same(g, Gap { a: true, n: 6, b: true }, k, k));\n  print(same(g, g, k, Kind.B { on: true, n: 5, off: true }));";
+    let (out, err) = assert_same("gaps", &format!("{types}{functions}{}", main_with(body)));
+    assert_eq!((out.as_str(), err.as_str()), ("35\n6\n7\ntrue\nfalse\nfalse\n", ""));
+}
+
 #[test]
 fn argument_order() {
     let code = "fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\n\

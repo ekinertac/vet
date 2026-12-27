@@ -27,14 +27,11 @@
 use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
-use crate::lexer::Span;
+use crate::lexer::{line_of, Span};
 use crate::report::{target, Report, Severity};
 use crate::rules::children;
 use crate::typed::*;
-use crate::value::{value_text, Origin, Value, INPUT};
-
-/// The origin of a value that the experiment of ruling P27 puts in an input.
-const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
+use crate::value::{value_text, Value, NOWHERE};
 
 /// The limit for one run. `docs/reference.md` names it.
 pub const STEPS: u64 = 100_000;
@@ -730,8 +727,7 @@ fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
 /// parameters.
 fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec<u32> {
     let shared = |rule: ExprId| params.iter().any(|l| uses_local(p, rule, *l));
-    let line = |s: Span| p.text.as_bytes()[..s.start as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1;
-    let mut lines: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| line(c.span)).collect();
+    let mut lines: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| line_of(&p.text, c.span.start)).collect();
     lines.dedup();
     lines
 }

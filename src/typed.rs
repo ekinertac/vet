@@ -63,6 +63,8 @@ pub enum Ty {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub types: Vec<Ty>,
+    /// The bytes of a value of each type in a native program, by `TyId`.
+    pub sizes: Vec<u64>,
     pub structs: Vec<StructDef>,
     /// Enums and errors.
     pub enums: Vec<EnumDef>,

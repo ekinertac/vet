@@ -56,7 +56,7 @@ const NUMBER: char = '\u{1}';
 /// file name in it appears in bug reports. Without a `main` in the program, the C
 /// text has none.
 pub fn emit_c(p: &Program, src: &Source) -> String {
-    let mut e = Emitter { p, src, sizes: vec![None; p.types.len()], data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![] };
+    let mut e = Emitter { p, src, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![] };
     let types = e.types();
     let mut prototypes = String::new();
     for ty in 0..p.types.len() as TyId {
@@ -82,8 +82,6 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
 struct Emitter<'a> {
     p: &'a Program,
     src: &'a Source,
-    /// Bytes of each type, as far as known.
-    sizes: Vec<Option<u64>>,
     /// Constants and report functions, which stand before all functions.
     data: String,
     code: String,
@@ -232,45 +230,24 @@ impl<'a> Emitter<'a> {
         matches!(self.p.types[ty as usize], Ty::Int | Ty::Float | Ty::Bool | Ty::Unit | Ty::Text)
     }
 
-    /// Without the gaps that C adds for alignment, so it is only an estimate.
-    fn size(&mut self, ty: TyId) -> u64 {
-        if let Some(size) = self.sizes[ty as usize] {
-            return size;
-        }
-        let p = self.p;
-        let size = match p.types[ty as usize] {
-            Ty::Int | Ty::Float => 8,
-            Ty::Bool => 1,
-            Ty::Unit | Ty::Text => 0,
-            Ty::Array { elem, len } => self.size(elem) * len as u64,
-            Ty::Struct(s) => p.structs[s as usize].fields.iter().map(|f| self.size(f.ty)).sum(),
-            Ty::Enum(e) | Ty::Error(e) => {
-                let variants = p.enums[e as usize].variants.iter().map(|v| v.fields.iter().map(|f| self.size(f.ty)).sum::<u64>());
-                4 + variants.max().unwrap_or(0)
-            }
-        };
-        self.sizes[ty as usize] = Some(size);
-        size
-    }
-
     /// True for a type whose values are passed as a pointer. Two registers hold the
     /// others.
-    fn by_pointer(&mut self, ty: TyId) -> bool {
-        !self.is_simple(ty) && self.size(ty) > 16
+    fn by_pointer(&self, ty: TyId) -> bool {
+        !self.is_simple(ty) && self.p.sizes[ty as usize] > 16
     }
 
-    fn param(&mut self, ty: TyId, name: &str) -> String {
+    fn param(&self, ty: TyId, name: &str) -> String {
         let pointer = if self.by_pointer(ty) { " const *restrict" } else { "" };
         format!("{}{pointer} {name}", self.type_name(ty))
     }
 
     /// The argument for a parameter of this type. `value` comes from `value`.
-    fn arg(&mut self, ty: TyId, value: &str) -> String {
+    fn arg(&self, ty: TyId, value: &str) -> String {
         if self.by_pointer(ty) { format!("&{value}") } else { value.to_string() }
     }
 
     /// How a function reads its parameter.
-    fn param_place(&mut self, ty: TyId, name: &str) -> String {
+    fn param_place(&self, ty: TyId, name: &str) -> String {
         if self.by_pointer(ty) { format!("(*{name})") } else { name.to_string() }
     }
 

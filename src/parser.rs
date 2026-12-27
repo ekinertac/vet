@@ -32,7 +32,7 @@ use std::cell::Cell;
 
 use crate::ast::*;
 use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
-use crate::report::{Report, Severity};
+use crate::report::Report;
 
 const MAX_DEPTH: u32 = 200;
 
@@ -40,18 +40,7 @@ const MAX_DEPTH: u32 = 200;
 type R<X> = Result<X, Box<Report>>;
 
 fn report(code: &'static str, message: String, at: Span, fix: Option<String>) -> Box<Report> {
-    Box::new(Report {
-        code,
-        severity: Severity::Error,
-        message,
-        at,
-        func: None,
-        values: vec![],
-        created: None,
-        blame: None,
-        fix,
-        replay: None,
-    })
+    Box::new(Report::error(code, message, at, fix))
 }
 
 fn c001(message: String, at: Span, fix: Option<String>) -> Box<Report> {

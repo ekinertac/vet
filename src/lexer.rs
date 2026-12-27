@@ -18,7 +18,7 @@
 // - An error stops the lexer, but the tokens before it stay. The parser uses them to
 //   report the errors that come first in the file.
 
-use crate::report::{Report, Severity};
+use crate::report::Report;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -30,6 +30,12 @@ pub struct Span {
 pub struct Source {
     pub name: String,
     pub text: String,
+}
+
+/// 1-based line of a byte offset. It counts from the start each time, so the
+/// formatter, which asks for every token, uses the table of `Ast::line_of`.
+pub fn line_of(text: &str, offset: u32) -> u32 {
+    text.as_bytes()[..offset as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1
 }
 
 /// Some editors on Windows write this at the start of a UTF-8 file.
@@ -44,18 +50,7 @@ impl Source {
     pub fn from_bytes(name: &str, bytes: Vec<u8>) -> Result<Source, Report> {
         match String::from_utf8(bytes) {
             Ok(text) => Ok(Source::new(name, &text)),
-            Err(e) => Err(Report {
-                code: "C001",
-                severity: Severity::Error,
-                message: format!("source is not valid UTF-8 (first bad byte at offset {})", e.utf8_error().valid_up_to()),
-                at: Span { start: 0, end: 0 },
-                func: None,
-                values: vec![],
-                created: None,
-                blame: None,
-                fix: None,
-                replay: None,
-            }),
+            Err(e) => Err(c001(format!("source is not valid UTF-8 (first bad byte at offset {})", e.utf8_error().valid_up_to()), 0, 0)),
         }
     }
 
@@ -68,7 +63,7 @@ impl Source {
             end -= 1;
         }
         let before = &self.text[..end];
-        let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+        let line = line_of(&self.text, end as u32);
         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
         let column = before[line_start..].chars().count() as u32 + 1;
         (line, column)
@@ -134,18 +129,7 @@ fn keyword(word: &str) -> Option<TokenKind> {
 }
 
 fn c001(message: String, start: usize, end: usize) -> Report {
-    Report {
-        code: "C001",
-        severity: Severity::Error,
-        message,
-        at: Span { start: start as u32, end: end as u32 },
-        func: None,
-        values: vec![],
-        created: None,
-        blame: None,
-        fix: None,
-        replay: None,
-    }
+    Report::error("C001", message, Span { start: start as u32, end: end as u32 }, None)
 }
 
 /// `None` when a line feed follows, as in a file from Windows.
