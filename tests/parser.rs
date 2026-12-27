@@ -299,3 +299,75 @@ fn empty_source_has_no_items() {
     assert_eq!(ok("").items.len(), 0);
     assert_eq!(ok("// only a comment\n").comments.len(), 1);
 }
+
+// ---- Task 2 review: rejected forms and messages
+
+fn assert_c001(text: &str) -> Report {
+    let r = errs(text);
+    assert_eq!(r[0].code, "C001", "{text}");
+    r.into_iter().next().unwrap()
+}
+
+#[test]
+fn local_with_type_annotation_is_c001() {
+    assert_c001("fn f() { let x: Int = 1; }");
+}
+
+#[test]
+fn pub_applies_to_fn_only() {
+    assert_c001("pub struct S { a: Int }");
+}
+
+#[test]
+fn empty_braces_are_c001_on_variants_and_patterns() {
+    assert_c001("enum E { A {} }");
+    assert_c001("fn f() { match x { E.A {} => { } } }");
+}
+
+#[test]
+fn empty_array_is_c001() {
+    assert_c001("fn f() { let x = []; }");
+}
+
+#[test]
+fn arm_form_must_match_the_kind_of_match() {
+    assert_c001("fn f() { let x = match a { _ => { 1 } }; }");
+    assert_c001("fn f() { match a { _ => 1, } }");
+}
+
+#[test]
+fn struct_literal_in_every_header_needs_parens() {
+    for text in [
+        "fn f() { while x == R { a: 1 } { } }",
+        "fn f() { for i in 0..R { a: 1 } { } }",
+        "fn f() { for i in R { a: 1 }..3 { } }",
+        "fn f() { match R { a: 1 } { _ => { } } }",
+    ] {
+        let r = assert_c001(text);
+        assert!(r.message.contains("parentheses"), "{text}: {}", r.message);
+    }
+    ok("fn f() { while x == (R { a: 1 }) { } }");
+    ok("fn f() { for i in 0..(R { a: 1 }).a { } }");
+    ok("fn f() { match (R { a: 1 }) { _ => { } } }");
+}
+
+#[test]
+fn long_flat_chain_has_its_own_message() {
+    for text in [
+        format!("fn f() {{ let x = 1{}; }}", " + 1".repeat(5_000)),
+        format!("fn f() {{ let x = a{}; }}", ".b".repeat(5_000)),
+    ] {
+        let r = assert_c001(&text);
+        assert!(r.message.contains("chain"), "{}", r.message);
+        assert!(!r.message.contains("nested deeper"), "{}", r.message);
+    }
+}
+
+#[test]
+fn types_live_in_an_arena_and_refer_by_index() {
+    let ast = ok("fn f(a: [[Int; 2]; 3]) -> Int { return 1; }");
+    let Item::Fn(f) = &ast.items[0] else { panic!() };
+    let TypeKind::Array { elem, len } = &ast.types[f.params[0].ty as usize].kind else { panic!() };
+    assert_eq!(*len, 3);
+    assert!(matches!(ast.types[*elem as usize].kind, TypeKind::Array { len: 2, .. }));
+}

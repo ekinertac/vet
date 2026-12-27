@@ -8,9 +8,8 @@
 //
 // Constraints:
 // - Expressions and statements live in `Ast::exprs` and `Ast::stmts` and refer
-//   to each other by index, so the code can be ported to Vet later. Only types
-//   and patterns are nested by value (`Box`), because the `Ast` interface of the
-//   plan has no arena for them; the parser limits their depth.
+//   to each other by index, so the code can be ported to Vet later. Types live
+//   in `Ast::types` the same way. Patterns do not nest, so they stay by value.
 // - Parentheses have no node. The shape of the tree is the grouping, so the
 //   formatter must add parentheses from operator precedence (see `BinOp::prec`).
 // - Integer literals hold a u64 magnitude. `-9223372036854775808` is
@@ -31,11 +30,13 @@ use crate::lexer::{Comment, Span};
 
 pub type ExprId = u32;
 pub type StmtId = u32;
+pub type TypeId = u32;
 
 #[derive(Clone, Debug, Default)]
 pub struct Ast {
     pub items: Vec<Item>,
     pub exprs: Vec<Expr>,
+    pub types: Vec<Type>,
     pub stmts: Vec<Stmt>,
     /// All `//` comments, in source order.
     pub comments: Vec<Comment>,
@@ -78,7 +79,7 @@ pub struct StructDecl {
 #[derive(Clone, Debug)]
 pub struct FieldDecl {
     pub name: Ident,
-    pub ty: Type,
+    pub ty: TypeId,
     pub span: Span,
 }
 
@@ -104,7 +105,7 @@ pub struct FnDecl {
     pub name: Ident,
     pub params: Vec<Param>,
     /// `None` when there is no `->`.
-    pub ret: Option<Type>,
+    pub ret: Option<TypeId>,
     /// In the order written.
     pub clauses: Vec<Clause>,
     pub body: Block,
@@ -114,7 +115,7 @@ pub struct FnDecl {
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: Ident,
-    pub ty: Type,
+    pub ty: TypeId,
     pub span: Span,
 }
 
@@ -160,7 +161,7 @@ pub enum TypeKind {
     /// `Int`, `Float`, `Bool`, a struct, an enum. The checker resolves the name.
     Named(String),
     /// `[T; N]`. `len` is the number literal as written.
-    Array { elem: Box<Type>, len: u64 },
+    Array { elem: TypeId, len: u64 },
 }
 
 // ---------------------------------------------------------------- statements

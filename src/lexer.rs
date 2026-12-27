@@ -191,7 +191,12 @@ pub fn lex(src: &Source) -> Result<Lexed, Report> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                TokenKind::Float(text[start..i].parse().expect("digits.digits is a valid f64"))
+                let f: f64 = text[start..i].parse().expect("digits.digits is a valid f64");
+                // 400 digits parse to infinity; no later stage should see one.
+                if f.is_infinite() {
+                    return Err(c001("number is too large".into(), start, i));
+                }
+                TokenKind::Float(f)
             } else {
                 match text[start..i].parse::<u64>() {
                     Ok(n) => TokenKind::Int(n),

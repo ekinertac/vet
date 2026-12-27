@@ -117,3 +117,12 @@ fn line_col_and_line_text() {
     assert_eq!(src.line_text(3), "x");
     assert_eq!(src.line_text(9), "");
 }
+
+#[test]
+fn float_literal_that_becomes_infinite_is_c001() {
+    let src = Source::new("t.vet", &format!("{}.0", "9".repeat(400)));
+    let r = lex(&src).expect_err("infinite literal is refused");
+    assert_eq!(r.code, "C001");
+    assert!(r.message.contains("too large"), "{}", r.message);
+    assert_eq!(kinds("1.5"), vec![T::Float(1.5)]);
+}

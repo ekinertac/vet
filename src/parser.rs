@@ -230,7 +230,9 @@ impl<'a> Parser<'a> {
         let h = 1 + kids.iter().map(|k| self.heights[*k as usize]).max().unwrap_or(0);
         if h > MAX_DEPTH {
             return Err(c001(
-                format!("expression is nested deeper than {MAX_DEPTH} levels"),
+                // Recursion is guarded by `nested`, so a tree this high is a
+                // flat chain (`a + b + ..`, `a.b.c..`) built by a loop.
+                format!("a chain of operators or accesses is longer than {MAX_DEPTH}"),
                 span,
                 Some("split it into steps with `let`".to_string()),
             ));
@@ -413,24 +415,26 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------------ types
 
-    fn ty(&mut self) -> R<Type> {
+    fn ty(&mut self) -> R<TypeId> {
         self.nested(|p| {
             let start = p.start();
-            match p.peek().cloned() {
+            let kind = match p.peek().cloned() {
                 Some(T::Ident(n)) => {
                     p.pos += 1;
-                    Ok(Type { kind: TypeKind::Named(n), span: p.span_from(start) })
+                    TypeKind::Named(n)
                 }
                 Some(T::LBracket) => {
                     p.pos += 1;
-                    let elem = Box::new(p.ty()?);
+                    let elem = p.ty()?;
                     p.expect(&T::Semi)?;
                     let len = p.int_literal()?;
                     p.expect(&T::RBracket)?;
-                    Ok(Type { kind: TypeKind::Array { elem, len }, span: p.span_from(start) })
+                    TypeKind::Array { elem, len }
                 }
-                _ => Err(p.expected("a type")),
-            }
+                _ => return Err(p.expected("a type")),
+            };
+            p.ast.types.push(Type { kind, span: p.span_from(start) });
+            Ok(p.ast.types.len() as u32 - 1)
         })
     }
 
@@ -923,15 +927,15 @@ impl<'a> Parser<'a> {
 
 // ---------------------------------------------------------------- dump
 
-fn ty_str(t: &Type) -> String {
-    match &t.kind {
+fn ty_str(ast: &Ast, t: TypeId) -> String {
+    match &ast.types[t as usize].kind {
         TypeKind::Named(n) => n.clone(),
-        TypeKind::Array { elem, len } => format!("[{}; {}]", ty_str(elem), len),
+        TypeKind::Array { elem, len } => format!("[{}; {}]", ty_str(ast, *elem), len),
     }
 }
 
-fn field_str(f: &FieldDecl) -> String {
-    format!("({} {})", f.name.name, ty_str(&f.ty))
+fn field_str(ast: &Ast, f: &FieldDecl) -> String {
+    format!("({} {})", f.name.name, ty_str(ast, f.ty))
 }
 
 fn names(list: &[Ident]) -> String {
@@ -1018,7 +1022,7 @@ fn stmt_str(ast: &Ast, id: StmtId) -> String {
     }
 }
 
-fn enum_str(keyword: &str, d: &EnumDecl) -> String {
+fn enum_str(ast: &Ast, keyword: &str, d: &EnumDecl) -> String {
     let variants: String = d
         .variants
         .iter()
@@ -1026,7 +1030,7 @@ fn enum_str(keyword: &str, d: &EnumDecl) -> String {
             if v.fields.is_empty() {
                 format!(" {}", v.name.name)
             } else {
-                format!(" ({} {})", v.name.name, v.fields.iter().map(field_str).collect::<Vec<_>>().join(" "))
+                format!(" ({} {})", v.name.name, v.fields.iter().map(|f| field_str(ast, f)).collect::<Vec<_>>().join(" "))
             }
         })
         .collect();
@@ -1039,14 +1043,14 @@ pub fn dump(ast: &Ast) -> String {
     for item in &ast.items {
         match item {
             Item::Struct(s) => {
-                let fields: String = s.fields.iter().map(|f| format!(" {}", field_str(f))).collect();
+                let fields: String = s.fields.iter().map(|f| format!(" {}", field_str(ast, f))).collect();
                 out.push_str(&format!("(struct {}{fields})\n", s.name.name));
             }
-            Item::Enum(d) => out.push_str(&enum_str("enum", d)),
-            Item::Error(d) => out.push_str(&enum_str("error", d)),
+            Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
+            Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),
             Item::Fn(f) => {
-                let params = f.params.iter().map(|p| format!("({} {})", p.name.name, ty_str(&p.ty))).collect::<Vec<_>>().join(" ");
-                let ret = f.ret.as_ref().map_or(String::new(), |t| format!(" -> {}", ty_str(t)));
+                let params = f.params.iter().map(|p| format!("({} {})", p.name.name, ty_str(ast, p.ty))).collect::<Vec<_>>().join(" ");
+                let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", ty_str(ast, t)));
                 out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name));
                 for c in &f.clauses {
                     let line = match c {
