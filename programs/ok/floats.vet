@@ -1,0 +1,26 @@
+// Float arithmetic, conversions, and the text form of numbers that are very
+// large, very small or not finite.
+pub fn main()
+  effects Console
+{
+  print(1.0);
+  print(0.1 + 0.2);
+  print(1.0 / 3.0);
+  print(to_float(3) / 2.0);
+  print(sqrt(2.0));
+  print(to_int(2.9));
+  print(to_int(-2.9));
+  let zero = 0.0;
+  print(1.0 / zero);
+  print(-1.0 / zero);
+  print(zero / zero);
+  print(-zero);
+  print(-zero == zero);
+  print(zero / zero == zero / zero);
+  print(zero / zero != zero / zero);
+  print(10000000000000000.0);
+  print(10000000000000000.0 * 10.0);
+  print(1.5 / 100000.0);
+  print(1.0 / 1000000.0);
+  print(1.5 < 2.0);
+}

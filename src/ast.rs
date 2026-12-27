@@ -40,10 +40,13 @@ pub struct Ast {
     pub stmts: Vec<Stmt>,
     /// All `//` comments, in source order.
     pub comments: Vec<Comment>,
-    /// Byte offset where each source line starts (the first is 0). The tree has
-    /// no source text, so the formatter uses this to see which comments sit on
-    /// the same line as code and where the source had blank lines.
+    /// Byte offset where each source line starts (the first is 0). The formatter
+    /// uses this to see which comments sit on the same line as code and where
+    /// the source had blank lines.
     pub line_starts: Vec<u32>,
+    /// The whole source text. The type checker hands it to `Program::text`, so a
+    /// runtime bug can name its operands as they were written.
+    pub text: String,
 }
 
 impl Ast {

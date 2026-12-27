@@ -113,7 +113,11 @@ struct Checker<'a> {
 pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     let mut c = Checker {
         ast,
-        p: Program { types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit], ..Program::default() },
+        p: Program {
+            types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit],
+            text: ast.text.clone(),
+            ..Program::default()
+        },
         reports: vec![],
         arrays: HashMap::new(),
         names: HashMap::new(),

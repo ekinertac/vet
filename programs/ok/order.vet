@@ -1,0 +1,31 @@
+// Evaluation is left to right: operands, arguments, array elements, struct
+// fields as written, and indexes before the assigned value.
+struct Pair {
+  first: Int,
+  second: Int,
+}
+
+fn seen(n: Int) -> Int
+  effects Console
+{
+  print(n);
+  return n;
+}
+
+fn weigh(a: Int, b: Int, c: Int) -> Int {
+  return a * 100 + b * 10 + c;
+}
+
+pub fn main()
+  effects Console
+{
+  print(seen(1) - seen(2) * seen(3));
+  print(weigh(seen(4), seen(5), seen(6)));
+  let pair = Pair { second: seen(7), first: seen(8) };
+  print(pair.first);
+  let items = [seen(9), seen(10)];
+  print(items[seen(1)]);
+  var grid = [[0; 2]; 2];
+  grid[seen(0)][seen(1)] = seen(11);
+  print(grid[0][1]);
+}

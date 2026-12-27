@@ -1,0 +1,35 @@
+// Structs inside structs: literals with fields in any order, reads, and
+// assignment to a nested field.
+struct Point {
+  x: Int,
+  y: Int,
+}
+
+struct Line {
+  from: Point,
+  to: Point,
+  visible: Bool,
+}
+
+fn moved(line: Line, by: Int) -> Line {
+  var next = line;
+  next.from.x = line.from.x + by;
+  next.to.x = line.to.x + by;
+  return next;
+}
+
+pub fn main()
+  effects Console
+{
+  let start = Point { y: 2, x: 1 };
+  print(start.x);
+  print(start.y);
+  let line = Line { from: start, to: Point { x: 5, y: 6 }, visible: true };
+  let other = moved(line, 10);
+  print(line.from.x);
+  print(other.from.x);
+  print(other.to.x);
+  print(other.to.y);
+  print(other.visible);
+  print(moved(other, 100).to.x);
+}

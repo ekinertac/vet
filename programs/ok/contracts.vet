@@ -1,0 +1,37 @@
+// Contracts that hold: on parameters, on `result`, on struct fields, through a
+// helper function, and marked `debug`.
+struct Range {
+  low: Int,
+  high: Int,
+}
+
+fn ordered(range: Range) -> Bool {
+  return range.low <= range.high;
+}
+
+pub fn middle(range: Range) -> Int
+  requires ordered(range)
+  requires range.low >= 0
+  ensures result >= range.low
+  debug ensures result <= range.high
+  example middle(Range { low: 2, high: 6 }) == 4
+{
+  return range.low + (range.high - range.low) / 2;
+}
+
+pub fn halved(range: Range) -> Range
+  requires ordered(range)
+  ensures ordered(result)
+  ensures result.low == range.low && result.high <= range.high || range.low < 0
+{
+  return Range { low: range.low, high: middle(range) };
+}
+
+pub fn main()
+  effects Console
+{
+  let range = Range { low: 1, high: 9 };
+  print(middle(range));
+  print(halved(range).high);
+  print(halved(halved(range)).high);
+}

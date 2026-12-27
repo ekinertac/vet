@@ -1,0 +1,59 @@
+// Declared errors: `fail`, `?` through two functions, and `catch` with fields and
+// with two error types.
+error ParseError {
+  Empty,
+  BadDigit { found: Int, place: Int },
+}
+
+error RangeError {
+  TooLarge,
+}
+
+fn digit(n: Int, place: Int) -> Int
+  errors ParseError
+{
+  if n > 9 {
+    fail ParseError.BadDigit { found: n, place: place };
+  }
+  return n;
+}
+
+fn number(tens: Int, ones: Int) -> Int
+  errors ParseError, RangeError
+{
+  if tens == 0 && ones == 0 {
+    fail ParseError.Empty;
+  }
+  let value = digit(tens, 1)? * 10 + digit(ones, 2)?;
+  if value > 50 {
+    fail RangeError.TooLarge;
+  }
+  return value;
+}
+
+fn next(tens: Int, ones: Int) -> Int
+  errors ParseError, RangeError
+{
+  return number(tens, ones)? + 1;
+}
+
+fn show(tens: Int, ones: Int)
+  effects Console
+{
+  let value = next(tens, ones) catch {
+    ParseError.Empty => -1,
+    ParseError.BadDigit { place, found } => -(found * 10 + place),
+    RangeError.TooLarge => -3,
+  };
+  print(value);
+}
+
+pub fn main()
+  effects Console
+{
+  show(4, 2);
+  show(0, 0);
+  show(12, 13);
+  show(1, 13);
+  show(9, 9);
+}

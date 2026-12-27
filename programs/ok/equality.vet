@@ -1,0 +1,29 @@
+// `==` and `!=` on structs, arrays and enums compare every part. Floats inside
+// them follow the same rules as plain floats.
+struct Reading {
+  id: Int,
+  level: Float,
+}
+
+enum State {
+  Off,
+  On { reading: Reading },
+}
+
+pub fn main()
+  effects Console
+{
+  let zero = 0.0;
+  let nan = zero / zero;
+  print(Reading { id: 1, level: 2.5 } == Reading { level: 2.5, id: 1 });
+  print(Reading { id: 1, level: 2.5 } == Reading { id: 2, level: 2.5 });
+  print(Reading { id: 1, level: nan } == Reading { id: 1, level: nan });
+  print([zero, 1.0] == [-zero, 1.0]);
+  print([1, 2, 3] != [1, 2, 4]);
+  print(State.Off == State.Off);
+  let on = State.On { reading: Reading { id: 1, level: 2.5 } };
+  print(on == State.Off);
+  print(on == State.On { reading: Reading { id: 1, level: 2.5 } });
+  print(on != on);
+  print(true == false);
+}

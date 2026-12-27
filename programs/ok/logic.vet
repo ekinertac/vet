@@ -1,0 +1,21 @@
+// `&&` and `||` skip the right side when the left side decides. The skipped side
+// would print, or would divide by zero.
+fn says(n: Int, answer: Bool) -> Bool
+  effects Console
+{
+  print(n);
+  return answer;
+}
+
+pub fn main()
+  effects Console
+{
+  print(says(1, false) && says(2, true));
+  print(says(3, true) && says(4, true));
+  print(says(5, true) || says(6, false));
+  print(says(7, false) || says(8, false));
+  let zero = 0;
+  print(zero != 0 && 10 / zero > 1);
+  print(zero == 0 || 10 / zero > 1);
+  print(!(zero == 0) || !false);
+}

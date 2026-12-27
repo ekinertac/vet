@@ -142,7 +142,7 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
 // ---------------------------------------------------------------- walking
 
 /// The expressions directly inside an expression, in source order.
-fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
+pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     match &p.exprs[id as usize].kind {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result => vec![],
         TExprKind::Array(items) | TExprKind::Hole(items) => items.clone(),

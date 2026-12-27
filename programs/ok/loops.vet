@@ -1,0 +1,49 @@
+// `for` and `while` with `break`, `continue`, empty ranges and a `return` from
+// inside two loops.
+fn first_product(target: Int) -> Int {
+  for a in 2..100 {
+    for b in 2..100 {
+      if a * b == target {
+        return a * 1000 + b;
+      }
+    }
+  }
+  return 0;
+}
+
+pub fn main()
+  effects Console
+{
+  var sum = 0;
+  for i in 0..5 {
+    sum = sum + i;
+  }
+  print(sum);
+  for i in 5..2 {
+    print(i);
+  }
+  var n = 0;
+  while true {
+    n = n + 1;
+    if n % 2 == 0 {
+      continue;
+    }
+    if n > 7 {
+      break;
+    }
+    print(n);
+  }
+  print(n);
+  var limit = 3;
+  for i in 0..limit {
+    limit = 10;
+    for j in 0..10 {
+      if j == i {
+        break;
+      }
+      print(i * 10 + j);
+    }
+  }
+  print(first_product(35));
+  print(first_product(1));
+}

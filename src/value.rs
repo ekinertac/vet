@@ -1,0 +1,181 @@
+// Runtime values of the interpreter. Each number and each Bool remembers where
+// it was made, so a bug report can name the line that produced a bad value.
+//
+// Used by: `interp.rs`, and by the input generator and `vet check` (Task 6),
+// which build arguments and print them. The C runtime (Task 8) must print
+// floats exactly as `float_text` does.
+// Depends on: `lexer.rs` for `Span`, `typed.rs` for the names of types and fields.
+//
+// Constraints:
+// - A copy keeps every origin. Only a literal or an operation makes a new one.
+// - `Value` has no `==`, because that would compare origins. Use `same`.
+// - The functions here recurse over types, which have at most 200 levels.
+
+use crate::lexer::Span;
+use crate::typed::{FieldDef, Program, Ty, TyId};
+
+/// The place that made a value: a literal or an operation in a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    /// Index into `Program::funcs`, or `INPUT`.
+    pub func: u32,
+    pub span: Span,
+}
+
+/// `Origin::func` of a generated input. The span has no meaning then.
+pub const INPUT: u32 = u32::MAX;
+
+/// The type is not stored: the typed tree knows it everywhere.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Int(i64, Origin),
+    Float(f64, Origin),
+    Bool(bool, Origin),
+    Array(Vec<Value>),
+    /// Fields in the order of the declaration.
+    Struct(Vec<Value>),
+    /// An enum or an error.
+    Enum { variant: u32, fields: Vec<Value> },
+    /// The result of a function without `->`.
+    Unit,
+}
+
+impl Value {
+    /// `==` of Vet. Origins do not count. Floats follow IEEE at every level, so
+    /// a value that holds a nan is not the same as itself.
+    pub fn same(&self, other: &Value) -> bool {
+        let all = |a: &[Value], b: &[Value]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y));
+        match (self, other) {
+            (Value::Int(a, _), Value::Int(b, _)) => a == b,
+            (Value::Float(a, _), Value::Float(b, _)) => a == b,
+            (Value::Bool(a, _), Value::Bool(b, _)) => a == b,
+            (Value::Array(a), Value::Array(b)) | (Value::Struct(a), Value::Struct(b)) => all(a, b),
+            (Value::Enum { variant: v, fields: a }, Value::Enum { variant: w, fields: b }) => v == w && all(a, b),
+            (Value::Unit, Value::Unit) => true,
+            _ => false,
+        }
+    }
+
+    /// The values directly inside this one.
+    pub fn parts(&self) -> &[Value] {
+        match self {
+            Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => v,
+            _ => &[],
+        }
+    }
+
+    /// What a copy costs: 1 for each number, and 8 for each value with parts,
+    /// because the copy needs its own allocation there.
+    pub fn size(&self) -> u64 {
+        match self {
+            // The elements of an array of numbers all count 1.
+            Value::Array(v) if v.first().is_some_and(|x| x.origin().is_some()) => 8 + v.len() as u64,
+            _ if self.parts().is_empty() => 1,
+            _ => 8 + self.parts().iter().map(Value::size).sum::<u64>(),
+        }
+    }
+
+    /// The origin of a number or Bool.
+    pub fn origin(&self) -> Option<Origin> {
+        match self {
+            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) => Some(*o),
+            _ => None,
+        }
+    }
+}
+
+/// Text of a value as Vet source, for reports. Long arrays and large values are
+/// cut: `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`.
+pub fn value_text(p: &Program, ty: TyId, v: &Value) -> String {
+    let mut out = String::new();
+    // Arrays inside arrays can be long although each one is short.
+    write_value(p, ty, v, &mut 50, &mut out);
+    out
+}
+
+/// The most elements of one array that a report shows.
+const SHOWN: usize = 8;
+
+/// `left` is how many numbers the text may still show.
+fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut String) {
+    match (v, p.types[ty as usize]) {
+        (Value::Array(items), Ty::Array { elem, .. }) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if i == SHOWN || *left == 0 {
+                    out.push_str(&format!("... {} more", items.len() - i));
+                    break;
+                }
+                write_value(p, elem, item, left, out);
+            }
+            out.push(']');
+            return;
+        }
+        (Value::Struct(fields), Ty::Struct(id)) => {
+            let def = &p.structs[id as usize];
+            out.push_str(&def.name);
+            return write_fields(p, &def.fields, fields, left, out);
+        }
+        (Value::Enum { variant, fields }, Ty::Enum(id) | Ty::Error(id)) => {
+            let def = &p.enums[id as usize];
+            let variant = &def.variants[*variant as usize];
+            out.push_str(&format!("{}.{}", def.name, variant.name));
+            if !fields.is_empty() {
+                write_fields(p, &variant.fields, fields, left, out);
+            }
+        }
+        (Value::Int(n, _), _) => out.push_str(&n.to_string()),
+        (Value::Float(f, _), _) => out.push_str(&float_text(*f)),
+        (Value::Bool(b, _), _) => out.push_str(&b.to_string()),
+        _ => out.push_str("nothing"),
+    }
+    *left = left.saturating_sub(1);
+}
+
+fn write_fields(p: &Program, defs: &[FieldDef], fields: &[Value], left: &mut u32, out: &mut String) {
+    out.push_str(" { ");
+    for (i, (def, field)) in defs.iter().zip(fields).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if *left == 0 {
+            out.push_str("...");
+            break;
+        }
+        out.push_str(&format!("{}: ", def.name));
+        write_value(p, def.ty, field, left, out);
+    }
+    out.push_str(" }");
+}
+
+/// The shortest text that reads back as the same number. Exponents from -5 to 16
+/// give normal notation with a decimal point (`0.1`, `120.0`), others give
+/// `1.5e300`. The C runtime builds the text in the same steps, so this uses only
+/// what `printf("%.*e")` can also do.
+pub fn float_text(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    // 17 digits always read back, so the loop needs to try only 1 to 16.
+    let text = (0..16).map(|n| format!("{f:.n$e}")).find(|t| t.parse() == Ok(f)).unwrap_or_else(|| format!("{f:.16e}"));
+    let (number, exponent) = text.split_once('e').expect("`{:e}` writes an exponent");
+    let exponent: i32 = exponent.parse().expect("the exponent is a number");
+    if !(-5..=16).contains(&exponent) {
+        return text;
+    }
+    let (sign, number) = number.strip_prefix('-').map_or(("", number), |n| ("-", n));
+    let digits = number.replace('.', "");
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat(-exponent as usize - 1));
+    }
+    let point = exponent as usize + 1;
+    let digits = format!("{digits:0<point$}");
+    let (whole, part) = digits.split_at(point);
+    format!("{sign}{whole}.{}", if part.is_empty() { "0" } else { part })
+}

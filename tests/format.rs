@@ -3,7 +3,7 @@
 // lines, line width, and the exit codes of `vet fmt`.
 // Calls `vet::format::format`, `vet::cli::{run, format_checked}` and the parser;
 // the random trees use a small fixed-seed generator, so a failure repeats.
-// Task 5 adds the loop over `programs/` (ruling P6); this file uses inline text.
+// Most tests use inline text; one loops over `programs/ok` (ruling P6).
 
 use vet::cli::{format_checked, run};
 use vet::format::format;
@@ -90,6 +90,21 @@ fn sample_is_unchanged() {
 #[test]
 fn normalizes_layout() {
     assert_eq!(fmt_checked(SAMPLE_ONE_LINE), SAMPLE);
+}
+
+#[test]
+fn programs_are_formatted_and_keep_their_meaning() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/programs/ok");
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).expect("programs/ok exists") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().is_some_and(|e| e == "vet") {
+            let text = std::fs::read_to_string(&path).expect("readable");
+            assert_eq!(fmt_checked(&text), text, "{} is not in formatted form", path.display());
+            count += 1;
+        }
+    }
+    assert!(count > 0, "no programs found in {dir}");
 }
 
 #[test]

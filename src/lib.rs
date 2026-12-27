@@ -11,5 +11,9 @@ pub mod rules;
 pub mod typed;
 pub mod types;
 
+pub mod interp;
+pub mod value;
+
 pub mod cli;
 pub mod format;
+pub mod stack;

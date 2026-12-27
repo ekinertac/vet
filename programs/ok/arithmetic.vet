@@ -1,0 +1,14 @@
+// Int arithmetic: precedence, division toward zero, and both ends of the range.
+pub fn main()
+  effects Console
+{
+  print(7 + 3 * 2);
+  print((1 + 2) * (3 - 8));
+  print(-7 / 2);
+  print(-7 % 2);
+  print(7 % -2);
+  let low = -9223372036854775808;
+  print(low);
+  print(-(low + 1));
+  print(9223372036854775807 - 1);
+}

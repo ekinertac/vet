@@ -1,0 +1,999 @@
+// Interpreter: runs one function of a typed program and tells how it ended. It
+// stops at the first bug with a report that names the values, where the bad one
+// was made, and who is to blame.
+//
+// Called by: `vet check` (Task 6) with generated inputs, and tests.
+// Depends on: `typed.rs` (input), `value.rs`, `report.rs`, and `children` of
+// `rules.rs`. The C output (Task 8) must give the same results and bugs.
+//
+// How it works: there is no Rust recursion over the program. The work that
+// remains is a stack of small `Task`s, and results go on a stack of values. To
+// evaluate `a + b`, the machine pushes the tasks "apply +", "evaluate b" and
+// "evaluate a", and the last one runs first. The reason is the depth limit: a
+// call can sit below 200 nested levels, so 10,000 calls can mean 2,000,000 open
+// expressions. On a 1 GiB stack that leaves about 500 bytes for each, which a
+// recursive evaluator in a debug build does not reach. So `call` needs no big
+// stack and runs on any thread.
+//
+// Constraints:
+// - Every expression leaves exactly one value on the value stack, also a call
+//   without a result (`Value::Unit`). `?` and `catch` rely on this.
+// - Evaluation is left to right, see `typed.rs`.
+// - All steps are counted by `spend`. A statement, an operation and a loop round
+//   cost 1, and a copy costs its `Value::size` divided by `COPY_PER_STEP`. Without the
+//   last rule, a loop that copies a large array would run for minutes inside its
+//   step limit.
+// - A path such as `a.b[i]` is read in place, and only its last part is copied.
+//   This is safe because no expression can change a variable.
+// - `print` writes one line: the value and `\n`.
+
+use crate::ast::{BinOp, UnOp};
+use crate::lexer::Span;
+use crate::report::{Created, Report};
+use crate::rules::children;
+use crate::typed::*;
+use crate::value::{float_text, value_text, Origin, Value, INPUT};
+
+/// The call depth that counts as a bug (R006), ruling P5. The first call has
+/// depth 1.
+pub const MAX_DEPTH: u32 = 10_000;
+
+/// Copying 16 numbers takes about as long as one step.
+const COPY_PER_STEP: u64 = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub steps: u64,
+    pub depth: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    Done(Value),
+    /// A declared error left the function: its type and value.
+    Failed(TyId, Value),
+    Bug(Report),
+    /// The arguments break the function's own `requires`.
+    Skipped,
+    /// The step limit was reached.
+    NotFinished,
+}
+
+/// Runs function `func` of a program that `check_types` returned. `args` must
+/// have the types of its parameters. What the function prints is added to `out`.
+pub fn call(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, out: &mut String) -> Outcome {
+    let mut m = Machine { p, out, steps: limits.steps, depth: limits.depth, tasks: vec![], values: args, slots: vec![], frames: vec![] };
+    let mut result = m.enter(func, None);
+    loop {
+        if let Err(end) = result {
+            return *end;
+        }
+        let task = m.tasks.pop().expect("the last frame ends the run");
+        result = m.run(task);
+    }
+}
+
+/// Work that remains. `Expr` numbers point into `Program::exprs`, `Stmt` numbers
+/// into `Program::stmts`.
+#[derive(Clone, Copy)]
+enum Task<'a> {
+    /// Push the value of an expression.
+    Eval(ExprId),
+    /// The operands of the expression are on the value stack: replace them.
+    Apply(ExprId),
+    /// The left side of `&&` or `||` is known.
+    Logic(ExprId),
+    /// The right side of `&&` or `||` is known and is the result.
+    LogicEnd(ExprId),
+    /// The last index of this `Index` expression is known: check its range.
+    CheckIndex(ExprId),
+    /// The indexes of this path are known: push the value it names.
+    Load(ExprId),
+    /// The indexes in the argument of this `len` are known.
+    Len(ExprId),
+    /// The arguments of this call are known.
+    Enter(ExprId),
+    /// Marks the call below it as handled by `?` or by `catch`.
+    Try,
+    Catch(ExprId),
+    /// The scrutinee of this `match` value is known.
+    Select(ExprId),
+
+    /// The condition of this `requires` or `ensures` is known.
+    Require(u32),
+    Ensure(u32),
+    /// The end of a body without `return`.
+    End,
+    /// The contracts of a finished call hold: give its result to the caller.
+    Leave,
+
+    Block(&'a [StmtId]),
+    Drop,
+    Store(LocalId),
+    /// The index of this step of the place is known: check its range.
+    CheckStep(&'a Place, u32),
+    /// The indexes and the value of an assignment are known.
+    Assign(&'a Place),
+    If(StmtId),
+    /// Start the next round of a `while`.
+    While(StmtId),
+    WhileTest(StmtId),
+    /// Both ends of the range of a `for` are known.
+    For(StmtId),
+    Next { stmt: StmtId, next: i64, end: i64 },
+    Match(StmtId),
+    Return,
+    Fail(StmtId),
+}
+
+/// One running call.
+#[derive(Clone, Copy)]
+struct Frame {
+    func: u32,
+    /// The call expression. `None` for the function that `call` runs.
+    call: Option<ExprId>,
+    /// Its first slot. The locals follow, then one slot for `result`.
+    slots: usize,
+    /// Heights of the stacks when the call began.
+    tasks: usize,
+    values: usize,
+}
+
+/// `Err` ends the run.
+type Step = Result<(), Box<Outcome>>;
+
+struct Machine<'a, 'o> {
+    p: &'a Program,
+    out: &'o mut String,
+    /// Steps that are left.
+    steps: u64,
+    depth: u32,
+    tasks: Vec<Task<'a>>,
+    values: Vec<Value>,
+    /// The locals of all frames.
+    slots: Vec<Value>,
+    frames: Vec<Frame>,
+}
+
+impl<'a> Machine<'a, '_> {
+    // ------------------------------------------------------------ helpers
+
+    fn spend(&mut self, steps: u64) -> Step {
+        if steps > self.steps {
+            return Err(Box::new(Outcome::NotFinished));
+        }
+        self.steps -= steps;
+        Ok(())
+    }
+
+    fn expr(&self, id: ExprId) -> &'a TExpr {
+        &self.p.exprs[id as usize]
+    }
+
+    fn stmt(&self, id: StmtId) -> &'a TStmtKind {
+        &self.p.stmts[id as usize].kind
+    }
+
+    fn frame(&self) -> Frame {
+        *self.frames.last().expect("a call is running")
+    }
+
+    fn func(&self) -> &'a Func {
+        &self.p.funcs[self.frame().func as usize]
+    }
+
+    fn slot(&self, local: LocalId) -> usize {
+        self.frame().slots + local as usize
+    }
+
+    /// The slot after the locals.
+    fn result_slot(&self) -> usize {
+        self.frame().slots + self.func().locals.len()
+    }
+
+    fn origin(&self, span: Span) -> Origin {
+        Origin { func: self.frame().func, span }
+    }
+
+    fn pop(&mut self) -> Value {
+        self.values.pop().expect("an operand")
+    }
+
+    fn pop_int(&mut self) -> i64 {
+        match self.pop() {
+            Value::Int(n, _) => n,
+            other => unreachable!("the checker allows only an Int here: {other:?}"),
+        }
+    }
+
+    fn pop_bool(&mut self) -> bool {
+        match self.pop() {
+            Value::Bool(b, _) => b,
+            other => unreachable!("the checker allows only a Bool here: {other:?}"),
+        }
+    }
+
+    /// The last `n` values, in the order they were evaluated.
+    fn pop_many(&mut self, n: usize) -> Vec<Value> {
+        self.values.split_off(self.values.len() - n)
+    }
+
+    /// Evaluates the expressions from left to right.
+    fn eval_all(&mut self, ids: impl DoubleEndedIterator<Item = ExprId>) {
+        self.tasks.extend(ids.rev().map(Task::Eval));
+    }
+
+    // ------------------------------------------------------------ tasks
+
+    fn run(&mut self, task: Task<'a>) -> Step {
+        match task {
+            Task::Eval(e) => self.eval(e),
+            Task::Apply(e) => self.apply(e),
+            Task::Logic(e) => {
+                self.spend(1)?;
+                let TExprKind::Binary { op, rhs, .. } = &self.expr(e).kind else { unreachable!("only `&&` and `||`") };
+                let left = self.pop_bool();
+                if left == (*op == BinOp::Or) {
+                    self.values.push(Value::Bool(left, self.origin(self.expr(e).span)));
+                } else {
+                    self.tasks.push(Task::LogicEnd(e));
+                    self.tasks.push(Task::Eval(*rhs));
+                }
+                Ok(())
+            }
+            Task::LogicEnd(e) => {
+                let right = self.pop_bool();
+                self.values.push(Value::Bool(right, self.origin(self.expr(e).span)));
+                Ok(())
+            }
+            Task::CheckIndex(e) => {
+                let TExprKind::Index { base, index } = &self.expr(e).kind else { unreachable!("only an index") };
+                let base = self.expr(*base);
+                self.check_index(*index, base.ty, self.expr(e).span, || self.text(base.span))
+            }
+            Task::Load(e) => {
+                self.spend(1)?;
+                self.load(e)
+            }
+            Task::Len(e) => {
+                self.spend(1)?;
+                let TExprKind::Builtin { args, .. } = &self.expr(e).kind else { unreachable!("only `len`") };
+                // The indexes were needed only for their checks.
+                let rest = self.values.len() - self.path(args[0]).1;
+                self.values.truncate(rest);
+                self.push_len(e, args[0]);
+                Ok(())
+            }
+            Task::Enter(e) => {
+                self.spend(1)?;
+                let TExprKind::Call { func, .. } = self.expr(e).kind else { unreachable!("only a call") };
+                if self.frames.len() as u64 >= self.depth as u64 {
+                    let message = format!("calls are nested deeper than {}", self.depth);
+                    return Err(self.bug("R006", message, self.expr(e).span, vec![], None));
+                }
+                self.enter(func, Some(e))
+            }
+            // The call returned normally, so there is nothing to handle.
+            Task::Try | Task::Catch(_) => Ok(()),
+            Task::Select(e) => {
+                let TExprKind::Match { scrutinee, arms } = &self.expr(e).kind else { unreachable!("only a `match`") };
+                let value = self.pop();
+                self.select(arms, self.expr(*scrutinee).ty, value)
+            }
+            Task::Require(i) => self.require(i),
+            Task::Ensure(i) => {
+                if self.pop_bool() {
+                    return Ok(());
+                }
+                let expr = self.func().ensures[i as usize].expr;
+                let (values, origin) = self.contract_values(expr);
+                let span = self.expr(expr).span;
+                Err(self.bug("R013", format!("contract broken: {}", self.text(span)), span, values, origin))
+            }
+            Task::End => self.finish(Value::Unit),
+            Task::Leave => self.leave(),
+            Task::Block(stmts) => {
+                if let Some((first, rest)) = stmts.split_first() {
+                    self.spend(1)?;
+                    self.tasks.push(Task::Block(rest));
+                    self.exec(*first);
+                }
+                Ok(())
+            }
+            Task::Drop => {
+                self.pop();
+                Ok(())
+            }
+            Task::Store(local) => {
+                let slot = self.slot(local);
+                self.slots[slot] = self.pop();
+                Ok(())
+            }
+            Task::CheckStep(place, n) => {
+                let step = &place.steps[n as usize];
+                let StepKind::Index(index) = step.kind else { unreachable!("only an index") };
+                let root = &self.func().locals[place.local as usize];
+                let before = n.checked_sub(1).map(|n| &place.steps[n as usize]);
+                let ty = before.map_or(root.ty, |s| s.ty);
+                self.check_index(index, ty, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span)))
+            }
+            Task::Assign(place) => {
+                let value = self.pop();
+                let slot = self.slot(place.local);
+                let count = place.steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
+                let first = self.values.len() - count;
+                let mut indexes = self.values.drain(first..);
+                let mut target = &mut self.slots[slot];
+                for step in &place.steps {
+                    target = match (&step.kind, target) {
+                        (StepKind::Field(f), Value::Struct(fields)) => &mut fields[*f as usize],
+                        (StepKind::Index(_), Value::Array(items)) => &mut items[position(indexes.next().as_ref())],
+                        (_, other) => unreachable!("the checker allows no such place: {other:?}"),
+                    };
+                }
+                *target = value;
+                Ok(())
+            }
+            Task::If(s) => {
+                let TStmtKind::If { then, otherwise, .. } = self.stmt(s) else { unreachable!("only an `if`") };
+                let block = if self.pop_bool() { then } else { otherwise };
+                self.tasks.push(Task::Block(block));
+                Ok(())
+            }
+            Task::While(s) => {
+                // An empty body has no statement that would count.
+                self.spend(1)?;
+                let TStmtKind::While { cond, .. } = self.stmt(s) else { unreachable!("only a `while`") };
+                self.tasks.push(Task::WhileTest(s));
+                self.tasks.push(Task::Eval(*cond));
+                Ok(())
+            }
+            Task::WhileTest(s) => {
+                let TStmtKind::While { body, .. } = self.stmt(s) else { unreachable!("only a `while`") };
+                if self.pop_bool() {
+                    self.tasks.push(Task::While(s));
+                    self.tasks.push(Task::Block(body));
+                }
+                Ok(())
+            }
+            Task::For(s) => {
+                let end = self.pop_int();
+                let next = self.pop_int();
+                self.tasks.push(Task::Next { stmt: s, next, end });
+                Ok(())
+            }
+            Task::Next { stmt, next, end } => {
+                if next < end {
+                    self.spend(1)?;
+                    let TStmtKind::For { local, start, end: last, body } = self.stmt(stmt) else { unreachable!("only a `for`") };
+                    let range = Span { start: self.expr(*start).span.start, end: self.expr(*last).span.end };
+                    let slot = self.slot(*local);
+                    self.slots[slot] = Value::Int(next, self.origin(range));
+                    self.tasks.push(Task::Next { stmt, next: next + 1, end });
+                    self.tasks.push(Task::Block(body));
+                }
+                Ok(())
+            }
+            Task::Match(s) => {
+                let TStmtKind::Match { scrutinee, arms } = self.stmt(s) else { unreachable!("only a `match`") };
+                let mut value = self.pop();
+                let ty = self.expr(*scrutinee).ty;
+                let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
+                self.bind(&arm.pat, &mut value);
+                self.tasks.push(Task::Block(&arm.body));
+                Ok(())
+            }
+            Task::Return => {
+                let value = self.pop();
+                self.finish(value)
+            }
+            Task::Fail(s) => {
+                let TStmtKind::Fail(e) = self.stmt(s) else { unreachable!("only a `fail`") };
+                let value = self.pop();
+                self.fail(self.expr(*e).ty, value)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn exec(&mut self, id: StmtId) {
+        match self.stmt(id) {
+            TStmtKind::Let { local, init } => {
+                self.tasks.push(Task::Store(*local));
+                self.tasks.push(Task::Eval(*init));
+            }
+            TStmtKind::Assign { place, value } => {
+                self.tasks.push(Task::Assign(place));
+                self.tasks.push(Task::Eval(*value));
+                for (n, step) in place.steps.iter().enumerate().rev() {
+                    if let StepKind::Index(index) = step.kind {
+                        self.tasks.push(Task::CheckStep(place, n as u32));
+                        self.tasks.push(Task::Eval(index));
+                    }
+                }
+            }
+            TStmtKind::Expr(e) => {
+                self.tasks.push(Task::Drop);
+                self.tasks.push(Task::Eval(*e));
+            }
+            TStmtKind::If { cond, .. } => {
+                self.tasks.push(Task::If(id));
+                self.tasks.push(Task::Eval(*cond));
+            }
+            TStmtKind::While { .. } => self.tasks.push(Task::While(id)),
+            TStmtKind::For { start, end, .. } => {
+                self.tasks.push(Task::For(id));
+                self.eval_all([*start, *end].into_iter());
+            }
+            TStmtKind::Match { scrutinee, .. } => {
+                self.tasks.push(Task::Match(id));
+                self.tasks.push(Task::Eval(*scrutinee));
+            }
+            TStmtKind::Return(None) => self.tasks.push(Task::End),
+            TStmtKind::Return(Some(e)) => {
+                self.tasks.push(Task::Return);
+                self.tasks.push(Task::Eval(*e));
+            }
+            TStmtKind::Fail(e) => {
+                self.tasks.push(Task::Fail(id));
+                self.tasks.push(Task::Eval(*e));
+            }
+            // Only the blocks inside the loop lie above its task.
+            TStmtKind::Break => while !matches!(self.tasks.pop(), Some(Task::While(_) | Task::Next { .. })) {},
+            TStmtKind::Continue => {
+                while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. })) {
+                    self.tasks.pop();
+                }
+            }
+        }
+    }
+
+    fn fits(&self, pat: &TPattern, ty: TyId, value: &Value) -> bool {
+        match (&pat.kind, value) {
+            (TPatternKind::Wildcard, _) => true,
+            (TPatternKind::Int(a), Value::Int(b, _)) => a == b,
+            (TPatternKind::Bool(a), Value::Bool(b, _)) => a == b,
+            // In a `catch` the arms can belong to different error types.
+            (TPatternKind::Variant { id, variant, .. }, Value::Enum { variant: v, .. }) => {
+                variant == v && matches!(self.p.types[ty as usize], Ty::Enum(t) | Ty::Error(t) if t == *id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves the fields that the pattern names into their locals.
+    fn bind(&mut self, pat: &TPattern, value: &mut Value) {
+        if let (TPatternKind::Variant { binds, .. }, Value::Enum { fields, .. }) = (&pat.kind, value) {
+            for b in binds {
+                let slot = self.slot(b.local);
+                self.slots[slot] = std::mem::replace(&mut fields[b.field as usize], Value::Unit);
+            }
+        }
+    }
+
+    /// Goes on with the value of the arm that fits.
+    fn select(&mut self, arms: &'a [TExprArm], ty: TyId, mut value: Value) -> Step {
+        self.spend(1)?;
+        let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
+        self.bind(&arm.pat, &mut value);
+        self.tasks.push(Task::Eval(arm.value));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ calls
+
+    /// Starts a call whose arguments are the last values.
+    fn enter(&mut self, func: u32, call: Option<ExprId>) -> Step {
+        let f = &self.p.funcs[func as usize];
+        self.spend(f.locals.len() as u64 / COPY_PER_STEP)?;
+        let first = self.values.len() - f.params.len();
+        let slots = self.slots.len();
+        self.slots.extend(self.values.drain(first..));
+        self.slots.resize(slots + f.locals.len() + 1, Value::Unit);
+        self.frames.push(Frame { func, call, slots, tasks: self.tasks.len(), values: first });
+        self.tasks.push(Task::End);
+        self.tasks.push(Task::Block(&f.body));
+        for (i, c) in f.requires.iter().enumerate().rev() {
+            self.tasks.push(Task::Require(i as u32));
+            self.tasks.push(Task::Eval(c.expr));
+        }
+        Ok(())
+    }
+
+    fn require(&mut self, i: u32) -> Step {
+        if self.pop_bool() {
+            return Ok(());
+        }
+        let Some(call) = self.frame().call else { return Err(Box::new(Outcome::Skipped)) };
+        let expr = self.func().requires[i as usize].expr;
+        // The values are the parameters of the called function, so read them
+        // before its frame goes. The bug itself is in the caller.
+        let (values, origin) = self.contract_values(expr);
+        let message = format!("contract broken: {}", self.text(self.expr(expr).span));
+        self.frames.pop();
+        let mut end = self.bug("R012", message, self.expr(call).span, values, origin);
+        if let Outcome::Bug(report) = &mut *end {
+            report.blame = Some("caller".to_string());
+        }
+        Err(end)
+    }
+
+    /// The body returned normally: check `ensures`, then leave.
+    fn finish(&mut self, value: Value) -> Step {
+        let frame = self.frame();
+        self.tasks.truncate(frame.tasks);
+        self.values.truncate(frame.values);
+        let slot = self.result_slot();
+        self.slots[slot] = value;
+        self.tasks.push(Task::Leave);
+        for (i, c) in self.func().ensures.iter().enumerate().rev() {
+            self.tasks.push(Task::Ensure(i as u32));
+            self.tasks.push(Task::Eval(c.expr));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Step {
+        let slot = self.result_slot();
+        let value = std::mem::replace(&mut self.slots[slot], Value::Unit);
+        self.slots.truncate(self.frame().slots);
+        self.frames.pop();
+        if self.frames.is_empty() {
+            return Err(Box::new(Outcome::Done(value)));
+        }
+        self.values.push(value);
+        Ok(())
+    }
+
+    /// An error leaves the running call, and each caller that wrote `?`.
+    fn fail(&mut self, ty: TyId, value: Value) -> Step {
+        loop {
+            let frame = self.frame();
+            self.tasks.truncate(frame.tasks);
+            self.values.truncate(frame.values);
+            self.slots.truncate(frame.slots);
+            self.frames.pop();
+            if self.frames.is_empty() {
+                return Err(Box::new(Outcome::Failed(ty, value)));
+            }
+            match self.tasks.pop() {
+                Some(Task::Try) => {}
+                Some(Task::Catch(e)) => {
+                    let TExprKind::Catch { arms, .. } = &self.expr(e).kind else { unreachable!("only a `catch`") };
+                    return self.select(arms, ty, value);
+                }
+                _ => unreachable!("the checker allows no call that can fail without `?` or `catch`"),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn eval(&mut self, id: ExprId) -> Step {
+        let e = self.expr(id);
+        match &e.kind {
+            TExprKind::Int(n) => self.values.push(Value::Int(*n, self.origin(e.span))),
+            TExprKind::Float(f) => self.values.push(Value::Float(*f, self.origin(e.span))),
+            TExprKind::Bool(b) => self.values.push(Value::Bool(*b, self.origin(e.span))),
+            TExprKind::Local(_) | TExprKind::Result => return self.load(id),
+            TExprKind::Field { .. } | TExprKind::Index { .. } => {
+                self.tasks.push(Task::Load(id));
+                self.eval_path(id);
+            }
+            TExprKind::Array(items) => {
+                self.tasks.push(Task::Apply(id));
+                self.eval_all(items.iter().copied());
+            }
+            TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => {
+                self.tasks.push(Task::Apply(id));
+                self.eval_all(fields.iter().map(|f| f.value));
+            }
+            TExprKind::Repeat { elem: operand, .. } | TExprKind::Unary { operand, .. } => {
+                self.tasks.push(Task::Apply(id));
+                self.tasks.push(Task::Eval(*operand));
+            }
+            TExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, .. } => {
+                self.tasks.push(Task::Logic(id));
+                self.tasks.push(Task::Eval(*lhs));
+            }
+            TExprKind::Binary { lhs, rhs, .. } => {
+                self.tasks.push(Task::Apply(id));
+                self.eval_all([*lhs, *rhs].into_iter());
+            }
+            TExprKind::Call { args, .. } => {
+                self.tasks.push(Task::Enter(id));
+                self.eval_all(args.iter().copied());
+            }
+            TExprKind::Builtin { func, args } => match (func, &self.expr(args[0]).kind) {
+                (Builtin::Print, TExprKind::Text(text)) => {
+                    self.spend(1)?;
+                    self.out.push_str(text);
+                    self.out.push('\n');
+                    self.values.push(Value::Unit);
+                }
+                // The length is in the type, so the array is not copied.
+                (Builtin::Len, _) if self.path(args[0]).0 => {
+                    self.tasks.push(Task::Len(id));
+                    self.eval_path(args[0]);
+                }
+                _ => {
+                    self.tasks.push(Task::Apply(id));
+                    self.tasks.push(Task::Eval(args[0]));
+                }
+            },
+            TExprKind::Try(call) => {
+                self.tasks.push(Task::Try);
+                self.tasks.push(Task::Eval(*call));
+            }
+            TExprKind::Catch { call, .. } => {
+                self.tasks.push(Task::Catch(id));
+                self.tasks.push(Task::Eval(*call));
+            }
+            TExprKind::Match { scrutinee, .. } => {
+                self.tasks.push(Task::Select(id));
+                self.tasks.push(Task::Eval(*scrutinee));
+            }
+            TExprKind::Text(_) => unreachable!("text is only inside `print`"),
+            TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
+        }
+        Ok(())
+    }
+
+    /// The operands are known: does the operation.
+    fn apply(&mut self, id: ExprId) -> Step {
+        self.spend(1)?;
+        let e = self.expr(id);
+        let origin = self.origin(e.span);
+        let value = match &e.kind {
+            TExprKind::Array(items) => Value::Array(self.pop_many(items.len())),
+            TExprKind::Repeat { len, .. } => {
+                let elem = self.pop();
+                self.spend(elem.size() * *len as u64 / COPY_PER_STEP)?;
+                Value::Array(vec![elem; *len as usize])
+            }
+            TExprKind::Struct { fields, .. } => Value::Struct(self.pop_fields(fields)),
+            TExprKind::Variant { variant, fields, .. } => Value::Enum { variant: *variant, fields: self.pop_fields(fields) },
+            TExprKind::Unary { op, operand } => match (op, self.pop()) {
+                (UnOp::Not, Value::Bool(b, _)) => Value::Bool(!b, origin),
+                (UnOp::Neg, Value::Float(f, _)) => Value::Float(-f, origin),
+                (UnOp::Neg, Value::Int(n, o)) => match n.checked_neg() {
+                    Some(r) => Value::Int(r, origin),
+                    None => return Err(self.overflow(id, &[(*operand, Value::Int(n, o))])),
+                },
+                (_, other) => unreachable!("the checker allows no such operand: {other:?}"),
+            },
+            TExprKind::Binary { op, lhs, rhs } => {
+                let b = self.pop();
+                let a = self.pop();
+                return self.binary(id, *op, (*lhs, a), (*rhs, b));
+            }
+            TExprKind::Builtin { func, args } => match (func, self.pop()) {
+                (Builtin::Print, value) => {
+                    let text = match value {
+                        Value::Int(n, _) => n.to_string(),
+                        Value::Float(f, _) => float_text(f),
+                        Value::Bool(b, _) => b.to_string(),
+                        other => unreachable!("the checker allows no such argument: {other:?}"),
+                    };
+                    self.out.push_str(&text);
+                    self.out.push('\n');
+                    Value::Unit
+                }
+                (Builtin::Len, _) => {
+                    self.push_len(id, args[0]);
+                    return Ok(());
+                }
+                (Builtin::Sqrt, Value::Float(f, _)) => Value::Float(f.sqrt(), origin),
+                (Builtin::ToFloat, Value::Int(n, _)) => Value::Float(n as f64, origin),
+                (Builtin::ToInt, Value::Float(f, o)) => {
+                    // 2^63 is a Float and the highest Int is not, so the upper
+                    // limit is `<` and the lower one is `>=`. A nan fails both.
+                    const LIMIT: f64 = 9223372036854775808.0;
+                    let cut = f.trunc();
+                    if !(-LIMIT..LIMIT).contains(&cut) {
+                        let (values, made) = self.operands(&[(args[0], Value::Float(f, o))]);
+                        return Err(self.bug("R004", format!("{} does not fit in an Int", float_text(f)), e.span, values, made));
+                    }
+                    Value::Int(cut as i64, origin)
+                }
+                (_, other) => unreachable!("the checker allows no such argument: {other:?}"),
+            },
+            other => unreachable!("not an operation: {other:?}"),
+        };
+        self.values.push(value);
+        Ok(())
+    }
+
+    /// Field values as evaluated, put into the order of the declaration.
+    fn pop_fields(&mut self, fields: &[FieldValue]) -> Vec<Value> {
+        let given = self.pop_many(fields.len());
+        let mut out = vec![Value::Unit; given.len()];
+        for (f, v) in fields.iter().zip(given) {
+            out[f.field as usize] = v;
+        }
+        out
+    }
+
+    fn binary(&mut self, id: ExprId, op: BinOp, a: (ExprId, Value), b: (ExprId, Value)) -> Step {
+        let origin = self.origin(self.expr(id).span);
+        let value = match (op, &a.1, &b.1) {
+            (BinOp::Eq | BinOp::Ne, x, y) => {
+                self.spend(x.size() / COPY_PER_STEP)?;
+                Value::Bool(x.same(y) == (op == BinOp::Eq), origin)
+            }
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x, _), Value::Int(y, _)) => Value::Bool(compare(op, x, y), origin),
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Float(x, _), Value::Float(y, _)) => Value::Bool(compare(op, x, y), origin),
+            (_, Value::Float(x, _), Value::Float(y, _)) => {
+                let r = match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                    _ => unreachable!("the checker allows no such operator on Floats"),
+                };
+                Value::Float(r, origin)
+            }
+            (_, Value::Int(x, _), Value::Int(y, made)) => {
+                if matches!(op, BinOp::Div | BinOp::Rem) && *y == 0 {
+                    // The divisor broke the rule, so its origin counts.
+                    let made = *made;
+                    let (values, _) = self.operands(&[a, b]);
+                    let message = format!("division by zero: {}", self.text(self.expr(id).span));
+                    return Err(self.bug("R002", message, self.expr(id).span, values, Some(made)));
+                }
+                let r = match op {
+                    BinOp::Add => x.checked_add(*y),
+                    BinOp::Sub => x.checked_sub(*y),
+                    BinOp::Mul => x.checked_mul(*y),
+                    BinOp::Div => x.checked_div(*y),
+                    BinOp::Rem => x.checked_rem(*y),
+                    _ => unreachable!("`&&` and `||` have their own tasks"),
+                };
+                match r {
+                    Some(r) => Value::Int(r, origin),
+                    None => return Err(self.overflow(id, &[a, b])),
+                }
+            }
+            (_, x, _) => unreachable!("the checker allows no such operand: {x:?}"),
+        };
+        self.values.push(value);
+        Ok(())
+    }
+
+    fn push_len(&mut self, len: ExprId, array: ExprId) {
+        let Ty::Array { len: n, .. } = self.p.types[self.expr(array).ty as usize] else { unreachable!("only an array has `len`") };
+        self.values.push(Value::Int(n as i64, self.origin(self.expr(len).span)));
+    }
+
+    // ------------------------------------------------------------ paths
+
+    /// For a chain of fields and indexes: whether it starts at a variable or at
+    /// `result`, and how many indexes it has.
+    fn path(&self, mut id: ExprId) -> (bool, usize) {
+        let mut indexes = 0;
+        loop {
+            match self.expr(id).kind {
+                TExprKind::Field { base, .. } => id = base,
+                TExprKind::Index { base, .. } => {
+                    indexes += 1;
+                    id = base;
+                }
+                TExprKind::Local(_) | TExprKind::Result => return (true, indexes),
+                _ => return (false, indexes),
+            }
+        }
+    }
+
+    /// Pushes the indexes of a path, each checked before the next one is
+    /// evaluated. A path that starts at another expression, such as `f()[i]`,
+    /// puts the value of that expression below them.
+    fn eval_path(&mut self, mut id: ExprId) {
+        loop {
+            match self.expr(id).kind {
+                TExprKind::Field { base, .. } => id = base,
+                TExprKind::Index { base, index } => {
+                    self.tasks.push(Task::CheckIndex(id));
+                    self.tasks.push(Task::Eval(index));
+                    id = base;
+                }
+                TExprKind::Local(_) | TExprKind::Result => return,
+                _ => return self.tasks.push(Task::Eval(id)),
+            }
+        }
+    }
+
+    /// Copies the value that a path names. The indexes are on the value stack.
+    fn load(&mut self, id: ExprId) -> Step {
+        let (in_slot, indexes) = self.path(id);
+        let first = self.values.len() - indexes;
+        let result = self.result_slot();
+        let base = self.frame().slots;
+        let from = |root: &TExprKind| match root {
+            TExprKind::Local(l) => &self.slots[base + *l as usize],
+            TExprKind::Result => &self.slots[result],
+            _ => &self.values[first - 1],
+        };
+        let found = follow(self.p, id, &from, &mut self.values[first..].iter());
+        // Not `spend`, because `found` still borrows the machine. The check comes
+        // before the copy, so a copy never costs more than the limit allows.
+        let Some(left) = self.steps.checked_sub(found.size() / COPY_PER_STEP) else {
+            return Err(Box::new(Outcome::NotFinished));
+        };
+        let value = found.clone();
+        self.steps = left;
+        self.values.truncate(if in_slot { first } else { first - 1 });
+        self.values.push(value);
+        Ok(())
+    }
+
+    /// R003 when the last value is not an index of an array of type `ty`. `array`
+    /// gives the source text of the array.
+    fn check_index(&self, index: ExprId, ty: TyId, at: Span, array: impl Fn() -> String) -> Step {
+        let Some(Value::Int(i, made)) = self.values.last() else { unreachable!("an index is an Int") };
+        let Ty::Array { len, .. } = self.p.types[ty as usize] else { unreachable!("only an array has an index") };
+        if (0..len as i64).contains(i) {
+            return Ok(());
+        }
+        let (mut values, _) = self.operands(&[(index, Value::Int(*i, *made))]);
+        values.push((format!("len({})", array()), len.to_string()));
+        Err(self.bug("R003", format!("index {i} is outside an array of length {len}"), at, values, Some(*made)))
+    }
+
+    // ------------------------------------------------------------ reports
+
+    #[cold]
+    fn bug(&self, code: &'static str, message: String, at: Span, values: Vec<(String, String)>, origin: Option<Origin>) -> Box<Outcome> {
+        let func = self.func().name.clone();
+        let name = |f: u32| self.p.funcs[f as usize].name.clone();
+        let mut report = Report::error(code, message, at, None);
+        report.values = values;
+        report.created = origin.map(|o| match o.func {
+            // Inputs are made for the function that `call` runs.
+            INPUT => Created::Input { func: name(self.frames[0].func) },
+            f => Created::At { func: name(f), span: o.span },
+        });
+        report.blame = Some(func.clone());
+        report.func = Some(func);
+        Box::new(Outcome::Bug(report))
+    }
+
+    #[cold]
+    fn overflow(&self, id: ExprId, operands: &[(ExprId, Value)]) -> Box<Outcome> {
+        let span = self.expr(id).span;
+        let (values, origin) = self.operands(operands);
+        self.bug("R001", format!("overflow: the result of {} does not fit in an Int", self.text(span)), span, values, origin)
+    }
+
+    /// Source text on one line, without comments.
+    fn text(&self, span: Span) -> String {
+        let text = self.p.text.get(span.start as usize..span.end as usize).unwrap_or("");
+        // No expression that can be part of a report holds a text literal, so
+        // `//` always starts a comment.
+        let lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim());
+        lines.filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The operands that are not literals, with their source text.
+    fn operands(&self, operands: &[(ExprId, Value)]) -> (Vec<(String, String)>, Option<Origin>) {
+        let named = operands.iter().filter(|(e, _)| !self.is_literal(*e)).map(|(e, v)| (self.text(self.expr(*e).span), self.expr(*e).ty, v));
+        self.listed(named.collect())
+    }
+
+    /// Each variable and field path of a contract, with its value.
+    fn contract_values(&self, expr: ExprId) -> (Vec<(String, String)>, Option<Origin>) {
+        let mut found = vec![];
+        self.find_paths(expr, &mut found);
+        self.listed(found)
+    }
+
+    fn find_paths<'s>(&'s self, id: ExprId, found: &mut Vec<(String, TyId, &'s Value)>) {
+        if let Some((name, value)) = self.field_path(id) {
+            // The arm of a `match` that did not run left its names empty.
+            if !matches!(value, Value::Unit) {
+                found.push((name, self.expr(id).ty, value));
+            }
+            return;
+        }
+        for c in children(self.p, id) {
+            self.find_paths(c, found);
+        }
+    }
+
+    /// `a.b.c` with its value, or `None` for any other expression.
+    fn field_path(&self, id: ExprId) -> Option<(String, &Value)> {
+        match self.expr(id).kind {
+            TExprKind::Local(l) => Some((self.func().locals[l as usize].name.clone(), &self.slots[self.slot(l)])),
+            TExprKind::Result => Some(("result".to_string(), &self.slots[self.result_slot()])),
+            TExprKind::Field { base, field } => {
+                let (name, value) = self.field_path(base)?;
+                let Ty::Struct(s) = self.p.types[self.expr(base).ty as usize] else { unreachable!("only a struct has fields") };
+                let field = field as usize;
+                // An empty base has no parts, see `find_paths`.
+                Some((format!("{name}.{}", self.p.structs[s as usize].fields[field].name), value.parts().get(field).unwrap_or(value)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The lines of a report, each name once, and the origin to show with them:
+    /// the first one that is not a literal, because a computed value explains
+    /// more. If all are literals, the first one.
+    fn listed(&self, found: Vec<(String, TyId, &Value)>) -> (Vec<(String, String)>, Option<Origin>) {
+        let mut values: Vec<(String, String)> = vec![];
+        let mut origins = vec![];
+        for (name, ty, value) in found {
+            if values.iter().all(|(n, _)| *n != name) {
+                values.push((name, value_text(self.p, ty, value)));
+                origins.extend(self.common_origin(value));
+            }
+        }
+        let computed = |o: &Origin| {
+            o.func == INPUT || !self.p.exprs.iter().enumerate().any(|(i, e)| e.span == o.span && self.is_literal(i as ExprId))
+        };
+        let origin = origins.iter().copied().find(computed).or(origins.first().copied());
+        (values, origin)
+    }
+
+    /// The origin of a number. For a larger value: the origin of its first part,
+    /// if all parts were made on the same line.
+    fn common_origin(&self, value: &Value) -> Option<Origin> {
+        let mut first: Option<Origin> = None;
+        let mut rest = vec![value];
+        while let Some(v) = rest.pop() {
+            rest.extend(v.parts().iter().rev());
+            let Some(o) = v.origin() else { continue };
+            match first {
+                None => first = Some(o),
+                Some(f) if f == o || (f.func == o.func && (f.func == INPUT || self.on_one_line(f.span, o.span))) => {}
+                Some(_) => return None,
+            }
+        }
+        first
+    }
+
+    fn on_one_line(&self, a: Span, b: Span) -> bool {
+        let (from, to) = (a.start.min(b.start) as usize, a.start.max(b.start) as usize);
+        self.p.text.get(from..to).is_some_and(|t| !t.contains('\n'))
+    }
+
+    /// A number or Bool as written, also `-1.5`, which is a negated literal.
+    fn is_literal(&self, id: ExprId) -> bool {
+        match self.expr(id).kind {
+            TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) => true,
+            TExprKind::Unary { op: UnOp::Neg, operand } => matches!(self.expr(operand).kind, TExprKind::Float(_)),
+            _ => false,
+        }
+    }
+}
+
+fn compare<T: PartialOrd>(op: BinOp, a: &T, b: &T) -> bool {
+    match op {
+        BinOp::Lt => a < b,
+        BinOp::Le => a <= b,
+        BinOp::Gt => a > b,
+        BinOp::Ge => a >= b,
+        _ => unreachable!("not an ordering"),
+    }
+}
+
+/// An index that `check_index` accepted.
+fn position(index: Option<&Value>) -> usize {
+    match index {
+        Some(Value::Int(i, _)) => *i as usize,
+        other => unreachable!("a checked index is an Int: {other:?}"),
+    }
+}
+
+/// Walks a path from its root to the part it names. The recursion is as deep as
+/// the path is long, at most 200.
+fn follow<'v>(p: &Program, id: ExprId, root: &impl Fn(&TExprKind) -> &'v Value, indexes: &mut std::slice::Iter<Value>) -> &'v Value {
+    match &p.exprs[id as usize].kind {
+        TExprKind::Field { base, field } => &follow(p, *base, root, indexes).parts()[*field as usize],
+        TExprKind::Index { base, .. } => {
+            let array = follow(p, *base, root, indexes);
+            &array.parts()[position(indexes.next())]
+        }
+        other => root(other),
+    }
+}

@@ -70,6 +70,9 @@ pub struct Program {
     pub funcs: Vec<Func>,
     pub exprs: Vec<TExpr>,
     pub stmts: Vec<TStmt>,
+    /// The source text that every span points into. A bug report names its
+    /// values with it.
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]

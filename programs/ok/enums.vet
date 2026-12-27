@@ -1,0 +1,57 @@
+// Enums with and without fields, and `match` as a value and as a statement.
+enum Shape {
+  Empty,
+  Square { side: Int },
+  Box { width: Int, height: Int },
+}
+
+fn area(shape: Shape) -> Int {
+  return match shape {
+    Shape.Empty => 0,
+    Shape.Square { side } => side * side,
+    Shape.Box { height, width } => width * height,
+  };
+}
+
+fn size_class(n: Int) -> Int {
+  match n {
+    -1 => {
+      return 100;
+    }
+    0 => {
+      return 200;
+    }
+    _ => {
+      return 300;
+    }
+  }
+}
+
+pub fn main()
+  effects Console
+{
+  print(area(Shape.Empty));
+  print(area(Shape.Square { side: 4 }));
+  print(area(Shape.Box { width: 3, height: 5 }));
+  print(size_class(-1));
+  print(size_class(0));
+  print(size_class(7));
+  let shape = Shape.Box { width: 8, height: 2 };
+  match shape {
+    Shape.Box { width } => {
+      print("box");
+      print(width);
+    }
+    _ => {
+      print("other");
+    }
+  }
+  match area(shape) > 10 {
+    true => {
+      print("large");
+    }
+    false => {
+      print("small");
+    }
+  }
+}
