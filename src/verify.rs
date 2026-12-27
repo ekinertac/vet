@@ -399,12 +399,20 @@ fn fix(p: &Program, report: &Report) -> Option<String> {
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
         "R012" => {
             let rule = report.message.strip_prefix("contract broken: ")?;
-            let TExprKind::Call { args, .. } = at(|k| matches!(k, TExprKind::Call { .. }))? else { return None };
-            Some(if args.iter().all(|a| is_constant(p, *a)) {
-                format!("use arguments for which `{rule}` holds")
-            } else {
-                format!("check `{rule}` before the call")
-            })
+            let TExprKind::Call { func, args } = at(|k| matches!(k, TExprKind::Call { .. }))? else { return None };
+            let callee = &p.funcs[*func as usize];
+            if args.iter().all(|a| is_constant(p, *a)) {
+                return Some(format!("call `{}` with arguments for which `{rule}` holds", callee.name));
+            }
+            // The rule uses the names of the called function. The caller may not
+            // have them, or may use them for other values.
+            let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
+            let names: Vec<String> = callee.params.iter().zip(args).enumerate()
+                .filter(|(i, (l, a))| uses_local(p, broken, *i as LocalId) && text(**a) != l.name)
+                .map(|(_, (l, a))| format!("`{}` is `{}`", l.name, text(*a)))
+                .collect();
+            let meaning = if names.is_empty() { String::new() } else { format!(", where {}", names.join(" and ")) };
+            Some(format!("check `{rule}` before the call{meaning}"))
         }
         "R013" => {
             let rule = report.message.strip_prefix("contract broken: ")?;
@@ -458,6 +466,10 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
         }
     }
     None
+}
+
+fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {
+    matches!(p.exprs[e as usize].kind, TExprKind::Local(l) if l == local) || children(p, e).into_iter().any(|c| uses_local(p, c, local))
 }
 
 /// True when the value is the same in every run, so no check can change it.

@@ -222,9 +222,13 @@ fn inputs_of_another_function_are_named() {
         "  at        t.g, line 3: inverse(k - 1)\n",
         "  value     n = 0\n",
         "  blame     caller\n",
-        "  fix       check `n != 0` before the call\n",
+        // `g` has another `n`, so the advice must not say only `n != 0`.
+        "  fix       check `n != 0` before the call, where `n` is `k - 1`\n",
         "  replay    vet check t.g --replay",
     ]);
+    // The names that the caller uses too need no explanation.
+    let r = check("caller-names", "fn g(low: Int, high: Int, on: Bool)\n  requires low < high\n{\n}\nfn f(a: Int, high: Int) {\n  g(a - 1, high, true);\n}\n");
+    assert_has(&r, 1, &["  fix       check `low < high` before the call, where `low` is `a - 1`\n"]);
     let text = "fn loop_to(n: Int, zero: Int) -> Int {\n  if n == 3 {\n    return 1 / zero;\n  }\n  if n > 3 || n < 0 {\n    return 0;\n  }\n  return loop_to(n + 1, 0);\n}\nfn f(size: Int) -> Int {\n  if size == 5 {\n    return loop_to(0, 0);\n  }\n  return 0;\n}\n";
     let r = check_with("caller-only", text, &["t.f"]);
     assert_has(&r, 1, &["  at        t.loop_to, line 3: 1 / zero\n", "  value     zero = 0\n  value     size (input of f) = 5\n"]);
@@ -292,7 +296,7 @@ fn a_fix_is_only_given_when_it_is_true() {
     let r = check("fix-len", "fn f(a: [Int; 3]) -> Int {\n  return a[len(a)];\n}\n");
     assert_has(&r, 1, &["  fix       use an index from 0 to 2\n"]);
     let r = check("fix-call", "fn g(n: Int)\n  requires n > 0\n{\n}\nfn f() {\n  g(0);\n}\n");
-    assert_has(&r, 1, &["  fix       use arguments for which `n > 0` holds\n"]);
+    assert_has(&r, 1, &["  fix       call `g` with arguments for which `n > 0` holds\n"]);
 }
 
 // ---------------------------------------------------------------- examples
@@ -359,7 +363,7 @@ fn a_bug_in_an_example_is_that_bug() {
         "error R002: division by zero: 10 / n, in the example f(0) == 1\n",
         "error R012: contract broken: n != 5, in the example f(5) == 1\n",
         "  at        t.f, line 4: f(5)\n",
-        "  fix       use arguments for which `n != 5` holds\n",
+        "  fix       call `f` with arguments for which `n != 5` holds\n",
     ]);
     // The generated inputs find the same division. It has one report.
     assert_eq!(count(&r, "error"), 2, "{}", r.out);

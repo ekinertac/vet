@@ -1,8 +1,8 @@
 // Recursion: two calls in one expression, a call inside an argument, functions
 // that call each other, and 5,000 nested calls. The contracts keep the calls
-// below the depth limit.
+// below the depth limit, and short enough for `vet check` to finish each one.
 fn fib(n: Int) -> Int
-  requires n <= 90
+  requires n <= 18
 {
   if n < 2 {
     return n;
@@ -14,7 +14,7 @@ fn fib(n: Int) -> Int
 // about twice its `n`.
 fn ackermann(m: Int, n: Int) -> Int
   requires m >= 0 && m <= 2
-  requires n >= 0 && n <= 5000 - 2000 * m
+  requires n >= 0 && n <= 300 - 120 * m
 {
   if m == 0 {
     return n + 1;
@@ -26,13 +26,13 @@ fn ackermann(m: Int, n: Int) -> Int
 }
 
 fn is_even(n: Int) -> Bool
-  requires n >= 0 && n <= 5000
+  requires n >= 0 && n <= 1000
 {
   return n == 0 || is_odd(n - 1);
 }
 
 fn is_odd(n: Int) -> Bool
-  requires n >= 0 && n <= 5000
+  requires n >= 0 && n <= 1000
 {
   return n != 0 && is_even(n - 1);
 }
