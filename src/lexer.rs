@@ -54,7 +54,11 @@ impl Source {
     /// 1-based line and column of a byte offset. The column counts characters,
     /// so a reader sees the same number as in an editor.
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let end = (offset as usize).min(self.text.len());
+        let mut end = (offset as usize).min(self.text.len());
+        // An offset inside a multi-byte character counts as that character.
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
         let before = &self.text[..end];
         let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
         let line_start = before.rfind('\n').map_or(0, |i| i + 1);

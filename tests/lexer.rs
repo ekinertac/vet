@@ -98,6 +98,14 @@ fn not_utf8_is_c001() {
 }
 
 #[test]
+fn line_col_inside_multibyte_character_does_not_panic() {
+    let src = Source::new("t.vet", "é = 1\n");
+    // Offset 1 is in the middle of the two-byte `é`: it counts as that character.
+    assert_eq!(src.line_col(1), (1, 1));
+    assert_eq!(src.line_col(2), (1, 2));
+}
+
+#[test]
 fn line_col_and_line_text() {
     let src = Source::new("t.vet", "ab\r\ncdé f\nx");
     assert_eq!(src.line_col(0), (1, 1));

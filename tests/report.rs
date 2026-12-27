@@ -4,11 +4,22 @@
 use vet::lexer::{Source, Span};
 use vet::report::{to_json, to_text, Created, Report, Severity};
 
+// Line numbers match the design spec: `found - skipped` on line 11 and
+// `average(total, count)` on line 14.
 const TEXT: &str = "\
 fn build() {
+  let a = 1;
+  let b = 2;
+  let c = 3;
+  let d = 4;
+  let e = 5;
+  let f = 6;
+  let h = 8;
   let found = 5;
   let skipped = 5;
   let count = found - skipped;
+  let total = 9;
+  let g = 7;
   let avg = average(total, count);
 }
 ";
@@ -40,9 +51,9 @@ fn text_matches_spec() {
     let (report, src) = r012();
     let want = "\
 error R012: contract broken: count > 0
-  at        report.build, line 5: average(total, count)
+  at        report.build, line 14: average(total, count)
   value     count = 0
-  created   report.build, line 4: count = found - skipped
+  created   report.build, line 11: count = found - skipped
   blame     caller
   fix       check count before the call
   replay    vet check report.build --replay r1_8f2c
@@ -192,10 +203,10 @@ fn json_escapes_quotes() {
     assert_eq!(j.get("code"), &json::J::Str("R012".into()));
     assert_eq!(j.get("severity"), &json::J::Str("error".into()));
     assert_eq!(j.get("file"), &json::J::Str("report.vet".into()));
-    assert_eq!(j.get("line"), &json::J::Num(5.0));
+    assert_eq!(j.get("line"), &json::J::Num(14.0));
     assert_eq!(j.get("column"), &json::J::Num(13.0));
     assert_eq!(j.get("values").get("count"), &json::J::Str("0".into()));
-    assert_eq!(j.get("created").get("line"), &json::J::Num(4.0));
+    assert_eq!(j.get("created").get("line"), &json::J::Num(11.0));
 }
 
 #[test]
@@ -210,4 +221,40 @@ fn json_nulls_for_missing_fields() {
     for k in ["func", "created", "blame", "fix", "replay"] {
         assert_eq!(j.get(k), &json::J::Null);
     }
+}
+
+#[test]
+fn at_line_shows_only_first_line_of_multiline_span() {
+    let src = Source::new("a.vet", "let x = f(\n  1,\n  2);\n");
+    let report = Report {
+        code: "C003",
+        severity: Severity::Error,
+        message: "wrong type".into(),
+        at: span_of("let x = f(\n  1,\n  2);\n", "f(\n  1,\n  2)"),
+        func: None,
+        values: vec![],
+        created: None,
+        blame: None,
+        fix: None,
+        replay: None,
+    };
+    assert_eq!(to_text(&report, &src), "error C003: wrong type\n  at        a, line 1: f(\n");
+}
+
+#[test]
+fn at_line_has_no_colon_when_span_is_empty() {
+    let src = Source::new("a.vet", "let x = 1\n");
+    let report = Report {
+        code: "C001",
+        severity: Severity::Error,
+        message: "expected `;`".into(),
+        at: Span { start: 9, end: 9 },
+        func: None,
+        values: vec![],
+        created: None,
+        blame: None,
+        fix: None,
+        replay: None,
+    };
+    assert_eq!(to_text(&report, &src), "error C001: expected `;`\n  at        a, line 1\n");
 }

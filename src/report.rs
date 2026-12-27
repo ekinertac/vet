@@ -81,7 +81,13 @@ pub fn to_text(report: &Report, src: &Source) -> String {
     let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, report.message);
     let place_at = place(src, report.func.as_deref());
     let (line, _) = src.line_col(report.at.start);
-    out.push_str(&format!("  at        {}, line {}: {}\n", place_at, line, span_text(src, report.at)));
+    // Only the first line of the span: a multi-line call would break the layout.
+    let at_text = span_text(src, report.at).lines().next().unwrap_or("").trim_end();
+    if at_text.is_empty() {
+        out.push_str(&format!("  at        {}, line {}\n", place_at, line));
+    } else {
+        out.push_str(&format!("  at        {}, line {}: {}\n", place_at, line, at_text));
+    }
     for (name, value) in &report.values {
         out.push_str(&format!("  value     {name} = {value}\n"));
     }
