@@ -1,0 +1,165 @@
+// Reports: the one shape every compile error, runtime bug and note takes, with
+// text and JSON output. Format is fixed by "Reports" in docs/design.md.
+//
+// Called by: every stage that returns an error, and the CLI (Task 3) that prints.
+// Depends on: `lexer.rs` for `Span` and `Source`.
+//
+// Constraints:
+// - `func` is the bare function name; text output prints `<file stem>.<func>`.
+// - Text output has no trailing blank line; each report ends with one `\n`.
+// - JSON is a single line with a fixed field order. Missing optional fields
+//   are `null`, so a reader never has to test for a missing key.
+// - No JSON library: the crate has no outside dependencies.
+
+use crate::lexer::{Source, Span};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+impl Severity {
+    fn word(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Created {
+    At { func: String, span: Span },
+    Input { func: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub message: String,
+    pub at: Span,
+    pub func: Option<String>,
+    pub values: Vec<(String, String)>,
+    pub created: Option<Created>,
+    pub blame: Option<String>,
+    pub fix: Option<String>,
+    pub replay: Option<String>,
+}
+
+/// File name without directory and extension: `dir/report.vet` gives `report`.
+fn stem(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    base.rsplit_once('.').map_or(base, |(s, _)| s)
+}
+
+fn place(src: &Source, func: Option<&str>) -> String {
+    match func {
+        Some(f) => format!("{}.{}", stem(&src.name), f),
+        None => stem(&src.name).to_string(),
+    }
+}
+
+fn span_text(src: &Source, span: Span) -> &str {
+    let end = (span.end as usize).min(src.text.len());
+    let start = (span.start as usize).min(end);
+    src.text.get(start..end).unwrap_or("")
+}
+
+/// The whole source line of an origin, trimmed, without `let `/`var ` and `;`.
+fn origin_text(src: &Source, span: Span) -> String {
+    let (line, _) = src.line_col(span.start);
+    let t = src.line_text(line).trim();
+    let t = t.strip_prefix("let ").or_else(|| t.strip_prefix("var ")).unwrap_or(t);
+    t.strip_suffix(';').unwrap_or(t).trim().to_string()
+}
+
+pub fn to_text(report: &Report, src: &Source) -> String {
+    let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, report.message);
+    let place_at = place(src, report.func.as_deref());
+    let (line, _) = src.line_col(report.at.start);
+    out.push_str(&format!("  at        {}, line {}: {}\n", place_at, line, span_text(src, report.at)));
+    for (name, value) in &report.values {
+        out.push_str(&format!("  value     {name} = {value}\n"));
+    }
+    match &report.created {
+        Some(Created::At { func, span }) => {
+            let (cline, _) = src.line_col(span.start);
+            out.push_str(&format!(
+                "  created   {}, line {}: {}\n",
+                place(src, Some(func)),
+                cline,
+                origin_text(src, *span)
+            ));
+        }
+        Some(Created::Input { func }) => {
+            out.push_str(&format!("  created   {}, generated input\n", place(src, Some(func))));
+        }
+        None => {}
+    }
+    for (label, field) in [("blame", &report.blame), ("fix", &report.fix), ("replay", &report.replay)] {
+        if let Some(v) = field {
+            out.push_str(&format!("  {label:<10}{v}\n"));
+        }
+    }
+    out
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt(s: &Option<String>) -> String {
+    s.as_deref().map_or("null".to_string(), json_str)
+}
+
+pub fn to_json(report: &Report, src: &Source) -> String {
+    let (line, column) = src.line_col(report.at.start);
+    let values: Vec<String> = report.values.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();
+    let created = match &report.created {
+        None => "null".to_string(),
+        Some(Created::At { func, span }) => {
+            let (l, c) = src.line_col(span.start);
+            format!(
+                "{{\"kind\":\"at\",\"func\":{},\"line\":{},\"column\":{},\"text\":{}}}",
+                json_str(func),
+                l,
+                c,
+                json_str(&origin_text(src, *span))
+            )
+        }
+        Some(Created::Input { func }) => format!("{{\"kind\":\"input\",\"func\":{}}}", json_str(func)),
+    };
+    format!(
+        "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"created\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
+        json_str(report.code),
+        json_str(report.severity.word()),
+        json_str(&report.message),
+        json_str(&src.name),
+        line,
+        column,
+        json_opt(&report.func),
+        values.join(","),
+        created,
+        json_opt(&report.blame),
+        json_opt(&report.fix),
+        json_opt(&report.replay),
+    )
+}

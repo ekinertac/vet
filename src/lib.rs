@@ -1,0 +1,5 @@
+// Library crate for the Vet compiler: one module per stage, so tests and the
+// `vet` binary call the same code. Each stage reads the one before it.
+
+pub mod lexer;
+pub mod report;
