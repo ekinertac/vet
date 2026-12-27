@@ -1,0 +1,184 @@
+# Vet: a language for AI agents
+
+Status: approved 2026-12-27, with bootstrapping added. "Vet" is a working name. Files end in `.vet`. Items marked **(my call)** were not discussed and are easy to change.
+
+## Intent
+
+AI agents write good Rust because its compile errors are exact. Vet applies the same idea to runtime errors. It finds many of them before the program ships, and it reports them as clearly as a compile error.
+
+This is a project for fun. Vet succeeds if agents solve tasks in it with fewer attempts than in Python or Rust, and if its programs run about as fast as Rust.
+
+## Goals
+
+- An agent can learn the language from one short reference file.
+- Each construct has one correct form, and the formatter enforces it.
+- A signature contains everything a caller must know: types, effects, errors and contracts.
+- `vet check` finds type errors and also runs the code with generated inputs.
+- Each error states what broke, where, with which values, who caused it and how to repeat it.
+- Native speed, through generated C and Clang.
+
+## Non-goals
+
+- Short code for its own sake.
+- All the features in the feature list. We take them by milestone.
+- Proof that a program has no errors. Generated inputs can miss rare cases.
+
+## Failure conditions
+
+- `vet check` reports so many false problems that agents ignore it.
+- Agents need more attempts in Vet than in Rust after they read the reference.
+
+## Approaches
+
+| Decision | Chosen | Not chosen |
+| --- | --- | --- |
+| Syntax | Rust-like and strict: familiar to models | Lisp-like tree: easy to parse, but brackets are easy to miscount. Compact symbols: short but unfamiliar |
+| Backend | C, built with Clang: strong optimizer, simple output | LLVM IR directly: more control, more work |
+| Release checks | Safety checks and public contracts | All checks: slow. Safety checks only: logic errors continue silently |
+| Engine for `check` **(my call)** | Interpreter inside the compiler: can record value origins and stop endless loops | Instrumented native code: faster, but harder to trace and stop |
+
+The parser and the syntax tree stay separate from the later stages, so we can change the syntax later.
+
+## Language
+
+```text
+struct Range {
+  low: Int,
+  high: Int,
+}
+
+error MathError {
+  Empty,
+}
+
+pub fn middle(range: Range) -> Int
+  errors MathError
+  requires range.low >= 0
+  ensures result <= range.high
+  example middle(Range { low: 2, high: 6 }) == 4
+{
+  if range.low > range.high {
+    fail MathError.Empty;
+  }
+  return range.low + (range.high - range.low) / 2;
+}
+
+pub fn main()
+  effects Console
+{
+  let value = middle(Range { low: 1, high: 9 }) catch {
+    MathError.Empty => 0,
+  };
+  print(value);
+}
+```
+
+Rules:
+
+- `let` cannot change. `var` can change.
+- Local types are inferred. Signatures always state types.
+- `return` is always written. There is no hidden return value.
+- No implicit conversions, no null, no exceptions, no shadowed names.
+- `match` must cover every case.
+- Signature clauses have a fixed order: `effects`, `errors`, `requires`, `ensures`, `example`.
+- A missing `effects` or `errors` line means none. The compiler checks this, so the reader can trust it.
+- `fail` raises a declared error. `?` passes it to the caller. `catch` handles it.
+- Contracts can only call functions that have no effects.
+- A contract marked `debug` runs only in `check` and tests.
+
+Ownership arrives in milestone 2 with three words: `read`, `edit` and `take`. The compiler infers which value a borrow comes from, so there is no lifetime syntax.
+
+## Errors and bugs
+
+These are different things:
+
+- An **error** is an expected failure, such as a missing file. It is in the signature, and the caller must handle it.
+- A **bug** is a broken rule: a bad index, overflow, division by zero or a broken contract. It stops the program.
+
+Overflow is therefore a bug and not a declared error. This differs from the first syntax sample in our discussion, which used `errors Overflow`.
+
+## `vet check`
+
+1. Parse, then check names, types, effects, errors and missing cases.
+2. Run every `example`.
+3. Generate inputs for each function from its parameter types. Skip inputs that break the function's own `requires`.
+4. Run each input in the interpreter with a step limit.
+5. Reduce each failing input to a small one, then report it.
+
+How results are judged:
+
+- A declared error is a normal result.
+- A broken `requires` in a called function is the caller's bug.
+- A broken `ensures` is the function's own bug.
+- An overflow that needs a number beyond 32 bits is a warning. Without this rule, every `a + b` would fail the check. **(my call)**
+- If most inputs are skipped, the report says that the function was not tested well.
+- Reaching the step limit is reported as "not finished", not as a bug.
+
+Inputs come from a fixed seed, so the same code gives the same result. `--seed` changes it.
+
+## Reports
+
+```text
+error R012: contract broken: count > 0
+  at        report.build, line 14: average(total, count)
+  value     count = 0
+  created   report.build, line 11: count = found - skipped
+  blame     caller
+  fix       check count before the call
+  replay    vet check report.build --replay r1_8f2c
+```
+
+- `C` codes are compile errors and `R` codes are runtime bugs. A code never changes its meaning.
+- `created` shows the operation that produced the value. Only the interpreter records it.
+- `fix` appears only when the compiler has a specific suggestion.
+- `--json` prints the same fields as JSON.
+- A release build reports the code, location, contract and values. It has no `created` or `replay` line.
+
+## Release builds
+
+- Kept: index, overflow and division checks, and contracts on `pub` functions.
+- Removed: contracts on private functions and contracts marked `debug`.
+- The generated C must not use undefined behaviour. Overflow uses Clang's checked arithmetic.
+
+## Commands in milestone 1
+
+`vet check`, `vet run`, `vet build` and `vet fmt`. Exit codes: 0 for success, 1 for problems found, 2 for wrong usage. A built program that stops on a bug exits with 101.
+
+## Milestones
+
+Each milestone is a separate plan and must work before the next one starts.
+
+1. **Core:** `Int`, `Float`, `Bool`, text literals for `print`, structs, enums, errors, `match`, loops, fixed arrays, contracts, examples, generated inputs, reports with origins and replay, C output and formatter.
+2. **Memory:** text, lists, maps, generics and ownership.
+3. **Effects:** files, clock, randomness and environment, each with a fake version for `check`.
+4. **Agent tools:** `show`, `replace` and `callers` by symbol name, packages and permissions.
+5. **Wider use:** tasks, WebAssembly and libraries.
+
+## Bootstrapping
+
+The compiler moves from Rust to Vet while the language grows. The Rust compiler is stage 0.
+
+- **Milestone 1:** all Rust. Vet has no lists, text or files yet, so it cannot hold a compiler. The Rust code stays simple to port: plain structs and enums, indexes instead of references between nodes, no macros of our own, and no outside crates in the compiler.
+- **Milestone 2:** `vet build` can also produce a C library. The lexer and the formatter are ported first, and the Rust compiler links them.
+- **Milestone 3:** the parser, the checks and the C output are ported. File access exists now, so the compiler can become a full Vet program.
+- **Milestone 4:** the interpreter and the input generator are ported. The Rust code is then used only to start from zero.
+
+Rules for each ported part:
+
+- It gives the same output as the Rust version on every test program before the Rust version stops being used.
+- `vet check` runs on it, so the compiler is also our largest test of the language.
+- When the full compiler is in Vet, it must build itself twice with identical C output.
+- The generated C of the last good compiler is kept in the repository, so a new machine needs only Clang.
+
+A language feature enters the compiler's own code only after the previous compiler version supports it.
+
+## How we measure milestone 1
+
+- **Correctness:** every test program gives the same result in the interpreter and in native code.
+- **Early detection:** we write 20 small programs, each with one planted bug. `vet check` must find at least 16, and report no errors in the 20 fixed versions.
+- **Speed:** Fibonacci, prime sieve, n-body and Mandelbrot run within 10% of Rust in release mode with overflow checks on, on the same Mac.
+- **Agents:** one model solves the same 20 tasks in Vet, Rust and Python. We record success, attempts and tokens. This is a measurement, not a pass condition, because milestone 1 has no lists or text handling.
+
+## Left to the builder
+
+Compiler file layout, internal data structures, the input generator's exact strategy, number formatting and the wording of messages.
