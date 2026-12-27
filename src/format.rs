@@ -1,8 +1,8 @@
 // Formatter: prints a syntax tree back as the one canonical text of a program,
 // and puts every comment back.
 //
-// Called by: `cli.rs` (`vet fmt`) and tests. Depends on: `ast.rs` only. The
-// tree has no source text, so line facts come from `Ast::line_starts`.
+// Called by: `cli.rs` (`vet fmt`) and tests. Depends on: `ast.rs` only. It works
+// from the tree and `Ast::line_starts`, and never copies from `Ast::text`.
 // Related: `parser.rs` (`dump` is the test of meaning: format, parse again,
 // compare the dumps) and `design.md` "Language" (the reference layout).
 //

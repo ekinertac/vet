@@ -2,7 +2,8 @@
 // errors (C005, C006), effects (C007), unused declarations (C008), missing
 // `return` (C011), and `?` or `catch` that has nothing to handle (C003).
 //
-// Called by: `types.rs`, at the end of `check_types`.
+// Called by: `types.rs`, at the end of `check_types`. `interp.rs` uses
+// `children` to find the names in a broken contract.
 // Depends on: `typed.rs` (the tree) and `report.rs`.
 //
 // Constraints:

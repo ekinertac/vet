@@ -20,9 +20,9 @@
 //   without a result (`Value::Unit`). `?` and `catch` rely on this.
 // - Evaluation is left to right, see `typed.rs`.
 // - All steps are counted by `spend`. A statement, an operation and a loop round
-//   cost 1, and a copy costs its `Value::size` divided by `COPY_PER_STEP`. Without the
-//   last rule, a loop that copies a large array would run for minutes inside its
-//   step limit.
+//   cost 1. A copy costs its `Value::size` divided by `COPY_PER_STEP` as well, and
+//   a long literal its length divided by the same. Otherwise a loop that copies a
+//   large array would run for minutes inside its step limit.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied.
 //   This is safe because no expression can change a variable.
 // - `print` writes one line: the value and `\n`.
@@ -581,11 +581,15 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Load(id));
                 self.eval_path(id);
             }
+            // Long lists cost more than the one step of `Apply` or `Enter`, or a
+            // loop around a table of 1,000 numbers would hardly count.
             TExprKind::Array(items) => {
+                self.spend(items.len() as u64 / COPY_PER_STEP)?;
                 self.tasks.push(Task::Apply(id));
                 self.eval_all(items.iter().copied());
             }
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => {
+                self.spend(fields.len() as u64 / COPY_PER_STEP)?;
                 self.tasks.push(Task::Apply(id));
                 self.eval_all(fields.iter().map(|f| f.value));
             }
@@ -602,6 +606,7 @@ impl<'a> Machine<'a, '_> {
                 self.eval_all([*lhs, *rhs].into_iter());
             }
             TExprKind::Call { args, .. } => {
+                self.spend(args.len() as u64 / COPY_PER_STEP)?;
                 self.tasks.push(Task::Enter(id));
                 self.eval_all(args.iter().copied());
             }

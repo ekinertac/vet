@@ -516,7 +516,25 @@ fn a_large_copy_costs_steps() {
     assert!(matches!(run_with(text, "f", vec![], 100_000).0, Outcome::Done(Value::Unit)));
 }
 
+#[test]
+fn a_wide_literal_costs_steps() {
+    let items = vec!["0"; 1000].join(", ");
+    let text = format!("fn f() {{\n  for i in 0..2000 {{\n    let a = [{items}];\n  }}\n}}\n");
+    assert!(matches!(run_with(&text, "f", vec![], 100_000).0, Outcome::NotFinished));
+}
+
+#[test]
+fn a_copy_of_nested_values_costs_more_than_one_of_numbers() {
+    // Each element needs two allocations of its own.
+    let text = "struct S {\n  a: [Int; 1],\n}\nfn f() {\n  let a = [S { a: [0] }; 5000];\n  for i in 0..30 {\n    let b = a;\n  }\n}\n";
+    assert!(matches!(run_with(text, "f", vec![], 100_000).0, Outcome::NotFinished));
+    let text = "fn f() {\n  let a = [0; 5000];\n  for i in 0..30 {\n    let b = a;\n  }\n}\n";
+    assert!(matches!(run_with(text, "f", vec![], 100_000).0, Outcome::Done(Value::Unit)));
+}
+
 /// One call sits below many blocks and as many operators as the parser allows.
+/// Only the parser and the checker need the big stack. `call` runs on the thread
+/// of the test, which has 2 MiB.
 #[test]
 fn r006_in_the_deepest_nesting() {
     let deepest = |blocks: usize, parens: usize, chain: usize| {
@@ -527,7 +545,7 @@ fn r006_in_the_deepest_nesting() {
         format!("fn f(n: Int) -> Int {{\n{open}return {value};\n{close}return 0;\n}}\n")
     };
     let parses = |text: &str| parse(&Source::new("t.vet", text)).is_ok();
-    let outcomes = on_big_stack(|| {
+    let programs = on_big_stack(|| {
         // The most levels that still parse, for each shape.
         let most = |make: &dyn Fn(usize) -> String| (1..=200).rev().find(|n| parses(&make(*n))).expect("some depth parses");
         let blocks = most(&|n| deepest(n, 0, 0));
@@ -536,10 +554,11 @@ fn r006_in_the_deepest_nesting() {
         let both = most(&|n| deepest(n, 0, chain));
         assert!(blocks > 90 && parens > 90 && chain > 190, "{blocks} {parens} {chain}");
         [deepest(blocks, 0, 0), deepest(1, parens, 0), deepest(1, 0, chain), deepest(both, 0, chain)]
-            .map(|text| run_with(&text, "f", vec![input(1)], u64::MAX).0)
+            .map(|text| program(&text))
     })
     .expect("the thread starts");
-    for outcome in outcomes {
+    for p in programs {
+        let outcome = call(&p, 0, vec![input(1)], &Limits { steps: u64::MAX, depth: MAX_DEPTH }, &mut String::new());
         assert!(matches!(outcome, Outcome::Bug(ref r) if r.code == "R006"), "{outcome:?}");
     }
 }
