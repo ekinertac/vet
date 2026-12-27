@@ -1,0 +1,38 @@
+// Speed test: the Mandelbrot set. Measures Float arithmetic in a loop that Clang
+// cannot count in advance. The Rust version is mandelbrot.rs, and run.py compares both.
+
+// How many steps the point (cx, cy) stays near zero, at most `limit`.
+fn steps(cx: Float, cy: Float, limit: Int) -> Int {
+  var x = 0.0;
+  var y = 0.0;
+  var n = 0;
+  while n < limit && x * x + y * y <= 4.0 {
+    let next = x * x - y * y + cx;
+    y = 2.0 * x * y + cy;
+    x = next;
+    n = n + 1;
+  }
+  return n;
+}
+
+pub fn main()
+  effects Console
+{
+  let size = 1400;
+  let limit = 200;
+  var inside = 0;
+  var total = 0;
+  for row in 0..size {
+    let cy = 2.0 * to_float(row) / to_float(size) - 1.0;
+    for column in 0..size {
+      let cx = 2.0 * to_float(column) / to_float(size) - 1.5;
+      let n = steps(cx, cy, limit);
+      total = total + n;
+      if n == limit {
+        inside = inside + 1;
+      }
+    }
+  }
+  print(inside);
+  print(total);
+}

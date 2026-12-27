@@ -1,0 +1,41 @@
+// Speed test: prime sieve. Measures index checks and writes to a large array. The
+// Rust version is sieve.rs, and run.py compares both.
+//
+// An array can use at most 1 MiB, so the sieve runs many times. Each run has another
+// limit, so no run can use the result of an earlier one.
+fn count_primes(limit: Int) -> Int
+  requires limit >= 2 && limit <= 1000000
+{
+  var prime = [true; 1000000];
+  prime[0] = false;
+  prime[1] = false;
+  var n = 2;
+  while n * n < limit {
+    if prime[n] {
+      var k = n * n;
+      while k < limit {
+        prime[k] = false;
+        k = k + n;
+      }
+    }
+    n = n + 1;
+  }
+  var count = 0;
+  for i in 0..limit {
+    if prime[i] {
+      count = count + 1;
+    }
+  }
+  return count;
+}
+
+pub fn main()
+  effects Console
+{
+  var total = 0;
+  for round in 0..200 {
+    total = total + count_primes(1000000 - round * 1000);
+  }
+  print(count_primes(1000000));
+  print(total);
+}

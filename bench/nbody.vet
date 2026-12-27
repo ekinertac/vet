@@ -1,0 +1,149 @@
+// Speed test: the n-body problem of the Computer Language Benchmarks Game, with the
+// Sun and the four large planets. Measures Float arithmetic, structs in an array, and
+// passing them to functions. The Rust version is nbody.rs, and run.py compares both.
+struct Body {
+  x: Float,
+  y: Float,
+  z: Float,
+  vx: Float,
+  vy: Float,
+  vz: Float,
+  mass: Float,
+}
+
+fn pi() -> Float {
+  return 3.141592653589793;
+}
+
+fn solar_mass() -> Float {
+  return 4.0 * pi() * pi();
+}
+
+fn days_per_year() -> Float {
+  return 365.24;
+}
+
+fn sun() -> Body {
+  return Body { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: solar_mass() };
+}
+
+fn jupiter() -> Body {
+  return Body {
+    x: 4.841431442464721,
+    y: -1.1603200440274284,
+    z: -0.10362204447112311,
+    vx: 0.001660076642744037 * days_per_year(),
+    vy: 0.007699011184197404 * days_per_year(),
+    vz: -0.0000690460016972063 * days_per_year(),
+    mass: 0.0009547919384243266 * solar_mass(),
+  };
+}
+
+fn saturn() -> Body {
+  return Body {
+    x: 8.34336671824458,
+    y: 4.124798564124305,
+    z: -0.4035234171143214,
+    vx: -0.002767425107264118 * days_per_year(),
+    vy: 0.004998528012349172 * days_per_year(),
+    vz: 0.000023041729757376393 * days_per_year(),
+    mass: 0.0002858859806661308 * solar_mass(),
+  };
+}
+
+fn uranus() -> Body {
+  return Body {
+    x: 12.894369562139131,
+    y: -15.111151401698631,
+    z: -0.22330757889265573,
+    vx: 0.002964601375647616 * days_per_year(),
+    vy: 0.0023784717395948095 * days_per_year(),
+    vz: -0.000029658956854023756 * days_per_year(),
+    mass: 0.00004366244043351563 * solar_mass(),
+  };
+}
+
+fn neptune() -> Body {
+  return Body {
+    x: 15.379697114850917,
+    y: -25.919314609987964,
+    z: 0.17925877295037118,
+    vx: 0.0026806777249038932 * days_per_year(),
+    vy: 0.001628241700382423 * days_per_year(),
+    vz: -0.00009515922545197159 * days_per_year(),
+    mass: 0.000051513890204661145 * solar_mass(),
+  };
+}
+
+// The bodies with a Sun that moves so that the total momentum is zero.
+fn offset_momentum(bodies: [Body; 5]) -> [Body; 5] {
+  var px = 0.0;
+  var py = 0.0;
+  var pz = 0.0;
+  for i in 0..len(bodies) {
+    px = px + bodies[i].vx * bodies[i].mass;
+    py = py + bodies[i].vy * bodies[i].mass;
+    pz = pz + bodies[i].vz * bodies[i].mass;
+  }
+  var next = bodies;
+  next[0].vx = -px / solar_mass();
+  next[0].vy = -py / solar_mass();
+  next[0].vz = -pz / solar_mass();
+  return next;
+}
+
+fn energy(bodies: [Body; 5]) -> Float {
+  var e = 0.0;
+  for i in 0..len(bodies) {
+    let b = bodies[i];
+    e = e + 0.5 * b.mass * (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz);
+    for j in i + 1..len(bodies) {
+      let dx = b.x - bodies[j].x;
+      let dy = b.y - bodies[j].y;
+      let dz = b.z - bodies[j].z;
+      e = e - b.mass * bodies[j].mass / sqrt(dx * dx + dy * dy + dz * dz);
+    }
+  }
+  return e;
+}
+
+fn advance(bodies: [Body; 5], dt: Float) -> [Body; 5] {
+  var next = bodies;
+  for i in 0..len(next) {
+    for j in i + 1..len(next) {
+      let dx = next[i].x - next[j].x;
+      let dy = next[i].y - next[j].y;
+      let dz = next[i].z - next[j].z;
+      let square = dx * dx + dy * dy + dz * dz;
+      let mag = dt / (square * sqrt(square));
+      let mass_i = next[i].mass * mag;
+      let mass_j = next[j].mass * mag;
+      next[i].vx = next[i].vx - dx * mass_j;
+      next[i].vy = next[i].vy - dy * mass_j;
+      next[i].vz = next[i].vz - dz * mass_j;
+      next[j].vx = next[j].vx + dx * mass_i;
+      next[j].vy = next[j].vy + dy * mass_i;
+      next[j].vz = next[j].vz + dz * mass_i;
+    }
+  }
+  for i in 0..len(next) {
+    next[i].x = next[i].x + dt * next[i].vx;
+    next[i].y = next[i].y + dt * next[i].vy;
+    next[i].z = next[i].z + dt * next[i].vz;
+  }
+  return next;
+}
+
+pub fn main()
+  effects Console
+{
+  var bodies = offset_momentum([sun(), jupiter(), saturn(), uranus(), neptune()]);
+  print(energy(bodies));
+  // The energy after 5,000,000 steps is a published value.
+  for part in 0..2 {
+    for step in 0..5000000 {
+      bodies = advance(bodies, 0.01);
+    }
+    print(energy(bodies));
+  }
+}

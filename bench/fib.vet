@@ -1,0 +1,14 @@
+// Speed test: naive Fibonacci. Measures calls, returns and checked arithmetic on Int.
+// The Rust version is fib.rs, and run.py compares both.
+fn fib(n: Int) -> Int {
+  if n < 2 {
+    return n;
+  }
+  return fib(n - 1) + fib(n - 2);
+}
+
+pub fn main()
+  effects Console
+{
+  print(fib(41));
+}
