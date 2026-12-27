@@ -1,0 +1,36 @@
+// Walks over the circle one place at a time and skips the players that are out.
+pub fn main()
+  effects Console
+{
+  var is_out = [false; 30];
+  var left = 30;
+  var step = 3;
+  // The place that was looked at last. The walk starts at the place after it.
+  var place = 29;
+  while left > 1 {
+    var counted = 0;
+    while counted < step {
+      place = (place + 1) % 30;
+      if !is_out[place] {
+        counted = counted + 1;
+      }
+    }
+    is_out[place] = true;
+    let number = place + 1;
+    if left > 25 {
+      print(number);
+    }
+    left = left - 1;
+    if number % 2 == 0 {
+      step = step + 1;
+    } else if step > 2 {
+      step = step - 1;
+    }
+  }
+  for i in 0..30 {
+    if !is_out[i] {
+      print(i + 1);
+    }
+  }
+  print(step);
+}

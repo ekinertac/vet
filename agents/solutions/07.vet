@@ -1,0 +1,220 @@
+struct Account {
+  balance: Int,
+  limit: Int,
+  is_frozen: Bool,
+}
+
+struct Bank {
+  accounts: [Account; 4],
+  fees: Int,
+}
+
+enum Operation {
+  Deposit { to: Int, amount: Int },
+  Withdraw { from: Int, amount: Int },
+  Transfer { from: Int, to: Int, amount: Int },
+  Fee { from: Int, amount: Int },
+  Freeze { account: Int },
+  Unfreeze { account: Int },
+}
+
+error BankError {
+  Unknown,
+  BadAmount,
+  Frozen,
+  NoMoney,
+}
+
+fn is_small(n: Int) -> Bool {
+  return n >= -1000000 && n <= 1000000;
+}
+
+fn is_valid(bank: Bank) -> Bool {
+  for i in 0..4 {
+    if !is_small(bank.accounts[i].balance) || !is_small(bank.accounts[i].limit) {
+      return false;
+    }
+  }
+  return is_small(bank.fees);
+}
+
+fn find(bank: Bank, number: Int) -> Account
+  errors BankError
+{
+  if number < 0 || number > 3 {
+    fail BankError.Unknown;
+  }
+  return bank.accounts[number];
+}
+
+fn check_amount(amount: Int)
+  errors BankError
+{
+  if amount <= 0 {
+    fail BankError.BadAmount;
+  }
+}
+
+fn check_open(account: Account)
+  errors BankError
+{
+  if account.is_frozen {
+    fail BankError.Frozen;
+  }
+}
+
+/// The balance after `amount` was taken.
+fn take(account: Account, amount: Int) -> Int
+  errors BankError
+  requires is_small(account.balance) && is_small(account.limit) && is_small(amount)
+  ensures result >= -account.limit
+{
+  if account.balance - amount < -account.limit {
+    fail BankError.NoMoney;
+  }
+  return account.balance - amount;
+}
+
+fn amount_of(operation: Operation) -> Int {
+  return match operation {
+    Operation.Deposit { amount } => amount,
+    Operation.Withdraw { amount } => amount,
+    Operation.Transfer { amount } => amount,
+    Operation.Fee { amount } => amount,
+    _ => 0,
+  };
+}
+
+fn apply(bank: Bank, operation: Operation) -> Bank
+  errors BankError
+  requires is_valid(bank) && is_small(amount_of(operation))
+{
+  var new = bank;
+  match operation {
+    Operation.Deposit { to, amount } => {
+      let account = find(bank, to)?;
+      check_amount(amount)?;
+      check_open(account)?;
+      new.accounts[to].balance = account.balance + amount;
+    }
+    Operation.Withdraw { from, amount } => {
+      let account = find(bank, from)?;
+      check_amount(amount)?;
+      check_open(account)?;
+      new.accounts[from].balance = take(account, amount)?;
+    }
+    Operation.Transfer { from, to, amount } => {
+      let source = find(bank, from)?;
+      let target = find(bank, to)?;
+      check_amount(amount)?;
+      check_open(source)?;
+      check_open(target)?;
+      new.accounts[from].balance = take(source, amount)?;
+      new.accounts[to].balance = new.accounts[to].balance + amount;
+    }
+    Operation.Fee { from, amount } => {
+      let account = find(bank, from)?;
+      var taken = account.balance + account.limit;
+      if amount < taken {
+        taken = amount;
+      }
+      new.accounts[from].balance = account.balance - taken;
+      new.fees = bank.fees + taken;
+    }
+    Operation.Freeze { account } => {
+      find(bank, account)?;
+      new.accounts[account].is_frozen = true;
+    }
+    Operation.Unfreeze { account } => {
+      find(bank, account)?;
+      new.accounts[account].is_frozen = false;
+    }
+  }
+  return new;
+}
+
+/// 0 when the operation works, or the number of the reason.
+fn reason(bank: Bank, operation: Operation) -> Int
+  requires is_valid(bank) && is_small(amount_of(operation))
+{
+  let failed = Bank { accounts: bank.accounts, fees: -1 };
+  let unknown = apply(bank, operation) catch {
+    BankError.Unknown => failed,
+    _ => bank,
+  };
+  let bad = apply(bank, operation) catch {
+    BankError.BadAmount => failed,
+    _ => bank,
+  };
+  let frozen = apply(bank, operation) catch {
+    BankError.Frozen => failed,
+    _ => bank,
+  };
+  let empty = apply(bank, operation) catch {
+    BankError.NoMoney => failed,
+    _ => bank,
+  };
+  if unknown == failed {
+    return 1;
+  } else if bad == failed {
+    return 2;
+  } else if frozen == failed {
+    return 3;
+  } else if empty == failed {
+    return 4;
+  }
+  return 0;
+}
+
+pub fn main()
+  effects Console
+{
+  let operations = [
+    Operation.Deposit { to: 0, amount: 200 },
+    Operation.Withdraw { from: 1, amount: 160 },
+    Operation.Withdraw { from: 1, amount: 20 },
+    Operation.Transfer { from: 3, to: 2, amount: 1000 },
+    Operation.Freeze { account: 2 },
+    Operation.Transfer { from: 2, to: 0, amount: 100 },
+    Operation.Deposit { to: 2, amount: 50 },
+    Operation.Withdraw { from: 4, amount: 10 },
+    Operation.Deposit { to: 1, amount: 0 },
+    Operation.Transfer { from: 0, to: 5, amount: -5 },
+    Operation.Fee { from: 3, amount: 150 },
+    Operation.Unfreeze { account: 2 },
+    Operation.Transfer { from: 2, to: 3, amount: 400 },
+    Operation.Freeze { account: 0 },
+    Operation.Transfer { from: 3, to: 0, amount: 1 },
+    Operation.Withdraw { from: 0, amount: 0 },
+    Operation.Fee { from: 1, amount: 100 },
+    Operation.Fee { from: 1, amount: 5 },
+    Operation.Unfreeze { account: 0 },
+    Operation.Transfer { from: 1, to: 0, amount: 1 },
+    Operation.Withdraw { from: 2, amount: 600 },
+    Operation.Withdraw { from: 2, amount: 1 },
+    Operation.Freeze { account: 7 },
+    Operation.Transfer { from: 0, to: 1, amount: 75 },
+  ];
+  let empty = Account { balance: 0, limit: 0, is_frozen: false };
+  var bank = Bank { accounts: [empty; 4], fees: 0 };
+  let balances = [500, 120, 0, 900];
+  let limits = [0, 50, 0, 200];
+  for i in 0..4 {
+    bank.accounts[i] = Account { balance: balances[i], limit: limits[i], is_frozen: false };
+  }
+  var reasons = [0; 5];
+  for i in 0..len(operations) {
+    let number = reason(bank, operations[i]);
+    reasons[number] = reasons[number] + 1;
+    bank = apply(bank, operations[i]) catch {
+      _ => bank,
+    };
+  }
+  for i in 0..4 {
+    print(bank.accounts[i].balance);
+  }
+  for i in 1..5 {
+    print(reasons[i]);
+  }
+  print(bank.fees);
+}

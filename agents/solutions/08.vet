@@ -1,0 +1,76 @@
+fn neighbours(age: [[Int; 12]; 12], row: Int, column: Int) -> Int
+  requires row >= 0 && row < 12
+  requires column >= 0 && column < 12
+  ensures result >= 0 && result <= 8
+{
+  var count = 0;
+  for down in 11..14 {
+    for right in 11..14 {
+      if (down != 12 || right != 12) && age[(row + down) % 12][(column + right) % 12] > 0 {
+        count = count + 1;
+      }
+    }
+  }
+  return count;
+}
+
+fn count_living(age: [[Int; 12]; 12]) -> Int {
+  var count = 0;
+  for row in 0..12 {
+    for column in 0..12 {
+      if age[row][column] > 0 {
+        count = count + 1;
+      }
+    }
+  }
+  return count;
+}
+
+pub fn main()
+  effects Console
+{
+  let rows = [0, 0, 1, 1, 2, 2, 2, 3, 4, 4, 4, 5, 5, 7, 7, 8, 8, 9, 9, 9, 10, 11, 11, 11];
+  let columns = [3, 7, 1, 11, 2, 4, 11, 4, 1, 4, 7, 3, 5, 7, 11, 1, 2, 3, 9, 11, 0, 0, 3, 6];
+  var age = [[0; 12]; 12];
+  for i in 0..len(rows) {
+    age[rows[i]][columns[i]] = 1;
+  }
+  var most = count_living(age);
+  var most_at = 0;
+  var died_old = 0;
+  for generation in 1..21 {
+    var next = [[0; 12]; 12];
+    for row in 0..12 {
+      for column in 0..12 {
+        let near = neighbours(age, row, column);
+        let now = age[row][column];
+        if now == 0 && near == 3 {
+          next[row][column] = 1;
+        } else if now > 0 && (near == 2 || near == 3) {
+          if now == 5 {
+            died_old = died_old + 1;
+          } else {
+            next[row][column] = now + 1;
+          }
+        }
+      }
+    }
+    age = next;
+    let living = count_living(age);
+    if living > most {
+      most = living;
+      most_at = generation;
+    }
+  }
+  var sum = 0;
+  for row in 0..12 {
+    for column in 0..12 {
+      sum = sum + age[row][column];
+    }
+  }
+  print(count_living(age));
+  print(sum);
+  print(most);
+  print(most_at);
+  print(died_old);
+}

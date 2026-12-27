@@ -1,0 +1,148 @@
+// There are no queue arrays. Each process that joins a queue gets the next ticket,
+// so the first of a queue is the one with the lowest ticket.
+enum State {
+  // Not arrived, or at the disk.
+  Away,
+  Ready,
+  Running,
+  Finished,
+}
+
+struct Process {
+  state: State,
+  base: Int,
+  priority: Int,
+  ticket: Int,
+  joined: Int,
+  // The time at which the process joins a queue next.
+  wakes: Int,
+  disk: Int,
+  left: Int,
+  second: Int,
+  is_second: Bool,
+}
+
+fn process(arrival: Int, base: Int, first: Int, disk: Int, second: Int) -> Process {
+  return Process {
+    state: State.Away,
+    base: base,
+    priority: base,
+    ticket: 0,
+    joined: 0,
+    wakes: arrival,
+    disk: disk,
+    left: first,
+    second: second,
+    is_second: false,
+  };
+}
+
+fn join(p: Process, priority: Int, time: Int, ticket: Int) -> Process {
+  var new = p;
+  new.state = State.Ready;
+  new.priority = priority;
+  new.joined = time;
+  new.ticket = ticket;
+  return new;
+}
+
+/// The next process to run, or -1.
+fn first_ready(all: [Process; 6]) -> Int
+  ensures result >= -1 && result < 6
+{
+  var best = -1;
+  for i in 0..6 {
+    if all[i].state == State.Ready {
+      if best == -1 {
+        best = i;
+      } else if all[i].priority < all[best].priority {
+        best = i;
+      } else if all[i].priority == all[best].priority && all[i].ticket < all[best].ticket {
+        best = i;
+      }
+    }
+  }
+  return best;
+}
+
+pub fn main()
+  effects Console
+{
+  var all = [
+    process(0, 2, 7, 4, 3),
+    process(1, 1, 4, 6, 5),
+    process(2, 0, 2, 3, 2),
+    process(3, 1, 6, 2, 1),
+    process(10, 0, 3, 5, 4),
+    process(12, 2, 2, 9, 6),
+  ];
+  var finish = [0; 6];
+  var tickets = 0;
+  var running = -1;
+  var worked = 0;
+  var starts = 0;
+  var idle = 0;
+  var raised = 0;
+  var stopped = 0;
+  var finished = 0;
+  var t = 0;
+  while finished < 6 {
+    for i in 0..6 {
+      if all[i].state == State.Away && all[i].wakes == t {
+        tickets = tickets + 1;
+        all[i] = join(all[i], all[i].base, t, tickets);
+      }
+    }
+    for i in 0..6 {
+      if all[i].state == State.Ready && all[i].priority > 0 && all[i].joined == t - 8 {
+        tickets = tickets + 1;
+        all[i] = join(all[i], all[i].priority - 1, t, tickets);
+        raised = raised + 1;
+      }
+    }
+    let next = first_ready(all);
+    if running >= 0 && next >= 0 && all[next].priority < all[running].priority {
+      tickets = tickets + 1;
+      all[running] = join(all[running], all[running].priority, t, tickets);
+      running = -1;
+      stopped = stopped + 1;
+    }
+    if running == -1 && next >= 0 {
+      running = next;
+      all[running].state = State.Running;
+      worked = 0;
+      starts = starts + 1;
+    }
+    if running == -1 {
+      idle = idle + 1;
+    } else {
+      worked = worked + 1;
+      all[running].left = all[running].left - 1;
+      if all[running].left == 0 {
+        if all[running].is_second {
+          all[running].state = State.Finished;
+          finish[running] = t + 1;
+          finished = finished + 1;
+        } else {
+          all[running].state = State.Away;
+          all[running].wakes = t + 1 + all[running].disk;
+          all[running].left = all[running].second;
+          all[running].is_second = true;
+        }
+        running = -1;
+      } else if worked == 3 {
+        tickets = tickets + 1;
+        all[running] = join(all[running], all[running].priority, t + 1, tickets);
+        running = -1;
+      }
+    }
+    t = t + 1;
+  }
+  for i in 0..6 {
+    print(finish[i]);
+  }
+  print(starts);
+  print(idle);
+  print(raised);
+  print(stopped);
+}

@@ -1,0 +1,92 @@
+struct Date {
+  year: Int,
+  month: Int,
+  day: Int,
+}
+
+fn is_leap(year: Int) -> Bool
+  example is_leap(5)
+  example !is_leap(45)
+  example is_leap(180)
+{
+  if year % 45 == 0 {
+    return year % 180 == 0;
+  }
+  return year % 5 == 0;
+}
+
+fn month_days(year: Int, month: Int) -> Int
+  requires month >= 1 && month <= 10
+  ensures result >= 36 && result <= 38
+{
+  if month == 10 && is_leap(year) {
+    return 38;
+  }
+  if month % 2 == 0 {
+    return 37;
+  }
+  return 36;
+}
+
+/// Leap years before `year`, counted by division.
+fn leaps_before(year: Int) -> Int
+  requires year >= 1
+{
+  let last = year - 1;
+  return last / 5 - last / 45 + last / 180;
+}
+
+/// Days from the first day of year 1.
+fn day_number(date: Date) -> Int
+  requires date.year >= 1 && date.year <= 10000
+  requires date.month >= 1 && date.month <= 10
+  requires date.day >= 1 && date.day <= month_days(date.year, date.month)
+  ensures result >= 0
+  example day_number(Date { year: 2, month: 1, day: 1 }) == 365
+{
+  var days = (date.year - 1) * 365 + leaps_before(date.year) + date.day - 1;
+  for month in 1..date.month {
+    days = days + month_days(date.year, month);
+  }
+  return days;
+}
+
+fn after(date: Date, days: Int) -> Date
+  requires date.month >= 1 && date.month <= 10
+  requires date.day >= 1 && date.day <= 38
+  requires date.year >= 1 && date.year <= 10000
+  requires days >= 0 && days <= 10000
+{
+  var now = date;
+  now.day = now.day + days;
+  while now.day > month_days(now.year, now.month) {
+    now.day = now.day - month_days(now.year, now.month);
+    now.month = now.month + 1;
+    if now.month > 10 {
+      now.month = 1;
+      now.year = now.year + 1;
+    }
+  }
+  return now;
+}
+
+pub fn main()
+  effects Console
+{
+  let a = Date { year: 187, month: 4, day: 21 };
+  let b = Date { year: 360, month: 10, day: 38 };
+  print(day_number(a) % 8);
+  print(day_number(b) % 8);
+  print(day_number(b) - day_number(a));
+  let later = after(a, 10000);
+  print(later.year);
+  print(later.month);
+  print(later.day);
+  var count = 0;
+  for year in 1..501 {
+    if day_number(Date { year: year, month: 1, day: 1 }) % 8 == 0 {
+      count = count + 1;
+    }
+  }
+  print(count);
+}

@@ -1,0 +1,170 @@
+enum Kind {
+  Soldier,
+  Guard,
+  Archer,
+  Healer,
+}
+
+struct Unit {
+  kind: Kind,
+  health: Int,
+  most: Int,
+  attack: Int,
+  armor: Int,
+}
+
+fn unit(kind: Kind, health: Int, attack: Int, armor: Int) -> Unit {
+  return Unit { kind: kind, health: health, most: health, attack: attack, armor: armor };
+}
+
+fn is_unit(n: Int) -> Bool {
+  return n >= 0 && n < 8;
+}
+
+/// The enemy of unit `me` with the lowest health, or -1.
+fn weakest(units: [Unit; 8], me: Int, only_guards: Bool) -> Int
+  requires is_unit(me)
+  ensures result >= -1 && result < 8
+{
+  var best = -1;
+  for i in 0..8 {
+    let fits = i / 4 != me / 4 && units[i].health > 0
+      && (!only_guards || units[i].kind == Kind.Guard);
+    if fits && (best == -1 || units[i].health < units[best].health) {
+      best = i;
+    }
+  }
+  return best;
+}
+
+fn soldier_target(units: [Unit; 8], me: Int) -> Int
+  requires is_unit(me)
+{
+  let guard = weakest(units, me, true);
+  if guard >= 0 {
+    return guard;
+  }
+  return weakest(units, me, false);
+}
+
+fn archer_target(units: [Unit; 8], me: Int) -> Int
+  requires is_unit(me)
+{
+  var best = -1;
+  for i in 0..8 {
+    if i / 4 != me / 4 && units[i].health > 0 {
+      best = i;
+    }
+  }
+  return best;
+}
+
+/// The living unit on the side of `me` that misses the most health.
+fn most_hurt(units: [Unit; 8], me: Int) -> Int
+  requires is_unit(me)
+  requires units[me].health > 0
+  ensures units[result].health > 0
+{
+  var best = me;
+  for turn in 0..4 {
+    let i = me / 4 * 4 + turn;
+    if units[i].health > 0 {
+      let missing = units[i].most - units[i].health;
+      let most = units[best].most - units[best].health;
+      if missing > most || missing == most && i < best {
+        best = i;
+      }
+    }
+  }
+  return best;
+}
+
+fn damage(power: Int, armor: Int) -> Int
+  requires power >= 0 && power <= 1000
+  requires armor >= 0 && armor <= 1000
+  ensures result >= 1
+{
+  if power - armor < 1 {
+    return 1;
+  }
+  return power - armor;
+}
+
+pub fn main()
+  effects Console
+{
+  var units = [
+    unit(Kind.Soldier, 30, 9, 3),
+    unit(Kind.Guard, 42, 5, 5),
+    unit(Kind.Archer, 18, 11, 1),
+    unit(Kind.Healer, 20, 6, 1),
+    unit(Kind.Soldier, 34, 10, 2),
+    unit(Kind.Archer, 16, 12, 0),
+    unit(Kind.Healer, 22, 7, 2),
+    unit(Kind.Guard, 38, 6, 4),
+  ];
+  // The units by speed: 7, 7, 6, 5, 4, 4, 2, 1.
+  let order = [2, 5, 4, 0, 3, 6, 1, 7];
+  var winner = 2;
+  var round = 0;
+  var healed = 0;
+  var attacks = 0;
+  while winner == 2 && round < 40 {
+    round = round + 1;
+    for turn in 0..8 {
+      let me = order[turn];
+      if units[me].health > 0 && winner == 2 {
+        var power = units[me].attack;
+        var target = -1;
+        var armor_part = 1;
+        match units[me].kind {
+          Kind.Soldier => {
+            target = soldier_target(units, me);
+            if round % 3 == 0 {
+              power = power + 4;
+            }
+          }
+          Kind.Guard => {
+            target = weakest(units, me, false);
+          }
+          Kind.Archer => {
+            target = archer_target(units, me);
+            armor_part = 2;
+          }
+          Kind.Healer => {
+            let ally = most_hurt(units, me);
+            var gain = units[ally].most - units[ally].health;
+            if gain == 0 {
+              target = soldier_target(units, me);
+              power = power / 2;
+            } else {
+              if gain > power {
+                gain = power;
+              }
+              units[ally].health = units[ally].health + gain;
+              healed = healed + gain;
+            }
+          }
+        }
+        if target >= 0 {
+          attacks = attacks + 1;
+          let left = units[target].health - damage(power, units[target].armor / armor_part);
+          units[target].health = left;
+          if left < 0 {
+            units[target].health = 0;
+          }
+          if weakest(units, me, false) == -1 {
+            winner = me / 4;
+          }
+        }
+      }
+    }
+  }
+  print(winner);
+  print(round);
+  for i in 0..8 {
+    print(units[i].health);
+  }
+  print(healed);
+  print(attacks);
+}

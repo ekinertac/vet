@@ -1,0 +1,86 @@
+struct Line {
+  quantity: Int,
+  price: Int,
+  discount: Int,
+  class: Int,
+}
+
+fn line(quantity: Int, price: Int, discount: Int, class: Int) -> Line {
+  return Line { quantity: quantity, price: price, discount: discount, class: class };
+}
+
+fn net(item: Line) -> Int
+  requires item.quantity >= 0 && item.quantity <= 1000
+  requires item.price >= 0 && item.price <= 1000000
+  requires item.discount >= 0 && item.discount <= 100
+  example net(line(1, 5, 50, 0)) == 3
+{
+  return (item.quantity * item.price * (100 - item.discount) + 50) / 100;
+}
+
+/// `amount` times `rate` per 1000, with a half rounded to the even number.
+fn tax(amount: Int, rate: Int) -> Int
+  requires amount >= 0 && amount <= 1000000000
+  requires rate >= 0 && rate <= 1000
+  example tax(125, 100) == 12
+  example tax(135, 100) == 14
+  example tax(126, 100) == 13
+{
+  let whole = amount * rate / 1000;
+  let rest = amount * rate % 1000;
+  if rest > 500 || rest == 500 && whole % 2 == 1 {
+    return whole + 1;
+  }
+  return whole;
+}
+
+pub fn main()
+  effects Console
+{
+  let lines = [
+    line(3, 1999, 0, 0),
+    line(7, 333, 15, 1),
+    line(1, 25050, 8, 0),
+    line(2, 551, 0, 2),
+    line(2, 4575, 33, 1),
+    line(5, 1010, 5, 2),
+  ];
+  let rates = [210, 85, 55];
+  var sums = [0; 3];
+  var all = 0;
+  for i in 0..len(lines) {
+    let amount = net(lines[i]);
+    sums[lines[i].class] = sums[lines[i].class] + amount;
+    all = all + amount;
+  }
+  print(all);
+  var total = all + 1000;
+  for i in 0..3 {
+    let cents = tax(sums[i], rates[i]);
+    print(cents);
+    total = total + cents;
+  }
+  print((total + 2) / 5 * 5);
+  var shares = [0; 6];
+  var rests = [0; 6];
+  var left = 1000;
+  for i in 0..6 {
+    shares[i] = net(lines[i]) * 1000 / all;
+    rests[i] = net(lines[i]) * 1000 % all;
+    left = left - shares[i];
+  }
+  while left > 0 {
+    var best = 0;
+    for i in 1..6 {
+      if rests[i] > rests[best] {
+        best = i;
+      }
+    }
+    shares[best] = shares[best] + 1;
+    rests[best] = -1;
+    left = left - 1;
+  }
+  for i in 0..6 {
+    print(shares[i]);
+  }
+}

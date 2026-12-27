@@ -1,0 +1,254 @@
+enum Op {
+  Set { a: Int, value: Int },
+  Add { a: Int, b: Int },
+  Sub { a: Int, b: Int },
+  Mul { a: Int, b: Int },
+  Div { a: Int, b: Int },
+  Load { a: Int, b: Int },
+  Store { a: Int, b: Int },
+  Push { a: Int },
+  Pop { a: Int },
+  Jump { to: Int },
+  Call { to: Int },
+  Return,
+  Handler { to: Int },
+  Halt,
+}
+
+struct Machine {
+  r: [Int; 4],
+  memory: [Int; 16],
+  stack: [Int; 6],
+  height: Int,
+  pc: Int,
+  // -1 when no handler is set.
+  handler: Int,
+}
+
+error Stop {
+  Halted,
+  Trap { number: Int },
+}
+
+fn push(m: Machine, value: Int) -> Machine
+  errors Stop
+  requires m.height >= 0 && m.height <= 6
+{
+  if m.height == 6 {
+    fail Stop.Trap { number: 3 };
+  }
+  var new = m;
+  new.stack[m.height] = value;
+  new.height = m.height + 1;
+  return new;
+}
+
+/// The machine without its top number. The number is still in `stack[height]`.
+fn pop(m: Machine) -> Machine
+  errors Stop
+  requires m.height >= 0 && m.height <= 6
+  ensures result.height >= 0 && result.height < 6
+{
+  if m.height == 0 {
+    fail Stop.Trap { number: 4 };
+  }
+  var new = m;
+  new.height = m.height - 1;
+  return new;
+}
+
+fn check_address(address: Int)
+  errors Stop
+{
+  if address < 0 || address > 15 {
+    fail Stop.Trap { number: 2 };
+  }
+}
+
+fn is_register(n: Int) -> Bool {
+  return n >= 0 && n < 4;
+}
+
+fn is_valid(op: Op) -> Bool {
+  return match op {
+    Op.Set { a } => is_register(a),
+    Op.Add { a, b } => is_register(a) && is_register(b),
+    Op.Sub { a, b } => is_register(a) && is_register(b),
+    Op.Mul { a, b } => is_register(a) && is_register(b),
+    Op.Div { a, b } => is_register(a) && is_register(b),
+    Op.Load { a, b } => is_register(a) && is_register(b),
+    Op.Store { a, b } => is_register(a) && is_register(b),
+    Op.Push { a } => is_register(a),
+    Op.Pop { a } => is_register(a),
+    _ => true,
+  };
+}
+
+fn is_small(m: Machine) -> Bool {
+  for i in 0..4 {
+    if m.r[i] < -1000000000 || m.r[i] > 1000000000 {
+      return false;
+    }
+  }
+  return m.pc >= 0 && m.pc <= 1000;
+}
+
+fn step(m: Machine, op: Op) -> Machine
+  errors Stop
+  requires is_valid(op)
+  requires is_small(m)
+  requires m.height >= 0 && m.height <= 6
+{
+  var new = m;
+  new.pc = m.pc + 1;
+  match op {
+    Op.Set { a, value } => {
+      new.r[a] = value;
+    }
+    Op.Add { a, b } => {
+      new.r[a] = m.r[a] + m.r[b];
+    }
+    Op.Sub { a, b } => {
+      new.r[a] = m.r[a] - m.r[b];
+    }
+    Op.Mul { a, b } => {
+      new.r[a] = m.r[a] * m.r[b];
+    }
+    Op.Div { a, b } => {
+      if m.r[b] == 0 {
+        fail Stop.Trap { number: 1 };
+      }
+      new.r[a] = m.r[a] / m.r[b];
+    }
+    Op.Load { a, b } => {
+      check_address(m.r[b])?;
+      new.r[a] = m.memory[m.r[b]];
+    }
+    Op.Store { a, b } => {
+      check_address(m.r[b])?;
+      new.memory[m.r[b]] = m.r[a];
+    }
+    Op.Push { a } => {
+      new = push(new, m.r[a])?;
+    }
+    Op.Pop { a } => {
+      new = pop(new)?;
+      new.r[a] = new.stack[new.height];
+    }
+    Op.Jump { to } => {
+      new.pc = to;
+    }
+    Op.Call { to } => {
+      new = push(new, new.pc)?;
+      new.pc = to;
+    }
+    Op.Return => {
+      new = pop(new)?;
+      new.pc = new.stack[new.height];
+    }
+    Op.Handler { to } => {
+      new.handler = to;
+    }
+    Op.Halt => {
+      fail Stop.Halted;
+    }
+  }
+  return new;
+}
+
+/// 0 for a halt, the number of a trap, or -1 when the step works.
+fn stop_reason(m: Machine, op: Op) -> Int
+  requires is_valid(op)
+  requires is_small(m)
+  requires m.height >= 0 && m.height <= 6
+{
+  // The pc of a machine that did a step is never -1 here.
+  var failed = m;
+  failed.pc = -1;
+  failed.handler = -1;
+  let next = step(m, op) catch {
+    Stop.Halted => with_code(failed, 0),
+    Stop.Trap { number } => with_code(failed, number),
+  };
+  if next.pc == -1 {
+    return next.handler;
+  }
+  return -1;
+}
+
+fn with_code(m: Machine, code: Int) -> Machine {
+  var new = m;
+  new.handler = code;
+  return new;
+}
+
+pub fn main()
+  effects Console
+{
+  let program = [
+    Op.Set { a: 0, value: 1 },
+    Op.Set { a: 1, value: 0 },
+    Op.Set { a: 2, value: 3 },
+    Op.Set { a: 3, value: 1 },
+    Op.Handler { to: 9 },
+    Op.Store { a: 0, b: 1 },
+    Op.Mul { a: 0, b: 2 },
+    Op.Add { a: 1, b: 3 },
+    Op.Jump { to: 5 },
+    Op.Set { a: 1, value: 5 },
+    Op.Load { a: 0, b: 1 },
+    Op.Set { a: 1, value: 0 },
+    Op.Set { a: 2, value: 1 },
+    Op.Handler { to: 20 },
+    Op.Call { to: 16 },
+    Op.Halt,
+    Op.Add { a: 1, b: 0 },
+    Op.Sub { a: 0, b: 2 },
+    Op.Call { to: 16 },
+    Op.Return,
+    Op.Pop { a: 0 },
+    Op.Add { a: 1, b: 0 },
+    Op.Push { a: 3 },
+    Op.Set { a: 0, value: 0 },
+    Op.Handler { to: 27 },
+    Op.Div { a: 1, b: 0 },
+    Op.Halt,
+    Op.Add { a: 1, b: 3 },
+    Op.Set { a: 0, value: 7 },
+    Op.Div { a: 1, b: 0 },
+    Op.Store { a: 1, b: 0 },
+    Op.Pop { a: 0 },
+    Op.Add { a: 2, b: 0 },
+    Op.Jump { to: 31 },
+  ];
+  var m = Machine { r: [0; 4], memory: [0; 16], stack: [0; 6], height: 0, pc: 0, handler: -1 };
+  var reason = 9;
+  var steps = 0;
+  while steps < 1000 {
+    let op = program[m.pc];
+    steps = steps + 1;
+    let code = stop_reason(m, op);
+    if code == -1 {
+      m = step(m, op) catch {
+        _ => m,
+      };
+    } else if code == 0 || m.handler == -1 {
+      reason = code;
+      break;
+    } else {
+      m.r[3] = code;
+      m.pc = m.handler;
+      m.handler = -1;
+    }
+  }
+  print(reason);
+  print(steps);
+  for i in 0..4 {
+    print(m.r[i]);
+  }
+  var sum = 0;
+  for i in 0..16 {
+    sum = sum + m.memory[i];
+  }
+  print(sum);
+}

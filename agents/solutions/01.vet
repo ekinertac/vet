@@ -1,0 +1,37 @@
+fn distance(a: Int, b: Int) -> Int
+  requires a >= 0 && a <= 100
+  requires b >= 0 && b <= 100
+{
+  if a > b {
+    return a - b;
+  }
+  return b - a;
+}
+
+pub fn main()
+  effects Console
+{
+  let stops = [0, 4, 1, 7, 7, 2, 9, 3, 3, 0, 5];
+  var floors = 0;
+  var time = 0;
+  var turns = 0;
+  var was_up = true;
+  for i in 1..len(stops) {
+    let steps = distance(stops[i - 1], stops[i]);
+    if steps == 0 {
+      time = time + 5;
+    } else {
+      let is_up = stops[i] > stops[i - 1];
+      // The first movement is up, as `was_up` says, so it is not a change.
+      if is_up != was_up {
+        turns = turns + 1;
+      }
+      was_up = is_up;
+      floors = floors + steps;
+      time = time + 3 * steps + 8;
+    }
+  }
+  print(floors);
+  print(time);
+  print(turns);
+}

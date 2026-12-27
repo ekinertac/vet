@@ -1,0 +1,110 @@
+enum Command {
+  Left,
+  Right,
+  // Backward when `cells` is negative.
+  Move { cells: Int },
+  Jump,
+}
+
+struct Place {
+  row: Int,
+  column: Int,
+}
+
+fn is_inside(place: Place) -> Bool {
+  return place.row >= 0 && place.row < 8 && place.column >= 0 && place.column < 8;
+}
+
+fn is_wall(place: Place) -> Bool {
+  let rows = [0, 1, 2, 3, 3, 4, 5, 6, 6, 7];
+  let columns = [4, 1, 5, 2, 3, 6, 0, 3, 4, 7];
+  for i in 0..len(rows) {
+    if rows[i] == place.row && columns[i] == place.column {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The place that is `cells` cells away in one direction.
+fn ahead(place: Place, way: Int, cells: Int) -> Place
+  requires is_inside(place)
+  requires way >= 0 && way < 4
+  requires cells >= -2 && cells <= 2
+{
+  let down = [-1, 0, 1, 0];
+  let right = [0, 1, 0, -1];
+  return Place { row: place.row + down[way] * cells, column: place.column + right[way] * cells };
+}
+
+pub fn main()
+  effects Console
+{
+  let program = [
+    Command.Move { cells: 3 },
+    Command.Right,
+    Command.Move { cells: 4 },
+    Command.Left,
+    Command.Jump,
+    Command.Move { cells: 2 },
+    Command.Left,
+    Command.Move { cells: -3 },
+    Command.Right,
+    Command.Move { cells: 5 },
+    Command.Jump,
+    Command.Right,
+    Command.Move { cells: 1 },
+  ];
+  var place = Place { row: 0, column: 0 };
+  var way = 1;
+  var bumps = 0;
+  var seen = [[false; 8]; 8];
+  seen[0][0] = true;
+  for n in 0..3 * len(program) {
+    var stride = 0;
+    var times = 0;
+    match program[n % len(program)] {
+      Command.Left => {
+        way = (way + 3) % 4;
+      }
+      Command.Right => {
+        way = (way + 1) % 4;
+      }
+      Command.Jump => {
+        stride = 2;
+        times = 1;
+      }
+      Command.Move { cells } => {
+        stride = 1;
+        times = cells;
+        if cells < 0 {
+          stride = -1;
+          times = -cells;
+        }
+      }
+    }
+    while times > 0 {
+      let next = ahead(place, way, stride);
+      if !is_inside(next) || is_wall(next) {
+        bumps = bumps + 1;
+        break;
+      }
+      place = next;
+      seen[place.row][place.column] = true;
+      times = times - 1;
+    }
+  }
+  print(place.row);
+  print(place.column);
+  print(way);
+  print(bumps);
+  var count = 0;
+  for row in 0..8 {
+    for column in 0..8 {
+      if seen[row][column] {
+        count = count + 1;
+      }
+    }
+  }
+  print(count);
+}

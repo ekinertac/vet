@@ -1,0 +1,78 @@
+// Marks each used minute, so nothing must be sorted.
+struct Booking {
+  room: Int,
+  start: Int,
+  end: Int,
+}
+
+fn book(room: Int, start: Int, end: Int) -> Booking {
+  return Booking { room: room, start: start, end: end };
+}
+
+pub fn main()
+  effects Console
+{
+  let bookings = [
+    book(0, 540, 600),
+    book(1, 510, 570),
+    book(2, 900, 960),
+    book(0, 600, 630),
+    book(1, 560, 640),
+    book(0, 720, 780),
+    book(2, 495, 525),
+    book(1, 1000, 1040),
+    book(0, 750, 765),
+    book(2, 660, 700),
+    book(1, 690, 730),
+    book(0, 1005, 1020),
+    book(2, 930, 990),
+    book(1, 900, 905),
+    book(2, 700, 710),
+    book(0, 610, 620),
+  ];
+  var used = [[false; 1440]; 3];
+  for i in 0..len(bookings) {
+    let booking = bookings[i];
+    for minute in booking.start..booking.end {
+      used[booking.room][minute] = true;
+    }
+  }
+  for room in 0..3 {
+    var minutes = 0;
+    var blocks = 0;
+    for minute in 1..1440 {
+      if used[room][minute] {
+        minutes = minutes + 1;
+        if !used[room][minute - 1] {
+          blocks = blocks + 1;
+        }
+      }
+    }
+    print(minutes);
+    print(blocks);
+  }
+  var best_start = 0;
+  var best_length = 0;
+  var length = 0;
+  for minute in 480..1080 {
+    if used[0][minute] || used[1][minute] || used[2][minute] {
+      length = 0;
+    } else {
+      length = length + 1;
+      if length > best_length {
+        best_length = length;
+        best_start = minute + 1 - length;
+      }
+    }
+  }
+  print(best_start);
+  print(best_length);
+  var shared = 0;
+  for minute in 0..1440 {
+    if used[0][minute] && used[1][minute]
+      || used[2][minute] && (used[0][minute] || used[1][minute]) {
+      shared = shared + 1;
+    }
+  }
+  print(shared);
+}

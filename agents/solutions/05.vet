@@ -1,0 +1,37 @@
+// Walks forward and turns right when the next cell is outside or already visited.
+fn is_free(seen: [[Bool; 7]; 5], row: Int, column: Int) -> Bool {
+  return row >= 0 && row < 5 && column >= 0 && column < 7 && !seen[row][column];
+}
+
+pub fn main()
+  effects Console
+{
+  let down = [0, 1, 0, -1];
+  let right = [1, 0, -1, 0];
+  var seen = [[false; 7]; 5];
+  var row = 0;
+  var column = 0;
+  var way = 0;
+  var sum = 0;
+  var rises = 0;
+  var before = 1000;
+  for visit in 1..36 {
+    let value = (row * 37 + column * 53 + row * column * 11) % 100;
+    seen[row][column] = true;
+    if visit == 10 || visit == 20 || visit == 30 {
+      print(value);
+    }
+    sum = sum + value * visit;
+    if value > before {
+      rises = rises + 1;
+    }
+    before = value;
+    if !is_free(seen, row + down[way], column + right[way]) {
+      way = (way + 1) % 4;
+    }
+    row = row + down[way];
+    column = column + right[way];
+  }
+  print(sum);
+  print(rises);
+}

@@ -1,0 +1,153 @@
+// A hand becomes one number: the category first, then five ranks as digits of a
+// number with base 15. So comparing hands is comparing numbers.
+struct Card {
+  // 0 is the joker.
+  rank: Int,
+  suit: Int,
+}
+
+fn card(rank: Int, suit: Int) -> Card {
+  return Card { rank: rank, suit: suit };
+}
+
+fn is_real(cards: [Card; 5]) -> Bool {
+  for i in 0..5 {
+    if cards[i].rank < 2 || cards[i].rank > 14 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn rank_counts(cards: [Card; 5]) -> [Int; 15]
+  requires is_real(cards)
+{
+  var counts = [0; 15];
+  for i in 0..5 {
+    counts[cards[i].rank] = counts[cards[i].rank] + 1;
+  }
+  return counts;
+}
+
+/// The top card of a straight, or 0.
+fn straight_top(counts: [Int; 15]) -> Int {
+  for low in 2..11 {
+    var is_straight = true;
+    for rank in low..low + 5 {
+      if counts[rank] != 1 {
+        is_straight = false;
+      }
+    }
+    if is_straight {
+      return low + 4;
+    }
+  }
+  if counts[14] == 1 && counts[2] == 1 && counts[3] == 1 && counts[4] == 1 && counts[5] == 1 {
+    return 5;
+  }
+  return 0;
+}
+
+fn score(cards: [Card; 5]) -> Int
+  requires is_real(cards)
+  example score([card(8, 0), card(5, 0), card(8, 1), card(14, 0), card(5, 1)]) / 759375 == 2
+{
+  let counts = rank_counts(cards);
+  // `groups[n]` is how many ranks occur n times.
+  var groups = [0; 6];
+  var list = 0;
+  for turn in 0..5 {
+    let times = 5 - turn;
+    for down in 0..13 {
+      let rank = 14 - down;
+      if counts[rank] == times {
+        groups[times] = groups[times] + 1;
+        for i in 0..times {
+          list = list * 15 + rank;
+        }
+      }
+    }
+  }
+  var is_flush = true;
+  for i in 1..5 {
+    if cards[i].suit != cards[0].suit {
+      is_flush = false;
+    }
+  }
+  let top = straight_top(counts);
+  var category = 0;
+  if groups[5] == 1 {
+    category = 9;
+  } else if top > 0 && is_flush {
+    category = 8;
+    list = top;
+  } else if groups[4] == 1 {
+    category = 7;
+  } else if groups[3] == 1 && groups[2] == 1 {
+    category = 6;
+  } else if is_flush {
+    category = 5;
+  } else if top > 0 {
+    category = 4;
+    list = top;
+  } else if groups[3] == 1 {
+    category = 3;
+  } else {
+    category = groups[2];
+  }
+  return category * 759375 + list;
+}
+
+fn best_score(cards: [Card; 5]) -> Int
+  requires is_real([cards[0], cards[1], cards[2], cards[3], card(2, 0)])
+  requires cards[4].rank == 0 || cards[4].rank >= 2 && cards[4].rank <= 14
+{
+  if cards[4].rank != 0 {
+    return score(cards);
+  }
+  var best = 0;
+  var tried = cards;
+  for rank in 2..15 {
+    for suit in 0..4 {
+      tried[4] = card(rank, suit);
+      let now = score(tried);
+      if now > best {
+        best = now;
+      }
+    }
+  }
+  return best;
+}
+
+pub fn main()
+  effects Console
+{
+  let joker = card(0, 0);
+  let hands = [
+    [card(10, 0), card(11, 0), card(12, 0), card(13, 0), joker],
+    [card(2, 1), card(3, 0), card(4, 2), card(5, 3), joker],
+    [card(9, 0), card(9, 1), card(13, 2), card(13, 3), joker],
+    [card(14, 0), card(14, 1), card(14, 2), card(14, 3), joker],
+    [card(14, 1), card(2, 2), card(3, 3), card(4, 0), card(5, 0)],
+    [card(13, 0), card(9, 2), card(13, 1), card(9, 3), card(13, 2)],
+    [card(14, 1), card(10, 1), card(7, 1), card(4, 1), joker],
+    [card(14, 2), card(13, 2), card(9, 2), card(6, 2), card(3, 2)],
+    [card(14, 2), card(8, 3), card(14, 3), card(5, 0), card(8, 1)],
+    [card(12, 0), card(9, 1), card(6, 2), card(3, 3), joker],
+  ];
+  var scores = [0; 10];
+  for i in 0..10 {
+    scores[i] = best_score(hands[i]);
+    print(scores[i] / 759375);
+  }
+  for place in 0..10 {
+    var best = 0;
+    for i in 1..10 {
+      if scores[i] > scores[best] {
+        best = i;
+      }
+    }
+    print(best + 1);
+    scores[best] = -1;
+  }
+}

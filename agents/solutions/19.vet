@@ -1,0 +1,89 @@
+// `times[place][battery][paid]` is the smallest number of minutes. Each round uses
+// every road and every charge once, until nothing gets faster.
+struct Road {
+  a: Int,
+  b: Int,
+  length: Int,
+  toll: Int,
+}
+
+fn road(a: Int, b: Int, length: Int, toll: Int) -> Road {
+  return Road { a: a, b: b, length: length, toll: toll };
+}
+
+pub fn main()
+  effects Console
+{
+  let roads = [
+    road(0, 1, 3, 1),
+    road(0, 2, 10, 0),
+    road(0, 3, 3, 3),
+    road(1, 2, 5, 0),
+    road(1, 4, 8, 3),
+    road(2, 5, 10, 0),
+    road(3, 4, 4, 0),
+    road(3, 6, 4, 1),
+    road(4, 7, 7, 1),
+    road(5, 6, 11, 1),
+    road(5, 8, 9, 3),
+    road(6, 7, 6, 0),
+    road(6, 9, 4, 2),
+    road(7, 9, 3, 0),
+    road(8, 9, 4, 2),
+  ];
+  let never = 1000000;
+  var times = [[[never; 7]; 13]; 10];
+  times[0][12][0] = 0;
+  var is_changed = true;
+  while is_changed {
+    is_changed = false;
+    for battery in 0..13 {
+      for paid in 0..7 {
+        for r in 0..2 * len(roads) {
+          let one = roads[r / 2];
+          var from = one.a;
+          var to = one.b;
+          if r % 2 == 1 {
+            from = one.b;
+            to = one.a;
+          }
+          let time = times[from][battery][paid] + one.length;
+          if time < never && battery >= one.length && paid + one.toll <= 6 {
+            if time < times[to][battery - one.length][paid + one.toll] {
+              times[to][battery - one.length][paid + one.toll] = time;
+              is_changed = true;
+            }
+          }
+        }
+        for place in 0..10 {
+          if (place == 2 || place == 5 || place == 6) && battery < 12 {
+            let time = times[place][battery][paid] + 2;
+            if time < never && time < times[place][battery + 1][paid] {
+              times[place][battery + 1][paid] = time;
+              is_changed = true;
+            }
+          }
+        }
+      }
+    }
+  }
+  var best = never;
+  var fullest = 0;
+  for budget in 0..7 {
+    for battery in 0..13 {
+      let time = times[9][battery][budget];
+      if time < best {
+        best = time;
+        fullest = battery;
+      } else if time == best && battery > fullest {
+        fullest = battery;
+      }
+    }
+    if best == never {
+      print(-1);
+    } else {
+      print(best);
+    }
+  }
+  print(fullest);
+}

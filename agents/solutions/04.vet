@@ -1,0 +1,55 @@
+struct Heater {
+  is_on: Bool,
+  // The first minute in which the next switch is allowed.
+  free_from: Int,
+}
+
+fn decide(heater: Heater, room: Int, minute: Int) -> Heater
+  requires minute >= 0 && minute <= 600
+{
+  if minute < heater.free_from {
+    return heater;
+  }
+  if !heater.is_on && room < 195 || heater.is_on && room > 215 {
+    return Heater { is_on: !heater.is_on, free_from: minute + 10 };
+  }
+  return heater;
+}
+
+pub fn main()
+  effects Console
+{
+  var room = 180;
+  var heater = Heater { is_on: false, free_from: 0 };
+  var on_minutes = 0;
+  var starts = 0;
+  var highest = 0;
+  var lowest = 10000;
+  for minute in 1..601 {
+    let next = decide(heater, room, minute);
+    if next.is_on && !heater.is_on {
+      starts = starts + 1;
+    }
+    heater = next;
+    var outside = 40;
+    if minute >= 300 {
+      outside = 90;
+    }
+    room = room - (room - outside) / 25;
+    if heater.is_on {
+      room = room + 12;
+      on_minutes = on_minutes + 1;
+    }
+    if room > highest {
+      highest = room;
+    }
+    if room < lowest {
+      lowest = room;
+    }
+  }
+  print(on_minutes);
+  print(starts);
+  print(highest);
+  print(lowest);
+  print(room);
+}

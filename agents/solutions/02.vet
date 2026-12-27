@@ -1,0 +1,52 @@
+// `best[n]` is built from the smaller amounts, upwards.
+fn best_counts() -> [Int; 100] {
+  let coins = [1, 7, 10, 22];
+  var best = [0; 100];
+  for n in 1..len(best) {
+    best[n] = n;
+    for c in 0..len(coins) {
+      if coins[c] <= n && best[n - coins[c]] + 1 < best[n] {
+        best[n] = best[n - coins[c]] + 1;
+      }
+    }
+  }
+  return best;
+}
+
+fn simple_count(amount: Int) -> Int
+  requires amount >= 0 && amount < 100
+  ensures result <= amount
+{
+  var rest = amount;
+  var count = 0;
+  while rest > 0 {
+    if rest >= 22 {
+      rest = rest - 22;
+    } else if rest >= 10 {
+      rest = rest - 10;
+    } else if rest >= 7 {
+      rest = rest - 7;
+    } else {
+      rest = rest - 1;
+    }
+    count = count + 1;
+  }
+  return count;
+}
+
+pub fn main()
+  effects Console
+{
+  let best = best_counts();
+  let amounts = [14, 21, 29, 44, 61];
+  for i in 0..len(amounts) {
+    print(best[amounts[i]]);
+  }
+  var worse = 0;
+  for n in 1..100 {
+    if simple_count(n) > best[n] {
+      worse = worse + 1;
+    }
+  }
+  print(worse);
+}

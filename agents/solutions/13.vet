@@ -1,0 +1,115 @@
+// All times are minutes since day 0, 0:00.
+fn at(day: Int, hour: Int, minute: Int) -> Int
+  requires day >= 0 && day <= 10
+  requires hour >= 0 && hour <= 24
+  requires minute >= 0 && minute < 60
+{
+  return (day * 24 + hour) * 60 + minute;
+}
+
+fn is_time(n: Int) -> Bool {
+  return n >= 0 && n <= 20000;
+}
+
+/// Minutes that two periods have in common.
+fn common(start: Int, end: Int, low: Int, high: Int) -> Int
+  requires is_time(start) && is_time(end) && is_time(low) && is_time(high)
+  ensures result >= 0
+{
+  var from = start;
+  if low > from {
+    from = low;
+  }
+  var to = end;
+  if high < to {
+    to = high;
+  }
+  if from >= to {
+    return 0;
+  }
+  return to - from;
+}
+
+fn blocks(minutes: Int, size: Int, cents: Int) -> Int
+  requires minutes >= 0 && minutes <= 1440
+  requires size > 0 && size <= 60
+  requires cents >= 0 && cents <= 100
+  example blocks(20, 20, 50) == 50
+  example blocks(21, 20, 50) == 100
+{
+  return (minutes + size - 1) / size * cents;
+}
+
+fn day_cost(start: Int, end: Int, day: Int) -> Int
+  requires is_time(start) && is_time(end)
+  requires day >= 0 && day <= 10
+  ensures result >= 0 && result <= 1200
+{
+  let midnight = day * 1440;
+  var cost = 0;
+  if common(start, end, midnight, midnight + 480) > 0 {
+    cost = 200;
+  }
+  let minutes = common(start, end, midnight + 480, midnight + 1080);
+  if day % 7 >= 5 {
+    cost = cost + blocks(minutes, 30, 40);
+  } else {
+    cost = cost + blocks(minutes, 20, 50);
+  }
+  cost = cost + blocks(common(start, end, midnight + 1080, midnight + 1440), 30, 40);
+  if cost > 1200 {
+    return 1200;
+  }
+  return cost;
+}
+
+fn fee(start: Int, end: Int) -> Int
+  requires is_time(start) && is_time(end)
+{
+  if end - start <= 15 {
+    return 0;
+  }
+  var total = 0;
+  var days = 0;
+  for day in 0..11 {
+    let cost = day_cost(start, end, day);
+    if cost > 0 {
+      days = days + 1;
+    }
+    total = total + cost;
+  }
+  if days >= 3 {
+    return total * 9 / 10;
+  }
+  return total;
+}
+
+pub fn main()
+  effects Console
+{
+  let starts = [
+    at(0, 7, 50),
+    at(1, 7, 50),
+    at(2, 8, 0),
+    at(4, 17, 15),
+    at(5, 12, 10),
+    at(3, 23, 59),
+    at(6, 18, 0),
+  ];
+  let ends = [
+    at(0, 8, 5),
+    at(1, 8, 6),
+    at(3, 0, 0),
+    at(5, 9, 1),
+    at(7, 8, 30),
+    at(6, 0, 0),
+    at(6, 21, 31),
+  ];
+  var sum = 0;
+  for i in 0..len(starts) {
+    let cost = fee(starts[i], ends[i]);
+    print(cost);
+    sum = sum + cost;
+  }
+  print(sum);
+}
