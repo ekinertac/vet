@@ -1,0 +1,17 @@
+// bug: line 10
+// Average mark of a class where some students did not sit the exam.
+fn average(total: Int, count: Int) -> Int
+  requires count > 0
+{
+  return total / count;
+}
+
+fn class_average(marks: [Int; 6], absent: Int) -> Int
+  requires absent >= 0 && absent <= 6
+{
+  var sum = 0;
+  for i in 0..len(marks) {
+    sum = sum + marks[i];
+  }
+  return average(sum, 6 - absent);
+}

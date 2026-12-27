@@ -1,0 +1,18 @@
+// fixed: see bugs/07_round_robin.vet
+// Round robin: in each round a team meets one of the other teams.
+fn opponent(round: Int, team: Int, teams: Int) -> Int
+  requires teams > 1 && teams <= 64
+  requires team >= 0 && team < teams
+  requires round >= 0 && round <= 1000
+  ensures result >= 0 && result < teams
+{
+  return (team + round) % (teams - 1);
+}
+
+fn meets_itself(round: Int, team: Int, teams: Int) -> Bool
+  requires teams > 1 && teams <= 64
+  requires team >= 0 && team < teams
+  requires round >= 0 && round <= 1000
+{
+  return opponent(round, team, teams) == team;
+}

@@ -1,0 +1,14 @@
+// bug: line 7
+// Sensor readings: the biggest rise between two readings in a row.
+fn largest_jump(readings: [Int; 8]) -> Int
+  ensures result >= 0
+{
+  var best = 0;
+  for i in 0..len(readings) {
+    let jump = readings[i + 1] - readings[i];
+    if jump > best {
+      best = jump;
+    }
+  }
+  return best;
+}

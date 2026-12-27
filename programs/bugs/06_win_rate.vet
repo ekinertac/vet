@@ -1,0 +1,17 @@
+// bug: line 9
+// Win rate of a team as a whole percent.
+fn win_rate(wins: Int, losses: Int) -> Int
+  requires wins >= 0 && wins <= 10000
+  requires losses >= 0 && losses <= 10000
+  ensures result >= 0 && result <= 100
+{
+  let games = wins + losses;
+  return wins * 100 / games;
+}
+
+fn is_winning(wins: Int, losses: Int) -> Bool
+  requires wins >= 0 && wins <= 10000
+  requires losses >= 0 && losses <= 10000
+{
+  return win_rate(wins, losses) > 50;
+}

@@ -1,0 +1,21 @@
+// fixed: see bugs/15_health.vet
+// Hit points of a game character after damage. Health never goes below zero.
+fn after_hit(health: Int, damage: Int, max_health: Int) -> Int
+  requires max_health > 0 && max_health <= 1000
+  requires health >= 0 && health <= max_health
+  requires damage >= 0 && damage <= 5000
+  ensures result >= 0 && result <= max_health
+{
+  if damage >= health {
+    return 0;
+  }
+  return health - damage;
+}
+
+fn is_dead(health: Int, damage: Int, max_health: Int) -> Bool
+  requires max_health > 0 && max_health <= 1000
+  requires health >= 0 && health <= max_health
+  requires damage >= 0 && damage <= 5000
+{
+  return after_hit(health, damage, max_health) == 0;
+}

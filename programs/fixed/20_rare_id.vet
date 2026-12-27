@@ -1,0 +1,14 @@
+// fixed: see bugs/20_rare_id.vet
+// Shards spread ids over servers. The first id of the second block is the
+// block size times 4096, and it is handled by the router, not by a shard.
+fn first_routed() -> Int {
+  let block = 4096 * 4096;
+  return block * 4096 + 17;
+}
+
+fn shard_load(id: Int, requests: Int) -> Int
+  requires requests >= 0 && requests <= 1000000
+  requires id != first_routed()
+{
+  return requests / (id - first_routed());
+}

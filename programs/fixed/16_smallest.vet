@@ -1,0 +1,18 @@
+// fixed: see bugs/16_smallest.vet
+// The cheapest of five quoted prices.
+fn cheapest(prices: [Int; 5]) -> Int
+  ensures result <= prices[0]
+  ensures result <= prices[4]
+{
+  var best = prices[0];
+  for i in 1..len(prices) {
+    if prices[i] < best {
+      best = prices[i];
+    }
+  }
+  return best;
+}
+
+fn saving(prices: [Int; 5]) -> Int {
+  return prices[0] - cheapest(prices);
+}

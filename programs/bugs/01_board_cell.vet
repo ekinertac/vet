@@ -1,0 +1,17 @@
+// bug: line 4
+// A 3x3 board kept in one array, read by row and column.
+fn cell_at(board: [Int; 9], row: Int, col: Int) -> Int
+  requires row >= 0 && col >= 0
+{
+  return board[row * 3 + col];
+}
+
+fn row_total(board: [Int; 9], row: Int) -> Int
+  requires row >= 0 && row < 3
+{
+  var sum = 0;
+  for col in 0..3 {
+    sum = sum + cell_at(board, row, col);
+  }
+  return sum;
+}

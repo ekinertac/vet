@@ -1,0 +1,16 @@
+// fixed: see bugs/18_countdown.vet
+// Turns left in a game: the sum of the numbers from n down to 1.
+fn turn_points(n: Int) -> Int
+  requires n <= 1000
+{
+  if n <= 0 {
+    return 0;
+  }
+  return n + turn_points(n - 1);
+}
+
+fn bonus(n: Int) -> Int
+  requires n >= 0 && n <= 1000
+{
+  return turn_points(n) / 2;
+}

@@ -1,0 +1,25 @@
+// bug: line 15
+// A queue of 8 slots kept in an array. `head` is the oldest item.
+struct Queue {
+  items: [Int; 8],
+  head: Int,
+  count: Int,
+}
+
+fn push(queue: Queue, value: Int) -> Queue
+  requires queue.head >= 0 && queue.head < 8
+  requires queue.count >= 0 && queue.count < 8
+  ensures result.count == queue.count + 1
+{
+  var next = queue;
+  next.items[queue.head + queue.count] = value;
+  next.count = queue.count + 1;
+  return next;
+}
+
+fn pop(queue: Queue) -> Int
+  requires queue.head >= 0 && queue.head < 8
+  requires queue.count > 0
+{
+  return queue.items[queue.head];
+}

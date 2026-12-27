@@ -1,0 +1,17 @@
+// fixed: see bugs/14_discount.vet
+// Price in cents after a percent discount.
+fn discounted(price: Int, percent: Int) -> Int
+  requires price >= 0 && price <= 100000000
+  requires percent >= 0 && percent <= 100
+  ensures result >= 0 && result <= price
+{
+  return price * (100 - percent) / 100;
+}
+
+fn total_after_discount(first: Int, second: Int, percent: Int) -> Int
+  requires first >= 0 && first <= 100000000
+  requires second >= 0 && second <= 100000000
+  requires percent >= 0 && percent <= 100
+{
+  return discounted(first, percent) + discounted(second, percent);
+}

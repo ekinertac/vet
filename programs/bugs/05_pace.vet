@@ -1,0 +1,16 @@
+// bug: line 4
+// Running pace: metres covered per second between two checkpoints.
+fn pace(metres: Int, start: Int, end: Int) -> Int
+  requires start >= 0 && start <= end
+  requires metres >= 0
+  ensures result >= 0
+{
+  return metres / (end - start);
+}
+
+fn is_fast(metres: Int, start: Int, end: Int) -> Bool
+  requires start >= 0 && start < end
+  requires metres >= 0
+{
+  return pace(metres, start, end) >= 4;
+}

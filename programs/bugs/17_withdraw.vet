@@ -1,0 +1,20 @@
+// bug: line 9
+// An ATM withdrawal costs a fee of 1 unit. A withdrawal that cannot be paid is refused.
+fn withdraw(balance: Int, amount: Int) -> Int
+  requires balance >= 0 && balance <= 1000000000
+  requires amount >= 0 && amount <= 1000000000
+  ensures result >= 0 && result <= balance
+{
+  let total = amount + 1;
+  if amount > balance {
+    return balance;
+  }
+  return balance - total;
+}
+
+fn can_withdraw(balance: Int, amount: Int) -> Bool
+  requires balance >= 0 && balance <= 1000000000
+  requires amount >= 0 && amount <= 1000000000
+{
+  return withdraw(balance, amount) < balance;
+}

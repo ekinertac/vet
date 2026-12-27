@@ -1,0 +1,18 @@
+// fixed: see bugs/08_factorial.vet
+// Number of ways to order n items in a queue.
+fn orderings(n: Int) -> Int
+  requires n >= 0 && n <= 20
+  ensures result >= 1
+{
+  var total = 1;
+  for i in 1..n + 1 {
+    total = total * i;
+  }
+  return total;
+}
+
+fn pairs_in_order(n: Int) -> Int
+  requires n >= 0 && n <= 20
+{
+  return orderings(n) / 2;
+}

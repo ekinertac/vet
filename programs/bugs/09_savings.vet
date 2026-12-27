@@ -1,0 +1,19 @@
+// bug: line 4
+// Savings balance after some years of yearly interest, in whole currency units.
+fn balance_after(start: Int, rate_percent: Int, years: Int) -> Int
+  requires start >= 0 && rate_percent >= 0 && years >= 0
+  ensures result >= start
+{
+  var balance = start;
+  for year in 0..years {
+    balance = balance + balance * rate_percent / 100;
+  }
+  return balance;
+}
+
+fn doubled(start: Int, years: Int) -> Bool
+  requires start >= 1 && start <= 1000000
+  requires years >= 0 && years <= 30
+{
+  return balance_after(start, 10, years) >= start * 2;
+}

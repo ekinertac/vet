@@ -1,0 +1,15 @@
+// fixed: see bugs/12_shop_stock.vet
+// A shop reserves stock for a cart and for gift wrapping extras.
+fn reserve(available: Int, wanted: Int) -> Int
+  requires wanted >= 0 && wanted <= available
+  ensures result >= 0
+{
+  return available - wanted;
+}
+
+fn checkout(stock: Int, cart: Int, extras: Int) -> Int
+  requires stock >= 0 && cart >= 0 && extras >= 0
+  requires cart + extras <= stock
+{
+  return reserve(stock, cart + extras);
+}

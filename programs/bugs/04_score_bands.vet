@@ -1,0 +1,15 @@
+// bug: line 3
+// Exam scores from 0 to 100 are counted in bands of ten points.
+fn band_count(counts: [Int; 10], score: Int) -> Int
+  requires score >= 0 && score <= 100
+{
+  return counts[score / 10];
+}
+
+fn passed(counts: [Int; 10]) -> Int {
+  var total = 0;
+  for band in 6..10 {
+    total = total + counts[band];
+  }
+  return total;
+}

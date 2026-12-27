@@ -1,0 +1,15 @@
+// bug: line 4
+// Square room: how many tiles fit along one wall.
+fn tiles_per_wall(room_area: Float, tile: Float) -> Int
+  requires tile >= 0.01
+{
+  return to_int(sqrt(room_area) / tile);
+}
+
+fn tiles_needed(room_area: Float, tile: Float) -> Int
+  requires tile >= 0.01 && tile < 10.0
+  requires room_area > 0.0 && room_area < 10000.0
+{
+  let wall = tiles_per_wall(room_area, tile);
+  return wall * wall;
+}

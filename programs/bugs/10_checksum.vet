@@ -1,0 +1,13 @@
+// bug: line 6
+// A checksum of a packet of 8 values, used to compare two packets quickly.
+fn checksum(packet: [Int; 8]) -> Int {
+  var hash = 17;
+  for i in 0..len(packet) {
+    hash = hash * 31 + packet[i];
+  }
+  return hash;
+}
+
+fn same_packet(a: [Int; 8], b: [Int; 8]) -> Bool {
+  return checksum(a) == checksum(b);
+}
