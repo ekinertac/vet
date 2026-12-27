@@ -50,6 +50,24 @@ pub struct Report {
     pub replay: Option<String>,
 }
 
+impl Report {
+    /// A compile error: only a code, a message, a place and maybe a fix.
+    pub fn error(code: &'static str, message: String, at: Span, fix: Option<String>) -> Report {
+        Report {
+            code,
+            severity: Severity::Error,
+            message,
+            at,
+            func: None,
+            values: vec![],
+            created: None,
+            blame: None,
+            fix,
+            replay: None,
+        }
+    }
+}
+
 /// File name without directory and extension: `dir/report.vet` gives `report`.
 fn stem(name: &str) -> &str {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);

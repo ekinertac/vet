@@ -1,0 +1,324 @@
+// Typed tree: a Vet program after all names and types are resolved. The
+// interpreter and the C emitter run this tree and nothing else, so it holds
+// indexes for execution, and names and spans for reports.
+//
+// Built by: `types.rs`. Checked by: `rules.rs`. Read by: the interpreter
+// (Task 5), the input generator (Task 6) and the C emitter (Task 8).
+// Depends on: `lexer.rs` for `Span`, `ast.rs` for the operators.
+//
+// Constraints:
+// - Everything lives in the `Vec`s of `Program` and is named by index. Equal
+//   types have equal `TyId`s, so types are compared by number.
+// - A finished `Program` has no holes. While there are errors, the checker puts
+//   the type `UNKNOWN` where it does not know better; `check_types` then
+//   returns the reports and not the program.
+// - Evaluation is left to right. Fields of a struct literal are kept in source
+//   order for this reason, each with its field number. An assignment evaluates
+//   and range-checks each index of its place from left to right, then
+//   evaluates the value, then stores.
+// - An integer literal with a minus sign is one `Int` node. So the lowest Int
+//   needs no negation, which would overflow.
+
+use crate::ast::{BinOp, UnOp};
+use crate::lexer::Span;
+
+pub type TyId = u32;
+pub type ExprId = u32;
+pub type StmtId = u32;
+/// Index into `Func::locals`.
+pub type LocalId = u32;
+
+// The first five types of every program.
+pub const INT: TyId = 0;
+pub const FLOAT: TyId = 1;
+pub const BOOL: TyId = 2;
+pub const TEXT: TyId = 3;
+pub const UNIT: TyId = 4;
+/// Marks a type (or an entry of `Func::errors`) that an error left unresolved.
+/// Never present in a program that `check_types` returns.
+pub const UNKNOWN: TyId = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    /// Only literals, and only directly inside `print`.
+    Text,
+    /// The result of a function without `->`. No local, field or argument has it.
+    Unit,
+    /// `len` can be 0.
+    Array { elem: TyId, len: u32 },
+    /// Index into `Program::structs`.
+    Struct(u32),
+    /// Index into `Program::enums`.
+    Enum(u32),
+    /// Index into `Program::enums`, for a definition with `is_error`.
+    Error(u32),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub types: Vec<Ty>,
+    pub structs: Vec<StructDef>,
+    /// Enums and errors.
+    pub enums: Vec<EnumDef>,
+    /// In source order.
+    pub funcs: Vec<Func>,
+    pub exprs: Vec<TExpr>,
+    pub stmts: Vec<TStmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub name: String,
+    /// Span of the name.
+    pub span: Span,
+    pub ty: TyId,
+    pub fields: Vec<FieldDef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub name: String,
+    pub span: Span,
+    pub ty: TyId,
+    pub is_error: bool,
+    pub variants: Vec<VariantDef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub name: String,
+    pub span: Span,
+    /// Empty for a plain variant.
+    pub fields: Vec<FieldDef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub name: String,
+    /// Span of `name: Type`.
+    pub span: Span,
+    pub ty: TyId,
+}
+
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: String,
+    /// Span of the name where it is declared.
+    pub span: Span,
+    pub ty: TyId,
+    /// True only for `var`.
+    pub is_var: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub name: String,
+    /// Span of the name.
+    pub span: Span,
+    pub is_pub: bool,
+    pub params: Vec<Local>,
+    /// Every local of the function, one slot per declaration. The parameters
+    /// come first, in order. Names bound by a `match` or `catch` inside a
+    /// contract or an example also have a slot here.
+    pub locals: Vec<Local>,
+    /// `UNIT` when there is no `->`.
+    pub ret: TyId,
+    /// Declared error types, as indexes into `Program::enums`.
+    pub errors: Vec<u32>,
+    /// Where each entry of `errors` is written.
+    pub error_spans: Vec<Span>,
+    /// True when `effects Console` is declared.
+    pub uses_console: bool,
+    pub console_span: Option<Span>,
+    pub requires: Vec<Contract>,
+    pub ensures: Vec<Contract>,
+    pub examples: Vec<Example>,
+    pub body: Vec<StmtId>,
+}
+
+/// `span` is the whole clause. The condition alone is the span of `expr`.
+#[derive(Clone, Debug)]
+pub struct Contract {
+    pub expr: ExprId,
+    pub debug: bool,
+    pub span: Span,
+}
+
+/// Without `fails`, `expr` is a `Bool` and must be true. With it, `expr` can
+/// have any type, `UNIT` included, and must fail with that error type and
+/// variant number. Calls in `expr` can fail without `Try` or `Catch`. An
+/// example cannot read the parameters.
+#[derive(Clone, Debug)]
+pub struct Example {
+    pub expr: ExprId,
+    pub fails: Option<(TyId, u32)>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- statements
+
+#[derive(Clone, Debug)]
+pub struct TStmt {
+    pub kind: TStmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TStmtKind {
+    /// `let` and `var`.
+    Let { local: LocalId, init: ExprId },
+    Assign { place: Place, value: ExprId },
+    /// A call, maybe with `Try` or `Catch`. The result is dropped.
+    Expr(ExprId),
+    /// `otherwise` is empty without `else`. `else if` is one nested `If`.
+    If { cond: ExprId, then: Vec<StmtId>, otherwise: Vec<StmtId> },
+    While { cond: ExprId, body: Vec<StmtId> },
+    /// `start` and `end` are evaluated once. `end` is not included.
+    For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId> },
+    Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
+    Return(Option<ExprId>),
+    /// The expression has an error type that the function declares.
+    Fail(ExprId),
+    Break,
+    Continue,
+}
+
+/// The target of an assignment: a `var`, then fields and elements of it.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub local: LocalId,
+    pub steps: Vec<PlaceStep>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaceStep {
+    pub kind: StepKind,
+    /// Type of the place after this step.
+    pub ty: TyId,
+    /// The place up to and including this step, such as `a.b[i]`.
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StepKind {
+    Field(u32),
+    Index(ExprId),
+}
+
+#[derive(Clone, Debug)]
+pub struct TStmtArm {
+    pub pat: TPattern,
+    pub body: Vec<StmtId>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- expressions
+
+#[derive(Clone, Debug)]
+pub struct TExpr {
+    pub kind: TExprKind,
+    pub ty: TyId,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// One `Int`, `Float`, `Bool` or text literal. Needs the Console effect.
+    Print,
+    /// The length of an array. The argument is still evaluated.
+    Len,
+    Sqrt,
+    ToFloat,
+    ToInt,
+}
+
+#[derive(Clone, Debug)]
+pub enum TExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    Local(LocalId),
+    /// The returned value, only inside `ensures`.
+    Result,
+    Array(Vec<ExprId>),
+    /// `elem` is evaluated once, also when `len` is 0.
+    Repeat { elem: ExprId, len: u32 },
+    /// All fields of the struct, in source order.
+    Struct { id: u32, fields: Vec<FieldValue> },
+    /// An enum or error value. `id` is an index into `Program::enums`.
+    Variant { id: u32, variant: u32, fields: Vec<FieldValue> },
+    Unary { op: UnOp, operand: ExprId },
+    /// Both sides have the same type. `&&` and `||` skip the right side when
+    /// the left side decides.
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
+    /// `base` is a struct.
+    Field { base: ExprId, field: u32 },
+    Index { base: ExprId, index: ExprId },
+    Call { func: u32, args: Vec<ExprId> },
+    Builtin { func: Builtin, args: Vec<ExprId> },
+    /// `call?`. The operand is always a `Call`.
+    Try(ExprId),
+    /// `call` is always a `Call`. The arms cover all its errors.
+    Catch { call: ExprId, arms: Vec<TExprArm> },
+    Match { scrutinee: ExprId, arms: Vec<TExprArm> },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FieldValue {
+    pub field: u32,
+    pub value: ExprId,
+}
+
+#[derive(Clone, Debug)]
+pub struct TExprArm {
+    pub pat: TPattern,
+    pub value: ExprId,
+    pub span: Span,
+}
+
+/// Arms are tried in order, and at most one of them matches a given value
+/// before `Wildcard`, which is always last.
+#[derive(Clone, Debug)]
+pub struct TPattern {
+    pub kind: TPatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TPatternKind {
+    Wildcard,
+    Int(i64),
+    Bool(bool),
+    /// `id` is an index into `Program::enums`. In a `catch` the arms can belong
+    /// to different error types.
+    Variant { id: u32, variant: u32, binds: Vec<Bind> },
+}
+
+/// Copies one field of the variant into a local. Fields can be left out.
+#[derive(Clone, Copy, Debug)]
+pub struct Bind {
+    pub field: u32,
+    pub local: LocalId,
+}
+
+impl Program {
+    /// The type as written in source, for messages.
+    pub fn type_name(&self, ty: TyId) -> String {
+        match self.types.get(ty as usize) {
+            None => "unknown".to_string(),
+            Some(Ty::Int) => "Int".to_string(),
+            Some(Ty::Float) => "Float".to_string(),
+            Some(Ty::Bool) => "Bool".to_string(),
+            Some(Ty::Text) => "Text".to_string(),
+            Some(Ty::Unit) => "nothing".to_string(),
+            Some(Ty::Array { elem, len }) => format!("[{}; {len}]", self.type_name(*elem)),
+            Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
+            Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
+        }
+    }
+}

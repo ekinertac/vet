@@ -7,5 +7,9 @@ pub mod report;
 pub mod ast;
 pub mod parser;
 
+pub mod rules;
+pub mod typed;
+pub mod types;
+
 pub mod cli;
 pub mod format;

@@ -1,0 +1,1593 @@
+// Type checker: resolves every name and type of a syntax tree and builds the
+// typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015,
+// and C001 for the two syntax rules that need context (`break` outside a loop,
+// empty braces on a plain variant).
+//
+// Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
+// Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, and
+// `rules.rs`, which it runs on the result for C004 to C008 and C011.
+//
+// Constraints:
+// - Two passes: all declarations first, then contracts and bodies, so the order
+//   of items in the file does not matter.
+// - One mistake gives one report. After a mistake an expression becomes a hole:
+//   an `Int(0)` node whose type is `UNKNOWN`, or the type it must have when that
+//   is certain. Every check accepts `UNKNOWN` in silence. `rules.rs` relies on
+//   this too, because it also runs on programs with errors.
+// - C012 is found here and not in `rules.rs`: a contract that calls `print`
+//   would otherwise also get a C003, because `print` gives no `Bool`.
+// - Types, functions and built-in names share one namespace, and a local cannot
+//   have the name of any of them. So `Name.x` never has two meanings.
+// - Recursion follows the syntax tree, whose height the parser limits. The walk
+//   over type declarations has no such limit, so it uses its own stack.
+
+use crate::ast::*;
+use crate::lexer::Span;
+use crate::report::Report;
+use crate::rules::check_rules;
+use crate::typed::{self, *};
+use std::collections::{HashMap, HashSet};
+
+/// The most bytes one type can use.
+const MAX_SIZE: u64 = 1 << 20;
+const MAX_INT: u64 = i64::MAX as u64;
+
+const TYPE_NAMES: [&str; 4] = ["Int", "Float", "Bool", "Text"];
+const FUNC_NAMES: [&str; 5] = ["print", "len", "sqrt", "to_float", "to_int"];
+
+fn builtin(name: &str) -> Option<Builtin> {
+    Some(match name {
+        "print" => Builtin::Print,
+        "len" => Builtin::Len,
+        "sqrt" => Builtin::Sqrt,
+        "to_float" => Builtin::ToFloat,
+        "to_int" => Builtin::ToInt,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sym {
+    Func(u32),
+    Struct(u32),
+    /// An enum or an error.
+    Enum(u32),
+}
+
+/// Which part of a function an expression belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Requires,
+    Ensures,
+    Example,
+    Body,
+}
+
+/// What the patterns of one `match` or `catch` cover so far.
+#[derive(Default)]
+struct Seen {
+    wildcard: bool,
+    after_wildcard: bool,
+    ints: HashSet<i64>,
+    bools: HashSet<bool>,
+    variants: HashSet<(u32, u32)>,
+}
+
+struct Checker<'a> {
+    ast: &'a Ast,
+    p: Program,
+    reports: Vec<Report>,
+    arrays: HashMap<(TyId, u32), TyId>,
+    names: HashMap<&'a str, (Sym, Span)>,
+    /// Size and alignment of each struct, enum and error, by `TyId`. `None`
+    /// means that the type is refused and was reported.
+    layouts: HashMap<TyId, Option<(u64, u64)>>,
+    /// Unknown names that already have a report, so each gets only one.
+    unknown: HashSet<String>,
+
+    // State of the function being checked.
+    func: usize,
+    func_name: Option<String>,
+    part: Part,
+    locals: Vec<Local>,
+    // shortcut: searched from the end, fine under ~1k visible names; use a map if this grows.
+    scope: Vec<LocalId>,
+    /// Locals that already have a C009.
+    c009: HashSet<LocalId>,
+    loops: u32,
+}
+
+pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
+    let mut c = Checker {
+        ast,
+        p: Program { types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit], ..Program::default() },
+        reports: vec![],
+        arrays: HashMap::new(),
+        names: HashMap::new(),
+        layouts: HashMap::new(),
+        unknown: HashSet::new(),
+        func: 0,
+        func_name: None,
+        part: Part::Body,
+        locals: vec![],
+        scope: vec![],
+        c009: HashSet::new(),
+        loops: 0,
+    };
+    c.declare_names();
+    c.declare_fields();
+    c.check_layouts();
+    c.declare_signatures();
+    c.check_functions();
+    let Checker { p, mut reports, .. } = c;
+    reports.extend(check_rules(&p));
+    if reports.is_empty() {
+        debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN), "a hole without a report");
+        debug_assert!(p.funcs.iter().all(|f| f.locals.iter().all(|l| l.ty != UNKNOWN)), "an untyped local without a report");
+        return Ok(p);
+    }
+    reports.sort_by_key(|r| r.at.start);
+    Err(reports)
+}
+
+// ---------------------------------------------------------------- names
+
+/// Number of single-character changes between two names. Two neighbours in the
+/// wrong order count as one change.
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut before: Vec<usize> = vec![];
+    let mut last: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let swap = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (last[j - 1] + swap).min(last[j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(before[j - 2] + 1);
+            }
+            row.push(best);
+        }
+        before = std::mem::replace(&mut last, row);
+    }
+    last[b.len()]
+}
+
+/// A fix that names the closest candidate. Up to a third of the letters can
+/// differ; in a name of one or two letters none can, or `a` would suggest `b`.
+fn similar<'n>(name: &str, candidates: impl IntoIterator<Item = &'n str>) -> Option<String> {
+    let len = name.chars().count();
+    let limit = if len < 3 { 0 } else { len / 3 };
+    let best = candidates.into_iter().map(|c| (distance(name, c), c)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d)?;
+    Some(format!("did you mean `{}`?", best.1))
+}
+
+/// Type names from other languages that a writer is likely to try.
+fn foreign_type(name: &str) -> Option<&'static str> {
+    match name {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "long" | "integer" | "Integer" => Some("Int"),
+        "f32" | "f64" | "double" | "Double" => Some("Float"),
+        "boolean" | "Boolean" => Some("Bool"),
+        _ => None,
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+}
+
+fn list(names: impl IntoIterator<Item = String>) -> String {
+    names.into_iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+}
+
+/// `{ x: .., y: .. }`, the shape of a literal with these fields.
+fn braces(fields: &[FieldDef]) -> String {
+    if fields.is_empty() {
+        return "{ }".to_string();
+    }
+    format!("{{ {} }}", fields.iter().map(|f| format!("{}: ..", f.name)).collect::<Vec<_>>().join(", "))
+}
+
+impl<'a> Checker<'a> {
+    fn report(&mut self, code: &'static str, message: String, at: Span, fix: Option<String>) {
+        let mut r = Report::error(code, message, at, fix);
+        r.func = self.func_name.clone();
+        self.reports.push(r);
+    }
+
+    /// C002, once for each `key`.
+    fn unknown(&mut self, key: String, message: String, at: Span, fix: Option<String>) {
+        if self.unknown.insert(key) {
+            self.report("C002", message, at, fix);
+        }
+    }
+
+    fn unknown_type(&mut self, name: &str, at: Span) {
+        let fix = match foreign_type(name) {
+            Some(t) => Some(format!("write `{t}`")),
+            None => {
+                let own = self.p.structs.iter().map(|s| s.name.as_str()).chain(self.p.enums.iter().map(|e| e.name.as_str()));
+                similar(name, ["Int", "Float", "Bool"].into_iter().chain(own))
+            }
+        };
+        self.unknown(format!("type {name}"), format!("unknown type `{name}`"), at, fix);
+    }
+
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        self.scope.iter().rev().copied().find(|l| self.locals[*l as usize].name == name)
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.lookup(name).is_some()
+    }
+
+    fn sym(&self, name: &str) -> Option<Sym> {
+        self.names.get(name).map(|(s, _)| *s)
+    }
+
+    /// Why `name` cannot be declared again, apart from locals.
+    fn taken(&self, name: &str) -> Option<String> {
+        if TYPE_NAMES.contains(&name) {
+            Some(format!("`{name}` is the name of a built-in type"))
+        } else if FUNC_NAMES.contains(&name) {
+            Some(format!("`{name}` is the name of a built-in function"))
+        } else {
+            let (_, span) = self.names.get(name)?;
+            Some(format!("the name `{name}` is already used on line {}", self.ast.line_of(span.start)))
+        }
+    }
+
+    fn declare(&mut self, name: &'a Ident, sym: Sym) {
+        let taken = if name.name == "result" {
+            Some("`result` is the returned value in `ensures`, so nothing else can have this name".to_string())
+        } else {
+            self.taken(&name.name)
+        };
+        match taken {
+            Some(message) => self.report("C010", message, name.span, Some("choose another name".to_string())),
+            None => {
+                self.names.insert(&name.name, (sym, name.span));
+            }
+        }
+    }
+
+    /// C010 for each name that repeats an earlier one in the list.
+    fn unique(&mut self, names: impl IntoIterator<Item = &'a Ident>, what: &str) {
+        let mut seen = HashSet::new();
+        for n in names {
+            if !seen.insert(n.name.as_str()) {
+                self.report("C010", format!("the {what} `{}` appears twice", n.name), n.span, None);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ declarations
+
+    fn declare_names(&mut self) {
+        let mut funcs = 0;
+        for item in &self.ast.items {
+            let ty = self.p.types.len() as TyId;
+            match item {
+                Item::Struct(s) => {
+                    let id = self.p.structs.len() as u32;
+                    self.p.types.push(Ty::Struct(id));
+                    self.p.structs.push(StructDef { name: s.name.name.clone(), span: s.name.span, ty, fields: vec![] });
+                    self.declare(&s.name, Sym::Struct(id));
+                }
+                Item::Enum(e) | Item::Error(e) => {
+                    let is_error = matches!(item, Item::Error(_));
+                    let id = self.p.enums.len() as u32;
+                    self.p.types.push(if is_error { Ty::Error(id) } else { Ty::Enum(id) });
+                    self.p.enums.push(EnumDef { name: e.name.name.clone(), span: e.name.span, ty, is_error, variants: vec![] });
+                    self.declare(&e.name, Sym::Enum(id));
+                }
+                Item::Fn(f) => {
+                    self.declare(&f.name, Sym::Func(funcs));
+                    funcs += 1;
+                }
+            }
+        }
+    }
+
+    fn declare_fields(&mut self) {
+        let (mut structs, mut enums) = (0, 0);
+        for item in &self.ast.items {
+            match item {
+                Item::Struct(s) => {
+                    self.p.structs[structs].fields = self.fields(&s.fields);
+                    structs += 1;
+                }
+                Item::Enum(e) | Item::Error(e) => {
+                    self.unique(e.variants.iter().map(|v| &v.name), "variant");
+                    for v in &e.variants {
+                        let fields = self.fields(&v.fields);
+                        self.p.enums[enums].variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
+                    }
+                    enums += 1;
+                }
+                Item::Fn(_) => {}
+            }
+        }
+    }
+
+    fn fields(&mut self, fields: &'a [FieldDecl]) -> Vec<FieldDef> {
+        self.unique(fields.iter().map(|f| &f.name), "field");
+        fields.iter().map(|f| FieldDef { name: f.name.name.clone(), span: f.span, ty: self.resolve(f.ty) }).collect()
+    }
+
+    /// The type that is written at `id`. Does not check its size, because the
+    /// sizes of structs and enums are not known in the first pass.
+    fn resolve(&mut self, id: TypeId) -> TyId {
+        let ast = self.ast;
+        let t = &ast.types[id as usize];
+        match &t.kind {
+            TypeKind::Named(n) => match n.as_str() {
+                "Int" => INT,
+                "Float" => FLOAT,
+                "Bool" => BOOL,
+                "Text" => {
+                    self.report("C003", "`Text` cannot be stored or passed: a text is only written directly inside `print`".to_string(), t.span, None);
+                    UNKNOWN
+                }
+                _ => match self.sym(n) {
+                    Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
+                    Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
+                    Some(Sym::Func(_)) => {
+                        self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
+                        UNKNOWN
+                    }
+                    None if FUNC_NAMES.contains(&n.as_str()) => {
+                        self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
+                        UNKNOWN
+                    }
+                    None => {
+                        self.unknown_type(n, t.span);
+                        UNKNOWN
+                    }
+                },
+            },
+            TypeKind::Array { elem, len } => {
+                let elem = self.resolve(*elem);
+                self.array(elem, *len, t.span)
+            }
+        }
+    }
+
+    /// The array type, without a check of its total size. An element uses at
+    /// least one byte, so a length over `MAX_SIZE` is always too large, and
+    /// each accepted length fits a u32.
+    fn array(&mut self, elem: TyId, len: u64, at: Span) -> TyId {
+        if elem == UNKNOWN {
+            return UNKNOWN;
+        }
+        if len > MAX_SIZE {
+            let name = format!("[{}; {len}]", self.p.type_name(elem));
+            self.too_large(&name, Some(elem), at);
+            return UNKNOWN;
+        }
+        let key = (elem, len as u32);
+        if let Some(t) = self.arrays.get(&key) {
+            return *t;
+        }
+        let t = self.p.types.len() as TyId;
+        self.p.types.push(Ty::Array { elem, len: len as u32 });
+        self.arrays.insert(key, t);
+        t
+    }
+
+    // ------------------------------------------------------------ sizes
+
+    fn too_large(&mut self, name: &str, elem: Option<TyId>, at: Span) {
+        let fits = elem.and_then(|e| self.layout(e)).map_or(0, |(size, _)| MAX_SIZE / size);
+        let fix = match elem {
+            Some(e) if fits > 0 => format!("use at most {fits} elements of `{}`", self.p.type_name(e)),
+            _ => "use shorter arrays".to_string(),
+        };
+        self.report("C013", format!("`{name}` is larger than 1 MiB, the limit for one type"), at, Some(fix));
+    }
+
+    /// Size and alignment in bytes, laid out as a C compiler does it, but at
+    /// least 1 byte. `None` for a type that was already refused. Struct and enum
+    /// layouts must be in `layouts` already.
+    fn layout(&self, ty: TyId) -> Option<(u64, u64)> {
+        match self.p.types.get(ty as usize)? {
+            Ty::Int | Ty::Float => Some((8, 8)),
+            Ty::Bool => Some((1, 1)),
+            Ty::Text | Ty::Unit => None,
+            Ty::Array { elem, len } => {
+                let (size, align) = self.layout(*elem)?;
+                Some((size.saturating_mul(*len as u64).max(1), align))
+            }
+            Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => self.layouts.get(&ty).copied().flatten(),
+        }
+    }
+
+    /// The type of an array or a written type, `UNKNOWN` after a C013.
+    fn sized(&mut self, ty: TyId, at: Span) -> TyId {
+        if self.layout(ty).is_some_and(|(size, _)| size > MAX_SIZE) {
+            let elem = match self.p.types[ty as usize] {
+                Ty::Array { elem, .. } => Some(elem),
+                _ => None,
+            };
+            self.too_large(&self.p.type_name(ty), elem, at);
+            return UNKNOWN;
+        }
+        ty
+    }
+
+    /// Fields placed one after another. `None` if one of them is refused.
+    fn sequence(&mut self, fields: &[FieldDef]) -> Option<(u64, u64)> {
+        let (mut size, mut align) = (0u64, 1u64);
+        for f in fields {
+            if self.sized(f.ty, f.span) == UNKNOWN {
+                return None;
+            }
+            let (s, a) = self.layout(f.ty)?;
+            size = size.next_multiple_of(a) + s;
+            align = align.max(a);
+        }
+        Some((size.next_multiple_of(align).max(1), align))
+    }
+
+    fn definition_layout(&mut self, ty: TyId) -> Option<(u64, u64)> {
+        let (name, span, layout) = match self.p.types[ty as usize] {
+            Ty::Struct(i) => {
+                let s = self.p.structs[i as usize].clone();
+                (s.name, s.span, self.sequence(&s.fields)?)
+            }
+            Ty::Enum(i) | Ty::Error(i) => {
+                let e = self.p.enums[i as usize].clone();
+                // A 4-byte number for the variant, then the largest variant.
+                let (mut size, mut align) = (0, 4);
+                for v in e.variants.iter().filter(|v| !v.fields.is_empty()) {
+                    let (s, a) = self.sequence(&v.fields)?;
+                    size = size.max(s);
+                    align = align.max(a);
+                }
+                (e.name, e.span, ((align + size).next_multiple_of(align), align))
+            }
+            _ => return None,
+        };
+        if layout.0 > MAX_SIZE {
+            self.too_large(&name, None, span);
+            return None;
+        }
+        Some(layout)
+    }
+
+    /// The structs, enums and errors that `ty` holds directly or in arrays.
+    fn parts(&self, ty: TyId) -> Vec<(TyId, Span)> {
+        let fields: Vec<&FieldDef> = match self.p.types[ty as usize] {
+            Ty::Struct(i) => self.p.structs[i as usize].fields.iter().collect(),
+            Ty::Enum(i) | Ty::Error(i) => self.p.enums[i as usize].variants.iter().flat_map(|v| &v.fields).collect(),
+            _ => vec![],
+        };
+        let mut out = vec![];
+        for f in fields {
+            let mut t = f.ty;
+            while let Some(Ty::Array { elem, .. }) = self.p.types.get(t as usize) {
+                t = *elem;
+            }
+            if matches!(self.p.types.get(t as usize), Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_))) {
+                out.push((t, f.span));
+            }
+        }
+        out
+    }
+
+    /// C013 for each declared type. Visits the parts of a type before the type,
+    /// so every layout is ready when it is needed.
+    fn check_layouts(&mut self) {
+        struct Visit {
+            ty: TyId,
+            parts: Vec<(TyId, Span)>,
+            next: usize,
+        }
+        let all: Vec<TyId> = (0..self.p.types.len() as TyId)
+            .filter(|t| matches!(self.p.types[*t as usize], Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_)))
+            .collect();
+        let mut open: HashSet<TyId> = HashSet::new();
+        let mut recursive: HashSet<TyId> = HashSet::new();
+        for root in all {
+            if self.layouts.contains_key(&root) {
+                continue;
+            }
+            open.insert(root);
+            let mut stack = vec![Visit { ty: root, parts: self.parts(root), next: 0 }];
+            while let Some(top) = stack.last_mut() {
+                let ty = top.ty;
+                if let Some((part, span)) = top.parts.get(top.next).copied() {
+                    top.next += 1;
+                    if open.contains(&part) {
+                        // One report for each type, also when two fields are wrong.
+                        if !recursive.contains(&ty) {
+                            let from = stack.iter().position(|v| v.ty == part).unwrap_or(0);
+                            let mut path: Vec<String> = stack[from..].iter().map(|v| self.p.type_name(v.ty)).collect();
+                            path.push(path[0].clone());
+                            recursive.extend(stack[from..].iter().map(|v| v.ty));
+                            self.report(
+                                "C013",
+                                format!("`{}` contains itself: {}", path[0], path.join(" -> ")),
+                                span,
+                                Some("keep the values in an array and store an `Int` index here".to_string()),
+                            );
+                        }
+                    } else if !self.layouts.contains_key(&part) {
+                        open.insert(part);
+                        let parts = self.parts(part);
+                        stack.push(Visit { ty: part, parts, next: 0 });
+                    }
+                    continue;
+                }
+                stack.pop();
+                open.remove(&ty);
+                let layout = if recursive.contains(&ty) { None } else { self.definition_layout(ty) };
+                self.layouts.insert(ty, layout);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ signatures
+
+    fn declare_signatures(&mut self) {
+        let ast = self.ast;
+        for item in &ast.items {
+            let Item::Fn(f) = item else { continue };
+            self.func_name = Some(f.name.name.clone());
+            let mut params = vec![];
+            for p in &f.params {
+                let ty = self.written(p.ty);
+                params.push(Local { name: p.name.name.clone(), span: p.name.span, ty, is_var: false });
+            }
+            let mut func = Func {
+                name: f.name.name.clone(),
+                span: f.name.span,
+                is_pub: f.is_pub,
+                params,
+                locals: vec![],
+                ret: f.ret.map_or(UNIT, |t| self.written(t)),
+                errors: vec![],
+                error_spans: vec![],
+                uses_console: false,
+                console_span: None,
+                requires: vec![],
+                ensures: vec![],
+                examples: vec![],
+                body: vec![],
+            };
+            for clause in &f.clauses {
+                match clause {
+                    Clause::Effects { names, span } => {
+                        self.unique(names, "effect");
+                        func.uses_console = true;
+                        if let Some(n) = names.iter().find(|n| n.name != "Console") {
+                            // The writer meant some effect, so no C007 or C008 follows.
+                            self.unknown(format!("effect {}", n.name), format!("unknown effect `{}`", n.name), n.span, Some("the only effect is `Console`".to_string()));
+                        } else {
+                            func.console_span = Some(*span);
+                        }
+                    }
+                    Clause::Errors { names, .. } => {
+                        self.unique(names, "error");
+                        for n in names {
+                            let id = self.error_name(n);
+                            if id == UNKNOWN || !func.errors.contains(&id) {
+                                func.errors.push(id);
+                                func.error_spans.push(n.span);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if func.name == "main" {
+                self.check_main(&func);
+            }
+            self.p.funcs.push(func);
+        }
+        self.func_name = None;
+    }
+
+    /// A type in a signature, with its size checked.
+    fn written(&mut self, id: TypeId) -> TyId {
+        let ty = self.resolve(id);
+        self.sized(ty, self.ast.types[id as usize].span)
+    }
+
+    fn error_name(&mut self, n: &Ident) -> u32 {
+        match self.sym(&n.name) {
+            Some(Sym::Enum(i)) if self.p.enums[i as usize].is_error => return i,
+            Some(Sym::Enum(_)) => {
+                let fix = format!("declare it with `error {} {{ .. }}`", n.name);
+                self.report("C003", format!("`{}` is an enum, not an error", n.name), n.span, Some(fix));
+            }
+            Some(_) => self.report("C003", format!("`{}` is not an error", n.name), n.span, None),
+            None => {
+                let fix = similar(&n.name, self.p.enums.iter().filter(|e| e.is_error).map(|e| e.name.as_str()));
+                self.unknown(format!("type {}", n.name), format!("unknown error `{}`", n.name), n.span, fix);
+            }
+        }
+        UNKNOWN
+    }
+
+    fn check_main(&mut self, f: &Func) {
+        let mut wrong = vec![];
+        if !f.params.is_empty() {
+            wrong.push("parameters");
+        }
+        if f.ret != UNIT {
+            wrong.push("a result");
+        }
+        if !f.errors.is_empty() {
+            wrong.push("declared errors");
+        }
+        if !wrong.is_empty() {
+            let fix = "write `fn main()` without `->` and `errors`; handle errors with `catch`".to_string();
+            self.report("C015", format!("`main` cannot have {}", wrong.join(" or ")), f.span, Some(fix));
+        }
+    }
+
+    // ------------------------------------------------------------ functions
+
+    fn check_functions(&mut self) {
+        let ast = self.ast;
+        let decls = ast.items.iter().filter_map(|i| if let Item::Fn(f) = i { Some(f) } else { None });
+        for (i, f) in decls.enumerate() {
+            self.func = i;
+            self.func_name = Some(f.name.name.clone());
+            self.locals.clear();
+            self.scope.clear();
+            self.c009.clear();
+            self.loops = 0;
+            for (n, p) in f.params.iter().enumerate() {
+                let ty = self.p.funcs[i].params[n].ty;
+                if p.name.name == "result" {
+                    self.report(
+                        "C010",
+                        "`result` is the returned value in `ensures`, so a parameter cannot have this name".to_string(),
+                        p.name.span,
+                        Some("choose another name".to_string()),
+                    );
+                }
+                self.add_local(&p.name, ty, false, "choose another name");
+            }
+            for clause in &f.clauses {
+                match clause {
+                    Clause::Requires { debug, expr, span } => {
+                        let expr = self.contract(*expr, Part::Requires);
+                        self.p.funcs[i].requires.push(Contract { expr, debug: *debug, span: *span });
+                    }
+                    Clause::Ensures { debug, expr, span } => {
+                        let expr = self.contract(*expr, Part::Ensures);
+                        self.p.funcs[i].ensures.push(Contract { expr, debug: *debug, span: *span });
+                    }
+                    Clause::Example { expr, fails, span } => {
+                        // An example has no parameter values, only its own.
+                        let params = std::mem::take(&mut self.scope);
+                        let example = self.example(*expr, fails.as_ref(), *span);
+                        self.scope = params;
+                        self.p.funcs[i].examples.push(example);
+                    }
+                    Clause::Effects { .. } | Clause::Errors { .. } => {}
+                }
+            }
+            self.part = Part::Body;
+            let body = self.block(&f.body);
+            self.p.funcs[i].body = body;
+            self.p.funcs[i].locals = std::mem::take(&mut self.locals);
+        }
+        self.func_name = None;
+    }
+
+    fn contract(&mut self, id: typed::ExprId, part: Part) -> typed::ExprId {
+        self.part = part;
+        let (e, ty) = self.value(id);
+        self.expect(id, ty, BOOL);
+        e
+    }
+
+    fn example(&mut self, id: typed::ExprId, fails: Option<&VariantPath>, span: Span) -> Example {
+        let Some(path) = fails else {
+            return Example { expr: self.contract(id, Part::Example), fails: None, span };
+        };
+        self.part = Part::Example;
+        let expr = self.expr(id);
+        let mut fails = None;
+        if let Some((e, v)) = self.variant(path) {
+            let def = &self.p.enums[e as usize];
+            if def.is_error {
+                fails = Some((def.ty, v));
+            } else {
+                let message = format!("`{}` is an enum, not an error", def.name);
+                self.report("C003", message, path.span, None);
+            }
+        }
+        Example { expr, fails, span }
+    }
+
+    /// Declares a local. It exists also after a C010, so its uses are checked
+    /// against the declaration that the writer sees last.
+    fn add_local(&mut self, name: &Ident, ty: TyId, is_var: bool, fix: &str) -> LocalId {
+        let taken = match self.lookup(&name.name) {
+            Some(l) => {
+                let line = self.ast.line_of(self.locals[l as usize].span.start);
+                Some(format!("the name `{}` is already used on line {line}", name.name))
+            }
+            None => self.taken(&name.name),
+        };
+        if let Some(message) = taken {
+            self.report("C010", message, name.span, Some(fix.to_string()));
+        }
+        let id = self.locals.len() as LocalId;
+        self.locals.push(Local { name: name.name.clone(), span: name.span, ty, is_var });
+        self.scope.push(id);
+        id
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn block(&mut self, b: &Block) -> Vec<typed::StmtId> {
+        let mark = self.scope.len();
+        let out = b.stmts.iter().map(|s| self.stmt(*s)).collect();
+        self.scope.truncate(mark);
+        out
+    }
+
+    fn loop_body(&mut self, b: &Block) -> Vec<typed::StmtId> {
+        self.loops += 1;
+        let out = self.block(b);
+        self.loops -= 1;
+        out
+    }
+
+    fn condition(&mut self, id: typed::ExprId) -> typed::ExprId {
+        let (e, ty) = self.value(id);
+        if ty == INT {
+            let fix = format!("compare it, for example `{} != 0`", self.label(id));
+            self.report("C003", "a condition must be a `Bool`, found `Int`".to_string(), self.span(id), Some(fix));
+        } else {
+            self.expect(id, ty, BOOL);
+        }
+        e
+    }
+
+    fn stmt(&mut self, id: typed::StmtId) -> typed::StmtId {
+        let ast = self.ast;
+        let s = &ast.stmts[id as usize];
+        let kind = match &s.kind {
+            StmtKind::Let { is_var, name, init } => {
+                let (init, ty) = self.value(*init);
+                let fix = match self.lookup(&name.name) {
+                    Some(l) if self.is_let(l) => format!("choose another name, or declare the first `{0}` with `var` and write `{0} = ..`", name.name),
+                    _ => "choose another name".to_string(),
+                };
+                TStmtKind::Let { local: self.add_local(name, ty, *is_var, &fix), init }
+            }
+            StmtKind::Assign { target, value } => {
+                let place = self.place(*target);
+                let (v, got) = self.value(*value);
+                match place {
+                    Some((place, want)) => {
+                        self.expect(*value, got, want);
+                        TStmtKind::Assign { place, value: v }
+                    }
+                    // Keep the value, so the rules see its calls, in a node that
+                    // is also a hole, because the place itself is lost.
+                    None => TStmtKind::Expr(self.add(TExprKind::Array(vec![v]), UNKNOWN, s.span)),
+                }
+            }
+            StmtKind::Expr(e) => TStmtKind::Expr(self.expr(*e)),
+            StmtKind::If { cond, then, otherwise } => {
+                let cond = self.condition(*cond);
+                let then = self.block(then);
+                let otherwise = match otherwise {
+                    None => vec![],
+                    Some(Else::Block(b)) => self.block(b),
+                    Some(Else::If(s)) => vec![self.stmt(*s)],
+                };
+                TStmtKind::If { cond, then, otherwise }
+            }
+            StmtKind::While { cond, body } => TStmtKind::While { cond: self.condition(*cond), body: self.loop_body(body) },
+            StmtKind::For { var, start, end, body } => {
+                let (first, a) = self.value(*start);
+                self.expect(*start, a, INT);
+                let (last, b) = self.value(*end);
+                self.expect(*end, b, INT);
+                let mark = self.scope.len();
+                let local = self.add_local(var, INT, false, "choose another name");
+                let body = self.loop_body(body);
+                self.scope.truncate(mark);
+                TStmtKind::For { local, start: first, end: last, body }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let (value, ty) = self.scrutinee(*scrutinee);
+                let mut seen = Seen::default();
+                let mut out = vec![];
+                for a in arms {
+                    let mark = self.scope.len();
+                    let pat = self.pattern(&a.pat, Some(ty), &mut seen);
+                    let body = self.block(&a.body);
+                    self.scope.truncate(mark);
+                    out.push(TStmtArm { pat, body, span: a.span });
+                }
+                TStmtKind::Match { scrutinee: value, arms: out }
+            }
+            StmtKind::Return(value) => TStmtKind::Return(self.returned(*value, s.span)),
+            StmtKind::Fail(e) => {
+                let (v, ty) = self.value(*e);
+                if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
+                    let name = self.p.type_name(ty);
+                    let fix = matches!(self.p.types[ty as usize], Ty::Enum(_)).then(|| format!("declare `{name}` with `error` and not with `enum`"));
+                    self.report("C003", format!("`fail` needs an error, found `{name}`"), self.span(*e), fix);
+                }
+                TStmtKind::Fail(v)
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                let is_break = matches!(s.kind, StmtKind::Break);
+                if self.loops == 0 {
+                    let word = if is_break { "break" } else { "continue" };
+                    self.report("C001", format!("`{word}` is only allowed inside a loop"), s.span, None);
+                }
+                if is_break { TStmtKind::Break } else { TStmtKind::Continue }
+            }
+        };
+        self.p.stmts.push(TStmt { kind, span: s.span });
+        self.p.stmts.len() as typed::StmtId - 1
+    }
+
+    fn returned(&mut self, value: Option<typed::ExprId>, span: Span) -> Option<typed::ExprId> {
+        let func = &self.p.funcs[self.func];
+        let (ret, name) = (func.ret, func.name.clone());
+        let Some(id) = value else {
+            if ret != UNIT && ret != UNKNOWN {
+                self.report("C003", format!("`{name}` must return a value of type `{}`", self.p.type_name(ret)), span, None);
+            }
+            return None;
+        };
+        let (e, ty) = self.value(id);
+        if ret == UNIT && ty != UNKNOWN {
+            let fix = if name == "main" { "write `return;`".to_string() } else { format!("add `-> {}` to the signature of `{name}`", self.p.type_name(ty)) };
+            self.report("C003", format!("`{name}` has no result type, so it cannot return a value"), self.span(id), Some(fix));
+        } else if ret != UNIT {
+            self.expect(id, ty, ret);
+        }
+        Some(e)
+    }
+
+    /// The target of an assignment and its type. `None` after a mistake.
+    fn place(&mut self, id: typed::ExprId) -> Option<(Place, TyId)> {
+        let ast = self.ast;
+        let e = &ast.exprs[id as usize];
+        let (base, step) = match &e.kind {
+            ExprKind::Name(n) => {
+                let Some(l) = self.lookup(n) else {
+                    // Gives the report that fits this name.
+                    self.expr(id);
+                    return None;
+                };
+                self.check_var(l, e.span);
+                return Some((Place { local: l, steps: vec![], span: e.span }, self.locals[l as usize].ty));
+            }
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
+            _ => {
+                self.report("C009", "this value is temporary, so an assignment to it has no effect".to_string(), e.span, Some("store it in a `var` first".to_string()));
+                return None;
+            }
+        };
+        let place = self.place(base);
+        let (kind, ty) = match step {
+            ExprKind::Index { index, .. } => {
+                // The index is checked also when the base is wrong.
+                let (i, it) = self.value(*index);
+                self.expect(*index, it, INT);
+                let ty = self.element(base, place.as_ref()?.1)?;
+                (StepKind::Index(i), ty)
+            }
+            ExprKind::Field { name, .. } => {
+                let (field, ty) = self.field(base, place.as_ref()?.1, name)?;
+                (StepKind::Field(field), ty)
+            }
+            _ => return None,
+        };
+        let (mut place, _) = place?;
+        place.steps.push(PlaceStep { kind, ty, span: e.span });
+        place.span = e.span;
+        Some((place, ty))
+    }
+
+    /// Whether a `let` or `var` declares the local, and not a parameter, a loop
+    /// or a pattern. Only used for reports, so a search is fast enough.
+    fn is_let(&self, l: LocalId) -> bool {
+        let span = self.locals[l as usize].span;
+        self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::Let { name, .. } if name.span == span))
+    }
+
+    fn check_var(&mut self, l: LocalId, at: Span) {
+        let local = &self.locals[l as usize];
+        if local.is_var || !self.c009.insert(l) {
+            return;
+        }
+        let name = local.name.clone();
+        let line = self.ast.line_of(local.span.start);
+        // Only a `let` can become a `var`; the others need a copy.
+        let (message, fix) = if self.is_let(l) {
+            (format!("`{name}` is declared with `let`, so it cannot change"), format!("write `var {name}` on line {line}"))
+        } else {
+            let what = if (l as usize) < self.p.funcs[self.func].params.len() { "a parameter" } else { "set by a loop or a pattern" };
+            (format!("`{name}` is {what}, so it cannot change"), format!("copy it first: `var new_{name} = {name};`"))
+        };
+        self.report("C009", message, at, Some(fix));
+    }
+
+    // ------------------------------------------------------------ matches
+
+    fn scrutinee(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
+        let (e, ty) = self.value(id);
+        if ty == UNKNOWN || matches!(self.p.types[ty as usize], Ty::Int | Ty::Bool | Ty::Enum(_) | Ty::Error(_)) {
+            return (e, ty);
+        }
+        let message = format!("`match` works on `Int`, `Bool`, enums and errors, not on `{}`", self.p.type_name(ty));
+        self.report("C003", message, self.span(id), None);
+        (self.hole(UNKNOWN, self.span(id)), UNKNOWN)
+    }
+
+    /// `MathError.Empty` as enum number and variant number.
+    fn variant(&mut self, path: &VariantPath) -> Option<(u32, u32)> {
+        let e = match self.sym(&path.ty.name) {
+            Some(Sym::Enum(e)) => e,
+            None if !TYPE_NAMES.contains(&path.ty.name.as_str()) && !FUNC_NAMES.contains(&path.ty.name.as_str()) && !self.is_local(&path.ty.name) => {
+                self.unknown_type(&path.ty.name, path.ty.span);
+                return None;
+            }
+            _ => {
+                self.report("C003", format!("`{}` is not an enum or an error", path.ty.name), path.ty.span, None);
+                return None;
+            }
+        };
+        let def = &self.p.enums[e as usize];
+        if let Some(v) = def.variants.iter().position(|v| v.name == path.variant.name) {
+            return Some((e, v as u32));
+        }
+        let fix = similar(&path.variant.name, def.variants.iter().map(|v| v.name.as_str()))
+            .or_else(|| (!def.variants.is_empty()).then(|| format!("the variants are {}", list(def.variants.iter().map(|v| v.name.clone())))));
+        let key = format!("member {}.{}", def.name, path.variant.name);
+        let message = format!("`{}` has no variant `{}`", def.name, path.variant.name);
+        self.unknown(key, message, path.variant.span, fix);
+        None
+    }
+
+    /// Checks a pattern and declares the names that it binds. `subject` is the
+    /// matched type, `None` in a `catch`. After a mistake the pattern becomes
+    /// `_`, so the rules do not also report a missing case.
+    fn pattern(&mut self, pat: &Pattern, subject: Option<TyId>, seen: &mut Seen) -> TPattern {
+        let at = pat.span;
+        if seen.wildcard && !seen.after_wildcard {
+            seen.after_wildcard = true;
+            self.report("C010", "this case never runs, because `_` before it covers everything".to_string(), at, Some("move `_` to the end".to_string()));
+        }
+        let expected = |c: &Checker, found: &str| match subject {
+            None => format!("a `catch` case must be a variant of an error, found {found}"),
+            Some(t) => format!("this `match` is on `{}`, but the case is {found}", c.p.type_name(t)),
+        };
+        let known = subject != Some(UNKNOWN);
+        let (kind, fresh, shown) = match &pat.kind {
+            PatternKind::Wildcard => {
+                seen.wildcard = true;
+                return TPattern { kind: TPatternKind::Wildcard, span: at };
+            }
+            PatternKind::Int { negative, magnitude } => {
+                if known && subject != Some(INT) {
+                    let message = expected(self, "a number");
+                    self.report("C003", message, at, None);
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                }
+                let Some(n) = self.int(*negative, *magnitude, at) else {
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                };
+                (TPatternKind::Int(n), seen.ints.insert(n), n.to_string())
+            }
+            PatternKind::Bool(b) => {
+                if known && subject != Some(BOOL) {
+                    let message = expected(self, "a `Bool`");
+                    self.report("C003", message, at, None);
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                }
+                (TPatternKind::Bool(*b), seen.bools.insert(*b), b.to_string())
+            }
+            PatternKind::Variant { path, fields } => {
+                let found = self.variant(path);
+                let binds = self.binds(found, fields);
+                let Some((id, variant)) = found else {
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                };
+                let def = &self.p.enums[id as usize];
+                let (fits, name) = (subject.map_or(def.is_error, |t| t == def.ty), def.name.clone());
+                if known && !fits {
+                    let message = expected(self, &format!("a variant of `{name}`"));
+                    self.report("C003", message, at, None);
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                }
+                let shown = format!("{name}.{}", path.variant.name);
+                (TPatternKind::Variant { id, variant, binds }, seen.variants.insert((id, variant)), shown)
+            }
+        };
+        if !fresh && !seen.after_wildcard {
+            self.report("C010", format!("the case `{shown}` appears twice"), at, Some("remove one of the two cases".to_string()));
+        }
+        TPattern { kind, span: at }
+    }
+
+    /// Declares a local for each field that a pattern names. An unknown field
+    /// gives a local too, so its uses stay silent.
+    fn binds(&mut self, variant: Option<(u32, u32)>, names: &[Ident]) -> Vec<Bind> {
+        let def = variant.map(|(e, v)| {
+            let e = &self.p.enums[e as usize];
+            let v = &e.variants[v as usize];
+            (format!("{}.{}", e.name, v.name), v.fields.clone())
+        });
+        let mut out: Vec<Bind> = vec![];
+        let mut seen = HashSet::new();
+        for n in names {
+            if !seen.insert(n.name.as_str()) {
+                self.report("C010", format!("the field `{}` appears twice", n.name), n.span, None);
+                continue;
+            }
+            let mut field = None;
+            if let Some((owner, fields)) = &def {
+                field = fields.iter().position(|f| f.name == n.name);
+                if field.is_none() {
+                    self.unknown_field(owner, fields, n);
+                }
+            }
+            let ty = match (&def, field) {
+                (Some((_, fields)), Some(i)) => fields[i].ty,
+                _ => UNKNOWN,
+            };
+            let local = self.add_local(n, ty, false, "a pattern uses the name of the field, so rename the other one");
+            out.push(Bind { field: field.unwrap_or(0) as u32, local });
+        }
+        out
+    }
+
+    fn unknown_field(&mut self, owner: &str, fields: &[FieldDef], name: &Ident) {
+        let fix = similar(&name.name, fields.iter().map(|f| f.name.as_str()))
+            .or_else(|| (!fields.is_empty()).then(|| format!("the fields are {}", list(fields.iter().map(|f| f.name.clone())))));
+        self.unknown(format!("member {owner}.{}", name.name), format!("`{owner}` has no field `{}`", name.name), name.span, fix);
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn span(&self, id: typed::ExprId) -> Span {
+        self.ast.exprs[id as usize].span
+    }
+
+    /// How a fix shows an expression: its name, or `..` when it is longer.
+    fn label(&self, id: typed::ExprId) -> String {
+        match &self.ast.exprs[id as usize].kind {
+            ExprKind::Name(n) => n.clone(),
+            _ => "..".to_string(),
+        }
+    }
+
+    fn add(&mut self, kind: TExprKind, ty: TyId, span: Span) -> typed::ExprId {
+        self.p.exprs.push(TExpr { kind, ty, span });
+        self.p.exprs.len() as typed::ExprId - 1
+    }
+
+    /// Stands for an expression with a mistake that already has a report.
+    fn hole(&mut self, ty: TyId, span: Span) -> typed::ExprId {
+        self.add(TExprKind::Int(0), ty, span)
+    }
+
+    fn ty(&self, e: typed::ExprId) -> TyId {
+        self.p.exprs[e as usize].ty
+    }
+
+    /// An expression whose value is used, so it cannot be a call without result.
+    fn value(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
+        let e = self.expr(id);
+        let ty = self.ty(e);
+        if ty == UNIT {
+            self.report("C003", "this gives no value, because the function has no result type".to_string(), self.span(id), None);
+            return (e, UNKNOWN);
+        }
+        (e, ty)
+    }
+
+    fn values(&mut self, ids: &[typed::ExprId]) -> Vec<(typed::ExprId, TyId)> {
+        ids.iter().map(|a| self.value(*a)).collect()
+    }
+
+    /// C003 when the expression `id` has type `got` and not `want`.
+    fn expect(&mut self, id: typed::ExprId, got: TyId, want: TyId) {
+        if got == want || got == UNKNOWN || want == UNKNOWN {
+            return;
+        }
+        let fix = self.convert(id, got, want);
+        let message = if got == UNIT {
+            format!("expected `{}`, but this gives no value", self.p.type_name(want))
+        } else if want == UNIT {
+            format!("expected a call without a result, found `{}`", self.p.type_name(got))
+        } else {
+            format!("expected `{}`, found `{}`", self.p.type_name(want), self.p.type_name(got))
+        };
+        self.report("C003", message, self.span(id), fix);
+    }
+
+    /// How to turn the number `id` into the other number type.
+    fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
+        match (got, want, &self.ast.exprs[id as usize].kind) {
+            (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
+            (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),
+            (FLOAT, INT, _) => Some(format!("write `to_int({})`", self.label(id))),
+            _ => None,
+        }
+    }
+
+    fn int(&mut self, negative: bool, magnitude: u64, at: Span) -> Option<i64> {
+        if magnitude <= MAX_INT {
+            return Some(if negative { -(magnitude as i64) } else { magnitude as i64 });
+        }
+        if negative && magnitude == MAX_INT + 1 {
+            return Some(i64::MIN);
+        }
+        let sign = if negative { "-" } else { "" };
+        self.report("C003", format!("`{sign}{magnitude}` does not fit an `Int`, which goes from {} to {}", i64::MIN, i64::MAX), at, None);
+        None
+    }
+
+    /// Checks an expression. The result can have type `UNIT`; use `value` where
+    /// a value is needed.
+    fn expr(&mut self, id: typed::ExprId) -> typed::ExprId {
+        let ast = self.ast;
+        let at = self.span(id);
+        match &ast.exprs[id as usize].kind {
+            ExprKind::Int(n) => match self.int(false, *n, at) {
+                Some(n) => self.add(TExprKind::Int(n), INT, at),
+                None => self.hole(INT, at),
+            },
+            ExprKind::Float(f) => self.add(TExprKind::Float(*f), FLOAT, at),
+            ExprKind::Bool(b) => self.add(TExprKind::Bool(*b), BOOL, at),
+            ExprKind::Text(_) => {
+                self.report("C003", "a text can only be written directly inside `print`".to_string(), at, None);
+                self.hole(UNKNOWN, at)
+            }
+            ExprKind::Name(n) => self.name(n, at),
+            ExprKind::Array(items) => {
+                let items_ty = self.values(items);
+                let elem = items_ty.iter().map(|(_, t)| *t).find(|t| *t != UNKNOWN).unwrap_or(UNKNOWN);
+                for (item, (_, t)) in items.iter().zip(&items_ty) {
+                    self.expect(*item, *t, elem);
+                }
+                let ty = self.array(elem, items.len() as u64, at);
+                let ty = self.sized(ty, at);
+                self.add(TExprKind::Array(items_ty.into_iter().map(|(e, _)| e).collect()), ty, at)
+            }
+            ExprKind::Repeat { elem, len } => {
+                let (e, t) = self.value(*elem);
+                let ty = self.array(t, *len, at);
+                match self.sized(ty, at) {
+                    UNKNOWN => self.hole(UNKNOWN, at),
+                    ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
+                }
+            }
+            ExprKind::StructLit { path, fields } => self.struct_lit(path, fields, at),
+            ExprKind::Unary { op, operand } => self.unary(*op, *operand, at),
+            ExprKind::Binary { op, lhs, rhs } => self.binary(*op, *lhs, *rhs, at),
+            ExprKind::Field { base, name } => {
+                if let ExprKind::Name(n) = &ast.exprs[*base as usize].kind {
+                    let ty = Ident { name: n.clone(), span: self.span(*base) };
+                    // An unknown name with a capital is meant as a type.
+                    let is_type = matches!(self.sym(n), Some(Sym::Enum(_))) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
+                    if !self.is_local(n) && is_type {
+                        return self.variant_value(&VariantPath { ty, variant: name.clone(), span: at }, None);
+                    }
+                }
+                let (b, t) = self.value(*base);
+                match self.field(*base, t, name) {
+                    Some((field, ty)) => self.add(TExprKind::Field { base: b, field }, ty, at),
+                    None => self.hole(UNKNOWN, at),
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let (b, t) = self.value(*base);
+                let (i, it) = self.value(*index);
+                self.expect(*index, it, INT);
+                match self.element(*base, t) {
+                    Some(ty) => self.add(TExprKind::Index { base: b, index: i }, ty, at),
+                    None => self.hole(UNKNOWN, at),
+                }
+            }
+            ExprKind::Call { callee, args } => self.call(callee, args, at),
+            ExprKind::Try(call) => {
+                let c = self.expr(*call);
+                if !self.can_handle(*call, c, "?", at) {
+                    return c;
+                }
+                if self.part == Part::Example {
+                    self.report("C012", "an example has no caller that `?` can pass the error to".to_string(), at, Some("remove the `?`; an error already breaks the example".to_string()));
+                    return c;
+                }
+                self.add(TExprKind::Try(c), self.ty(c), at)
+            }
+            ExprKind::Catch { call, arms } => {
+                let c = self.expr(*call);
+                let ok = self.can_handle(*call, c, "catch", at);
+                let ty = self.ty(c);
+                let (arms, _) = self.arms(arms, None, Some(ty));
+                if !ok {
+                    return c;
+                }
+                self.add(TExprKind::Catch { call: c, arms }, ty, at)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let (s, t) = self.scrutinee(*scrutinee);
+                if arms.is_empty() {
+                    // Without a case there is no type for the value.
+                    self.report("C004", "a `match` that gives a value needs at least one case".to_string(), at, None);
+                    return self.hole(UNKNOWN, at);
+                }
+                let (arms, ty) = self.arms(arms, Some(t), None);
+                self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
+            }
+        }
+    }
+
+    /// Arms that give a value. All have the type `want`, or the type of the first
+    /// arm that has one. Returns that type.
+    fn arms(&mut self, arms: &[ExprArm], subject: Option<TyId>, want: Option<TyId>) -> (Vec<TExprArm>, TyId) {
+        let mut ty = want.unwrap_or(UNKNOWN);
+        let mut seen = Seen::default();
+        let mut out = vec![];
+        for a in arms {
+            let mark = self.scope.len();
+            let pat = self.pattern(&a.pat, subject, &mut seen);
+            let value = self.expr(a.value);
+            self.scope.truncate(mark);
+            let got = self.ty(value);
+            if want.is_none() && ty == UNKNOWN {
+                ty = got;
+            }
+            self.expect(a.value, got, ty);
+            out.push(TExprArm { pat, value, span: a.span });
+        }
+        (out, ty)
+    }
+
+    /// Whether `?` or `catch` can follow this expression. Whether the function
+    /// can fail at all is for the rules, which know every function.
+    fn can_handle(&mut self, id: typed::ExprId, checked: typed::ExprId, word: &str, at: Span) -> bool {
+        match (&self.ast.exprs[id as usize].kind, &self.p.exprs[checked as usize].kind) {
+            (ExprKind::Call { .. }, TExprKind::Call { .. }) => true,
+            (ExprKind::Call { callee, .. }, TExprKind::Builtin { .. }) => {
+                let message = format!("`{}` cannot fail, so `{word}` has nothing to handle", callee.name);
+                self.report("C003", message, at, Some(format!("remove the `{word}`")));
+                false
+            }
+            // A call with a mistake that has its report.
+            (ExprKind::Call { .. }, _) => false,
+            _ => {
+                if self.ty(checked) != UNKNOWN {
+                    self.report("C003", format!("`{word}` must directly follow a call"), at, None);
+                }
+                false
+            }
+        }
+    }
+
+    fn name(&mut self, n: &str, at: Span) -> typed::ExprId {
+        if let Some(l) = self.lookup(n) {
+            return self.add(TExprKind::Local(l), self.locals[l as usize].ty, at);
+        }
+        let func = &self.p.funcs[self.func];
+        if n == "result" && self.part == Part::Ensures {
+            let (ret, name) = (func.ret, func.name.clone());
+            if ret == UNIT {
+                self.report("C003", format!("`{name}` has no result type, so there is no `result`"), at, None);
+            } else if ret != UNKNOWN {
+                return self.add(TExprKind::Result, ret, at);
+            }
+            return self.hole(UNKNOWN, at);
+        }
+        let key = format!("value {} {n}", self.func);
+        if n == "result" {
+            self.unknown(key, "`result` is only known in `ensures`".to_string(), at, None);
+        } else if self.part == Part::Example && func.params.iter().any(|p| p.name == n) {
+            let message = format!("an `example` cannot read the parameter `{n}`");
+            self.unknown(format!("{key} example"), message, at, Some("write a value, because an example chooses its own inputs".to_string()));
+        } else if TYPE_NAMES.contains(&n) {
+            self.report("C003", format!("`{n}` is a type, not a value"), at, None);
+        } else if FUNC_NAMES.contains(&n) {
+            self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`")));
+        } else {
+            match self.sym(n) {
+                Some(Sym::Func(_)) => self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`"))),
+                Some(Sym::Struct(i)) => {
+                    let fix = format!("write `{n} {}`", braces(&self.p.structs[i as usize].fields));
+                    self.report("C003", format!("`{n}` is a type, not a value"), at, Some(fix));
+                }
+                Some(Sym::Enum(i)) => {
+                    let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{n}.{}`", v.name));
+                    self.report("C003", format!("`{n}` is a type, not a value"), at, fix);
+                }
+                None => {
+                    let fix = similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()));
+                    self.unknown(key, format!("unknown name `{n}`"), at, fix);
+                }
+            }
+        }
+        self.hole(UNKNOWN, at)
+    }
+
+    /// Number and type of the field `name` of the value `base`.
+    fn field(&mut self, base: typed::ExprId, ty: TyId, name: &Ident) -> Option<(u32, TyId)> {
+        if ty == UNKNOWN {
+            return None;
+        }
+        let type_name = self.p.type_name(ty);
+        let fix = match self.p.types[ty as usize] {
+            Ty::Struct(i) => {
+                let fields = self.p.structs[i as usize].fields.clone();
+                if let Some(f) = fields.iter().position(|f| f.name == name.name) {
+                    return Some((f as u32, fields[f].ty));
+                }
+                self.unknown_field(&type_name, &fields, name);
+                return None;
+            }
+            Ty::Array { .. } if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
+            Ty::Enum(_) | Ty::Error(_) => Some("read the fields of a variant with `match`".to_string()),
+            _ => None,
+        };
+        self.report("C003", format!("`{type_name}` has no fields"), name.span, fix);
+        None
+    }
+
+    fn element(&mut self, base: typed::ExprId, ty: TyId) -> Option<TyId> {
+        if ty == UNKNOWN {
+            return None;
+        }
+        if let Ty::Array { elem, .. } = self.p.types[ty as usize] {
+            return Some(elem);
+        }
+        self.report("C003", format!("only an array has elements, found `{}`", self.p.type_name(ty)), self.span(base), None);
+        None
+    }
+
+    // ------------------------------------------------------------ literals with fields
+
+    fn struct_lit(&mut self, path: &[Ident], inits: &[FieldInit], at: Span) -> typed::ExprId {
+        let name = &path[0];
+        if let [ty, variant] = path {
+            let span = Span { start: ty.span.start, end: variant.span.end };
+            return self.variant_value(&VariantPath { ty: ty.clone(), variant: variant.clone(), span }, Some((inits, at)));
+        }
+        if let Some(Sym::Struct(i)) = self.sym(&name.name) {
+            let def = self.p.structs[i as usize].clone();
+            let fields = self.field_values(&def.name, &def.fields, inits, at);
+            return self.add(TExprKind::Struct { id: i, fields }, def.ty, at);
+        }
+        if let Some(Sym::Enum(i)) = self.sym(&name.name) {
+            let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{}.{}`", name.name, v.name));
+            self.report("C003", format!("`{}` is not a struct", name.name), name.span, fix);
+        } else if self.taken(&name.name).is_some() || self.is_local(&name.name) {
+            self.report("C003", format!("`{}` is not a struct", name.name), name.span, None);
+        } else {
+            self.unknown_type(&name.name, name.span);
+        }
+        self.values(&inits.iter().map(|f| f.value).collect::<Vec<_>>());
+        self.hole(UNKNOWN, at)
+    }
+
+    /// `E.V`, or `E.V { .. }` when `lit` holds the fields and the whole span.
+    fn variant_value(&mut self, path: &VariantPath, lit: Option<(&[FieldInit], Span)>) -> typed::ExprId {
+        let (inits, at) = lit.unwrap_or((&[], path.span));
+        let Some((id, variant)) = self.variant(path) else {
+            self.values(&inits.iter().map(|f| f.value).collect::<Vec<_>>());
+            // The type is certain when only the variant is wrong.
+            let ty = match self.sym(&path.ty.name) {
+                Some(Sym::Enum(e)) => self.p.enums[e as usize].ty,
+                _ => UNKNOWN,
+            };
+            return self.hole(ty, at);
+        };
+        let ty = self.p.enums[id as usize].ty;
+        let fields = self.p.enums[id as usize].variants[variant as usize].fields.clone();
+        let name = format!("{}.{}", path.ty.name, path.variant.name);
+        if lit.is_some() && inits.is_empty() && fields.is_empty() {
+            self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(format!("write `{name}`")));
+        }
+        let fields = self.field_values(&name, &fields, inits, at);
+        self.add(TExprKind::Variant { id, variant, fields }, ty, at)
+    }
+
+    fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span) -> Vec<FieldValue> {
+        let mut out: Vec<FieldValue> = vec![];
+        let mut wrong_name = false;
+        for init in inits {
+            let (value, ty) = self.value(init.value);
+            let Some(i) = defs.iter().position(|f| f.name == init.name.name) else {
+                wrong_name = true;
+                self.unknown_field(owner, defs, &init.name);
+                // Kept under no field, so the rules still see its calls.
+                out.push(FieldValue { field: u32::MAX, value });
+                continue;
+            };
+            if out.iter().any(|f| f.field == i as u32) {
+                self.report("C010", format!("the field `{}` appears twice", init.name.name), init.name.span, None);
+                out.push(FieldValue { field: u32::MAX, value });
+                continue;
+            }
+            self.expect(init.value, ty, defs[i].ty);
+            out.push(FieldValue { field: i as u32, value });
+        }
+        let missing: Vec<FieldDef> = defs.iter().enumerate().filter(|(i, _)| !out.iter().any(|f| f.field == *i as u32)).map(|(_, f)| f.clone()).collect();
+        // A misspelled field is also missing; that is one mistake.
+        if !missing.is_empty() && !wrong_name {
+            let fix = format!("write `{owner} {}`", braces(defs));
+            let word = if missing.len() == 1 { "field" } else { "fields" };
+            self.report("C003", format!("`{owner}` needs the {word} {}", list(missing.into_iter().map(|f| f.name))), at, Some(fix));
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ operators
+
+    fn unary(&mut self, op: UnOp, operand: typed::ExprId, at: Span) -> typed::ExprId {
+        if let (UnOp::Neg, ExprKind::Int(n)) = (op, &self.ast.exprs[operand as usize].kind) {
+            return match self.int(true, *n, at) {
+                Some(n) => self.add(TExprKind::Int(n), INT, at),
+                None => self.hole(INT, at),
+            };
+        }
+        let (e, ty) = self.value(operand);
+        let result = match op {
+            UnOp::Not => {
+                self.expect(operand, ty, BOOL);
+                BOOL
+            }
+            UnOp::Neg if matches!(ty, INT | FLOAT | UNKNOWN) => ty,
+            UnOp::Neg => {
+                self.report("C003", format!("`-` works on `Int` and `Float`, not on `{}`", self.p.type_name(ty)), at, None);
+                UNKNOWN
+            }
+        };
+        self.add(TExprKind::Unary { op, operand: e }, result, at)
+    }
+
+    fn binary(&mut self, op: BinOp, lhs: typed::ExprId, rhs: typed::ExprId, at: Span) -> typed::ExprId {
+        let (l, lt) = self.value(lhs);
+        let (r, rt) = self.value(rhs);
+        let kind = TExprKind::Binary { op, lhs: l, rhs: r };
+        if matches!(op, BinOp::And | BinOp::Or) {
+            self.expect(lhs, lt, BOOL);
+            self.expect(rhs, rt, BOOL);
+            return self.add(kind, BOOL, at);
+        }
+        let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+        let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let mut ty = if lt == UNKNOWN { rt } else { lt };
+        if lt != UNKNOWN && rt != UNKNOWN && lt != rt {
+            let fix = if lt == INT { self.convert(lhs, INT, rt) } else if rt == INT { self.convert(rhs, INT, lt) } else { None };
+            let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`", op.symbol(), self.p.type_name(lt), self.p.type_name(rt));
+            self.report("C003", message, at, fix);
+            ty = UNKNOWN;
+        } else if ty != UNKNOWN && !equality {
+            // `%` on `Float` is refused: no decision gives it a meaning.
+            let (fits, on) = if op == BinOp::Rem { (ty == INT, "`Int`") } else { (ty == INT || ty == FLOAT, "`Int` and `Float`") };
+            if !fits {
+                self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, None);
+                ty = UNKNOWN;
+            }
+        }
+        // One unknown side makes the result unknown: the known side can be the wrong one.
+        if lt == UNKNOWN || rt == UNKNOWN {
+            ty = UNKNOWN;
+        }
+        self.add(kind, if compares { BOOL } else { ty }, at)
+    }
+
+    // ------------------------------------------------------------ calls
+
+    fn call(&mut self, callee: &Ident, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let name = &callee.name;
+        if let Some(b) = builtin(name) {
+            return self.builtin_call(b, name, args, at);
+        }
+        let values = self.values(args);
+        let Some(Sym::Func(f)) = self.sym(name) else {
+            match self.sym(name) {
+                Some(Sym::Struct(i)) => {
+                    let fix = format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields));
+                    self.report("C003", format!("`{name}` is a struct, not a function"), callee.span, Some(fix));
+                }
+                Some(_) => self.report("C003", format!("`{name}` is a type, not a function"), callee.span, None),
+                None if self.is_local(name) || TYPE_NAMES.contains(&name.as_str()) => {
+                    let fix = match name.as_str() {
+                        "Int" => Some("write `to_int(..)`".to_string()),
+                        "Float" => Some("write `to_float(..)`".to_string()),
+                        _ => None,
+                    };
+                    self.report("C003", format!("`{name}` is not a function"), callee.span, fix);
+                }
+                None => {
+                    let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().map(|f| f.name.as_str())));
+                    self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);
+                }
+            }
+            return self.hole(UNKNOWN, at);
+        };
+        let func = &self.p.funcs[f as usize];
+        let (ret, params) = (func.ret, func.params.clone());
+        let (prints, fails) = (func.uses_console, !func.errors.is_empty());
+        if params.len() != values.len() {
+            let shape = params.iter().map(|p| format!("{}: {}", p.name, self.p.type_name(p.ty))).collect::<Vec<_>>().join(", ");
+            let message = format!("`{name}` takes {}, found {}", plural(params.len(), "argument"), values.len());
+            self.report("C003", message, at, Some(format!("the signature is `{name}({shape})`")));
+        } else {
+            for ((arg, (_, got)), p) in args.iter().zip(&values).zip(&params) {
+                self.expect(*arg, *got, p.ty);
+            }
+        }
+        let problem = match self.part {
+            Part::Body => None,
+            _ if prints => Some("has the effect `Console`"),
+            Part::Requires | Part::Ensures if fails => Some("can fail"),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            self.report("C012", format!("a contract cannot call `{name}`, because it {problem}"), at, None);
+            return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at);
+        }
+        self.add(TExprKind::Call { func: f, args: values.into_iter().map(|(e, _)| e).collect() }, ret, at)
+    }
+
+    fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let ret = match func {
+            Builtin::Print => UNIT,
+            Builtin::Len | Builtin::ToInt => INT,
+            Builtin::Sqrt | Builtin::ToFloat => FLOAT,
+        };
+        let [arg] = args else {
+            for a in args {
+                if !matches!(self.ast.exprs[*a as usize].kind, ExprKind::Text(_)) {
+                    self.value(*a);
+                }
+            }
+            self.report("C003", format!("`{name}` takes 1 argument, found {}", args.len()), at, None);
+            return self.hole(UNKNOWN, at);
+        };
+        let arg = *arg;
+        let (e, ty) = match &self.ast.exprs[arg as usize].kind {
+            ExprKind::Text(t) if func == Builtin::Print => (self.add(TExprKind::Text(t.clone()), TEXT, self.span(arg)), TEXT),
+            _ => self.value(arg),
+        };
+        match func {
+            Builtin::Print => {
+                if !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN) {
+                    let message = format!("`print` takes an `Int`, a `Float`, a `Bool` or a text, not `{}`", self.p.type_name(ty));
+                    self.report("C003", message, self.span(arg), None);
+                }
+                if self.part != Part::Body {
+                    self.report("C012", "a contract cannot call `print`, because it has the effect `Console`".to_string(), at, None);
+                    return self.hole(UNKNOWN, at);
+                }
+            }
+            Builtin::Len => {
+                if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Array { .. }) {
+                    self.report("C003", format!("`len` takes an array, not `{}`", self.p.type_name(ty)), self.span(arg), None);
+                }
+            }
+            Builtin::Sqrt => self.expect(arg, ty, FLOAT),
+            Builtin::ToFloat | Builtin::ToInt => {
+                if ty == ret {
+                    let message = format!("this is already of type `{}`", self.p.type_name(ty));
+                    self.report("C003", message, self.span(arg), Some(format!("remove the call of `{name}`")));
+                } else {
+                    self.expect(arg, ty, if ret == INT { FLOAT } else { INT });
+                }
+            }
+        }
+        self.add(TExprKind::Builtin { func, args: vec![e] }, ret, at)
+    }
+}

@@ -1,0 +1,615 @@
+// Tests for the type checker and the rules: each compile error code from C002
+// to C015 with its line, one report per mistake, the fixes, and the facts that
+// the typed tree must hold for the interpreter and the C emitter.
+// Calls `vet::types::check_types`; depends on the parser and `vet::typed`.
+
+use vet::lexer::Source;
+use vet::parser::parse;
+use vet::report::Report;
+use vet::typed::*;
+use vet::types::check_types;
+
+const SAMPLE: &str = "\
+struct Range {
+  low: Int,
+  high: Int,
+}
+
+error MathError {
+  Empty,
+}
+
+pub fn middle(range: Range) -> Int
+  errors MathError
+  requires range.low >= 0
+  ensures result <= range.high
+  example middle(Range { low: 2, high: 6 }) == 4
+{
+  if range.low > range.high {
+    fail MathError.Empty;
+  }
+  return range.low + (range.high - range.low) / 2;
+}
+
+pub fn main()
+  effects Console
+{
+  let value = middle(Range { low: 1, high: 9 }) catch {
+    MathError.Empty => 0,
+  };
+  print(value);
+}
+";
+
+fn check(text: &str) -> Result<Program, Vec<Report>> {
+    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
+    check_types(&ast)
+}
+
+fn ok(text: &str) -> Program {
+    check(text).unwrap_or_else(|r| panic!("expected no errors, got {r:#?}\n{text}"))
+}
+
+fn errs(text: &str) -> Vec<Report> {
+    match check(text) {
+        Ok(_) => panic!("expected errors in\n{text}"),
+        Err(r) => r,
+    }
+}
+
+/// Code and line of every report, in the order given.
+fn codes(text: &str) -> Vec<(&'static str, u32)> {
+    let src = Source::new("t.vet", text);
+    match check(text) {
+        Ok(_) => vec![],
+        Err(r) => r.iter().map(|r| (r.code, src.line_col(r.at.start).0)).collect(),
+    }
+}
+
+/// The only report of a program with one mistake.
+fn one(text: &str, code: &str, line: u32) -> Report {
+    let r = errs(text);
+    assert_eq!(codes(text), vec![(code, line)], "{r:#?}\n{text}");
+    r.into_iter().next().unwrap()
+}
+
+/// The only report of a program with one mistake; its fix contains `fix`.
+fn one_fix(text: &str, code: &str, line: u32, fix: &str) {
+    let r = one(text, code, line);
+    let got = r.fix.clone().unwrap_or_default();
+    assert!(got.contains(fix), "fix `{got}` does not contain `{fix}`");
+}
+
+/// Body of a function with an Int parameter `n`, starting on line 2.
+fn body(text: &str) -> String {
+    format!("fn f(n: Int) {{\n{text}\n}}\n")
+}
+
+// ---------------------------------------------------------------- one per code
+
+#[test]
+fn c002_unknown_name() {
+    let r = one("fn f() -> Int {\n  return 1 +\n    abc;\n}\n", "C002", 3);
+    assert_eq!(r.func.as_deref(), Some("f"));
+    assert_eq!(r.at.end - r.at.start, 3);
+    one("fn f(a: Banana) {\n}\n", "C002", 1);
+    one(&body("  go(n);"), "C002", 2);
+    one("struct P { x: Int }\nfn f(p: P) -> Int {\n  return p.wrong;\n}\n", "C002", 3);
+    one("enum E { A }\nfn f() -> E {\n  return E.Zebra;\n}\n", "C002", 3);
+    one("struct P { x: Int }\nfn f() -> P {\n  return P { x: 1, wrong: 2 };\n}\n", "C002", 3);
+    one("fn f()\n  errors Nothing\n{\n}\n", "C002", 2);
+}
+
+#[test]
+fn c003_wrong_type() {
+    one(&body("  let a = n + 1.5;"), "C003", 2);
+    one(&body("  let a = 1;\n  if a {\n  }"), "C003", 3);
+    one(&body("  while n {\n  }"), "C003", 2);
+    one(&body("  for i in 0..1.5 {\n  }"), "C003", 2);
+    one(&body("  let a = [1, true];"), "C003", 2);
+    one(&body("  let a = [1, 2];\n  let b = a[true];"), "C003", 3);
+    one(&body("  let b = n[0];"), "C003", 2);
+    one(&body("  let b = n.x;"), "C003", 2);
+    one(&body("  let b = !n;"), "C003", 2);
+    one(&body("  let b = -true;"), "C003", 2);
+    one(&body("  let b = true < false;"), "C003", 2);
+    one(&body("  let b = n && true;"), "C003", 2);
+    one(&body("  var a = 1;\n  a = true;"), "C003", 3);
+    one("fn f() -> Int {\n  return true;\n}\n", "C003", 2);
+    one("fn f() -> Int {\n  return;\n}\n", "C003", 2);
+    one(&body("  return n;"), "C003", 2);
+    one("fn g(a: Int) {\n}\nfn f() {\n  g(true);\n}\n", "C003", 4);
+    one("fn g(a: Int) {\n}\nfn f() {\n  g();\n}\n", "C003", 4);
+    one("fn g(a: Int) {\n}\nfn f() {\n  let x = g(1);\n}\n", "C003", 4);
+    one("struct P { x: Int, y: Int }\nfn f() -> P {\n  return P { x: 1 };\n}\n", "C003", 3);
+    one("struct P { x: Int }\nfn f() -> P {\n  return P { x: true };\n}\n", "C003", 3);
+    one("fn f(n: Int)\n  requires n\n{\n}\n", "C003", 2);
+}
+
+#[test]
+fn c004_missing_case() {
+    one("enum E { A, B }\nfn f(e: E) -> Int {\n  return match e {\n    E.A => 1,\n  };\n}\n", "C004", 3);
+    one("enum E { A, B }\nfn f(e: E) {\n  match e {\n    E.A => { }\n  }\n}\n", "C004", 3);
+    one("error E { A, B }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f() {\n  g() catch { E.A => g2() };\n}\nfn g2() {\n}\n", "C004", 8);
+}
+
+#[test]
+fn c005_error_not_declared() {
+    one_fix("error E { A }\nfn f() {\n  fail E.A;\n}\n", "C005", 3, "errors E");
+    one_fix("error E { A }\nerror F { B }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f(b: Bool)\n  errors F\n{\n  if b {\n    fail F.B;\n  }\n  g()?;\n}\n", "C005", 14, "errors F, E");
+}
+
+#[test]
+fn c006_error_not_handled() {
+    one_fix("error E { A }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f() {\n  g();\n}\n", "C006", 8, "catch { E.A => .. }");
+}
+
+#[test]
+fn c007_effect_not_declared() {
+    one_fix("fn f() {\n  print(1);\n}\n", "C007", 2, "effects Console");
+    one("fn g()\n  effects Console\n{\n  print(1);\n}\nfn f() {\n  g();\n}\n", "C007", 7);
+}
+
+#[test]
+fn c008_declared_but_never_used() {
+    one_fix("fn f()\n  effects Console\n{\n}\n", "C008", 2, "remove `effects Console`");
+    one_fix("error E { A }\nfn f()\n  errors E\n{\n}\n", "C008", 3, "remove `errors E`");
+    one_fix("error E { A }\nerror F { B }\nfn f()\n  errors E, F\n{\n  fail F.B;\n}\n", "C008", 4, "`errors F`");
+}
+
+#[test]
+fn c009_assignment_to_let() {
+    one_fix(&body("  let a = 1;\n  a = 2;"), "C009", 3, "var a");
+    one(&body("  n = 2;"), "C009", 2);
+    one(&body("  for i in 0..3 {\n    i = 2;\n  }"), "C009", 3);
+    one(&body("  let a = [1, 2];\n  a[0] = 2;"), "C009", 3);
+    one("struct P { x: Int }\nfn f(p: P) {\n  p.x = 2;\n}\n", "C009", 3);
+    one("struct P { x: Int }\nfn g() -> P {\n  return P { x: 1 };\n}\nfn f() {\n  g().x = 2;\n}\n", "C009", 6);
+}
+
+#[test]
+fn c010_name_already_used() {
+    one(&body("  let a = 1;\n  let a = 2;"), "C010", 3);
+    one(&body("  let n = 1;"), "C010", 2);
+    one(&body("  let a = 1;\n  if true {\n    let a = 2;\n  }"), "C010", 4);
+    one(&body("  let len = 1;"), "C010", 2);
+    one(&body("  let f = 1;"), "C010", 2);
+    one("fn f(a: Int, a: Int) {\n}\n", "C010", 1);
+    one("struct P { x: Int,\n x: Int }\n", "C010", 2);
+    one("enum E { A,\n A }\n", "C010", 2);
+    one("enum E { A { x: Int,\n x: Int } }\n", "C010", 2);
+    one("fn f() {\n}\nfn f() {\n}\n", "C010", 3);
+    one("struct P { x: Int }\nenum P { A }\n", "C010", 2);
+    one("struct Int { x: Bool }\n", "C010", 1);
+    one("fn print() {\n}\n", "C010", 1);
+    one("fn f(result: Int) {\n}\n", "C010", 1);
+    one("struct P { x: Int }\nfn f() -> P {\n  return P { x: 1, x: 2 };\n}\n", "C010", 3);
+    one("error E { A }\nfn f()\n  errors E, E\n{\n  fail E.A;\n}\n", "C010", 3);
+}
+
+#[test]
+fn c010_covers_repeated_cases() {
+    let m = |arms: &str| format!("enum E {{ A {{ x: Int }}, B }}\nfn f(e: E, n: Int, b: Bool) {{\n{arms}\n}}\n");
+    one(&m("match e {\n E.A => { }\n E.B => { }\n E.A => { }\n}"), "C010", 6);
+    one(&m("match n {\n 1 => { }\n 1 => { }\n _ => { }\n}"), "C010", 5);
+    one(&m("match n {\n 0 => { }\n -0 => { }\n _ => { }\n}"), "C010", 5);
+    one(&m("match b {\n true => { }\n false => { }\n true => { }\n}"), "C010", 6);
+    one(&m("match n {\n _ => { }\n 1 => { }\n}"), "C010", 5);
+    one(&m("match e {\n E.A { x, x } => { }\n E.B => { }\n}"), "C010", 4);
+    one(&m("let x = 1;\nmatch e {\n E.A { x } => { }\n E.B => { }\n}"), "C010", 5);
+}
+
+#[test]
+fn c011_path_without_return() {
+    one("fn f(b: Bool) -> Int {\n  if b {\n    return 1;\n  }\n}\n", "C011", 1);
+    one("fn f() -> Int {\n}\n", "C011", 1);
+    one("fn f() -> Int {\n  while true {\n    break;\n  }\n}\n", "C011", 1);
+    one("fn f(b: Bool) -> Int {\n  while b {\n    return 1;\n  }\n}\n", "C011", 1);
+    one("fn f(b: Bool) -> Int {\n  match b {\n    true => { return 1; }\n    false => { }\n  }\n}\n", "C011", 1);
+}
+
+#[test]
+fn c012_contract_with_effects() {
+    let g = "fn g(n: Int) -> Bool\n  effects Console\n{\n  print(n);\n  return true;\n}\n";
+    one(&format!("{g}fn f(n: Int)\n  requires g(n)\n{{\n}}\n"), "C012", 8);
+    one(&format!("{g}fn f(n: Int)\n  example g(1)\n{{\n}}\n"), "C012", 8);
+    one("fn f(n: Int)\n  requires print(n)\n{\n}\n", "C012", 2);
+    let h = "error E { A }\nfn h(n: Int) -> Bool\n  errors E\n{\n  fail E.A;\n}\n";
+    one(&format!("{h}fn f(n: Int)\n  requires h(n)\n{{\n}}\n"), "C012", 8);
+    one(&format!("{h}fn f(n: Int)\n  ensures h(n)?\n{{\n}}\n"), "C012", 8);
+    one(&format!("{h}fn f(n: Int)\n  requires h(n) catch {{ E.A => true }}\n{{\n}}\n"), "C012", 8);
+    one_fix(&format!("{h}fn f(n: Int)\n  example h(1)?\n{{\n}}\n"), "C012", 8, "remove the `?`");
+}
+
+#[test]
+fn c013_recursive_type() {
+    let r = one("struct Node { value: Int,\n next: Node }\n", "C013", 2);
+    assert!(r.message.contains("Node"), "{}", r.message);
+    let r = one("struct A { b: B }\nstruct B { c: [C; 2] }\nenum C { None,\n Some { a: A } }\n", "C013", 4);
+    assert!(r.message.contains("A -> B -> C -> A"), "{}", r.message);
+    one("error E { A { e: E } }\n", "C013", 1);
+    // Two fields with the same mistake, and a user of the bad type.
+    one("struct Tree { left: Tree, right: Tree }\nstruct Uses { t: Tree }\nfn f(t: Tree) {\n}\n", "C013", 1);
+}
+
+#[test]
+fn c013_too_large() {
+    ok("fn f(a: [Int; 131072]) {\n}\n");
+    one("fn f(a: [Int; 131073]) {\n}\n", "C013", 1);
+    one("struct Big {\n a: [Int; 100000],\n b: [Int; 100000] }\nfn f(b: Big) {\n}\n", "C013", 1);
+    one("struct Big {\n a: Int,\n b: [Int; 200000] }\nfn f(b: Big) {\n}\n", "C013", 3);
+    one(&body("  let a = [0; 200000];"), "C013", 2);
+    one(&body("  let a = [[0; 1000]; 1000];"), "C013", 2);
+    // 2^64 elements in total: a size that wraps around would look like 0.
+    one("fn f(a: [[[[Int; 65536]; 65536]; 65536]; 65536]) {\n}\n", "C013", 1);
+    one("fn f(a: [Int; 18446744073709551615]) {\n}\n", "C013", 1);
+    one("fn f(a: [[Int; 0]; 18446744073709551615]) {\n}\n", "C013", 1);
+}
+
+#[test]
+fn c015_bad_main() {
+    one("fn main(a: Int) {\n}\n", "C015", 1);
+    one("fn main() -> Int {\n  return 0;\n}\n", "C015", 1);
+    one("fn main() -> Int {\n}\n", "C015", 1);
+    one("error E { A }\nfn main()\n  errors E\n{\n}\n", "C015", 2);
+}
+
+// ---------------------------------------------------------------- required by name
+
+#[test]
+fn similar_name_fix() {
+    one_fix(&body("  let total = 1;\n  let b = totl;"), "C002", 3, "`total`");
+    one_fix("struct Range { low: Int }\nfn f(r: Rnage) {\n}\n", "C002", 2, "`Range`");
+    one_fix("struct Range { low: Int }\nfn f(r: Range) -> Int {\n  return r.lwo;\n}\n", "C002", 3, "`low`");
+    one_fix("enum Color { Red, Green }\nfn f() -> Color {\n  return Color.Gren;\n}\n", "C002", 3, "`Green`");
+    one_fix("fn f()\n  effects console\n{\n  print(1);\n}\n", "C002", 2, "`Console`");
+    one_fix("fn f()\n  effects Console\n{\n  prnt(1);\n}\n", "C002", 4, "`print`");
+    one_fix("fn f(a: i64) {\n}\n", "C002", 1, "`Int`");
+    // Nothing is close, so there is no guess.
+    assert_eq!(one(&body("  let b = zzzzzz;"), "C002", 2).fix, None);
+}
+
+#[test]
+fn missing_cases_are_listed() {
+    let r = one("enum Color { Red, Green, Blue }\nfn f(c: Color) {\n  match c {\n    Color.Green => { }\n  }\n}\n", "C004", 3);
+    assert!(r.message.contains("`Color.Red`, `Color.Blue`"), "{}", r.message);
+    assert!(!r.message.contains("Green"), "{}", r.message);
+    let r = one("fn f(b: Bool) {\n  match b {\n    true => { }\n  }\n}\n", "C004", 2);
+    assert!(r.message.contains("`false`"), "{}", r.message);
+    let r = one("fn f(n: Int) {\n  match n {\n    1 => { }\n  }\n}\n", "C004", 2);
+    assert!(r.fix.unwrap().contains("`_ => { .. }`"));
+}
+
+#[test]
+fn infinite_while_needs_no_return() {
+    ok("fn f() -> Int {\n  while true {\n  }\n}\n");
+    ok("fn f(n: Int) -> Int {\n  while true {\n    if n > 1 {\n      return 1;\n    }\n  }\n}\n");
+    // The `break` belongs to the inner loop.
+    ok("fn f() -> Int {\n  while true {\n    while true {\n      break;\n    }\n  }\n}\n");
+}
+
+#[test]
+fn spec_sample_is_clean() {
+    ok(SAMPLE);
+}
+
+#[test]
+fn many_errors_in_one_run() {
+    let text = "\
+fn a() -> Int {
+}
+fn b() {
+  let x = 1 + true;
+  let y = nope;
+  print(1);
+}
+fn c(a1: Wrong) {
+  a1 = 2;
+}
+enum E { A, A }
+";
+    assert_eq!(codes(text), vec![("C011", 1), ("C003", 4), ("C002", 5), ("C007", 6), ("C002", 8), ("C009", 9), ("C010", 11)]);
+}
+
+// ---------------------------------------------------------------- one mistake, one report
+
+#[test]
+fn unknown_types_stay_silent() {
+    one(&body("  var a = nope;\n  let b = a + 1.5;\n  let c = b[0].x;\n  if a {\n  }\n  a.go = 1;"), "C002", 2);
+}
+
+#[test]
+fn unknown_value_in_a_let_still_declares_the_local() {
+    one(&body("  var a = nope;\n  a = 1;\n  a = true;"), "C002", 2);
+}
+
+#[test]
+fn arguments_of_an_unknown_call_are_checked() {
+    assert_eq!(codes(&body("  go(1 + true,\n nope);")), vec![("C002", 2), ("C003", 2), ("C002", 3)]);
+}
+
+#[test]
+fn the_same_unknown_name_is_reported_once() {
+    one(&body("  let a = totl;\n  let b = totl;"), "C002", 2);
+    one("fn f(a: Rnge) {\n}\nfn g(a: Rnge) {\n}\n", "C002", 1);
+}
+
+#[test]
+fn a_wrong_name_does_not_make_a_declaration_unused() {
+    one("fn f()\n  effects Console\n{\n  log(1);\n}\n", "C002", 4);
+    one("error E { A }\nfn f()\n  errors E\n{\n  fail E.B;\n}\n", "C002", 5);
+    one("error E { A }\nfn f()\n  errors Ee\n{\n  fail E.A;\n}\n", "C002", 3);
+    one("error E { A }\nfn g()\n  errors Ee\n{\n  fail E.A;\n}\nfn f()\n  errors E\n{\n  g()?;\n}\n", "C002", 3);
+}
+
+#[test]
+fn calls_inside_a_wrong_expression_still_count_as_used() {
+    let g = "error E { A }\nstruct P { x: Int }\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f(p: P)\n  errors E\n{\n";
+    one(&format!("{g}  let q = P {{ y: g()? }};\n}}\n"), "C002", 11);
+    one(&format!("{g}  let q = P {{ x: 1, x: g()? }};\n}}\n"), "C010", 11);
+    one(&format!("{g}  var q = p;\n  q.y[g()?] = 1;\n}}\n"), "C002", 12);
+    one(&format!("{g}  let q = len([1], g()?);\n}}\n"), "C003", 11);
+}
+
+#[test]
+fn a_repeated_name_suggests_var_only_for_a_let() {
+    one_fix(&body("  let a = 1;\n  let a = 2;"), "C010", 3, "`a = ..`");
+    for text in ["  let len = 1;", "  let n = 1;"] {
+        assert_eq!(one(&body(text), "C010", 2).fix.as_deref(), Some("choose another name"));
+    }
+}
+
+#[test]
+fn a_missing_value_is_named_as_such() {
+    let r = one("error E { A }\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn h() {\n}\nfn f() -> Int {\n  return g() catch { E.A => h() };\n}\n", "C003", 10);
+    assert_eq!(r.message, "expected `Int`, but this gives no value");
+}
+
+#[test]
+fn a_wrong_pattern_is_not_also_a_missing_case() {
+    one("enum E { Red, Blue }\nfn f(e: E) {\n  match e {\n    E.Rad => { }\n    E.Blue => { }\n  }\n}\n", "C002", 4);
+}
+
+#[test]
+fn a_missing_clause_is_reported_once() {
+    one("fn f() {\n  print(1);\n  print(2);\n}\n", "C007", 2);
+    one("error E { A, B }\nfn f(b: Bool) {\n  if b {\n    fail E.A;\n  }\n  fail E.B;\n}\n", "C005", 4);
+    one(&body("  let a = 1;\n  a = 2;\n  a = 3;"), "C009", 3);
+}
+
+#[test]
+fn a_missing_clause_does_not_break_the_callers() {
+    // `g` forgot its clause. The caller is right, so it gets no report.
+    one("fn g() {\n  print(1);\n}\nfn f()\n  effects Console\n{\n  g();\n}\n", "C007", 2);
+    one("error E { A }\nfn g() {\n  fail E.A;\n}\nfn f()\n  errors E\n{\n  g()?;\n}\n", "C005", 3);
+    one("error E { A }\nfn g() {\n  fail E.A;\n}\nfn f() {\n  g() catch { E.A => h() };\n}\nfn h() {\n}\n", "C005", 3);
+}
+
+#[test]
+fn a_missing_case_is_not_also_a_missing_return() {
+    one("enum E { A, B }\nfn f(e: E) -> Int {\n  match e {\n    E.A => { return 1; }\n  }\n}\n", "C004", 3);
+}
+
+// ---------------------------------------------------------------- calls that can fail
+
+const G: &str = "error E { A { code: Int }, B }\nerror F { C }\nfn g(n: Int) -> Int\n  errors E, F\n{\n  if n > 1 { fail E.A { code: n }; }\n  if n > 0 { fail E.B; }\n  fail F.C;\n}\n";
+
+#[test]
+fn catch_covers_every_error_type() {
+    ok(&format!("{G}fn f() -> Int {{\n  return g(1) catch {{ E.A {{ code }} => code, E.B => 1, F.C => 2 }};\n}}\n"));
+    ok(&format!("{G}fn f() -> Int {{\n  return g(1) catch {{ E.A => 0, _ => 2 }};\n}}\n"));
+    let r = one(&format!("{G}fn f() -> Int {{\n  return g(1) catch {{ E.A => 0 }};\n}}\n"), "C004", 11);
+    assert!(r.message.contains("`E.B`, `F.C`"), "{}", r.message);
+}
+
+#[test]
+fn errors_are_handled_at_the_call() {
+    ok(&format!("{G}fn f() -> Int\n  errors E, F\n{{\n  return g(1)? + g(2)?;\n}}\n"));
+    one(&format!("{G}fn f() -> Int\n  errors E, F\n{{\n  return (g(1)? + g(2)?)?;\n}}\n"), "C003", 13);
+    one(&format!("{G}fn f() -> Int\n  errors E, F\n{{\n  return g(g(1))?;\n}}\n"), "C006", 13);
+}
+
+#[test]
+fn question_mark_and_catch_need_a_call_that_can_fail() {
+    one("fn g() {\n}\nfn f() {\n  g()?;\n}\n", "C003", 4);
+    one("fn g() -> Int {\n  return 1;\n}\nfn f() -> Int {\n  return g() catch { _ => 1 };\n}\n", "C003", 5);
+    one("fn f() -> Float {\n  return sqrt(2.0)?;\n}\n", "C003", 2);
+    one("fn f(n: Int) -> Int {\n  return n?;\n}\n", "C003", 2);
+}
+
+#[test]
+fn catch_cases_must_be_errors_of_the_call() {
+    one("error E { A }\nerror F { C }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f() {\n  g() catch {\n E.A => h(),\n F.C => h() };\n}\nfn h() {\n}\n", "C003", 11);
+    one("error E { A }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f() {\n  g() catch {\n 1 => h(),\n _ => h() };\n}\nfn h() {\n}\n", "C003", 9);
+}
+
+#[test]
+fn used_only_through_callees_counts_as_used() {
+    ok("fn g()\n  effects Console\n{\n  print(1);\n}\nfn f()\n  effects Console\n{\n  g();\n}\n");
+    ok("error E { A }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f()\n  errors E\n{\n  g()?;\n}\n");
+    // A handled error does not leave the function.
+    one("error E { A }\nfn g()\n  errors E\n{\n  fail E.A;\n}\nfn f()\n  errors E\n{\n  g() catch { E.A => h() };\n}\nfn h() {\n}\n", "C008", 8);
+    // A function that only calls itself never prints.
+    one("fn f()\n  effects Console\n{\n  f();\n}\n", "C008", 2);
+}
+
+// ---------------------------------------------------------------- contracts and examples
+
+#[test]
+fn result_is_only_for_ensures() {
+    ok("fn f(n: Int) -> Int\n  ensures result == n\n{\n  return n;\n}\n");
+    one("fn f(n: Int) -> Int\n  requires result == n\n{\n  return n;\n}\n", "C002", 2);
+    one("fn f(n: Int) -> Int {\n  return result;\n}\n", "C002", 2);
+    one("fn f(n: Int)\n  ensures result == n\n{\n}\n", "C003", 2);
+    ok("fn f(n: Int) -> Int {\n  var result = 0;\n  result = n;\n  return result;\n}\n");
+}
+
+#[test]
+fn examples_can_fail_and_expect_errors() {
+    let p = ok("error E { A, B }\nfn f(n: Int) -> Int\n  errors E\n  example f(1) == 1\n  example f(0) fails E.B\n{\n  if n == 0 { fail E.B; }\n  return n;\n}\n");
+    let ex = &p.funcs[0].examples;
+    assert_eq!(ex[0].fails, None);
+    assert_eq!(ex[1].fails, Some((p.enums[0].ty, 1)));
+    one("error E { A }\nfn f(n: Int) -> Int\n  example f(1) fails E.A\n{\n  return n;\n}\n", "C005", 3);
+    one("enum E { A }\nfn f(n: Int) -> Int\n  example f(1) fails E.A\n{\n  return n;\n}\n", "C003", 3);
+    one("fn f(n: Int) -> Int\n  example f(1)\n{\n  return n;\n}\n", "C003", 2);
+}
+
+#[test]
+fn examples_cannot_read_parameters() {
+    let r = one("fn f(n: Int) -> Int\n  example f(n) == 1\n{\n  return n;\n}\n", "C002", 2);
+    assert!(r.message.contains("example"), "{}", r.message);
+}
+
+#[test]
+fn contracts_can_call_pure_functions() {
+    ok("fn even(n: Int) -> Bool {\n  return n % 2 == 0;\n}\nfn f(n: Int)\n  requires even(n) && len([1]) == 1\n{\n}\n");
+}
+
+// ---------------------------------------------------------------- numbers, text and other choices
+
+#[test]
+fn int_literal_range() {
+    let p = ok("fn f() -> Int {\n  return -9223372036854775808;\n}\n");
+    let TStmtKind::Return(Some(e)) = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
+    assert!(matches!(p.exprs[e as usize].kind, TExprKind::Int(i64::MIN)));
+    ok("fn f() -> Int {\n  return 9223372036854775807;\n}\n");
+    one("fn f() -> Int {\n  return 9223372036854775808;\n}\n", "C003", 2);
+    one("fn f() -> Int {\n  return 0 - 9223372036854775808;\n}\n", "C003", 2);
+    one("fn f() -> Int {\n  return -9223372036854775809;\n}\n", "C003", 2);
+    one("fn f(n: Int) {\n  match n {\n    9223372036854775808 => { }\n    _ => { }\n  }\n}\n", "C003", 3);
+    ok("fn f(n: Int) {\n  match n {\n    -9223372036854775808 => { }\n    _ => { }\n  }\n}\n");
+}
+
+#[test]
+fn text_only_inside_print() {
+    ok("fn f()\n  effects Console\n{\n  print(\"hi\");\n}\n");
+    one(&body("  let a = \"hi\";"), "C003", 2);
+    one("fn f(a: Text) {\n}\n", "C003", 1);
+    one(&body("  let a = \"a\" == 1;"), "C003", 2);
+}
+
+#[test]
+fn builtin_signatures() {
+    ok("fn f(n: Int, x: Float) -> Float {\n  let a = to_int(x) + len([1, 2]);\n  return sqrt(to_float(n + a));\n}\n");
+    one_fix(&body("  let a = sqrt(n);"), "C003", 2, "to_float(n)");
+    one(&body("  let a = len(n);"), "C003", 2);
+    one("fn f()\n  effects Console\n{\n  print([1]);\n}\n", "C003", 4);
+    one("fn f()\n  effects Console\n{\n  print(1, 2);\n}\n", "C003", 4);
+    one_fix(&body("  let a = n * 1.5;"), "C003", 2, "to_float(n)");
+    one("fn f(x: Float) -> Float {\n  return x % 2.0;\n}\n", "C003", 2);
+}
+
+#[test]
+fn equality_works_on_all_values() {
+    ok("struct P { x: Int }\nenum E { A { x: Int }, B }\nfn f(p: P, e: E, a: [P; 2]) -> Bool {\n  return p == P { x: 1 } && e != E.B && a == [p, p];\n}\n");
+    one("struct P { x: Int }\nfn f(p: P) -> Bool {\n  return p < p;\n}\n", "C003", 3);
+}
+
+#[test]
+fn break_needs_a_loop() {
+    one(&body("  break;"), "C001", 2);
+    one(&body("  while true {\n  }\n  continue;"), "C001", 4);
+}
+
+#[test]
+fn variants_need_their_fields() {
+    let e = "enum S { Dot, Circle { r: Float } }\n";
+    one(&format!("{e}fn f() -> S {{\n  return S.Circle;\n}}\n"), "C003", 3);
+    one(&format!("{e}fn f() -> S {{\n  return S.Dot {{ r: 1.0 }};\n}}\n"), "C002", 3);
+    one(&format!("{e}fn f() -> S {{\n  return S.Dot {{ }};\n}}\n"), "C001", 3);
+}
+
+#[test]
+fn names_used_as_the_wrong_kind_of_thing() {
+    let r = one("struct P { x: Int }\nfn f() -> P {\n  return P(1);\n}\n", "C003", 3);
+    assert!(r.fix.unwrap().contains("P { x: .. }"));
+    one("struct P { x: Int }\nfn f() {\n  let a = P;\n}\n", "C003", 3);
+    one("fn g() {\n}\nfn f() {\n  let a = g;\n}\n", "C003", 4);
+    one(&body("  let a = 1;\n  a(1);"), "C003", 3);
+    one("fn g() {\n}\nfn f(a: g) {\n}\n", "C003", 3);
+    one("enum E { A }\nfn f()\n  errors E\n{\n}\n", "C003", 3);
+    one("enum E { A }\nfn f() {\n  fail E.A;\n}\n", "C003", 3);
+}
+
+#[test]
+fn empty_match_value_has_no_type() {
+    one("enum E { A }\nfn f(e: E) {\n  let x = match e { };\n}\n", "C004", 3);
+}
+
+#[test]
+fn sibling_blocks_can_reuse_a_name() {
+    ok(&body("  for i in 0..n {\n    let a = i;\n  }\n  for i in 0..n {\n    let a = true;\n  }\n  let a = 1.0;"));
+}
+
+#[test]
+fn long_chain_of_types_does_not_overflow_the_stack() {
+    let mut text = String::new();
+    for i in 0..50_000 {
+        text.push_str(&format!("struct S{i} {{ next: S{} }}\n", i + 1));
+    }
+    text.push_str("struct S50000 { x: Int }\n");
+    ok(&text);
+}
+
+#[test]
+fn reports_are_sorted_by_position() {
+    let r = errs("fn f() {\n  print(1);\n  let a = nope;\n}\nstruct P { x: Nope2 }\n");
+    let at: Vec<u32> = r.iter().map(|r| r.at.start).collect();
+    let mut sorted = at.clone();
+    sorted.sort();
+    assert_eq!(at, sorted);
+    assert_eq!(r.len(), 3);
+}
+
+// ---------------------------------------------------------------- the typed tree
+
+#[test]
+fn typed_tree_keeps_source_order_and_field_numbers() {
+    let p = ok("struct P { x: Int, y: Bool }\nfn f() -> P {\n  return P { y: true, x: 1 };\n}\n");
+    let TStmtKind::Return(Some(e)) = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
+    let TExprKind::Struct { id: 0, fields } = &p.exprs[e as usize].kind else { panic!() };
+    assert_eq!(fields.iter().map(|f| f.field).collect::<Vec<_>>(), vec![1, 0]);
+    assert_eq!(p.exprs[e as usize].ty, p.structs[0].ty);
+}
+
+#[test]
+fn typed_tree_resolves_places_and_locals() {
+    let text = "struct P { x: Int, y: [Int; 3] }\nfn f(n: Int, q: P) {\n  var p = q;\n  p.y[n] = 7;\n}\n";
+    let p = ok(text);
+    let f = &p.funcs[0];
+    assert_eq!(f.params.len(), 2);
+    assert_eq!(f.locals.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["n", "q", "p"]);
+    let TStmtKind::Assign { place, .. } = &p.stmts[f.body[1] as usize].kind else { panic!() };
+    assert_eq!(place.local, 2);
+    assert!(matches!(place.steps[0].kind, StepKind::Field(1)));
+    assert!(matches!(place.steps[1].kind, StepKind::Index(_)));
+    assert_eq!(place.steps[1].ty, INT);
+    let s = place.steps[1].span;
+    assert_eq!(&text[s.start as usize..s.end as usize], "p.y[n]");
+}
+
+#[test]
+fn typed_tree_of_the_sample() {
+    let p = ok(SAMPLE);
+    let f = &p.funcs[0];
+    assert_eq!((f.name.as_str(), f.is_pub, f.ret, f.uses_console), ("middle", true, INT, false));
+    assert_eq!(f.errors, vec![0]);
+    assert!(p.enums[0].is_error);
+    assert_eq!((f.requires.len(), f.ensures.len(), f.examples.len()), (1, 1, 1));
+    assert!(p.funcs[1].uses_console);
+    let TStmtKind::Let { local: 0, init } = p.stmts[p.funcs[1].body[0] as usize].kind else { panic!() };
+    let TExprKind::Catch { call, arms } = &p.exprs[init as usize].kind else { panic!() };
+    assert!(matches!(p.exprs[*call as usize].kind, TExprKind::Call { func: 0, .. }));
+    assert!(matches!(arms[0].pat.kind, TPatternKind::Variant { id: 0, variant: 0, .. }));
+    assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN));
+}
+
+#[test]
+fn equal_types_have_one_number() {
+    let p = ok("fn f(a: [[Int; 2]; 3], b: [[Int; 2]; 3]) -> [Int; 2] {\n  return a[0];\n}\n");
+    let f = &p.funcs[0];
+    assert_eq!(f.params[0].ty, f.params[1].ty);
+    assert_eq!(p.types[f.params[0].ty as usize], Ty::Array { elem: f.ret, len: 3 });
+    assert_eq!(p.type_name(f.params[0].ty), "[[Int; 2]; 3]");
+}
