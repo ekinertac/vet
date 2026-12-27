@@ -21,8 +21,9 @@
 // - Evaluation is left to right, see `typed.rs`.
 // - All steps are counted by `spend`. A statement, an operation and a loop round
 //   cost 1. A copy costs its `Value::size` divided by `COPY_PER_STEP` as well, and
-//   a long literal its length divided by the same. Otherwise a loop that copies a
-//   large array would run for minutes inside its step limit.
+//   a long literal or a printed text its length divided by the same. Otherwise a
+//   loop that copies a large array would run for minutes inside its step limit,
+//   and a loop that prints could fill the memory.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied.
 //   This is safe because no expression can change a variable.
 // - `print` writes one line: the value and `\n`.
@@ -612,7 +613,7 @@ impl<'a> Machine<'a, '_> {
             }
             TExprKind::Builtin { func, args } => match (func, &self.expr(args[0]).kind) {
                 (Builtin::Print, TExprKind::Text(text)) => {
-                    self.spend(1)?;
+                    self.spend(1 + text.len() as u64 / COPY_PER_STEP)?;
                     self.out.push_str(text);
                     self.out.push('\n');
                     self.values.push(Value::Unit);
@@ -841,7 +842,11 @@ impl<'a> Machine<'a, '_> {
             return Ok(());
         }
         let (mut values, _) = self.operands(&[(index, Value::Int(*i, *made))]);
-        values.push((format!("len({})", array()), len.to_string()));
+        let name = format!("len({})", array());
+        // In `a[len(a)]` the index has the same name.
+        if values.iter().all(|(n, _)| *n != name) {
+            values.push((name, len.to_string()));
+        }
         Err(self.bug("R003", format!("index {i} is outside an array of length {len}"), at, values, Some(*made)))
     }
 

@@ -84,8 +84,9 @@ impl Value {
     }
 }
 
-/// Text of a value as Vet source, for reports. Long arrays and large values are
-/// cut: `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`.
+/// Text of a value for reports only. It looks like Vet source but may not parse:
+/// `nan` and `inf` have no literal, and long arrays and large values are cut:
+/// `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`.
 pub fn value_text(p: &Program, ty: TyId, v: &Value) -> String {
     let mut out = String::new();
     // Arrays inside arrays can be long although each one is short.

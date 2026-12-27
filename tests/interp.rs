@@ -143,6 +143,9 @@ fn r003_index_out_of_range() {
     assert_bug(write, &[1], "R002", 6, &[]);
     let literal = "fn f() -> Int {\n  let a = [1, 2];\n  return a[5];\n}\n";
     assert_bug(literal, &[], "R003", 3, &[("len(a)", "2")]);
+    // Each name once, or the JSON object has the same key twice.
+    let end = "fn f() -> Int {\n  let a = [1, 2];\n  return a[len(a)];\n}\n";
+    assert_bug(end, &[], "R003", 3, &[("len(a)", "2")]);
 }
 
 #[test]
@@ -521,6 +524,15 @@ fn a_wide_literal_costs_steps() {
     let items = vec!["0"; 1000].join(", ");
     let text = format!("fn f() {{\n  for i in 0..2000 {{\n    let a = [{items}];\n  }}\n}}\n");
     assert!(matches!(run_with(&text, "f", vec![], 100_000).0, Outcome::NotFinished));
+}
+
+#[test]
+fn a_long_text_costs_steps() {
+    let text = format!("fn f()\n  effects Console\n{{\n  while true {{\n    print(\"{}\");\n  }}\n}}\n", "x".repeat(10_000));
+    let (outcome, out) = run_with(&text, "f", vec![], 100_000);
+    assert!(matches!(outcome, Outcome::NotFinished), "{outcome:?}");
+    // One step pays for 16 bytes, so the output cannot fill the memory.
+    assert!(out.len() < 100_000 * 17, "{} bytes", out.len());
 }
 
 #[test]
