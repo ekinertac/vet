@@ -3,6 +3,12 @@ name = "vet"
 version = "0.1.0"
 edition = "2021"
 
+# `vet check` interprets up to 2,000,000 steps for each function. Without this, a
+# debug build needs more than a second for a program with six recursive functions.
+# Overflow checks and debug assertions stay on.
+[profile.dev]
+opt-level = 1
+
 [lib]
 name = "vet"
 path = "src/lib.rs"

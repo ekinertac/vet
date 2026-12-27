@@ -2,7 +2,7 @@
 // stops at the first bug with a report that names the values, where the bad one
 // was made, and who is to blame.
 //
-// Called by: `vet check` (Task 6) with generated inputs, and tests.
+// Called by: `verify.rs` with generated inputs and for each `example`, and tests.
 // Depends on: `typed.rs` (input), `value.rs`, `report.rs`, and `children` of
 // `rules.rs`. The C output (Task 8) must give the same results and bugs.
 //
@@ -60,17 +60,71 @@ pub enum Outcome {
     NotFinished,
 }
 
+/// What `vet check` needs to know about a run besides its end.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub outcome: Outcome,
+    pub steps: u64,
+    /// How many calls were open when a bug stopped the run. With 1 the bug is in
+    /// the call that was asked for, so its parameters have their first values.
+    pub depth: usize,
+}
+
 /// Runs function `func` of a program that `check_types` returned. `args` must
 /// have the types of its parameters. What the function prints is added to `out`.
 pub fn call(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, out: &mut String) -> Outcome {
-    let mut m = Machine { p, out, steps: limits.steps, depth: limits.depth, tasks: vec![], values: args, slots: vec![], frames: vec![] };
-    let mut result = m.enter(func, None);
-    loop {
-        if let Err(end) = result {
-            return *end;
+    call_counted(p, func, args, limits, out).outcome
+}
+
+/// `call` that also tells how many steps the run took.
+pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, out: &mut String) -> Run {
+    let mut m = Machine {
+        p,
+        out,
+        steps: limits.steps,
+        depth: limits.depth,
+        not_calls: 0,
+        tasks: vec![],
+        values: args,
+        slots: vec![],
+        frames: vec![],
+    };
+    let start = m.enter(func, None);
+    let outcome = m.go(start);
+    Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len() }
+}
+
+/// Runs one `example` of a function. `Done` means that it holds. A broken example
+/// is the bug R014. A bug in a function that the example calls is that bug.
+pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String) -> Outcome {
+    let f = &p.funcs[func as usize];
+    let example = &f.examples[index as usize];
+    // The example runs in a frame of its own function, because its patterns have
+    // their slots there.
+    let mut m = Machine {
+        p,
+        out,
+        steps: limits.steps,
+        depth: limits.depth,
+        not_calls: 1,
+        tasks: vec![],
+        values: vec![],
+        slots: vec![Value::Unit; f.locals.len() + 1],
+        frames: vec![Frame { func, call: None, slots: 0, tasks: 0, values: 0 }],
+    };
+    m.tasks.push(Task::Judge(index));
+    match m.comparison(example) {
+        // Both sides stay on the value stack, so a report can show them.
+        Some((_, lhs, rhs)) => m.eval_all([lhs, rhs].into_iter()),
+        None => m.tasks.push(Task::Eval(example.expr)),
+    }
+    match (m.go(Ok(())), example.fails) {
+        (Outcome::Failed(ty, Value::Enum { variant, .. }), Some(expected)) if expected == (ty, variant) => Outcome::Done(Value::Unit),
+        (Outcome::Failed(ty, value), _) => {
+            let error = ("error".to_string(), value_text(p, ty, &value));
+            *m.broken_example(example, vec![error], m.common_origin(&value))
         }
-        let task = m.tasks.pop().expect("the last frame ends the run");
-        result = m.run(task);
+        (other, _) => other,
     }
 }
 
@@ -125,13 +179,16 @@ enum Task<'a> {
     Match(StmtId),
     Return,
     Fail(StmtId),
+    /// The value of this `example` is known, or both sides of its comparison.
+    Judge(u32),
 }
 
 /// One running call.
 #[derive(Clone, Copy)]
 struct Frame {
     func: u32,
-    /// The call expression. `None` for the function that `call` runs.
+    /// The call expression. `None` for the function that `call` runs, and for
+    /// the frame of an example.
     call: Option<ExprId>,
     /// Its first slot. The locals follow, then one slot for `result`.
     slots: usize,
@@ -149,6 +206,8 @@ struct Machine<'a, 'o> {
     /// Steps that are left.
     steps: u64,
     depth: u32,
+    /// Frames that the depth limit does not count: 1 for an example, else 0.
+    not_calls: usize,
     tasks: Vec<Task<'a>>,
     values: Vec<Value>,
     /// The locals of all frames.
@@ -157,6 +216,17 @@ struct Machine<'a, 'o> {
 }
 
 impl<'a> Machine<'a, '_> {
+    /// Does all tasks until the run ends.
+    fn go(&mut self, mut result: Step) -> Outcome {
+        loop {
+            if let Err(end) = result {
+                return *end;
+            }
+            let task = self.tasks.pop().expect("the last frame ends the run");
+            result = self.run(task);
+        }
+    }
+
     // ------------------------------------------------------------ helpers
 
     fn spend(&mut self, steps: u64) -> Step {
@@ -268,7 +338,7 @@ impl<'a> Machine<'a, '_> {
             Task::Enter(e) => {
                 self.spend(1)?;
                 let TExprKind::Call { func, .. } = self.expr(e).kind else { unreachable!("only a call") };
-                if self.frames.len() as u64 >= self.depth as u64 {
+                if (self.frames.len() - self.not_calls) as u64 >= self.depth as u64 {
                     let message = format!("calls are nested deeper than {}", self.depth);
                     return Err(self.bug("R006", message, self.expr(e).span, vec![], None));
                 }
@@ -393,6 +463,7 @@ impl<'a> Machine<'a, '_> {
                 let value = self.pop();
                 self.fail(self.expr(*e).ty, value)
             }
+            Task::Judge(i) => self.judge(&self.func().examples[i as usize]),
         }
     }
 
@@ -564,9 +635,50 @@ impl<'a> Machine<'a, '_> {
                     let TExprKind::Catch { arms, .. } = &self.expr(e).kind else { unreachable!("only a `catch`") };
                     return self.select(arms, ty, value);
                 }
-                _ => unreachable!("the checker allows no call that can fail without `?` or `catch`"),
+                // Only an example can call without `?` and `catch`, and it ends then.
+                _ => return Err(Box::new(Outcome::Failed(ty, value))),
             }
         }
+    }
+
+    // ------------------------------------------------------------ examples
+
+    /// The operator and the sides of an example such as `f(1) == 2`.
+    fn comparison(&self, example: &Example) -> Option<(BinOp, ExprId, ExprId)> {
+        match self.expr(example.expr).kind {
+            TExprKind::Binary { op, lhs, rhs } if example.fails.is_none() && self.expr(example.expr).ty == BOOL && !matches!(op, BinOp::And | BinOp::Or) => {
+                Some((op, lhs, rhs))
+            }
+            _ => None,
+        }
+    }
+
+    /// The example ended without an error.
+    fn judge(&mut self, example: &Example) -> Step {
+        let e = example.expr;
+        let found = match self.comparison(example) {
+            Some((op, lhs, rhs)) => {
+                let right = self.pop();
+                let left = self.pop();
+                self.binary(e, op, (lhs, left.clone()), (rhs, right.clone()))?;
+                vec![(lhs, left), (rhs, right)]
+            }
+            None => vec![(e, self.values.last().expect("the value of the example").clone())],
+        };
+        let result = self.pop();
+        if example.fails.is_none() && matches!(result, Value::Bool(true, _)) {
+            return Err(Box::new(Outcome::Done(Value::Unit)));
+        }
+        let (mut values, origin) = if self.expr(e).ty == UNIT { (vec![], None) } else { self.operands(&found) };
+        if example.fails.is_some() {
+            values.push(("error".to_string(), "none".to_string()));
+        }
+        Err(self.broken_example(example, values, origin))
+    }
+
+    fn broken_example(&self, example: &Example, values: Vec<(String, String)>, origin: Option<Origin>) -> Box<Outcome> {
+        let message = format!("example broken: {}", example_text(self.p, example));
+        self.bug("R014", message, self.expr(example.expr).span, values, origin)
     }
 
     // ------------------------------------------------------------ expressions
@@ -875,13 +987,8 @@ impl<'a> Machine<'a, '_> {
         self.bug("R001", format!("overflow: the result of {} does not fit in an Int", self.text(span)), span, values, origin)
     }
 
-    /// Source text on one line, without comments.
     fn text(&self, span: Span) -> String {
-        let text = self.p.text.get(span.start as usize..span.end as usize).unwrap_or("");
-        // No expression that can be part of a report holds a text literal, so
-        // `//` always starts a comment.
-        let lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim());
-        lines.filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+        source_text(self.p, span)
     }
 
     /// The operands that are not literals, with their source text.
@@ -975,6 +1082,21 @@ impl<'a> Machine<'a, '_> {
             _ => false,
         }
     }
+}
+
+/// Source text on one line, without comments.
+pub(crate) fn source_text(p: &Program, span: Span) -> String {
+    let text = p.text.get(span.start as usize..span.end as usize).unwrap_or("");
+    // No expression that can be part of a report holds a text literal, so `//`
+    // always starts a comment.
+    let lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim());
+    lines.filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The example as written, without the word `example`.
+pub(crate) fn example_text(p: &Program, example: &Example) -> String {
+    let text = source_text(p, example.span);
+    text.strip_prefix("example").unwrap_or(&text).trim().to_string()
 }
 
 fn compare<T: PartialOrd>(op: BinOp, a: &T, b: &T) -> bool {

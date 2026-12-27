@@ -1,11 +1,13 @@
 // Reports: the one shape every compile error, runtime bug and note takes, with
 // text and JSON output. Format is fixed by "Reports" in docs/design.md.
 //
-// Called by: every stage that returns an error, and the CLI (Task 3) that prints.
+// Called by: every stage that returns an error, `verify.rs` for runtime bugs, and
+// the CLI that prints.
 // Depends on: `lexer.rs` for `Span` and `Source`.
 //
 // Constraints:
-// - `func` is the bare function name; text output prints `<file stem>.<func>`.
+// - `func` is the bare function name; text output prints `target`, so the reader
+//   can copy it into a command.
 // - Text output has no trailing blank line; each report ends with one `\n`.
 // - JSON is a single line with a fixed field order. Missing optional fields
 //   are `null`, so a reader never has to test for a missing key.
@@ -68,17 +70,20 @@ impl Report {
     }
 }
 
-/// File name without directory and extension: `dir/report.vet` gives `report`.
-fn stem(name: &str) -> &str {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.rsplit_once('.').map_or(base, |(s, _)| s)
+/// What the user types after `vet check` for a function: `dir/report.build` for
+/// `build` in `dir/report.vet`.
+pub fn target(file: &str, func: Option<&str>) -> String {
+    let path = file.strip_suffix(".vet").unwrap_or(file);
+    match func {
+        // `report.vet` would be the whole file, so this one needs the full name.
+        Some("vet") => format!("{file}.vet"),
+        Some(f) => format!("{path}.{f}"),
+        None => path.to_string(),
+    }
 }
 
 fn place(src: &Source, func: Option<&str>) -> String {
-    match func {
-        Some(f) => format!("{}.{}", stem(&src.name), f),
-        None => stem(&src.name).to_string(),
-    }
+    target(&src.name, func)
 }
 
 fn span_text(src: &Source, span: Span) -> &str {

@@ -1,0 +1,712 @@
+// Tests for `vet check`: which bugs it finds, what each report says, shrinking,
+// replay tokens, notes, exit codes and JSON.
+// Most tests run the real `vet` binary on a file, because text, exit code and
+// the printed replay command are what a user sees. The tests of `vet::inputs`
+// call the library.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use vet::inputs::{decode, draw, encode, shrink, Range, Rng};
+use vet::lexer::{Source, Span};
+use vet::parser::parse;
+use vet::typed::Program;
+use vet::types::check_types;
+use vet::value::{Origin, Value, INPUT};
+
+// ---------------------------------------------------------------- helpers
+
+struct Ran {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+/// A folder of its own for each test, with the program as `t.vet`.
+fn folder(name: &str, text: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vet-check-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    std::fs::write(dir.join("t.vet"), text).expect("writable");
+    dir
+}
+
+fn vet(dir: &Path, args: &[&str]) -> Ran {
+    let o = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).current_dir(dir).output().expect("vet runs");
+    let text = |b: Vec<u8>| String::from_utf8(b).expect("UTF-8");
+    Ran { code: o.status.code().expect("no signal"), out: text(o.stdout), err: text(o.stderr) }
+}
+
+/// `vet check` with the arguments, on a program in its own folder.
+fn check_with(name: &str, text: &str, args: &[&str]) -> Ran {
+    let dir = folder(name, text);
+    let ran = vet(&dir, &[&["check"], args].concat());
+    std::fs::remove_dir_all(&dir).expect("removable");
+    ran
+}
+
+fn check(name: &str, text: &str) -> Ran {
+    check_with(name, text, &["t.vet"])
+}
+
+/// Asserts the exit code and that the output has each of these texts.
+fn assert_has(r: &Ran, code: i32, texts: &[&str]) {
+    for t in texts {
+        assert!(r.out.contains(t), "missing {t:?} in:\n{}\n{}", r.out, r.err);
+    }
+    assert_eq!(r.code, code, "{}\n{}", r.out, r.err);
+    assert_eq!(r.err, "");
+}
+
+fn count(r: &Ran, word: &str) -> usize {
+    r.out.lines().filter(|l| l.starts_with(word)).count()
+}
+
+/// The report without its token, which no person can check by reading.
+fn without_token(out: &str) -> String {
+    let cut = |l: &str| l.split_once("--replay r1_").map_or(l.to_string(), |(a, _)| format!("{a}--replay TOKEN"));
+    out.lines().map(cut).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// The first printed replay command, as arguments of `vet`.
+fn replay_args(out: &str) -> Vec<String> {
+    let line = out.lines().find_map(|l| l.strip_prefix("  replay    vet ")).unwrap_or_else(|| panic!("no replay line in:\n{out}"));
+    line.split(' ').map(str::to_string).collect()
+}
+
+fn program(text: &str) -> Program {
+    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("{r:?}\n{text}"));
+    check_types(&ast).unwrap_or_else(|r| panic!("{r:#?}\n{text}"))
+}
+
+const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
+
+fn int(n: i64) -> Value {
+    Value::Int(n, NOWHERE)
+}
+
+fn float(f: f64) -> Value {
+    Value::Float(f, NOWHERE)
+}
+
+/// Equal text means equal values, also for nan and -0.0.
+fn shown(v: &[Value]) -> String {
+    format!("{v:?}")
+}
+
+// ---------------------------------------------------------------- bugs
+
+#[test]
+fn finds_division_by_zero() {
+    let r = check("division", "fn share(total: Int, count: Int) -> Int {\n  return total / count;\n}\n");
+    assert_eq!(r.code, 1);
+    let expected = "\
+error R002: division by zero: total / count
+  at        t.share, line 2: total / count
+  value     total = 0
+  value     count = 0
+  created   t.share, generated input
+  blame     share
+  fix       add `requires count != 0` to `share`, or return an error when `count` is 0
+  replay    vet check t.share --replay TOKEN
+";
+    // The lowest Int divided by -1 is the second bug at the same operation. It
+    // needs a number beyond 32 bits.
+    let first = without_token(&r.out);
+    assert!(first.starts_with(expected), "{first}");
+    assert_eq!(count(&r, "error"), 1, "{}", r.out);
+}
+
+#[test]
+fn shrinks_to_smallest() {
+    let text = "fn f(n: Int) -> Int {\n  if n > 100 {\n    let zero = 0;\n    return 1 / zero;\n  }\n  return n;\n}\n";
+    let r = check("smallest", text);
+    assert_has(&r, 1, &["error R002", "  value     n = 101\n", "  created   t.f, line 3: zero = 0\n"]);
+    // Far from zero, where single steps would never arrive.
+    let r = check("smallest-far", &text.replace("n > 100", "n < -1234567"));
+    assert_has(&r, 1, &["  value     n = -1234568\n"]);
+    let r = check("smallest-float", "fn f(x: Float) -> Int {\n  if x > 7.25 {\n    let zero = 0;\n    return 1 / zero;\n  }\n  return 0;\n}\n");
+    assert_has(&r, 1, &["  value     x = 8.0\n"]);
+}
+
+#[test]
+fn numbers_that_depend_on_each_other_shrink_together() {
+    // One number alone cannot change without losing the bug.
+    let r = check("pair", "fn f(a: Int, b: Int) -> Int\n  requires a > 2\n{\n  return 1 / (a - b);\n}\n");
+    assert_has(&r, 1, &["  value     a = 3\n  value     b = 3\n"]);
+    let text = "\
+struct Account {
+  balance: Int,
+  limit: Int,
+}
+
+fn pay(account: Account, amount: Int) -> Int
+  requires account.balance >= 0 && account.limit >= 0
+  ensures result >= -account.limit
+{
+  if amount > account.balance + account.limit + 1 {
+    return 0;
+  }
+  return account.balance - amount;
+}
+";
+    let r = check("pair-struct", text);
+    assert_has(&r, 1, &["  value     account = Account { balance: 0, limit: 0 }\n  value     amount = 1\n"]);
+}
+
+#[test]
+fn plain_add_is_warning() {
+    let r = check("add", "fn add(a: Int, b: Int) -> Int {\n  return a + b;\n}\n");
+    assert_has(&r, 0, &["warning R001: overflow: the result of a + b does not fit in an Int, found only with a number beyond 32 bits", "no errors"]);
+    assert_eq!((count(&r, "warning"), count(&r, "error")), (1, 0), "{}", r.out);
+}
+
+#[test]
+fn overflow_inside_32_bits_is_an_error() {
+    let r = check("cube", "fn cube(n: Int) -> Int {\n  return n * n * n;\n}\n");
+    assert_has(&r, 1, &["error R001: overflow: the result of n * n * n does not fit in an Int\n", "  value     n = "]);
+    // The value printed is the smallest: 2097152 is the cube root of 2^63.
+    assert!(r.out.contains("n = 2097152\n") || r.out.contains("n = -2097153\n"), "{}", r.out);
+}
+
+#[test]
+fn declared_error_is_fine() {
+    let text = "error E {\n  Zero,\n}\n\nfn f(n: Int) -> Int\n  errors E\n{\n  if n == 0 {\n    fail E.Zero;\n  }\n  return 100 / n;\n}\n";
+    let r = check("declared", text);
+    assert_has(&r, 0, &[]);
+    assert_eq!(r.out, "checked 1 function with 250 inputs: no problems\n");
+}
+
+#[test]
+fn uses_literals() {
+    let text = |cond: &str| format!("fn f(n: Int) -> Int {{\n  if {cond} {{\n    let zero = 0;\n    return 1 / zero;\n  }}\n  return n;\n}}\n");
+    let r = check("literal", &text("n == 48213"));
+    assert_has(&r, 1, &["  value     n = 48213\n"]);
+    let r = check("literal-near", &text("n - 1 == 48213"));
+    assert_has(&r, 1, &["  value     n = 48214\n"]);
+    let r = check("literal-wide", &text("n == 8734512098734511"));
+    assert_has(&r, 1, &["  value     n = 8734512098734511\n"]);
+    let r = check("literal-float", "fn f(x: Float) -> Int {\n  if x == 731.625 {\n    let zero = 0;\n    return 1 / zero;\n  }\n  return 0;\n}\n");
+    assert_has(&r, 1, &["  value     x = 731.625\n"]);
+    // A pattern is not an expression, but it holds a literal too.
+    let r = check("literal-pattern", "fn f(n: Int) -> Int {\n  let zero = 0;\n  return match n {\n    77123 => 1 / zero,\n    _ => 0,\n  };\n}\n");
+    assert_has(&r, 1, &["  value     n = 77123\n"]);
+}
+
+#[test]
+fn finds_an_index_one_past_the_end() {
+    let text = "fn get(items: [Int; 40], i: Int) -> Int\n  requires i >= 0 && i <= len(items)\n{\n  return items[i];\n}\n";
+    let r = check("index", text);
+    assert_has(&r, 1, &[
+        "error R003: index 40 is outside an array of length 40\n",
+        "  value     i = 40\n",
+        "  value     items = [0, 0, 0, 0, 0, 0, 0, 0, ... 32 more]\n",
+        "  fix       add `requires i >= 0 && i < 40` to `get`, or check `i` before this access\n",
+    ]);
+}
+
+#[test]
+fn a_bug_is_reported_once_and_by_its_own_function() {
+    // `f` and `h` reach the bug of `g` as well.
+    let text = "fn f(n: Int) -> Int {\n  return g(n);\n}\nfn g(n: Int) -> Int {\n  return 1 / n;\n}\nfn h(n: Int) -> Int {\n  return g(n);\n}\n";
+    let r = check("once", text);
+    assert_has(&r, 1, &["vet check t.g --replay"]);
+    assert_eq!(count(&r, "error"), 1, "{}", r.out);
+}
+
+#[test]
+fn inputs_of_another_function_are_named() {
+    // `g` alone is never called with 0, so only `f` can show this bug.
+    let text = "fn g(n: Int) -> Int {\n  let k = n * 2 + 1;\n  return inverse(k - 1);\n}\nfn inverse(n: Int) -> Int\n  requires n != 0\n{\n  return 1 / n;\n}\n";
+    let r = check("caller", text);
+    assert_has(&r, 1, &[
+        "error R012: contract broken: n != 0\n",
+        "  at        t.g, line 3: inverse(k - 1)\n",
+        "  value     n = 0\n",
+        "  blame     caller\n",
+        "  fix       check `n != 0` before the call\n",
+        "  replay    vet check t.g --replay",
+    ]);
+    let text = "fn loop_to(n: Int, zero: Int) -> Int {\n  if n == 3 {\n    return 1 / zero;\n  }\n  if n > 3 || n < 0 {\n    return 0;\n  }\n  return loop_to(n + 1, 0);\n}\nfn f(size: Int) -> Int {\n  if size == 5 {\n    return loop_to(0, 0);\n  }\n  return 0;\n}\n";
+    let r = check_with("caller-only", text, &["t.f"]);
+    assert_has(&r, 1, &["  at        t.loop_to, line 3: 1 / zero\n", "  value     zero = 0\n  value     size (input of f) = 5\n"]);
+}
+
+#[test]
+fn every_bug_of_a_function_is_reported_in_source_order() {
+    let text = "fn b(n: Int) -> Int {\n  if n > 5 {\n    return 1 / (n - 7);\n  }\n  return 1 / n;\n}\nfn a(n: Int) -> Int\n  ensures result > n\n{\n  return n;\n}\n";
+    let r = check("order", text);
+    let heads: Vec<&str> = r.out.lines().filter(|l| l.starts_with("error")).collect();
+    assert_eq!(heads, ["error R002: division by zero: 1 / (n - 7)", "error R002: division by zero: 1 / n", "error R013: contract broken: result > n"]);
+    assert_eq!(r.code, 1);
+}
+
+#[test]
+fn number_conversion_and_depth() {
+    let r = check("convert", "fn f(a: Int, b: Int) -> Int {\n  return to_int(to_float(a) / to_float(b));\n}\n");
+    assert_has(&r, 1, &["error R004: nan does not fit in an Int\n", "  value     a = 0\n  value     b = 0\n"]);
+    let r = check("depth", "fn sum(n: Int) -> Int {\n  if n == 0 {\n    return 0;\n  }\n  return n + sum(n - 1);\n}\n");
+    assert_has(&r, 1, &["error R006: calls are nested deeper than 10000\n", "  fix       make sure that the calls stop before this depth, or use a loop\n"]);
+    assert!(r.out.contains("n = -1\n") || r.out.contains("n (input of sum) = -1\n") || r.out.contains("= 10000\n"), "{}", r.out);
+}
+
+#[test]
+fn a_generated_float_is_an_ordinary_number() {
+    // A nan or a number beyond the Int range would break almost every function
+    // that converts a Float, and the report would help nobody.
+    let r = check("floats", "fn f(x: Float) -> Int\n  ensures x * x >= 0.0\n{\n  return to_int(x);\n}\n");
+    assert_eq!((r.code, r.out.as_str()), (0, "checked 1 function with 250 inputs: no problems\n"));
+}
+
+#[test]
+fn main_runs_once_and_console_output_is_hidden() {
+    let text = "pub fn main()\n  effects Console\n{\n  print(\"hello from the program\");\n  print(12345);\n}\nfn f(n: Int)\n  effects Console\n{\n  print(n);\n}\n";
+    let r = check("hidden", text);
+    assert_eq!((r.code, r.out.as_str(), r.err.as_str()), (0, "checked 2 functions with 251 inputs: no problems\n", ""));
+}
+
+#[test]
+fn console_output_is_hidden() {
+    let text = "fn f(n: Int) -> Int\n  effects Console\n{\n  print(\"secret\");\n  return 1 / n;\n}\n";
+    let r = check("hidden-bug", text);
+    assert_has(&r, 1, &["error R002"]);
+    assert!(!r.out.contains("secret"), "{}", r.out);
+}
+
+// ---------------------------------------------------------------- fixes
+
+#[test]
+fn a_fix_is_only_given_when_it_is_true() {
+    // A local cannot be part of `requires`.
+    let r = check("fix-local", "fn f(a: Int, b: Int) -> Int {\n  let d = a - b;\n  return 10 / d;\n}\n");
+    assert_has(&r, 1, &["  fix       check `d != 0` before the division\n"]);
+    // `requires a[i] != 0` would be a new bug for the `i` that the body refuses.
+    let r = check("fix-index", "fn f(a: [Int; 3], i: Int) -> Int {\n  if i < 0 || i > 2 {\n    return 0;\n  }\n  return 10 / a[i];\n}\n");
+    assert_has(&r, 1, &["  fix       check `a[i] != 0` before the division\n"]);
+    // Nothing can make this divisor another number.
+    let r = check("fix-literal", "fn f() -> Int {\n  return 10 / 0;\n}\n");
+    assert_has(&r, 1, &["error R002"]);
+    assert!(!r.out.contains("  fix"), "{}", r.out);
+    // `return an error` makes no sense inside a contract.
+    let r = check("fix-contract", "fn f(n: Int) -> Int\n  requires 100 / n > 3\n{\n  return n;\n}\n");
+    assert_has(&r, 1, &["  fix       add `requires n != 0` above this clause\n"]);
+    // `len(a)` cannot change, so no `requires` helps.
+    let r = check("fix-len", "fn f(a: [Int; 3]) -> Int {\n  return a[len(a)];\n}\n");
+    assert_has(&r, 1, &["  fix       use an index from 0 to 2\n"]);
+    let r = check("fix-call", "fn g(n: Int)\n  requires n > 0\n{\n}\nfn f() {\n  g(0);\n}\n");
+    assert_has(&r, 1, &["  fix       use arguments for which `n > 0` holds\n"]);
+}
+
+// ---------------------------------------------------------------- examples
+
+#[test]
+fn broken_example_is_r014() {
+    let text = "fn double(n: Int) -> Int\n  example double(2) == 4\n  example double(3) == double(2) + 1\n{\n  return n + 2;\n}\n";
+    assert_has(&check("example-ok", text), 0, &["no errors"]);
+    let r = check("example", &text.replace("n + 2", "n + 3"));
+    assert_eq!((r.code, count(&r, "error")), (1, 1), "{}", r.out);
+    let expected = "\
+error R014: example broken: double(2) == 4
+  at        t.double, line 2: double(2) == 4
+  value     double(2) = 5
+  created   t.double, line 5: return n + 3
+  blame     double
+  fix       correct `double`, or the example if it states the wrong result
+  replay    vet check t.double
+";
+    assert!(r.out.starts_with(expected), "{}", r.out);
+    let r = check("example-sides", "fn f(n: Int) -> Int\n  example f(1) > f(2)\n  example f(1) != f(1)\n{\n  return n;\n}\n");
+    assert_has(&r, 1, &["  value     f(1) = 1\n  value     f(2) = 2\n", "example broken: f(1) != f(1)\n  at        t.f, line 3: f(1) != f(1)\n  value     f(1) = 1\n  created"]);
+}
+
+#[test]
+fn examples_and_errors() {
+    let text = "\
+error E {
+  Zero,
+  Big { size: Int },
+}
+
+fn f(n: Int) -> Int
+  errors E
+  example f(1) == 1
+  example f(0) fails E.Zero
+  example f(99) fails E.Big
+  example f(0) catch { E.Zero => -1, E.Big { size } => size } == -1
+  example f(f(1)) == 1
+{
+  if n == 0 {
+    fail E.Zero;
+  }
+  if n > 9 {
+    fail E.Big { size: n };
+  }
+  return n;
+}
+";
+    assert_eq!(check("fails-ok", text).out, "checked 1 function with 250 inputs: no problems\n");
+    let r = check("fails-not", &text.replace("f(1) == 1\n  example f(0)", "f(1) == 1\n  example f(5)"));
+    assert_has(&r, 1, &["error R014: example broken: f(5) fails E.Zero\n", "  value     f(5) = 5\n  value     error = none\n"]);
+    let r = check("fails-other", &text.replace("f(99) fails E.Big", "f(99) fails E.Zero"));
+    assert_has(&r, 1, &["error R014: example broken: f(99) fails E.Zero\n", "  value     error = E.Big { size: 99 }\n"]);
+    let r = check("fails-unexpected", &text.replace("f(f(1)) == 1", "f(f(0)) == 1"));
+    assert_has(&r, 1, &["error R014: example broken: f(f(0)) == 1\n", "  value     error = E.Zero\n"]);
+}
+
+#[test]
+fn a_bug_in_an_example_is_that_bug() {
+    let text = "fn f(n: Int) -> Int\n  requires n != 5\n  example f(0) == 1\n  example f(5) == 1\n{\n  return 10 / n;\n}\n";
+    let r = check("example-bug", text);
+    assert_has(&r, 1, &[
+        "error R002: division by zero: 10 / n, in the example f(0) == 1\n",
+        "error R012: contract broken: n != 5, in the example f(5) == 1\n",
+        "  at        t.f, line 4: f(5)\n",
+        "  fix       use arguments for which `n != 5` holds\n",
+    ]);
+    // The generated inputs find the same division. It has one report.
+    assert_eq!(count(&r, "error"), 2, "{}", r.out);
+    assert!(!r.out.contains("R014"), "{}", r.out);
+    // The command repeats the report of an example.
+    let again = check_with("example-bug-again", text, &["t.f"]);
+    assert_eq!((again.code, again.out), (1, r.out));
+}
+
+// ---------------------------------------------------------------- notes
+
+#[test]
+fn unfinished_inputs_are_n001() {
+    let r = check("endless", "fn f(n: Int) {\n  while n > 3 {\n  }\n}\nfn g() {\n  while true {\n  }\n}\n");
+    assert_has(&r, 0, &["note N001: 10 of ", " inputs did not finish in 100000 steps, so no more were tried\n", "note N001: the run did not finish in 100000 steps\n", "no errors"]);
+    assert_eq!(count(&r, "note"), 2, "{}", r.out);
+}
+
+#[test]
+fn mostly_skipped_is_n002() {
+    let text = "fn f(a: Int, b: Int, c: Int) -> Int\n  requires a == b * 7919 + c * 104729 && a > 1000000 && b > c\n{\n  return a;\n}\n";
+    let r = check("skipped", text);
+    assert_has(&r, 0, &["note N002: only ", " generated inputs satisfy the `requires` of `f`, so it is not tested well\n", "  at        t.f, line 1: f\n"]);
+    let r = check("never", "fn f(a: Int)\n  requires a > 5 && a < 5\n{\n}\n");
+    assert_has(&r, 0, &["note N002: none of "]);
+}
+
+#[test]
+fn ordinary_contracts_do_not_skip_most_inputs() {
+    let text = "\
+struct Range {
+  low: Int,
+  high: Int,
+}
+
+fn is_sorted(items: [Int; 8]) -> Bool {
+  for i in 1..len(items) {
+    if items[i - 1] > items[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn a(range: Range, n: Int)
+  requires range.low >= 0 && range.low <= range.high
+  requires n >= range.low && n < range.high
+{
+}
+
+fn b(year: Int, month: Int)
+  requires year >= 1583 && year <= 9999
+  requires month >= 1 && month <= 12
+{
+}
+
+fn c(items: [Int; 8], n: Int)
+  requires is_sorted(items)
+{
+}
+";
+    let r = check("contracts", text);
+    assert_has(&r, 0, &["checked 4 functions with ", ": no problems\n"]);
+    assert_eq!(r.out.lines().count(), 1, "{}", r.out);
+}
+
+#[test]
+fn slow_functions_get_fewer_inputs() {
+    let slow = "fn f(n: Int) -> Int {\n  var sum = 0;\n  for i in 0..20000 {\n    sum = sum + i % 3;\n  }\n  return sum;\n}\n";
+    let r = check("slow", slow);
+    assert_has(&r, 0, &["note N003: only ", " of 250 inputs were tried, because each run takes many steps\n"]);
+    let large = "fn f(items: [Int; 100000], i: Int) -> Int {\n  return items[i];\n}\n";
+    let start = std::time::Instant::now();
+    let r = check("large", large);
+    assert_has(&r, 1, &["error R003"]);
+    let r2 = check("large-ok", &large.replace("items[i]", "items[0]"));
+    assert_has(&r2, 0, &["note N003: only ", " of 250 inputs were tried, because the parameters are large\n"]);
+    // Minutes without the limit. The margin is for a busy computer.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+// ---------------------------------------------------------------- seeds and replay
+
+const TWO_BUGS: &str = "\
+enum Kind {
+  Plain,
+  Sized { size: Int, scale: Float },
+}
+
+fn f(kind: Kind, on: Bool, items: [Int; 5]) -> Int {
+  return match kind {
+    Kind.Plain => items[0],
+    Kind.Sized { size } => 100 / (size - 40),
+  };
+}
+
+fn add(a: Int, b: Int) -> Int {
+  return a + b;
+}
+";
+
+#[test]
+fn same_seed_same_output() {
+    let first = check("seed-1", TWO_BUGS);
+    assert_eq!(first.code, 1);
+    for _ in 0..3 {
+        assert_eq!(check("seed-1", TWO_BUGS).out, first.out);
+    }
+    let seeded = |n: &str| check_with("seed-2", TWO_BUGS, &["t.vet", "--seed", n]).out;
+    assert_eq!(seeded("7"), seeded("7"));
+    // One function gets the same inputs alone and with the others.
+    let alone = check_with("seed-3", TWO_BUGS, &["t.f"]);
+    assert!(first.out.starts_with(&alone.out), "{}\n---\n{}", first.out, alone.out);
+}
+
+#[test]
+fn replay_repeats_bug() {
+    let programs = [
+        ("two", TWO_BUGS),
+        ("plain", "fn f(n: Int) -> Int {\n  return 1 / n;\n}\n"),
+        ("no-parameters", "fn f() -> Int {\n  let a = [1, 2];\n  return a[2];\n}\n"),
+    ];
+    for (name, text) in programs {
+        let dir = folder(&format!("replay-{name}"), text);
+        let first = vet(&dir, &["check", "t.vet"]);
+        let args = replay_args(&first.out);
+        let again = vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(again.code, 1, "{}{}", again.out, again.err);
+        let report = first.out.split("\n\n").next().expect("a report").trim_end();
+        assert_eq!(again.out.trim_end(), report);
+        std::fs::remove_dir_all(&dir).expect("removable");
+    }
+}
+
+#[test]
+fn replay_of_a_warning_and_from_another_folder() {
+    let dir = folder("replay-folder", "fn add(a: Int, b: Int) -> Int {\n  return a + b;\n}\n");
+    std::fs::create_dir_all(dir.join("my programs")).expect("a folder");
+    std::fs::rename(dir.join("t.vet"), dir.join("my programs/a.b.vet")).expect("moved");
+    let first = vet(&dir, &["check", "my programs/a.b.vet"]);
+    assert_has(&first, 0, &["  at        my programs/a.b.add, line 2: a + b\n", "  replay    vet check 'my programs/a.b.add' --replay r1_"]);
+    let token = first.out.split("--replay ").nth(1).and_then(|t| t.lines().next()).expect("a token");
+    let again = vet(&dir, &["check", "my programs/a.b.add", "--replay", token]);
+    assert_has(&again, 0, &["warning R001"]);
+    assert_eq!(first.out.split("\n\n").next().map(str::trim_end), Some(again.out.trim_end()));
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+#[test]
+fn replay_says_when_the_bug_is_gone() {
+    let text = "fn f(n: Int) -> Int {\n  return 1 / n;\n}\n";
+    let args = replay_args(&check("gone-1", text).out);
+    let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let r = check_with("gone-2", &text.replace("1 / n", "n"), &args);
+    assert_has(&r, 0, &["the bug is gone: `f` ends normally with n = 0\n"]);
+    let r = check_with("gone-3", &text.replace(" {\n", "\n  requires n != 0\n{\n"), &args);
+    assert_has(&r, 0, &["the bug is gone: the `requires` of `f` refuses n = 0\n"]);
+    // Not finished is neither the bug nor its end.
+    let r = check_with("gone-4", &text.replace("return 1 / n;", "while true {\n  }\n  return n;"), &args);
+    assert_has(&r, 0, &["note N001: the run did not finish in 100000 steps\n", "  value     n = 0\n"]);
+    assert!(!r.out.contains("gone"), "{}", r.out);
+}
+
+#[test]
+fn replay_refuses_changed_signature() {
+    let text = "struct S {\n  a: Int,\n}\nfn f(s: S) -> Int {\n  return 1 / s.a;\n}\n";
+    let args = replay_args(&check("signature-1", text).out);
+    let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let changes = [text.replace("s: S", "s: S, b: Int"), text.replace("a: Int,", "a: Int,\n  b: Int,"), text.replace("a: Int,", "a: Int,\n  b: [Bool; 3],")];
+    for changed in changes {
+        let r = check_with("signature-2", &changed, &args);
+        assert_eq!((r.code, r.out.as_str()), (2, ""), "{}", r.err);
+        assert!(r.err.contains("the parameters of `f` changed after this token was made"), "{}", r.err);
+    }
+}
+
+#[test]
+fn replay_refuses_bad_tokens() {
+    let text = "fn f(a: Int, b: Float, c: [Int; 1000]) -> Int {\n  if a > 70 && b > 1.0 && c[7] > 5 {\n    return 1 / (a - a);\n  }\n  return 0;\n}\n";
+    let out = check("bad-1", text).out;
+    let token = out.split("--replay ").nth(1).and_then(|t| t.lines().next()).expect("a token").to_string();
+    let refused = |t: &str| {
+        let r = check_with("bad-2", text, &["t.f", "--replay", t]);
+        assert_eq!((r.code, r.out.as_str()), (2, ""), "{t}: {}", r.err);
+        assert!(r.err.starts_with("vet: cannot use this replay token: "), "{t}: {}", r.err);
+    };
+    for n in 0..token.len() {
+        refused(&token[..n]);
+    }
+    for t in [format!("{token}00"), format!("{token}zz"), token.replace("r1_", "r2_"), "r1_é".to_string(), "r1_ffffffffffffffffffffff".to_string()] {
+        refused(&t);
+    }
+    // The same number in capital letters is the same token.
+    assert_eq!(check_with("bad-3", text, &["t.f", "--replay", &format!("r1_{}", token[3..].to_uppercase())]).code, 1);
+}
+
+#[test]
+fn token_round_trip() {
+    let text = "\
+struct P {
+  x: Int,
+  on: Bool,
+}
+enum E {
+  A,
+  B { p: P, f: Float },
+  C { n: Int },
+}
+fn f(n: Int, x: Float, on: Bool, items: [Int; 20], e: [E; 4], p: P) {
+}
+fn none() {
+}
+";
+    let p = program(text);
+    let zeros = Value::Array(vec![int(0); 20]);
+    let point = |n, on| Value::Struct(vec![int(n), Value::Bool(on, NOWHERE)]);
+    let a = || Value::Enum { variant: 0, fields: vec![] };
+    let b = |n, f| Value::Enum { variant: 1, fields: vec![point(n, true), float(f)] };
+    let c = |n| Value::Enum { variant: 2, fields: vec![int(n)] };
+    let mut all = vec![vec![int(0), float(0.0), Value::Bool(false, NOWHERE), zeros.clone(), Value::Array(vec![a(), a(), a(), a()]), point(0, false)]];
+    for n in [1, -1, 63, 64, -64, -65, 300, i64::MAX, i64::MIN, 1 << 32] {
+        for f in [1.5, -0.0, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE] {
+            let mut items = vec![int(0); 20];
+            items[7] = int(n);
+            all.push(vec![int(n), float(f), Value::Bool(true, NOWHERE), Value::Array(items), Value::Array(vec![a(), b(n, f), c(0), b(0, 0.0)]), point(0, n > 0)]);
+        }
+    }
+    let mut rng = Rng::new(1);
+    for i in 0..200 {
+        let range = if i % 2 == 0 { Range::Small } else { Range::Full };
+        all.push(p.funcs[0].params.iter().map(|l| draw(&p, l.ty, range, &mut rng)).collect());
+    }
+    for args in all {
+        let token = encode(&p, 0, &args);
+        assert!(token.starts_with("r1_"), "{token}");
+        assert_eq!(shown(&decode(&p, 0, &token).unwrap_or_else(|e| panic!("{e}: {token}"))), shown(&args));
+    }
+    assert_eq!(decode(&p, 1, &encode(&p, 1, &[])).map(|v| v.len()), Ok(0));
+    // Zeros at the end take no space.
+    let args = |n| vec![int(n), float(0.0), Value::Bool(false, NOWHERE), zeros.clone(), Value::Array(vec![a(), a(), a(), a()]), point(0, false)];
+    assert_eq!(encode(&p, 0, &args(5)).len(), encode(&p, 0, &args(0)).len() + 2);
+}
+
+// ---------------------------------------------------------------- inputs
+
+#[test]
+fn small_inputs_stay_inside_32_bits() {
+    let p = program("fn f(n: Int) -> Int {\n  return n - 9223372036854775807 + 2147483647 + 5000;\n}\n");
+    let mut rng = Rng::new(3);
+    let mut draws = |range| (0..4000).map(|_| if let Value::Int(n, _) = draw(&p, 0, range, &mut rng) { n } else { panic!("an Int") }).collect::<Vec<i64>>();
+    let small = draws(Range::Small);
+    assert!(small.iter().all(|n| i32::try_from(*n).is_ok()));
+    let near_zero = small.iter().filter(|n| (-10..=10).contains(*n)).count();
+    assert!((1900..2300).contains(&near_zero), "{near_zero}");
+    assert!(small.contains(&5000) && small.contains(&2147483647) && small.iter().any(|n| *n < -1_000_000_000));
+    let full = draws(Range::Full);
+    for n in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1] {
+        assert!(full.contains(&n), "{n}");
+    }
+}
+
+#[test]
+fn shrink_is_limited_and_finds_the_smallest() {
+    let p = program("enum E {\n  A,\n  B { n: Int },\n  C { n: Int },\n}\nfn f(items: [Int; 50000], e: E, n: Int) {\n}\n");
+    let mut items = vec![int(77); 50000];
+    items[31234] = int(-900_000);
+    let args = vec![Value::Array(items), Value::Enum { variant: 2, fields: vec![int(12)] }, int(i64::MIN)];
+    let get = |a: &[Value]| {
+        let (Value::Array(items), Value::Enum { variant, fields }, Value::Int(n, _)) = (&a[0], &a[1], &a[2]) else { panic!("types changed") };
+        let int = |v: &Value| if let Value::Int(n, _) = v { *n } else { panic!("an Int") };
+        (int(&items[31234]), *variant, fields.first().map(int), *n, items.iter().filter(|v| int(v) != 0).count())
+    };
+    let mut attempts = 0;
+    let small = shrink(&p, 0, args, &mut |a| {
+        attempts += 1;
+        let (item, variant, _, n, _) = get(a);
+        item < -1000 && variant > 0 && n < -5_000_000_000
+    });
+    assert_eq!(get(&small), (-1001, 1, Some(0), -5_000_000_001, 1));
+    assert!(attempts <= 500, "{attempts}");
+}
+
+// ---------------------------------------------------------------- command line
+
+#[test]
+fn check_accepts_json() {
+    let r = check_with("json", TWO_BUGS, &["t.vet", "--json"]);
+    assert_eq!((r.code, r.err.as_str()), (1, ""));
+    // The division, and one overflow warning in each function.
+    assert_eq!(r.out.lines().count(), 3, "{}", r.out);
+    for line in r.out.lines() {
+        assert!(line.starts_with("{\"code\":\"R00") && line.ends_with('}'), "{line}");
+        assert!(line.contains("\"replay\":\"vet check t."), "{line}");
+    }
+    let r = check_with("json-clean", "fn f() {\n}\n", &["--json", "t.vet"]);
+    assert_eq!((r.code, r.out.as_str(), r.err.as_str()), (0, "", ""));
+    let r = check_with("json-compile", "fn f() {\n  g();\n}\n", &["t.vet", "--json"]);
+    assert!(r.code == 1 && r.out.starts_with("{\"code\":\"C002\"") && r.out.lines().count() == 1, "{}", r.out);
+}
+
+#[test]
+fn compile_errors_come_alone() {
+    let r = check("compile", "fn f(n: Int) -> Int {\n  return 1 / n;\n}\nfn g() {\n  h();\n}\n");
+    assert_has(&r, 1, &["error C002"]);
+    assert!(!r.out.contains("R002"), "{}", r.out);
+    let r = check("syntax", "fn f( {\n");
+    assert_has(&r, 1, &["error C001"]);
+}
+
+#[test]
+fn wrong_usage_is_exit_2() {
+    let text = "fn f(n: Int) {\n}\nfn vet(n: Int) -> Int {\n  return 1 / n;\n}\n";
+    let cases: [(&[&str], &str); 11] = [
+        (&[], "check needs one FILE or FILE.FUNCTION"),
+        (&["t.vet", "t.vet"], "check needs one FILE or FILE.FUNCTION"),
+        (&["t"], "`t` is not a .vet file"),
+        (&["none.vet"], "cannot read none.vet"),
+        (&["none.f"], "cannot read none.vet"),
+        (&["t.nothing"], "t.vet has no function `nothing`"),
+        (&["t.vet", "--seed"], "--seed needs a number"),
+        (&["t.vet", "--seed", "x"], "--seed needs a number"),
+        (&["t.f", "--replay"], "--replay needs a token"),
+        (&["t.vet", "--replay", "r1_00000000"], "--replay needs a function"),
+        (&["t.f", "--fast"], "unknown option `--fast`"),
+    ];
+    for (args, message) in cases {
+        let r = check_with("usage", text, args);
+        assert_eq!((r.code, r.out.as_str()), (2, ""), "{args:?} {}", r.err);
+        assert!(r.err.contains(message), "{args:?}: {}", r.err);
+    }
+    // A function named `vet` looks like the end of a file name.
+    let r = check_with("usage-vet", text, &["t.vet.vet"]);
+    assert_has(&r, 1, &["  replay    vet check t.vet.vet --replay r1_"]);
+    assert_has(&check_with("usage-full", text, &["t.vet.f"]), 0, &["checked 1 function with 250 inputs: no problems\n"]);
+}
+
+#[test]
+fn ok_programs_have_no_errors() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = 0;
+    for entry in std::fs::read_dir(root.join("programs/ok")).expect("programs/ok exists") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|e| e == "vet") {
+            let r = vet(root, &["check", path.to_str().expect("UTF-8")]);
+            assert_eq!(r.code, 0, "{}\n{}{}", path.display(), r.out, r.err);
+            found += 1;
+        }
+    }
+    assert!(found >= 12, "found only {found} programs");
+}

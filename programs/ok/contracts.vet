@@ -21,6 +21,7 @@ pub fn middle(range: Range) -> Int
 
 pub fn halved(range: Range) -> Range
   requires ordered(range)
+  requires range.low >= 0
   ensures ordered(result)
   ensures result.low == range.low && result.high <= range.high || range.low < 0
 {

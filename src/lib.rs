@@ -11,8 +11,10 @@ pub mod rules;
 pub mod typed;
 pub mod types;
 
+pub mod inputs;
 pub mod interp;
 pub mod value;
+pub mod verify;
 
 pub mod cli;
 pub mod format;
