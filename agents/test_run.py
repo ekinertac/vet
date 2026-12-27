@@ -12,16 +12,21 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run
 
-# argv[1] is a folder with `replies.json`: a list of programs for each language.
+# argv[1] is a folder with `replies.json`: a list of replies for each language. A reply is a
+# program, or a dict: `hidden` events come first, `result` replaces fields of the result,
+# `hang` waits for an interrupt ("deaf" ignores it, "retry" says first that the API failed).
+# The events have the form that the real command printed against a local mock of the API.
 FAKE = r'''
 import json, sys
 from pathlib import Path
@@ -37,11 +42,26 @@ for n, line in enumerate(sys.stdin):
         log.write(json.dumps({"system": system, "text": json.loads(line)["message"]["content"], "flags": flags}) + "\n")
     out({"type": "system", "subtype": "init", "model": model, "tools": ["StructuredOutput"], "mcp_servers": [], **setup.get("init", {})})
     replies = setup[language]
-    program = replies[min(n, len(replies) - 1)]
-    used = {"inputTokens": 10 * (n + 1), "outputTokens": 5 * (n + 1), "cacheReadInputTokens": 100 * (n + 1), "cacheCreationInputTokens": 1}
+    reply = replies[min(n, len(replies) - 1)]
+    if not isinstance(reply, dict):
+        reply = {"program": reply}
+    program = reply.get("program")
+    for event in reply.get("hidden", []):
+        out(event)
+    if "hang" in reply:
+        if reply["hang"] == "retry":
+            out({"type": "system", "subtype": "api_retry", "error_status": 529})
+        stop = json.loads(next(sys.stdin))
+        assert stop["request"]["subtype"] == "interrupt"
+        if reply["hang"] == "deaf":
+            next(sys.stdin)
+        reply["result"] = {"subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming"}
+    used ={"inputTokens": 10 * (n + 1), "outputTokens": 5 * (n + 1), "cacheReadInputTokens": 100 * (n + 1), "cacheCreationInputTokens": 1}
     result = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.5 * (n + 1), "modelUsage": {model: used}}
-    out(result | ({} if program is None else {"structured_output": {"program": program}}))
+    out(result | reply.get("result", {}) | ({} if program is None else {"structured_output": {"program": program}}))
 '''
+ASKED_AGAIN = {"type": "user", "isSynthetic": True, "message": {"role": "user", "content": [{"type": "text", "text": "You MUST call the tool"}]}}
+WRONG_SHAPE = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "is_error": True, "content": "x"}]}}
 
 
 def solution(task, extension):
@@ -109,23 +129,145 @@ class Benchmark(unittest.TestCase):
 
     def test_prompts_differ_only_in_the_language(self):
         python, rust, vet = (run.system_prompt(k) for k in run.LANGUAGES)
-        self.assertEqual(python.replace("Python 3", "Rust"), rust)
+        lines = {
+            "python": "`python3 -I main.py`",
+            "rust": "`rustc --edition 2021 -C overflow-checks=on main.rs`, then `./main`",
+            "vet": "`vet check main.vet`, then `vet run main.vet`",
+        }
+        for language, text in zip(run.LANGUAGES, (python, rust, vet)):
+            self.assertIn(f"with these commands: {lines[language]}.", text)
+        self.assertEqual(python.replace("Python 3", "Rust").replace(lines["python"], lines["rust"]), rust)
         start, _, rest = vet.partition("\n\nVet is a new language.")
-        self.assertEqual(start, rust.replace("Rust", "Vet"))
+        self.assertEqual(start, rust.replace("Rust", "Vet").replace(lines["rust"], lines["vet"]))
         self.assertTrue(rest.endswith((run.ROOT / "docs" / "reference.md").read_text()))
+
+    def test_commands_in_the_prompt_are_the_ones_that_run(self):
+        for language, extension in (("python", "py"), ("vet", "vet")):
+            runs = run.run_program(language, solution("01", extension))
+            self.assertEqual([r["command"] for r in runs], run.COMMANDS[language])
+        runs = run.run_program("rust", "fn main() {}")
+        self.assertEqual([r["command"] for r in runs], run.COMMANDS["rust"])
 
     def test_continues_after_a_stop(self):
         replies = {"python": [solution("01", "py")]}
         self.start(replies, "--task", "01", "--language", "python")
-        code, text = self.start(replies, "--task", "01", "--task", "02", "--language", "python")
+        code, text = self.start(replies, "--tasks", "01,02", "--language", "python")
         self.assertIn("1 sessions to run, 1 have a result already", text)
         self.assertEqual(code, 0)
 
-    def test_reply_without_a_program_is_a_harness_error(self):
-        code, text = self.start({"python": [None]}, "--task", "01", "--language", "python")
+    def test_old_conditions_stop_the_run(self):
+        replies = {"python": [solution("01", "py")], "vet": [solution("01", "vet")]}
+        only = ("--tasks", "01", "--language", "python", "--language", "vet")
+        self.start(replies, *only)
+        text = (run.TASKS / "01" / "task.md").read_text()
+        with mock.patch.object(run, "HARNESS", run.HARNESS + 1):
+            code, printed = self.start(replies, *only)
+            self.assertIn("other conditions", self.start(replies, "--summary")[1])
         self.assertEqual(code, 1)
-        self.assertIn("no program in the reply", text)
-        self.assertFalse((self.folder / "results" / "fake" / "01-python.json").exists())
+        for name in ("01-python.json", "01-vet.json"):
+            self.assertIn(name, printed)
+            self.assertTrue((self.folder / "results" / "fake" / name).exists())
+        # The reference is a condition of the Vet sessions only.
+        prompt = run.system_prompt
+        with mock.patch.object(run, "system_prompt", lambda k: prompt(k) + ("x" if k == "vet" else "")):
+            code, printed = self.start(replies, *only)
+        self.assertEqual((code, "01-python.json" in printed, "01-vet.json" in printed), (1, False, True))
+        self.assertEqual(self.start(replies, *only)[0], 0)
+        self.assertNotIn("other conditions", self.start(replies, "--summary")[1])
+        self.assertEqual(text, (run.TASKS / "01" / "task.md").read_text())
+
+    def test_each_condition_changes_the_hash(self):
+        base = run.conditions("m", "01", "vet")
+        self.assertEqual(base, run.conditions("m", "01", "vet"))
+        self.assertNotEqual(base, run.conditions("n", "01", "vet"))
+        self.assertNotEqual(base, run.conditions("m", "02", "vet"))
+        other = self.folder / "tasks" / "01"
+        other.mkdir(parents=True)
+        (other / "task.md").write_text((run.TASKS / "01" / "task.md").read_text())
+        (other / "expected.txt").write_text("another output\n")
+        with mock.patch.object(run, "TASKS", self.folder / "tasks"):
+            self.assertNotEqual(base, run.conditions("m", "01", "vet"))
+        (self.folder / "vet").write_text("another binary")
+        with mock.patch.object(run, "VET", self.folder / "vet"):
+            self.assertNotEqual(base, run.conditions("m", "01", "vet"))
+
+    def test_summary_ignores_the_folder_with_old_results(self):
+        self.start({"python": [solution("01", "py")]}, "--tasks", "01", "--language", "python")
+        old = self.folder / "results" / "old"
+        old.mkdir()
+        (old / "02-python.json").write_text((self.folder / "results" / "fake" / "01-python.json").read_text())
+        self.assertIn("1/1", self.start({}, "--summary")[1])
+
+    def test_replies_without_a_program_are_failed_attempts(self):
+        good = solution("01", "py")
+        # Two replies that `claude` answered itself, one that ended without a program, one good.
+        replies = [{"hidden": [ASKED_AGAIN, WRONG_SHAPE], "program": "print(1)"}, None, good]
+        code, text = self.start({"python": replies}, "--tasks", "01", "--language", "python")
+        self.assertEqual(code, 0, text)
+        got = self.record("01-python")
+        self.assertEqual((got["attempts"], got["is_solved"], got["cost_usd"]), (5, True, 1.5))
+        self.assertEqual([a.get("failure") for a in got["programs"]], ["no program", "no program", None, "no program", None])
+        self.assertIn("no program", self.log("python")[2]["text"])
+        row = next(line for line in text.splitlines() if line.startswith("python"))
+        self.assertEqual(row.split()[1:7], ["1/1", "0", "5", "3", "0", "331"])
+
+    def test_no_program_after_the_last_attempt_counts(self):
+        late = {"hidden": [ASKED_AGAIN] * 10, "program": solution("01", "py")}
+        self.start({"python": [late]}, "--tasks", "01", "--language", "python")
+        got = self.record("01-python")
+        self.assertEqual((got["attempts"], got["is_solved"]), (10, False))
+
+    def test_failures_of_the_model_that_look_like_errors(self):
+        good = solution("01", "py")
+        cases = [
+            # (reply, failed attempts): the five wrong replies are all in the hidden events.
+            ({"hidden": [WRONG_SHAPE] * 5, "result": {"is_error": True, "subtype": "error_max_structured_output_retries"}}, 5),
+            ({"hidden": [{"type": "assistant", "error": "max_output_tokens"}], "result": {"is_error": True}}, 1),
+            ({"result": {"is_error": True, "stop_reason": "refusal"}}, 1),
+        ]
+        for n, (reply, failed) in enumerate(cases, 1):
+            code, text = self.start({"python": [reply, good]}, "--tasks", f"{n:02}", "--language", "python")
+            self.assertEqual(code, 0, text)
+            programs = self.record(f"{n:02}-python")["programs"]
+            self.assertEqual([a.get("failure") for a in programs][: failed + 1], ["no program"] * failed + [None])
+
+    def test_errors_of_the_api_are_harness_errors(self):
+        for reply in (
+            {"result": {"is_error": True, "api_error_status": 401, "result": "login"}},
+            {"hidden": [{"type": "assistant", "error": "rate_limit"}], "result": {"is_error": True, "result": "usage limit"}},
+            {"hidden": [{"type": "assistant", "error": "unknown"}], "result": {"is_error": True, "result": "connection"}},
+        ):
+            code, text = self.start({"python": [reply]}, "--tasks", "01", "--language", "python")
+            self.assertEqual(code, 1)
+            self.assertIn("harness error", text)
+            self.assertFalse((self.folder / "results" / "fake" / "01-python.json").exists())
+
+    def test_slow_reply_is_a_failed_attempt(self):
+        good = solution("01", "py")
+        with mock.patch.multiple(run, REPLY_LIMIT=0.5, INTERRUPT_LIMIT=1):
+            code, text = self.start({"python": [{"hang": "yes"}, good]}, "--tasks", "01", "--language", "python")
+            self.assertEqual(code, 0, text)
+            got = self.record("01-python")
+            self.assertEqual([a.get("failure") for a in got["programs"]], ["too slow", None])
+            self.assertTrue(got["is_solved"])
+            self.assertEqual(got["cost_usd"], 1.0)
+            # A process that does not react is stopped, and the session ends as not solved.
+            code, text = self.start({"python": ["print(1)", {"hang": "deaf"}]}, "--tasks", "02", "--language", "python")
+            self.assertEqual(code, 0, text)
+            got = self.record("02-python")
+            self.assertEqual((got["attempts"], got["is_solved"], got["cost_usd"]), (2, False, 0.5))
+            # The model is not slow when the API does not answer.
+            code, text = self.start({"python": [{"hang": "retry"}]}, "--tasks", "03", "--language", "python")
+            self.assertEqual(code, 1)
+            self.assertIn("harness error", text)
+
+    def test_summary_names_the_limits_of_the_numbers(self):
+        # Correct output, but `vet check` finds an overflow in a function that nothing calls.
+        extra = "\nfn twice(n: Int) -> Int {\n  return n * 2000000000000;\n}\n"
+        code, text = self.start({"vet": [solution("01", "vet") + extra]}, "--tasks", "01", "--language", "vet")
+        self.assertEqual(code, 0, text)
+        self.assertIn("1 of 1 correct Vet programs still had errors from `vet check`", text)
+        self.assertIn("about 5,500 more input tokens", text)
 
     def test_session_with_a_user_setup_is_refused(self):
         for extra in ({"tools": ["Bash"]}, {"mcp_servers": [{"name": "x"}]}, {"skills": ["x"]}, {"model": "other"},
@@ -169,17 +311,33 @@ class Sandbox(unittest.TestCase):
         self.assertIn("PermissionError", got["stderr"])
 
     def test_endless_program_is_stopped(self):
-        limit, run.COMMAND_LIMIT = run.COMMAND_LIMIT, 2
-        self.addCleanup(setattr, run, "COMMAND_LIMIT", limit)
         start = time.time()
-        # The child must stop too.
-        got = self.python("import os\nif os.fork() == 0:\n    open('child', 'w').write(str(os.getpid()))\nprint(os.getpid(), flush=True)\nwhile True: pass")
+        with mock.patch.object(run, "COMMAND_LIMIT", 2):
+            got = self.python("import os\nprint(os.getpid(), flush=True)\nwhile True: pass")
+            self.assertIn("stopped after 2 seconds", run.feedback([got]))
         self.assertTrue(got["is_late"])
         self.assertLess(time.time() - start, 10)
-        for pid in got["stdout"].split():
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(pid), 0)
-        self.assertIn("stopped after 2 seconds", run.feedback([got]))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(got["stdout"]), 0)
+
+    def test_no_children(self):
+        # A child could leave the process group with `setsid` and live after the time limit.
+        # The child here would end by itself after two seconds.
+        child = "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(2)\n"
+        others = ["import os\nos.posix_spawn('/bin/sleep', ['sleep', '2'], {})", "import subprocess\nsubprocess.run(['/bin/sleep', '2'])"]
+        for program in (child, *others):
+            self.assertIn("PermissionError", self.python(program)["stderr"], program)
+        rust = 'fn main() { println!("{:?}", std::process::Command::new("/bin/sleep").arg("2").status()); }'
+        self.assertIn("PermissionDenied", run.run_program("rust", rust)[-1]["stdout"])
+
+    def test_no_signal_to_other_processes(self):
+        with subprocess.Popen(["sleep", "30"]) as other:
+            try:
+                got = self.python(f"import os\nos.kill({other.pid}, 15)")
+                self.assertIn("PermissionError", got["stderr"])
+                self.assertIsNone(other.poll())
+            finally:
+                other.kill()
 
     def test_flood_is_stopped(self):
         got = self.python("while True: print('x' * 1000)")
