@@ -44,11 +44,11 @@ The Rust version counts with an iterator, because a good Rust programmer writes 
 - In n-body, Clang calculates four pairs of bodies two at a time, and rustc three. This explains why Vet is a little faster. Neither side joins a multiplication and an addition into one instruction.
 - In Mandelbrot, both inner loops have the same float instructions, and nothing is calculated at compile time. The program does 161 million steps.
 - Each run of the sieve has another limit, so no run can reuse an earlier one.
-- Both languages print the same text for all programs. The n-body energies -0.169075164 (start) and -0.169083134 (after 5,000,000 steps) are the published values. The value after 10,000,000 steps is only compared with Rust.
+- Both languages print the same text for all programs. The n-body energies -0.169075164 (start) and -0.169083134 (after 5,000,000 steps) are the values that other people published for this problem. A separate run with 50,000,000 steps gave -0.169059907, as the programs of the Benchmarks Game do. The value after 10,000,000 steps is only compared with Rust.
 
 ## How it was measured
 
-- `python3 bench/run.py` builds everything, compares the output, and measures. It takes about 30 seconds.
+- `python3 bench/run.py` builds everything, compares the output, and measures. It takes about 30 seconds, and more if noisy pairs are measured again.
 - Each program runs once to warm up. Then both run 10 times, and the one that starts changes each time. The tables show the median of the wall time.
 - The spread is the slowest run divided by the fastest. A pair with a spread over 1.15 is measured again.
 - Sizes: `fib(41)`; 201 sieves with limits from 801,000 to 1,000,000; n-body with 10,000,000 steps; Mandelbrot with 1400 by 1400 points and at most 200 steps for each point. The sizes were chosen from the time of the Rust version alone.
