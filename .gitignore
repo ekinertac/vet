@@ -1,6 +1,11 @@
 /target
 /.scratchpad
 /.superpowers
+/agents/results
+__pycache__
 
 # mkdown artifacts (auto-managed)
+README.html
+docs/reference.html
 bench/RESULTS.html
+agents/tasks/*/task.html
