@@ -6,3 +6,6 @@ pub mod report;
 
 pub mod ast;
 pub mod parser;
+
+pub mod cli;
+pub mod format;

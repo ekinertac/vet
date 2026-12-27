@@ -115,6 +115,9 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
     }
     if p.reports.is_empty() {
         p.ast.comments = lexed.comments;
+        p.ast.line_starts = std::iter::once(0)
+            .chain(src.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1))
+            .collect();
         Ok(p.ast)
     } else {
         Err(p.reports)

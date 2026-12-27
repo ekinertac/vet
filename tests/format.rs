@@ -1,0 +1,714 @@
+// Tests for the formatter and the `vet fmt` command: the sample layout, parentheses
+// (by table and by random expression trees), comments in unusual places, blank
+// lines, line width, and the exit codes of `vet fmt`.
+// Calls `vet::format::format`, `vet::cli::{run, format_checked}` and the parser;
+// the random trees use a small fixed-seed generator, so a failure repeats.
+// Task 5 adds the loop over `programs/` (ruling P6); this file uses inline text.
+
+use vet::cli::{format_checked, run};
+use vet::format::format;
+use vet::lexer::{lex, Source};
+use vet::parser::{dump, parse};
+
+const SAMPLE: &str = "\
+struct Range {
+  low: Int,
+  high: Int,
+}
+
+error MathError {
+  Empty,
+}
+
+pub fn middle(range: Range) -> Int
+  errors MathError
+  requires range.low >= 0
+  ensures result <= range.high
+  example middle(Range { low: 2, high: 6 }) == 4
+{
+  if range.low > range.high {
+    fail MathError.Empty;
+  }
+  return range.low + (range.high - range.low) / 2;
+}
+
+pub fn main()
+  effects Console
+{
+  let value = middle(Range { low: 1, high: 9 }) catch {
+    MathError.Empty => 0,
+  };
+  print(value);
+}
+";
+
+const SAMPLE_ONE_LINE: &str = "struct Range { low: Int, high: Int } error MathError { Empty } pub fn middle(range: Range) -> Int errors MathError requires range.low >= 0 ensures result <= range.high example middle(Range { low: 2, high: 6 }) == 4 { if range.low > range.high { fail MathError.Empty; } return range.low + (range.high - range.low) / 2; } pub fn main() effects Console { let value = middle(Range { low: 1, high: 9 }) catch { MathError.Empty => 0, }; print(value); }";
+
+fn parsed(text: &str) -> vet::ast::Ast {
+    parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("expected a parse of:\n{text}\ngot {r:?}"))
+}
+
+fn fmt(text: &str) -> String {
+    format(&parsed(text))
+}
+
+/// Formats, then checks that the result is stable, keeps the tree and keeps
+/// every comment.
+fn fmt_checked(text: &str) -> String {
+    let once = fmt(text);
+    assert_eq!(fmt(&once), once, "not stable for:\n{text}\nfirst pass:\n{once}");
+    assert_eq!(dump(&parsed(text)), dump(&parsed(&once)), "meaning changed for:\n{text}\n->\n{once}");
+    assert_eq!(comments(text), comments(&once), "comments changed for:\n{text}\n->\n{once}");
+    once
+}
+
+fn assert_fmt(input: &str, expected: &str) {
+    assert_eq!(fmt_checked(input), expected, "input:\n{input}");
+}
+
+fn comments(text: &str) -> Vec<String> {
+    let mut v: Vec<String> =
+        lex(&Source::new("t.vet", text)).expect("lexes").comments.into_iter().map(|c| c.text.trim_end().to_string()).collect();
+    v.sort();
+    v
+}
+
+/// The formatted form of `let x = <expr>;` as the text between `let x = ` and `;`.
+fn expr_fmt(expr: &str) -> String {
+    let out = fmt_checked(&format!("fn f() {{ let x = {expr}; }}"));
+    let line = out.lines().nth(1).expect("a statement line").trim();
+    line.strip_prefix("let x = ").and_then(|s| s.strip_suffix(';')).expect("a let line").to_string()
+}
+
+// ---------------------------------------------------------------- layout
+
+#[test]
+fn sample_is_unchanged() {
+    assert_eq!(fmt_checked(SAMPLE), SAMPLE);
+}
+
+#[test]
+fn normalizes_layout() {
+    assert_eq!(fmt_checked(SAMPLE_ONE_LINE), SAMPLE);
+}
+
+#[test]
+fn is_stable() {
+    for text in [SAMPLE, SAMPLE_ONE_LINE, STATEMENTS_IN, DECLS_IN] {
+        let once = fmt(text);
+        assert_eq!(fmt(&once), once);
+    }
+}
+
+#[test]
+fn keeps_meaning() {
+    for text in [SAMPLE, SAMPLE_ONE_LINE, STATEMENTS_IN, DECLS_IN] {
+        assert_eq!(dump(&parsed(text)), dump(&parsed(&fmt(text))));
+    }
+}
+
+const STATEMENTS_IN: &str = "fn  f( a:Int,b : Int )->Int{let x=1;var y = [1,2];y[0]=x;if a<b{return 1;}else if a==b{return 2;}else{return 3;}while true{break;}for i in 0..10{continue;}match a{1=>{return 1;}_=>{return 0;}}}";
+
+#[test]
+fn formats_every_statement_kind() {
+    let expected = "\
+fn f(a: Int, b: Int) -> Int {
+  let x = 1;
+  var y = [1, 2];
+  y[0] = x;
+  if a < b {
+    return 1;
+  } else if a == b {
+    return 2;
+  } else {
+    return 3;
+  }
+  while true {
+    break;
+  }
+  for i in 0..10 {
+    continue;
+  }
+  match a {
+    1 => {
+      return 1;
+    }
+    _ => {
+      return 0;
+    }
+  }
+}
+";
+    assert_eq!(fmt_checked(STATEMENTS_IN), expected);
+}
+
+const DECLS_IN: &str = "struct  S{a:Int,b:[Int;3]} enum Shape{Circle{radius:Float},Square{side:Float,},None} error E{A,B{code:Int}} pub fn g(){} fn h()->[Int;2]{return [0;2];} struct Empty{}";
+
+#[test]
+fn formats_declarations() {
+    let expected = "\
+struct S {
+  a: Int,
+  b: [Int; 3],
+}
+
+enum Shape {
+  Circle { radius: Float },
+  Square { side: Float },
+  None,
+}
+
+error E {
+  A,
+  B { code: Int },
+}
+
+pub fn g() {}
+
+fn h() -> [Int; 2] {
+  return [0; 2];
+}
+
+struct Empty {}
+";
+    assert_eq!(fmt_checked(DECLS_IN), expected);
+}
+
+#[test]
+fn empty_input_is_empty_output() {
+    assert_eq!(fmt(""), "");
+    assert_eq!(fmt("  \n\n"), "");
+}
+
+// ---------------------------------------------------------------- parentheses
+
+#[test]
+fn removes_extra_parens() {
+    assert_eq!(expr_fmt("(a * b) + c"), "a * b + c");
+    assert_eq!(expr_fmt("((a))"), "a");
+    assert_eq!(expr_fmt("(1)"), "1");
+    assert_eq!(expr_fmt("(a.b).c"), "a.b.c");
+    assert_eq!(expr_fmt("(f())?"), "f()?");
+}
+
+#[test]
+fn keeps_parens_the_meaning_needs() {
+    let table = [
+        ("(a - b) - c", "a - b - c"),
+        ("a - (b - c)", "a - (b - c)"),
+        ("a + (b + c)", "a + (b + c)"),
+        ("a / (b * c)", "a / (b * c)"),
+        ("(a + b) * c", "(a + b) * c"),
+        ("a * (b + c)", "a * (b + c)"),
+        ("(a < b) == c", "(a < b) == c"),
+        ("a == (b == c)", "a == (b == c)"),
+        ("(a && b) && c", "a && b && c"),
+        ("a && (b && c)", "a && (b && c)"),
+        ("a || (b && c)", "a || b && c"),
+        ("(a || b) && c", "(a || b) && c"),
+        ("(a < b) && (c < d)", "a < b && c < d"),
+        ("-(a + b)", "-(a + b)"),
+        ("-(-a)", "--a"),
+        ("(-a)", "-a"),
+        ("!(a == b)", "!(a == b)"),
+        ("(!a) == b", "!a == b"),
+        ("a + -b", "a + -b"),
+        ("a - (-b)", "a - -b"),
+        ("-(1)", "-1"),
+        ("(a + b)?", "(a + b)?"),
+        ("(-a)?", "(-a)?"),
+        ("-(a?)", "-a?"),
+        ("(a + b).x", "(a + b).x"),
+        ("(-a).x", "(-a).x"),
+        ("(a + b)[0]", "(a + b)[0]"),
+        ("(a + b) catch {}", "(a + b) catch {}"),
+        ("(-a) catch {}", "(-a) catch {}"),
+        ("(R { a: 1 }).a", "R { a: 1 }.a"),
+    ];
+    for (input, expected) in table {
+        assert_eq!(expr_fmt(input), expected, "input `{input}`");
+    }
+}
+
+#[test]
+fn prints_literals_in_a_form_the_lexer_reads_back() {
+    let table = [
+        ("2.50", "2.5"),
+        ("3.0", "3.0"),
+        ("0.10", "0.1"),
+        ("100000000000000000000.0", "100000000000000000000.0"),
+        ("0.0000001", "0.0000001"),
+        ("123456789012345678901234567890.5", "123456789012345678901234567890.0"),
+        ("9223372036854775808", "9223372036854775808"),
+        ("[1,2,3]", "[1, 2, 3]"),
+        ("[0 ; 100]", "[0; 100]"),
+        ("f( 1,2 )", "f(1, 2)"),
+        ("R{a:1,b:2}", "R { a: 1, b: 2 }"),
+        ("R{}", "R {}"),
+        ("a . b", "a.b"),
+        ("\"hi\\n\\t\\\"q\\\"\\\\\"", "\"hi\\n\\t\\\"q\\\"\\\\\""),
+    ];
+    for (input, expected) in table {
+        let got = expr_fmt(input);
+        // 123456789012345678901234567890.5 has no exact f64, so only check its form.
+        if input.starts_with("1234567890123") {
+            assert!(got.ends_with(".0") && !got.contains('e'), "{got}");
+        } else {
+            assert_eq!(got, expected, "input `{input}`");
+        }
+    }
+}
+
+#[test]
+fn floats_never_use_an_exponent() {
+    for input in ["1.0", "0.5", "1000000000000000000000.0", "0.000000000000001", "1.7976931348623157"] {
+        let out = expr_fmt(input);
+        assert!(!out.contains('e') && !out.contains('E'), "{out}");
+        assert!(out.contains('.'), "{out}");
+    }
+}
+
+#[test]
+fn struct_literals_in_headers_keep_their_parens() {
+    let table = [
+        ("if (R { a: 1 }).a == 1 { }", "if (R { a: 1 }).a == 1 {}"),
+        ("if f(R { a: 1 }) { }", "if f(R { a: 1 }) {}"),
+        ("if [R { a: 1 }] == x { }", "if [R { a: 1 }] == x {}"),
+        ("if (a + b) == (R { a: 1 }) { }", "if a + b == (R { a: 1 }) {}"),
+        ("while x == (R { a: 1 }) { }", "while x == (R { a: 1 }) {}"),
+        ("for i in 0..(R { a: 1 }).a { }", "for i in 0..(R { a: 1 }).a {}"),
+        ("for i in (R { a: 1 }).a..3 { }", "for i in (R { a: 1 }).a..3 {}"),
+        ("match (R { a: 1 }) { _ => { } }", "match (R { a: 1 }) {\n    _ => {}\n  }"),
+        ("if x == (E.V { a: 1 }) { }", "if x == (E.V { a: 1 }) {}"),
+        ("let y = (R { a: 1 }).a;", "let y = R { a: 1 }.a;"),
+    ];
+    for (input, expected) in table {
+        let out = fmt_checked(&format!("fn f() {{ {input} }}"));
+        let body: Vec<&str> = out.lines().skip(1).collect();
+        let got = body.iter().take(body.len() - 1).copied().collect::<Vec<_>>().join("\n");
+        let want = format!("  {expected}");
+        assert_eq!(got, want, "input `{input}`");
+    }
+}
+
+#[test]
+fn struct_literals_in_clauses_keep_their_parens() {
+    let out = fmt_checked("fn f() requires (R { a: 1 }).a == 1 { }");
+    assert!(out.contains("requires (R { a: 1 }).a == 1"), "{out}");
+    let out = fmt_checked("fn f() example g(R { a: 1 }) == 1 { }");
+    assert!(out.contains("example g(R { a: 1 }) == 1"), "{out}");
+}
+
+// ---------------------------------------------------------------- random trees
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        // Knuth's MMIX generator; the high bits are the good ones.
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+const OPS: [&str; 13] = ["||", "&&", "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"];
+
+/// A random expression, written with parentheses around every compound part,
+/// so it always parses and the tree is exactly what the text says.
+fn random_expr(r: &mut Rng, depth: u32) -> String {
+    if depth == 0 || r.next(5) == 0 {
+        return match r.next(8) {
+            0 => r.next(100).to_string(),
+            1 => format!("{}.{}", r.next(10), r.next(100)),
+            2 => "true".to_string(),
+            3 => "false".to_string(),
+            4 => "9223372036854775808".to_string(),
+            5 => "x".to_string(),
+            6 => "y".to_string(),
+            _ => "z".to_string(),
+        };
+    }
+    let kind = r.next(11);
+    let a = random_expr(r, depth - 1);
+    match kind {
+        0..=4 => {
+            let b = random_expr(r, depth - 1);
+            let op = OPS[r.next(OPS.len() as u64) as usize];
+            format!("(({a}) {op} ({b}))")
+        }
+        5 => format!("(-({a}))"),
+        6 => format!("(!({a}))"),
+        7 => format!("(({a})).f"),
+        8 => {
+            let b = random_expr(r, depth - 1);
+            format!("(({a}))[{b}]")
+        }
+        9 => format!("(({a}))?"),
+        _ => {
+            let b = random_expr(r, depth - 1);
+            format!("g({a}, ({b}))")
+        }
+    }
+}
+
+fn random_wrapped(r: &mut Rng) -> String {
+    // Struct literals and `catch` mixed in at the top and as operands.
+    let e = random_expr(r, 5);
+    match r.next(5) {
+        0 => format!("(R {{ a: ({e}), b: 1 }}).a"),
+        1 => format!("(({e})) catch {{ E.A => 1, E.B {{ c }} => c, _ => 0, }}"),
+        2 => format!("match ({e}) {{ true => 1, _ => 2, }}"),
+        _ => e,
+    }
+}
+
+#[test]
+fn random_expressions_keep_their_meaning() {
+    let mut r = Rng(20240229);
+    for n in 0..600 {
+        let e = random_wrapped(&mut r);
+        let contexts = [
+            format!("fn f() {{ let x = {e}; }}"),
+            format!("fn f() {{ if {e} {{ }} }}"),
+            format!("fn f() {{ while {e} {{ }} }}"),
+            format!("fn f() {{ for i in ({e})..({e}) {{ }} }}"),
+            format!("fn f() {{ match {e} {{ _ => {{ return; }} }} }}"),
+            format!("fn f() requires {e} {{ return {e}; }}"),
+            format!("fn f() {{ g({e}, [{e}; 3]); }}"),
+        ];
+        for text in contexts {
+            let tree = parsed(&text);
+            let once = format(&tree);
+            let again = parse(&Source::new("t.vet", &once)).unwrap_or_else(|r| panic!("case {n}: formatted text does not parse: {r:?}\n{text}\n->\n{once}"));
+            assert_eq!(dump(&tree), dump(&again), "case {n}: meaning changed\n{text}\n->\n{once}");
+            assert_eq!(format(&again), once, "case {n}: not stable");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- comments
+
+#[test]
+fn keeps_comments() {
+    let text = "\
+// header
+
+fn f() { // open
+  let a = 1; // trailing a
+  // leading b
+  let b = 2;
+
+  // before close
+}
+// end
+";
+    assert_fmt(text, text);
+}
+
+#[test]
+fn comment_inside_an_expression_moves_above_its_statement() {
+    assert_fmt(
+        "fn f() {\n  let x = a + // inner\n    b;\n}\n",
+        "fn f() {\n  // inner\n  let x = a + b;\n}\n",
+    );
+    assert_fmt("fn f() {\n  g(\n    1, // one\n    2,\n  );\n}\n", "fn f() {\n  // one\n  g(1, 2);\n}\n");
+}
+
+#[test]
+fn comment_before_else_moves_above_the_if() {
+    assert_fmt(
+        "fn f() {\n  if a {\n    return;\n  }\n  // before else\n  else {\n    return;\n  }\n}\n",
+        "fn f() {\n  // before else\n  if a {\n    return;\n  } else {\n    return;\n  }\n}\n",
+    );
+    assert_fmt(
+        "fn f() {\n  if a {\n    return;\n  } // after then\n  else if b { // in b\n    return;\n  }\n}\n",
+        "fn f() {\n  // after then\n  if a {\n    return;\n  } else if b { // in b\n    return;\n  }\n}\n",
+    );
+}
+
+#[test]
+fn comments_between_statement_match_arms_stay() {
+    assert_fmt(
+        "fn f() {\n  match a {\n    // first\n    1 => { return; } // one\n    // second\n    _ => { }\n  }\n}\n",
+        "fn f() {\n  match a {\n    // first\n    1 => {\n      return;\n    } // one\n    // second\n    _ => {}\n  }\n}\n",
+    );
+}
+
+#[test]
+fn comments_between_value_arms_stay() {
+    let text = "fn f() {\n  let x = match a {\n    // zero\n    0 => 1, // one\n    // wild\n    _ => 2,\n    // end of arms\n  };\n}\n";
+    assert_fmt(text, text);
+    let text = "fn f() {\n  let x = g() catch {\n    // empty\n    E.Empty => 0, // zero\n    // rest\n    _ => 1,\n  };\n}\n";
+    assert_fmt(text, text);
+}
+
+#[test]
+fn comments_between_signature_clauses_stay() {
+    let text = "fn f(a: Int) -> Int\n  // about errors\n  errors E // on errors\n  // about requires\n  requires a > 0\n{\n  return a;\n}\n";
+    assert_fmt(text, text);
+}
+
+#[test]
+fn comments_in_a_signature_header_move_above_the_function() {
+    assert_fmt("fn f(a: Int, // first\n  b: Int) { }\n", "// first\nfn f(a: Int, b: Int) {}\n");
+    assert_fmt("fn f // name\n() {}\n", "// name\nfn f() {}\n");
+    assert_fmt("fn f() -> Int // result\n  requires true\n{ return 1; }\n", "fn f() -> Int // result\n  requires true\n{\n  return 1;\n}\n");
+}
+
+#[test]
+fn comments_at_the_end_of_the_file() {
+    assert_fmt("fn f() {} // end", "fn f() {} // end\n");
+    assert_fmt("fn f() {}\n\n\n// end\n", "fn f() {}\n\n// end\n");
+    assert_fmt("// a\n\n\n// b", "// a\n\n// b\n");
+    assert_fmt("fn f() {}\n// tight\n", "fn f() {}\n// tight\n");
+}
+
+#[test]
+fn comments_in_empty_blocks_and_declarations() {
+    let text = "fn f() {\n  // only\n}\n";
+    assert_fmt(text, text);
+    let text = "fn f() { // open only\n}\n";
+    assert_fmt(text, text);
+    let text = "struct S { // s\n  // a\n  a: Int, // ta\n  b: Int,\n  // end\n}\n";
+    assert_fmt(text, text);
+    let text = "enum E {\n  // first\n  A, // a\n  B { c: Int }, // b\n}\n";
+    assert_fmt(text, text);
+    assert_fmt("struct S {\n  // nothing yet\n}\n", "struct S {\n  // nothing yet\n}\n");
+}
+
+#[test]
+fn no_comment_is_lost_in_unusual_places() {
+    let cases = [
+        "fn f() {\n  if a { // c1\n    // c2\n  } // c3\n  // c4\n  else { // c5\n  } // c6\n}",
+        "fn f() {\n  for i in 0..3 { // c1\n    break; // c2\n  }\n}",
+        "fn f() {\n  for i // c1\n  in 0..3 // c2\n  {\n  }\n}",
+        "fn f() {\n  match a { // c1\n    E.A { // c2\n      v } => { // c3\n    }\n    _ => {} // c4\n  } // c5\n}",
+        "fn f() {\n  let x = g(1, // c1\n    2) catch { // c2\n    E.A => 1, // c3\n    // c4\n  }; // c5\n}",
+        "fn f() {\n  let x = match a { _ => // c1\n    1, };\n}",
+        "fn f() {\n  let x = [ // c1\n    1, // c2\n    2,\n  ];\n}",
+        "fn f() {\n  let x = R { // c1\n    a: 1, // c2\n  };\n}",
+        "fn f(a: Int, // c1\n  b: Int, // c2\n) -> Int // c3\n  // c4\n  effects X // c5\n  // c6\n{ // c7\n  return 1; // c8\n  // c9\n} // c10\n// c11",
+        "enum E { // c1\n  A { // c2\n    x: Int, // c3\n  }, // c4\n} // c5",
+        "// c1\n// c2\n\n\n// c3\nstruct S {} // c4\n// c5\nstruct T {}\n// c6",
+        "fn f() {\n  return; // c1\n  // c2\n  // c3\n}\n// c4",
+        "fn f() {\n  while a // c1\n  {\n    // c2\n  }\n}",
+        "fn f() { /* not a comment */ }",
+    ];
+    for text in cases {
+        // The last case holds `/* */`, which is not a comment in Vet: it must not parse.
+        let Ok(tree) = parse(&Source::new("t.vet", text)) else {
+            assert!(text.contains("/*"), "should parse:\n{text}");
+            continue;
+        };
+        let once = format(&tree);
+        assert_eq!(comments(text), comments(&once), "lost a comment:\n{text}\n->\n{once}");
+        assert_eq!(fmt(&once), once, "not stable:\n{text}\n->\n{once}");
+        assert_eq!(dump(&tree), dump(&parsed(&once)));
+    }
+}
+
+// ---------------------------------------------------------------- blank lines
+
+#[test]
+fn one_blank_line_between_items() {
+    assert_fmt("fn a() {}\nfn b() {}\n", "fn a() {}\n\nfn b() {}\n");
+    assert_fmt("fn a() {}\n\n\n\n\nfn b() {}\n", "fn a() {}\n\nfn b() {}\n");
+    assert_fmt("struct S { a: Int }\nfn b() {}\n", "struct S {\n  a: Int,\n}\n\nfn b() {}\n");
+}
+
+#[test]
+fn at_most_one_blank_line_between_statements() {
+    assert_fmt(
+        "fn f() {\n\n\n  let a = 1;\n  let b = 2;\n\n\n\n  let c = 3;\n\n}\n",
+        "fn f() {\n  let a = 1;\n  let b = 2;\n\n  let c = 3;\n}\n",
+    );
+    assert_fmt(
+        "fn f() {\n  if a {\n\n    return;\n\n  }\n\n  return;\n}\n",
+        "fn f() {\n  if a {\n    return;\n  }\n\n  return;\n}\n",
+    );
+}
+
+// ---------------------------------------------------------------- width
+
+#[test]
+fn long_call_breaks_one_argument_per_line_with_a_trailing_comma() {
+    let input = "fn f() { let x = some_function_name(argument_number_one, argument_number_two, argument_number_three, argument_number_four); }";
+    let expected = "\
+fn f() {
+  let x = some_function_name(
+    argument_number_one,
+    argument_number_two,
+    argument_number_three,
+    argument_number_four,
+  );
+}
+";
+    assert_fmt(input, expected);
+}
+
+#[test]
+fn long_signature_struct_literal_array_and_binary_break() {
+    let input = "pub fn a_function_with_a_long_name(first_parameter: Int, second_parameter: Int, third_parameter: Int, fourth: Int) -> Int { let r = Config { first_field: first_parameter, second_field: second_parameter, third_field: third_parameter }; let a = [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth_param, sixth_param]; return first_parameter + second_parameter + third_parameter + fourth + first_parameter + second_parameter; }";
+    let expected = "\
+pub fn a_function_with_a_long_name(
+  first_parameter: Int,
+  second_parameter: Int,
+  third_parameter: Int,
+  fourth: Int,
+) -> Int {
+  let r = Config {
+    first_field: first_parameter,
+    second_field: second_parameter,
+    third_field: third_parameter,
+  };
+  let a = [
+    first_parameter,
+    second_parameter,
+    third_parameter,
+    fourth_parameter_value,
+    fifth_param,
+    sixth_param,
+  ];
+  return first_parameter + second_parameter + third_parameter + fourth + first_parameter
+    + second_parameter;
+}
+";
+    assert_fmt(input, expected);
+}
+
+#[test]
+fn lines_stay_within_100_columns_when_a_break_is_possible() {
+    let args: Vec<String> = (0..30).map(|i| format!("argument_{i}")).collect();
+    let text = format!("fn f() {{ let x = g({}); if {} {{ }} }}", args.join(", "), args.join(" && "));
+    let out = fmt_checked(&text);
+    for l in out.lines() {
+        assert!(l.chars().count() <= 100, "too wide: {l}");
+    }
+}
+
+#[test]
+fn deeply_nested_input_formats_on_a_big_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(|| {
+            let text = format!("fn f() {{ let x = {}a{}; let y = 1{}; }}", "-".repeat(150), "", " + 1".repeat(150));
+            let once = fmt(&text);
+            assert_eq!(fmt(&once), once);
+            let text = format!("fn f() {{ let x = a{}; }}", ".b".repeat(180));
+            assert_eq!(fmt(&fmt(&text)), fmt(&text));
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+// ---------------------------------------------------------------- vet fmt
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vet-fmt-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+const MESSY: &str = "fn f(){return;}";
+const NEAT: &str = "fn f() {\n  return;\n}\n";
+
+#[test]
+fn fmt_writes_the_file() {
+    let dir = temp_dir("write");
+    let file = dir.join("a.vet");
+    std::fs::write(&file, MESSY).unwrap();
+    assert_eq!(run(args(&["fmt", file.to_str().unwrap()])), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), NEAT);
+    // A second run changes nothing.
+    assert_eq!(run(args(&["fmt", file.to_str().unwrap()])), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), NEAT);
+}
+
+#[test]
+fn fmt_check_reports_without_writing() {
+    let dir = temp_dir("check");
+    let messy = dir.join("messy.vet");
+    let neat = dir.join("neat.vet");
+    std::fs::write(&messy, MESSY).unwrap();
+    std::fs::write(&neat, NEAT).unwrap();
+    assert_eq!(run(args(&["fmt", "--check", neat.to_str().unwrap()])), 0);
+    assert_eq!(run(args(&["fmt", "--check", messy.to_str().unwrap()])), 1);
+    assert_eq!(std::fs::read_to_string(&messy).unwrap(), MESSY);
+    assert_eq!(run(args(&["fmt", "--check", neat.to_str().unwrap(), messy.to_str().unwrap()])), 1);
+}
+
+#[test]
+fn fmt_leaves_a_file_with_syntax_errors_untouched() {
+    let dir = temp_dir("syntax");
+    let bad = dir.join("bad.vet");
+    let good = dir.join("good.vet");
+    std::fs::write(&bad, "fn f( { return; }").unwrap();
+    std::fs::write(&good, MESSY).unwrap();
+    assert_eq!(run(args(&["fmt", bad.to_str().unwrap(), good.to_str().unwrap()])), 1);
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), "fn f( { return; }");
+    // The other file is still formatted.
+    assert_eq!(std::fs::read_to_string(&good).unwrap(), NEAT);
+    let bytes = dir.join("bytes.vet");
+    std::fs::write(&bytes, [0xff, 0xfe, 0x66]).unwrap();
+    assert_eq!(run(args(&["fmt", bytes.to_str().unwrap()])), 1);
+    assert_eq!(std::fs::read(&bytes).unwrap(), vec![0xff, 0xfe, 0x66]);
+}
+
+#[test]
+fn fmt_usage_errors_and_unreadable_files_exit_2() {
+    let dir = temp_dir("usage");
+    assert_eq!(run(args(&[])), 2);
+    assert_eq!(run(args(&["fmt"])), 2);
+    assert_eq!(run(args(&["fmt", "--check"])), 2);
+    assert_eq!(run(args(&["fmt", "--nope", "a.vet"])), 2);
+    assert_eq!(run(args(&["nosuchcommand"])), 2);
+    let missing = dir.join("missing.vet");
+    assert_eq!(run(args(&["fmt", missing.to_str().unwrap()])), 2);
+    // An unreadable file does not stop the others, and 2 wins over 1.
+    let good = dir.join("good.vet");
+    std::fs::write(&good, MESSY).unwrap();
+    assert_eq!(run(args(&["fmt", missing.to_str().unwrap(), good.to_str().unwrap()])), 2);
+    assert_eq!(std::fs::read_to_string(&good).unwrap(), NEAT);
+}
+
+#[test]
+fn format_checked_returns_text_or_the_syntax_errors() {
+    let ok = format_checked(&Source::new("t.vet", SAMPLE_ONE_LINE)).expect("formats");
+    assert_eq!(ok, SAMPLE);
+    let err = format_checked(&Source::new("t.vet", "fn f( {")).expect_err("syntax error");
+    assert!(err.contains("C001"), "{err}");
+}
+
+// ---------------------------------------------------------------- comment sweep
+
+/// A comment after every single token, one position per run: no position may
+/// lose it, change the meaning or make the output unstable.
+#[test]
+fn a_comment_after_any_token_is_kept() {
+    let programs = [
+        SAMPLE,
+        STATEMENTS_IN,
+        DECLS_IN,
+        "fn f(a: [Int; 2]) -> Int errors E requires a[0] > -1 example f([1, 2]) fails E.Bad { let x = match a[0] { 1 => 2, _ => 3, }; let y = g(1, 2)? + (x - 3) * 4; let z = R { a: 1, b: -y }; return z.a; }",
+        "fn f() { for i in 0..3 { if !(i < 2) && true { break; } else if i == 1 { continue; } } while false { } match 1 { -5 => { } true => { } E.A { x, y } => { } _ => { } } }",
+    ];
+    for text in programs {
+        let tokens = lex(&Source::new("t.vet", text)).expect("lexes").tokens;
+        for (n, t) in tokens.iter().enumerate() {
+            let at = t.span.end as usize;
+            let mut with = String::new();
+            with.push_str(&text[..at]);
+            with.push_str(&format!(" // c{n}\n"));
+            with.push_str(&text[at..]);
+            let once = fmt(&with);
+            assert_eq!(comments(&with), comments(&once), "lost a comment after token {n}:\n{with}\n->\n{once}");
+            assert_eq!(fmt(&once), once, "not stable after token {n}:\n{with}\n->\n{once}");
+            assert_eq!(dump(&parsed(&with)), dump(&parsed(&once)), "meaning changed after token {n}");
+        }
+    }
+}

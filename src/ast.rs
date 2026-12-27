@@ -40,6 +40,17 @@ pub struct Ast {
     pub stmts: Vec<Stmt>,
     /// All `//` comments, in source order.
     pub comments: Vec<Comment>,
+    /// Byte offset where each source line starts (the first is 0). The tree has
+    /// no source text, so the formatter uses this to see which comments sit on
+    /// the same line as code and where the source had blank lines.
+    pub line_starts: Vec<u32>,
+}
+
+impl Ast {
+    /// 1-based source line of a byte offset. 0 when `line_starts` is empty.
+    pub fn line_of(&self, pos: u32) -> u32 {
+        self.line_starts.partition_point(|s| *s <= pos) as u32
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
