@@ -892,6 +892,15 @@ fn wrong_usage_is_exit_2() {
     assert_has(&check_with("usage-full", text, &["t.vet.f"]), 0, &["checked 1 function with 250 inputs: no problems\n"]);
 }
 
+/// The experiment of ruling P27 changes one number inside a struct. It once changed
+/// every later field too, so a `Bool` became an `Int` and the interpreter panicked.
+#[test]
+fn the_experiment_changes_only_one_field() {
+    let text = "struct S {\n  n: Int,\n  on: Bool,\n}\nfn f(s: S) -> Int\n  requires s.n >= 0\n{\n  if s.on {\n    return 10 / s.n;\n  }\n  return 0;\n}\n";
+    let r = check("one-field", text);
+    assert_has(&r, 1, &["error R002", "  value     s = S { n: 0, on: true }\n", "`requires` on line 6 allows `s.n = 0`"]);
+}
+
 #[test]
 fn ok_programs_have_no_errors() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

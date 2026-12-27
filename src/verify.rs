@@ -664,13 +664,14 @@ fn leaf(v: &Value, n: usize) -> Option<&Value> {
 /// The value with one number or boolean replaced.
 fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
     let rebuild = |parts: &[Value]| {
-        let mut n = n;
+        // The number of the first leaf of the part.
+        let mut first = 0;
         parts
             .iter()
             .map(|part| {
                 let size = leaf_count(part);
-                let out = if n < size { with_leaf(part, n, new) } else { part.clone() };
-                n = n.saturating_sub(size);
+                let out = if (first..first + size).contains(&n) { with_leaf(part, n - first, new) } else { part.clone() };
+                first += size;
                 out
             })
             .collect::<Vec<Value>>()
