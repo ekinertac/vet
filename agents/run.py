@@ -300,7 +300,8 @@ def run_command(command, shown, folder, can_fork=False, limit=None, output_limit
     # A file and not a pipe holds the output: `ulimit` stops a program that floods it.
     # shortcut: no limit for memory, because macOS has none for one process. The time limit
     # is short, which is enough for these small tasks.
-    blocks = (output_limit or OUTPUT_LIMIT * 20) // 512
+    # It is above the limit for the text, or a flood would look like an error of the program.
+    blocks = (output_limit * 2 if output_limit else OUTPUT_LIMIT * 20) // 512
     limited = ["/bin/sh", "-c", f'ulimit -f {blocks}; exec "$@"', "sh", *command]
     env = compiler_environment() | {"HOME": str(folder), "TMPDIR": str(folder), "LANG": "en_US.UTF-8"}
     is_late = False

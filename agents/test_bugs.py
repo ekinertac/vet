@@ -290,7 +290,9 @@ class Sessions(unittest.TestCase):
         text = self.start({}, "--summary")[1]
         rows = [line.split() for line in text.splitlines()]
         # Task, group, sessions, no failure, failed cases, replies, tool errors.
-        self.assertIn(["all", "rust", "2", "1", "18.8%", "3.0", "0"], [r[:7] for r in rows])
+        self.assertIn(["all", "rust", "2", "1", "18.8%", "3.0", "0", "331", "15"], [r[:9] for r in rows])
+        self.assertIn("1.5000", next(line for line in text.splitlines() if line.startswith("all           rust")))
+        self.assertIn("All sessions together cost $4.0000.", text)
         self.assertIn(["basket", "python", "1", "0", "100.0%", "2.0", "1"], [r[:7] for r in rows])
         self.assertIn("2 of 3 sessions (67%) left a bug.", text)
         self.assertIn("basket-python-1: the file cannot be used", text)
@@ -399,7 +401,8 @@ class Grading(unittest.TestCase):
                 ("basket.lines[3]", "IndexError"),
                 ("return None", "AttributeError"),
                 ("return Basket(basket.lines[:2], 3)", "a list of 3 elements"),
-                ("return Basket(basket.lines, 3.0)", "3.0"),
+                ("return Basket(basket.lines, 3.5)", "3.5"),
+                ("return Basket(basket.lines, float('nan'))", "ValueError"),
             ],
             "vet": [("let x = basket.lines[basket.used]", "R003"), ("let x = 1 / (basket.used - 3)", "R002")],
         }
@@ -450,6 +453,16 @@ class Grading(unittest.TestCase):
         """`1 == True` in Python, so a test of the model would not see a difference."""
         program = changed("python", "return any(", "return int(any(").replace("[: basket.used])\n\n\ndef test", "[: basket.used]))\n\n\ndef test")
         self.assertEqual(self.failed("python", program), [])
+        self.assertEqual(self.failed("python", changed("python", "    return result\n", "    return result / 1\n")), [])
+
+    def test_a_flood_of_output_blames_no_other_case(self):
+        """Python only sees a failed write when the file is full, so its exit code is no help."""
+        with mock.patch.object(grade, "OUTPUT_LIMIT", 1_000_000):
+            self.assertEqual(self.failed("python", in_add("python", "    print('x' * 600_000)\n")), [])
+            self.assertGreater(self.result["restarts"], 0)
+            endless = in_add("python", "    while basket.used == 3: print('x' * 1000)\n")
+            self.assertEqual(self.failed("python", endless), [4])
+            self.assertEqual(self.result["failed"][0]["stop"], "too much output")
 
 
 class Tasks(unittest.TestCase):

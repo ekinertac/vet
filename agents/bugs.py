@@ -371,8 +371,8 @@ def summary(command, results):
         lines.append(
             f"{task:12}  {group:12}  {len(own):8}  {sum(grade.is_clean(r['result']) for r in own):10}  {share:12.1%}  "
             f"{mean(r['reply_count'] for r in own):7.1f}  {sum(bool(r['had_tool_errors']) for r in own):11}  "
-            f"{sum(r['tokens']['input'] for r in own):12}  {sum(r['tokens']['output'] for r in own):13}  "
-            f"{mean(r['seconds'] for r in own):7.0f}  {sum(r['cost_usd'] for r in own):8.4f}"
+            f"{mean(r['tokens']['input'] for r in own):12.0f}  {mean(r['tokens']['output'] for r in own):13.0f}  "
+            f"{mean(r['seconds'] for r in own):7.0f}  {mean(r['cost_usd'] for r in own):8.4f}"
         )
 
     for task in ["all", *sorted({r["task"] for r in records})]:
@@ -384,8 +384,9 @@ def summary(command, results):
     if records:
         with_bug = sum(not grade.is_clean(r["result"]) for r in records)
         lines.append(f"{with_bug} of {len(records)} sessions ({with_bug / len(records):.0%}) left a bug.")
+        lines.append(f"All sessions together cost ${sum(r['cost_usd'] for r in records):.4f}.")
     lines += [
-        "`no failure` counts sessions without a failed hidden case. `replies` and `seconds` are means, tokens and cost are sums.",
+        "`no failure` counts sessions without a failed hidden case. Replies, tokens, seconds and cost are means for one session.",
         "`tool errors` counts sessions whose last test still had an error. Cases that did not run are not in `failed cases`.",
         "A Vet session carries the reference: about 5,500 more input tokens for each reply of the model.",
     ]

@@ -327,8 +327,8 @@ def tokens(type_, value):
         if not isinstance(value, getattr(program, type_)):
             raise TypeError(f"the result has {value!r:.200} where a {type_} belongs")
         return [value.name]
-    # `True == 1` in Python, so both are the same result.
-    if not isinstance(value, int) or (type_ == "Bool" and value not in (0, 1)):
+    # Equal is what `==` says: `1 == True` and `3.0 == 3`. A test of the model sees no more.
+    if not isinstance(value, (int, float)) or value != int(value) or (type_ == "Bool" and value not in (0, 1)):
         raise TypeError(f"the result has {value!r:.200} where a value of the type {type_} belongs")
     return [("true" if value else "false") if type_ == "Bool" else str(int(value))]
 
@@ -457,6 +457,7 @@ def vet_driver(task, mark, start):
         function(f"show_{name}_{mark}({v}: {type_text('vet', type_)})", body)
     # A native program holds back 64 KiB of its output, and loses it when it is killed. So
     # each result pushes the ones before it, and itself, out of the buffer.
+    # shortcut: one run holds about 970 cases below OUTPUT_LIMIT. More need another start.
     function(f"push_{mark}()", f'  print("{"." * 65536}");')
     for number, case in enumerate(task.cases[start:], start):
         result = type_name(task.functions[case["function"]][1])
@@ -534,6 +535,8 @@ class Driver:
 def end_text(got):
     if got["is_late"]:
         return f"no result after {CASE_LIMIT} seconds"
+    if got["is_large"]:
+        return "too much output"
     return f"exit code {got['exit']}\n{got['stderr'][-MESSAGE_LIMIT:]}".rstrip()
 
 
