@@ -149,10 +149,19 @@ error R012: contract broken: count > 0
 Each milestone is a separate plan and must work before the next one starts.
 
 1. **Core:** `Int`, `Float`, `Bool`, text literals for `print`, structs, enums, errors, `match`, loops, fixed arrays, contracts, examples, generated inputs, reports with origins and replay, C output and formatter.
-2. **Memory:** text, lists, maps, generics and ownership.
+2. **Memory:** text, lists, maps, generics, ownership, value limits as types, and the faster tools below.
 3. **Effects:** files, clock, randomness and environment, each with a fake version for `check`.
-4. **Agent tools:** `show`, `replace` and `callers` by symbol name, packages and permissions.
-5. **Wider use:** tasks, WebAssembly and libraries.
+4. **Agent tools:** `show`, `replace` and `callers` by symbol name, packages, permissions, and simple code generation.
+5. **Wider use:** tasks, WebAssembly, libraries, model checking and SIMD.
+6. **Apps:** a library for native windows.
+
+Added on 2026-12-29:
+
+- **Value limits as types (2):** a rule such as "a month is 1 to 12" is written once in a type, and generated inputs follow it.
+- **Simple code generation (4):** for example, reading and writing a struct as JSON, without general macros.
+- **Model checking (5):** tries every state that a small model can reach, and shows the shortest way to a broken rule. It uses the interpreter.
+- **SIMD (5):** fast processor instructions for many values at once, in safe code only. It starts when a real program shows the need.
+- **Native windows (6):** the largest item, and the last one. It needs effects, tasks and packages first.
 
 ## Speed of the tools (milestone 2)
 
