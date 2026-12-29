@@ -475,11 +475,11 @@ impl Rng {
 
 const OPS: [&str; 13] = ["||", "&&", "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"];
 
-/// A random expression, written with parentheses around every compound part,
-/// so it always parses and the tree is exactly what the text says.
 /// Stands for a variable with the name `edit`, which an example cannot have.
 const MARK: &str = "edit_name";
 
+/// A random expression, written with parentheses around every compound part,
+/// so it always parses and the tree is exactly what the text says.
 /// `take` stands only before a path, and `edit` only in an argument.
 fn random_expr(r: &mut Rng, depth: u32) -> String {
     if depth == 0 || r.next(5) == 0 {

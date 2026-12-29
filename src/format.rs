@@ -66,7 +66,7 @@ fn column_after(text: &str, col: usize) -> usize {
     }
 }
 
-fn in_any(pos: u32,ranges: &[(u32, u32)]) -> bool {
+fn in_any(pos: u32, ranges: &[(u32, u32)]) -> bool {
     ranges.iter().any(|(lo, hi)| *lo <= pos && pos < *hi)
 }
 
