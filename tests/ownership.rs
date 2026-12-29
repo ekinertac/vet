@@ -1751,8 +1751,10 @@ struct Writer {
     waiting: usize,
     /// How many owned parts wait for the end of their literal.
     building: usize,
-    /// Variables that a name of a case around this point looks into.
+    /// Variables that a `match` around this point looks into. Not each case has a name.
     locked: Vec<usize>,
+    /// Each owned name that looks into a variable, and that variable.
+    views: Vec<(usize, usize)>,
 }
 
 /// A program with four functions and `main`, after `all_tools`. It parses, its types are
@@ -1794,6 +1796,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         waiting: 0,
         building: 0,
         locked: vec![],
+        views: vec![],
     };
     let functions: String = (0..4).map(|i| w.function(i)).collect();
     let main = w.main();
@@ -2292,8 +2295,7 @@ impl Writer {
     /// Changes a variable while a name of a case looks into it, and then reads the name.
     /// The checker must always refuse it.
     fn change_and_read(&mut self, _: u32) -> Option<String> {
-        let i = *self.locked.last()?;
-        let name = self.vars.iter().position(|v| ["name", "user", "note"].contains(&v.name.as_str()) && !v.can_take)?;
+        let (name, i) = *self.views.last()?;
         if !self.vars[i].can_change {
             return None;
         }
@@ -2333,11 +2335,10 @@ impl Writer {
             return None;
         }
         self.shapes.insert("a plain value that is read before an `edit`");
-        self.prints = true;
         let (i, steps) = self.pick(&fit);
         let x = format!("{}{steps}", self.vars[i].name);
         let form = self.rng.below(6);
-        Some(match (ty, form) {
+        let text = match (ty, form) {
             (INT, 0) => format!("print({x} + bump(edit {x}) * {x});\n"),
             (INT, 1) => format!("for k in {x}..bump(edit {x}) + 1 {{\nprint(k);\n}}\n"),
             (INT, 2) => format!("for k in [{x}, bump(edit {x}), {x}][1]..{x} + 2 {{\nprint(k);\n}}\n"),
@@ -2350,7 +2351,9 @@ impl Writer {
             (_, 3) => format!("print({x} == turned(edit {x}));\n"),
             (_, 4) => format!("{x} = Big {{ a: {x}.e, b: bump_big(edit {x}), c: 1, d: {x}.a, e: 2 }};\n"),
             _ => format!("{x} = turned(edit {x});\nprint({x}.a);\n"),
-        })
+        };
+        self.prints |= text.contains("print(");
+        Some(text)
     }
 
     /// Always breaks O8 with an `edit`: two arguments, two operands, or an index of the
@@ -2367,7 +2370,6 @@ impl Writer {
         }
         let (i, steps) = self.pick(&fit);
         let x = format!("{}{steps}", self.vars[i].name);
-        self.prints = true;
         let text = match (ty, self.rng.below(6)) {
             (TEXT, 0) => format!("print(grow(edit {x}, {x}));\n"),
             (TEXT, 1) => format!("print(cut({x}, edit {x}));\n"),
@@ -2382,6 +2384,7 @@ impl Writer {
             (_, 3 | 4) => format!("{x}[0] = renewed(edit {x}[1]);\n"),
             _ => format!("print({x} == renewed_names(edit {x}));\n"),
         };
+        self.prints |= !text.contains(" = ");
         self.broken.push(text.clone());
         Some(text)
     }
@@ -2449,7 +2452,12 @@ impl Writer {
                 continue;
             }
             self.ways = before.clone();
+            let views = self.views.len();
+            if let (false, Some(i), Some(n)) = (owns, self.root(&on), names.iter().position(|n| n.1 != INT)) {
+                self.views.push((self.vars.len() + n, i));
+            }
             let body = if names.is_empty() { write(self) } else { self.with_names(names, owns, |w| write(w)) };
+            self.views.truncate(views);
             ways.push(self.ways.clone());
             let names: Vec<&str> = names.iter().map(|n| n.0).collect();
             cases.push((if names.is_empty() { variant.to_string() } else { format!("{variant} {{ {} }}", names.join(", ")) }, body));
