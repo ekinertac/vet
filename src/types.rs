@@ -1558,7 +1558,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `name_for`, where no other fix can give the same new name.
-    fn new_name(&self, wanted: &str) -> String {
+    pub(crate) fn new_name(&self, wanted: &str) -> String {
         let name = self.name_for(wanted);
         if name != wanted {
             self.next_name.set(self.next_name.get() + 1);
@@ -1820,15 +1820,18 @@ impl<'a> Checker<'a> {
             return None;
         }
         let source = self.source(id);
+        if matches!(kind, ExprKind::Array(_)) {
+            return Some(format!("write `list {source}`"));
+        }
+        let (i, items) = (self.new_name("i"), self.new_name("items"));
         let element = match kind {
-            ExprKind::Array(_) => return Some(format!("write `list {source}`")),
             // Each round makes the value again, so it must be one that does nothing.
             ExprKind::Repeat { elem: x, .. } if !self.source(*x).contains('(') => self.source(*x),
             _ if !place_name(self.ast, id) => return None,
-            _ if self.p.is_owned(elem) => format!("copy({source}[i])"),
-            _ => format!("{source}[i]"),
+            _ if self.p.is_owned(elem) => format!("copy({source}[{i}])"),
+            _ => format!("{source}[{i}]"),
         };
-        Some(format!("write `var items = list<{}> [];` and `for i in 0..{len} {{ push(edit items, {element}); }}` before it, and use `items`", self.p.type_name(elem)))
+        Some(format!("write `var {items} = list<{}> [];` and `for {i} in 0..{len} {{ push(edit {items}, {element}); }}` before it, and use `{items}`", self.p.type_name(elem)))
     }
 
     /// The literal `id` of an array or a list with `list` before each `[` that must be a list

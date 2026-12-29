@@ -177,8 +177,14 @@ impl Checker<'_> {
                 _ => args[1],
             };
             let is_place = place_name(self.ast, source);
-            let (start, items) = if is_place { (String::new(), self.source(source)) } else { (format!("`let items = {};` and ", self.source(source)), "items".to_string()) };
-            format!("write {start}`for i in 0..len({items}) {{ push({to}, {}); }}`", kept(format!("{items}[i]"), true))
+            let (start, items) = if is_place {
+                (String::new(), self.source(source))
+            } else {
+                let items = self.new_name("items");
+                (format!("`let {items} = {};` and ", self.source(source)), items)
+            };
+            let i = self.new_name("i");
+            format!("write {start}`for {i} in 0..len({items}) {{ push({to}, {}); }}`", kept(format!("{items}[{i}]"), true))
         } else {
             format!("write `push({to}, {})`", kept(self.source(args[1]), place_name(self.ast, args[1])))
         };

@@ -1825,6 +1825,8 @@ fn lists_from_other_languages() {
         ("append(edit xs, xs);", "C003", "write `for i in 0..len(xs) { push(edit xs, xs[i]); }`", "for i in 0..len(xs) { push(edit xs, xs[i]); }"),
         ("append(edit xs, list [3, 4]);", "C003", "write `let items = list [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = list [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
         ("append(edit xs, [3, 4]);", "C003", "write `let items = [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
+        ("for i in 0..2 { append(edit xs, b.sizes); }", "C003", "write `for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); }`", "for i in 0..2 { for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); } }"),
+        ("let items = [1, 2]; for i in 0..2 { xs = items; }", "C003", "write `var y = list<Int> [];` and `for x in 0..2 { push(edit y, items[x]); }` before it, and use `y`", "let items = [1, 2]; for i in 0..2 { var y = list<Int> []; for x in 0..2 { push(edit y, items[x]); } xs = take y; }"),
         ("append(edit ss, make());", "C003", "write `push(edit ss, make())`", "push(edit ss, make());"),
         ("append(edit ss, ss[0]);", "C003", "write `push(edit ss, copy(ss[0]))`", "push(edit ss, copy(ss[0]));"),
         ("let t = make(); append(edit ss, t);", "C003", "write `push(edit ss, copy(t))`", "let t = make(); push(edit ss, copy(t));"),
@@ -4056,9 +4058,11 @@ impl Writer {
             4 => format!("{x}[1] = {};\n{show}({x}[1]);\n", copied("0")),
             5 => format!("push(edit {x}, {make}({number}));\n{show}(remove(edit {x}, 0));\n"),
             6 => format!("{x} = list [{}, {}];\n", copied("1"), copied("0")),
-            7 if !self.is_visible("value") => {
-                let value = if is_plain(elem) { "value" } else { "take value" };
-                format!("match pop(edit {x}) {{\nOption.Some {{ value }} => {{\n{show}(value);\npush(edit {x}, {value});\n}}\nOption.None => {{\n}}\n}}\n")
+            7 => {
+                let name = self.name_of_field("value");
+                let take = if is_plain(elem) { "" } else { "take " };
+                let field = if name == "value" { String::new() } else { "value: ".to_string() };
+                format!("match pop(edit {x}) {{\nOption.Some {{ {field}{name} }} => {{\n{show}({name});\npush(edit {x}, {take}{name});\n}}\nOption.None => {{\n}}\n}}\n")
             }
             // Longer than each block that the list had before.
             _ => format!("for k in 0..9 {{\npush(edit {x}, {make}(k));\n}}\nwhile len({x}) > 3 {{\npop(edit {x});\n}}\n"),
