@@ -3065,7 +3065,10 @@ impl Writer {
         }
         let (ty, inside) = self.pick(&[(MAYBE, TEXT), (MAYBE, TEXT), (COUNT, INT)]);
         let last = self.pick(&["Option.None", "_"]);
-        self.on_variants(ty, &[("Option.Some", &[("value", inside)]), (last, &[])], write)
+        // Without the name, the start of the case frees the value.
+        let named = [("value", inside)];
+        let names: &[(&str, TyId)] = if self.one_in(4) { &[] } else { &named };
+        self.on_variants(ty, &[("Option.Some", names), (last, &[])], write)
     }
 
     /// The cases own the parts, or look into a variable or a temporary. The last variant

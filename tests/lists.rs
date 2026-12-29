@@ -1272,6 +1272,13 @@ fn option_of_text_is_owned() {
          for i in 0..3 {\n    match wrap(i - 1) {\n      Option.Some { value } => {\n        if i == 2 {\n          break;\n        }\n        print(value);\n        continue;\n      }\n      _ => {\n        print(i);\n      }\n    }\n  }",
     );
     assert_eq!(out, "1\n5\n2\n4\n4\n0\n0\n");
+    // Nobody names the value, so the start of the case frees it.
+    let out = options(
+        "option-unnamed",
+        "  let a = wrap(3);\n  let b = wrap(4);\n  match take a {\n    Option.Some => {\n      print(1);\n    }\n    Option.None => {\n    }\n  }\n  print(match take b {\n    Option.None => 0,\n    Option.Some => 2,\n  });\n  \
+         match wrap(5) {\n    Option.None => {\n    }\n    _ => {\n      print(3);\n    }\n  }",
+    );
+    assert_eq!(out, "1\n2\n3\n");
     // Errors, with a half built value and with a `catch` that gives one.
     let out = options(
         "option-errors",
