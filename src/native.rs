@@ -107,6 +107,11 @@ pub fn run(c: &str) -> String {
     if let Err(message) = build(&format!("{c}{}", remove_itself(&folder.0, &program)), &program) {
         return message;
     }
+    // The program can remove only an empty folder. With `-g`, Clang on macOS also
+    // writes a folder `program.dSYM`.
+    for other in std::fs::read_dir(&folder.0).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| *path != program) {
+        let _ = if other.is_dir() { std::fs::remove_dir_all(&other) } else { std::fs::remove_file(&other) };
+    }
     let error = std::os::unix::process::CommandExt::exec(&mut Command::new(&program));
     format!("cannot start the program: {error}")
 }

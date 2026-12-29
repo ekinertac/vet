@@ -932,15 +932,19 @@ impl Drop for Group {
 }
 
 /// The signal goes only to the process that the caller started, as a time limit does
-/// it. The program is in an endless loop then, and it must end too. As long as any
+/// it. The program is in a long loop then, and it must end too. As long as any
 /// process has the pipe open, stdout has no end, so its end shows that none is left.
+/// The loop ends alone after about a minute, in case the test itself is killed. Each
+/// round needs the number of the round before, so Clang cannot make it shorter.
 #[test]
 fn a_killed_run_leaves_nothing() {
     use std::io::Read;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let dir = folder("killed");
     // More than the buffer of the program, so the first part arrives before the loop.
-    let source = main_with("  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  while true {\n  }");
+    let source = main_with(
+        "  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  var x = 1;\n  for i in 0..20000000000 {\n    x = (x * 48271 + 11) % 2147483647;\n  }\n  print(x);",
+    );
     std::fs::write(dir.join("t.vet"), source).expect("writable");
     for_all(&[("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)], |(name, number)| {
         let tmp = dir.join(name);
@@ -969,14 +973,16 @@ fn run_cleans_up() {
     std::fs::create_dir(&tmp).expect("a folder");
     std::fs::write(dir.join("ok.vet"), main_with("  print(1);")).expect("writable");
     std::fs::write(dir.join("bug.vet"), main_with("  let zero = 0;\n  print(1 / zero);")).expect("writable");
-    for (file, code, path) in [("ok.vet", 0, None), ("bug.vet", 101, None), ("ok.vet", 2, Some(""))] {
+    // With `-g`, Clang on macOS writes a folder `program.dSYM` next to the program.
+    let debug = format!("{} -g", flags());
+    for (file, code, change) in [("ok.vet", 0, None), ("bug.vet", 101, None), ("ok.vet", 2, Some(("PATH", ""))), ("ok.vet", 0, Some(("VET_CFLAGS", &debug)))] {
         let mut c = vet_command(&dir, &["run", file]);
         c.env("TMPDIR", &tmp);
-        if let Some(path) = path {
-            c.env("PATH", path);
+        if let Some((name, value)) = change {
+            c.env(name, value);
         }
-        assert_eq!(c.output().expect("vet runs").status.code(), Some(code), "{file}");
+        assert_eq!(c.output().expect("vet runs").status.code(), Some(code), "{file} {change:?}");
         let left: Vec<_> = std::fs::read_dir(&tmp).expect("readable").collect();
-        assert!(left.is_empty(), "{file} left {left:?}");
+        assert!(left.is_empty(), "{file} {change:?} left {left:?}");
     }
 }
