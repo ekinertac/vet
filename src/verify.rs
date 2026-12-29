@@ -37,7 +37,7 @@ use crate::lexer::{line_of, Span};
 use crate::own::changes;
 use crate::parallel;
 use crate::report::{target, Report, Severity};
-use crate::rules::children;
+use crate::rules::{children, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Value, NOWHERE};
 
@@ -630,7 +630,9 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             Some(match place {
                 Place::Body if !store.is_empty() => {
                     let params = callee.params.iter().zip(args).filter(|(_, a)| store.contains(a));
-                    let names = params.map(|(l, a)| format!("`{}` (`{}`)", text(*a), l.name)).collect();
+                    // A `let` keeps an owned part only as a copy.
+                    let kept = |a: ExprId| if p.is_owned(p.exprs[a as usize].ty) && !p.makes_value(a) { format!("copy({})", text(a)) } else { text(a).to_string() };
+                    let names = params.map(|(l, a)| format!("`{}` (`{}`)", kept(*a), l.name)).collect();
                     format!("{}, and check `{rule}` before the call{meaning}", stored(names))
                 }
                 Place::Body => format!("check `{rule}` before the call{meaning}"),
@@ -800,10 +802,6 @@ fn is_param_path(p: &Program, func: &Func, e: ExprId) -> bool {
         TExprKind::Field { base, .. } => is_param_path(p, func, base),
         _ => false,
     }
-}
-
-fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {
-    matches!(p.exprs[e as usize].kind, TExprKind::Local(l) if l == local) || children(p, e).into_iter().any(|c| uses_local(p, c, local))
 }
 
 /// True when the value is the same in every run, so no check can change it.

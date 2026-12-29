@@ -10,3 +10,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "vet"
 path = "src/main.rs"
+
+# The tests run many programs in the compiler and the interpreter, and agents wait for
+# them. This costs a few seconds in a full build and saves more in each run. Debug
+# assertions and overflow checks stay on, and the test profile takes over this value.
+[profile.dev]
+opt-level = 1

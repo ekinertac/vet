@@ -210,7 +210,7 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
     let names: Vec<String> = (0..cases).map(|i| format!("case_{i}")).collect();
     let exe = folder(&format!("calls-{}-{name}", path.parent().and_then(Path::file_name).expect("a folder").to_string_lossy())).join("t");
     let _core = Core::take();
-    build_cases(&src, &names, &batch, &exe).unwrap_or_else(|e| panic!("{name}: {e}"));
+    build_cases(&src, &names, &batch, &exe, "").unwrap_or_else(|e| panic!("{name}: {e}"));
     let got = Command::new(&exe).output().expect("the program starts");
     assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code()), (want, String::new(), Some(0)), "{name}");
     for (i, out, err) in &bugs {

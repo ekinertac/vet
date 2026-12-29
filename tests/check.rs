@@ -202,6 +202,28 @@ fn a_fix_repeats_no_take() {
     }
 }
 
+/// A `let` of the part alone is C016, so the fix copies it.
+#[test]
+fn a_fix_stores_a_copy_of_an_owned_part() {
+    let tools = "struct User {\n  name: Text,\n}\nstruct Team {\n  users: [User; 2],\n}\nfn named(read u: User, n: Int) -> Int\n  requires len(u.name) > 0\n{\n  return n;\n}\n\
+        fn both(read u: User, n: Int) -> Int\n  requires len(u.name) > n\n{\n  return n;\n}\nfn eat(take t: Team) -> Int {\n  return 0;\n}\n";
+    let run = |name: &str, body: &str| check_with(name, &format!("{tools}fn f(take t: Team) -> Int {{\n{body}\n}}\n"), &["t.f"]);
+    for (i, (call, fix)) in [
+        ("named((take t).users[1], 4)", "store `copy((take t).users[1])` (`u`) in a `let`, and check `len(u.name) > 0` before the call"),
+        ("both((take t).users[1], 4)", "store `copy((take t).users[1])` (`u`) in a `let`, and check `len(u.name) > n` before the call, where `n` is `4`"),
+        // A made value needs no copy.
+        ("named(copy((take t).users[1]), 4)", "store `copy((take t).users[1])` (`u`) in a `let`, and check `len(u.name) > 0` before the call"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = run(&format!("part-{i}"), &format!("  return {call};"));
+        assert_has(&r, 1, &["error R012", &format!("  fix       {fix}\n")]);
+    }
+    let r = run("part-fixed", "  let u = copy((take t).users[1]);\n  if len(u.name) > 0 {\n    return named(u, 4);\n  }\n  return 0;");
+    assert_has(&r, 0, &[]);
+}
+
 #[test]
 fn numbers_that_depend_on_each_other_shrink_together() {
     // One number alone cannot change without losing the bug.

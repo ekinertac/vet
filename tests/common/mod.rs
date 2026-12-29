@@ -149,8 +149,9 @@ pub fn for_all<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
 /// `cases` are functions without parameters and result, and the source has a `main`.
 /// Without an argument the program runs the cases with the numbers in `batch`, and
 /// prints the number before each. With a number as the argument it runs only that case,
-/// for the ones that end with a bug: a bug ends the program.
-pub fn build_cases(src: &Source, cases: &[String], batch: &[usize], exe: &Path) -> Result<(), String> {
+/// for the ones that end with a bug: a bug ends the program. `more` are flags for Clang
+/// after the usual ones.
+pub fn build_cases(src: &Source, cases: &[String], batch: &[usize], exe: &Path, more: &str) -> Result<(), String> {
     let c = emit_c(&program(src), src);
     let (c, _) = c.rsplit_once("int main(void)").expect("the start of the program");
     let names: Vec<String> = cases.iter().map(|name| format!("v_{name}")).collect();
@@ -162,7 +163,7 @@ pub fn build_cases(src: &Source, cases: &[String], batch: &[usize], exe: &Path) 
          int main(int argc, char **argv) {{\n  if (argc > 1) only = atoi(argv[1]);\n  return vet_start(selected);\n}}\n",
         names.join(", "),
     );
-    build_with(&c, exe, &flags())
+    build_with(&c, exe, &format!("{} {more}", flags()))
 }
 
 /// Runs the program with `vet run` and compares it with the interpreter. Returns

@@ -219,9 +219,12 @@ fn take_then_break_is_fine() {
 
 #[test]
 fn take_then_continue_is_c017() {
-    let gone = "`t` may be gone: an earlier round of this loop takes it on line 4";
+    let gone = "`t` may be gone: an earlier round of this loop takes it on line 4, and the `continue` on line 5 starts the next round without a new value";
     one(&body("  for i in 0..n {\n    if i == 3 {\n      let a = eat(take t);\n      continue;\n    }\n  }\n  return 1;"), "C017", 4, gone, "write `copy(t)` on line 4, or give `t` a new value first");
     ok(&body("  for i in 0..n {\n    if i == 3 {\n      let a = eat(take t);\n      t = \"\";\n      continue;\n    }\n  }\n  return len(t);"));
+    // The new value is there, but one way does not reach it.
+    let gone = "`t` may be gone: an earlier round of this loop takes it on line 3, and the `continue` on line 5 starts the next round without a new value";
+    one(&body("  while ok {\n    let a = eat(take t);\n    if a > 3 {\n      continue;\n    }\n    t = make();\n  }\n  return len(t);"), "C017", 3, gone, "write `copy(t)` on line 3, or give `t` a new value first");
 }
 
 #[test]
@@ -486,9 +489,32 @@ fn struct_contains_itself() {
 /// Row H3a, and the same with an element.
 #[test]
 fn part_of_a_made_value_is_not_kept() {
-    one(&typed("  let x = make_user().name;\n  return 1;"), "C016", 2, &is_owned("make_user().name"), "write `copy(make_user().name)`, or store `make_user()` in a `let` first");
-    one(&typed("  let x = eat([make(), make()][1]);\n  return 1;"), "C016", 2, &is_owned("[make(), make()][1]"), "write `copy([make(), make()][1])`, or store `[make(), make()]` in a `let` first");
+    one(&typed("  let x = make_user().name;\n  return 1;"), "C016", 2, &is_owned("make_user().name"), "write `copy(make_user().name)`");
+    one(&typed("  let x = eat([make(), make()][1]);\n  return 1;"), "C016", 2, &is_owned("[make(), make()][1]"), "write `copy([make(), make()][1])`");
     ok(&typed("  let x = make_user().age + len(make_user().name) + show(make_load().note);\n  let y = copy(make_user().name);\n  return x;"));
+}
+
+/// The fix needs no `take`, so it also works where the variable is used again. Each line
+/// has the statement, the part, and the fix.
+#[test]
+fn part_of_a_taken_variable_is_not_kept() {
+    for (statement, part, fix) in [
+        ("let x = #;", "(take l).state", "copy(l.state)"),
+        ("let x = eat(#);", "((take l).note)", "copy(l.note)"),
+        ("let x = #;", "(take a)[len(u.name)]", "copy(a[len(u.name)])"),
+        // One mistake, also when the target is in the same variable.
+        ("u.name = #;", "(take u).name", "copy(u.name)"),
+        ("a[0] = #;", "(take a)[1]", "copy(a[1])"),
+        ("users[0].name = #;", "(take users)[1].name", "copy(users[1].name)"),
+        ("a[0] = join([#, \"\", \"\"]);", "(take a)[1]", "copy(a[1])"),
+    ] {
+        let program = |value: &str| typed(&format!("  var users = [make_user(), make_user()];\n  {}\n  return 1;", statement.replace('#', value)));
+        let shown = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')).filter(|_| part.starts_with("((")).unwrap_or(part);
+        one(&program(part), "C016", 3, &is_owned(shown), &format!("write `{fix}`"));
+        ok(&program(fix));
+    }
+    // The variable is gone already: that is the first mistake.
+    one(&typed("  let old = take u;\n  let x = (take u).name;\n  return 1;"), "C017", 3, "`u` was taken on line 2", "write `copy(u)` on line 2, or give `u` a new value first");
 }
 
 /// Row H1f.
@@ -577,7 +603,7 @@ fn match_on_a_made_value_owns() {
 #[test]
 fn match_with_an_owned_name_keeps_its_value() {
     let message = "`s` cannot change while the `match` on line 2 reads it";
-    one(&case("s", "Named { name }", "s = State.Empty;"), "C018", 4, message, "write `match take s` or `match copy(s)`");
+    one(&case("s", "Named { name }", "s = State.Empty;"), "C018", 4, message, "write `match copy(s)`, or `match take s` if nothing uses `s` after it");
     one(&case("s", "Named { name }", "let x = eat_state(take s);"), "C018", 4, message, "write `eat_state(copy(s))`");
     one(&case("s", "Named { name }", "let x = take s;"), "C018", 4, message, "write `copy(s)`");
     one(&value_case("s", "Named { name }", "eat_state(take s) + len(name)"), "C018", 2, message, "write `eat_state(copy(s))`");
@@ -597,11 +623,48 @@ fn match_with_an_owned_name_keeps_its_value() {
     ok(&typed("  match s {\n    State.Named { name } => {\n    }\n    _ => {\n      s = State.Empty;\n    }\n  }\n  s = State.Empty;\n  return 1;"));
 }
 
+/// `match take s` comes first only if `s` has a value again after each case.
+#[test]
+fn a_change_inside_a_match_gets_a_fix_that_works() {
+    let program = |on: &str, named: &str, rest: &str| {
+        typed(&format!("  match {on} {{\n    State.Named {{ name }} => {{\n      {named}\n    }}\n    _ => {{\n      {rest}\n    }}\n  }}\n  return eat_state(take s);\n}}\nfn next(take s: State, n: Int) -> State {{\n  return take s;"))
+    };
+    let message = "`s` cannot change while the `match` on line 2 reads it";
+    let (take, copy) = ("write `match take s` or `match copy(s)`", "write `match copy(s)`, or `match take s` if nothing uses `s` after it");
+    let empty = "s = State.Empty;";
+    let named = "s = State.Named { name: copy(name) };";
+    for (named, rest, fix) in [
+        (named, empty, take),
+        (named, "return 5;", take),
+        (named, "let x = len(u.name); s = make_state(); let y = eat_state(copy(s));", take),
+        (named, "", copy),
+        (named, "if ok {\n        s = State.Empty;\n      }", copy),
+        // `s` is used before its new value.
+        (named, "let x = eat_state(copy(s)); s = State.Empty;", copy),
+        (named, "if s == State.Empty {\n      }\n      s = State.Empty;", copy),
+        (named, "s = next(copy(s), 1);", copy),
+        (named, "return eat_state(copy(s));", copy),
+    ] {
+        one(&program("s", named, rest), "C018", 4, message, fix);
+        ok(&program("copy(s)", named, rest));
+        if fix == take {
+            ok(&program("take s", named, rest));
+        }
+    }
+    // The new value takes the old one: one mistake, and only a copy corrects it.
+    for change in ["s = next(take s, len(name));", "s = next(next(take s, 1), len(name));"] {
+        one(&program("s", change, empty), "C018", 4, message, "write `match copy(s)`");
+        ok(&program("copy(s)", change, empty));
+    }
+    // Another target: the call gets the copy.
+    one(&program("s", "u.age = eat_state(take s);", empty), "C018", 4, message, "write `eat_state(copy(s))`");
+}
+
 /// Through a second `match`: `inner` looks into `outer`, which looks into `w`.
 #[test]
 fn names_of_names_look_into_the_same_value() {
     let program = |inside: &str| format!("enum Wrap {{\n  Some {{ outer: State }},\n  None,\n}}\nfn f(take first: Wrap) -> Int {{\n  var w = take first;\n  match w {{\n    Wrap.Some {{ outer }} => {{\n      match outer {{\n        State.Named {{ name }} => {{\n          {inside}\n        }}\n        _ => {{\n        }}\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;\n}}\n{TYPES}");
-    one(&program("w = Wrap.None;"), "C018", 11, "`w` cannot change while the `match` on line 7 reads it", "write `match take w` or `match copy(w)`");
+    one(&program("w = Wrap.None;"), "C018", 11, "`w` cannot change while the `match` on line 7 reads it", "write `match copy(w)`, or `match take w` if nothing uses `w` after it");
     one(&program("let x = take outer;"), "C021", 11, "`outer` looks into another value, so it cannot be given away", "write `copy(outer)`");
 }
 
@@ -2205,7 +2268,10 @@ fn random_batch(seed: u64) -> usize {
     let names: Vec<String> = (0..BATCH).map(|i| format!("p{i}_main")).collect();
     let dir = folder(&format!("random-{seed}"));
     let exe = dir.join("t");
-    build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    // `-O3` takes most of the time. A wrong free shows without it, and a few batches are
+    // enough for the mistakes that show only in optimized code.
+    let speed = if seed % 5 == 0 { "" } else { "-O0" };
+    build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe, speed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let is_good = |got: &End, want: &str| got.0 == want && got.1.is_empty() && got.2 == Some(0);
     let want: String = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
     let got = run_limited(&exe, &[], &dir, want.len());
@@ -2261,9 +2327,7 @@ fn wrong_programs_are_refused_for_a_reason() {
             for shape in &w.shapes {
                 *shapes.get_mut(shape).expect("a shape of the list") += 1;
             }
-            // shortcut: a quarter of the words, because each needs a check of the whole
-            // program, and all of them take a minute.
-            for (range, rest) in w.needed.iter().skip(found % 4).step_by(4) {
+            for (range, rest) in &w.needed {
                 let mut text = w.text.clone();
                 text.replace_range(range.clone(), rest);
                 let ast = parse(&Source::new("t.vet", &text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));

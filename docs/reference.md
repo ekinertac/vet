@@ -356,7 +356,7 @@ Correct compile errors first: before that, no code runs.
 | C015 | Bad or missing `main` | Write `fn main()` |
 | C016 | An owned value would be copied silently | Write `take x` or `copy(x)` |
 | C017 | Used after `take` | Use `copy(x)` before, or assign a new value |
-| C018 | One expression looks at a value and takes it, or a `match` case changes what it looks at | Give `copy(x)`, use two statements, or `match take x` |
+| C018 | One expression looks at a value and takes it, or a `match` case changes what it looks at | Give `copy(x)`, use two statements, or `match copy(x)` |
 | C021 | `read` or `take` is missing or wrong | See Text |
 | R001 | `Int` overflow | Limit the inputs |
 | R002 | `Int` division by zero | Check the divisor |

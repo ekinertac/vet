@@ -3,7 +3,7 @@
 // `return` (C011), and `?` or `catch` that has nothing to handle (C003).
 //
 // Called by: `types.rs`, at the end of `check_types`. `own.rs` runs after it.
-// Other stages use `children` to walk over expressions.
+// Other stages use `children`, `parts` and `uses_local` to walk over the tree.
 // Depends on: `typed.rs` (the tree) and `report.rs`.
 //
 // Constraints:
@@ -167,8 +167,12 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     }
 }
 
+pub(crate) fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {
+    matches!(p.exprs[e as usize].kind, TExprKind::Local(l) if l == local) || children(p, e).into_iter().any(|c| uses_local(p, c, local))
+}
+
 /// The expressions and the blocks directly inside a statement.
-fn parts(p: &Program, id: StmtId) -> (Vec<ExprId>, Vec<&[StmtId]>) {
+pub(crate) fn parts(p: &Program, id: StmtId) -> (Vec<ExprId>, Vec<&[StmtId]>) {
     match &p.stmts[id as usize].kind {
         TStmtKind::Let { init, .. } => (vec![*init], vec![]),
         TStmtKind::Assign { place, value, .. } => {
