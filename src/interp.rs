@@ -533,6 +533,7 @@ impl<'a> Machine<'a, '_> {
             Task::Match(s) => {
                 let TStmtKind::Match { scrutinee, arms } = self.stmt(s) else { unreachable!("only a `match`") };
                 let mut value = self.pop();
+                self.spend_on_texts(arms.iter().map(|a| &a.pat), &value)?;
                 let ty = self.expr(*scrutinee).ty;
                 let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
                 self.bind(&arm.pat, &mut value);
@@ -626,12 +627,22 @@ impl<'a> Machine<'a, '_> {
             (TPatternKind::Wildcard, _) => true,
             (TPatternKind::Int(a), Value::Int(b, _)) => a == b,
             (TPatternKind::Bool(a), Value::Bool(b, _)) => a == b,
+            (TPatternKind::Text(a), Value::Text(b, _)) => a == b.as_str(),
             // In a `catch` the arms can belong to different error types.
             (TPatternKind::Variant { id, variant, .. }, Value::Enum { variant: v, .. }) => {
                 variant == v && matches!(self.p.types[ty as usize], Ty::Enum(t) | Ty::Error(t) if t == *id)
             }
             _ => false,
         }
+    }
+
+    /// Counts the comparisons of a text with these patterns. A text of another length costs
+    /// nothing.
+    fn spend_on_texts<'p>(&mut self, patterns: impl Iterator<Item = &'p TPattern>, value: &Value) -> Step {
+        let Value::Text(text, _) = value else { return Ok(()) };
+        let len = text.as_str().len();
+        let compared = patterns.filter(|p| matches!(&p.kind, TPatternKind::Text(t) if t.len() == len)).count();
+        self.spend_bytes(compared * len)
     }
 
     /// Moves the fields that the pattern names into their locals.
@@ -647,6 +658,7 @@ impl<'a> Machine<'a, '_> {
     /// Goes on with the value of the arm that fits.
     fn select(&mut self, arms: &'a [TExprArm], ty: TyId, mut value: Value) -> Step {
         self.spend(1)?;
+        self.spend_on_texts(arms.iter().map(|a| &a.pat), &value)?;
         let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
         self.bind(&arm.pat, &mut value);
         if !arm.frees.is_empty() {

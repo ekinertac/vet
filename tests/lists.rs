@@ -1156,6 +1156,60 @@ fn part_of_a_made_text() {
     assert_eq!(out, "23\n3\n1\n876\n8\n56\n9\n23\n2\n103\n65\n");
 }
 
+/// A text and a part, looked at. No name looks into the text, so a case can change it.
+#[test]
+fn match_on_a_part_of_a_text() {
+    let functions = "fn kind(read t: Text) -> Int {\n  return match t { \"\" => 0, \"a\" => 1, \"é\" => 2, \"a\\n\\\"b\" => 3, \"ab\" => 4, _ => -1 };\n}\n\
+         fn word(read t: Text, from: Int, to: Int) -> Text {\n  match t[from..to] {\n    \"one\" => {\n      return to_text(1);\n    }\n    \"two\" => {\n      return copy(t[from..to - 1]);\n    }\n    _ => {\n    }\n  }\n  return \"-\";\n}\n\
+         fn grown(edit t: Text) -> Int {\n  match t {\n    \"a\" => {\n      append(edit t, \"b\");\n    }\n    \"ab\" => {\n      t = to_text(12345678);\n    }\n    _ => {\n      let old = take t;\n      t = \"a\";\n      return len(old);\n    }\n  }\n  return len(t);\n}\n\
+         struct Named {\n  name: Text,\n  other: Option<Text>,\n}\n";
+    let out = parts(
+        "match-text",
+        functions,
+        "  for t in 0..3 {\n    print(kind(\"aé\"[0..t * (t + 1) / 2]));\n  }\n  print(kind(\"é\"));\n  print(kind(\"a\\n\\\"b\"));\n  print(kind(copy(\"ab\")));\n  print(kind(\"b\"));\n  \
+         print(word(\"one two six\", 0, 3));\n  print(word(\"one two six\", 4, 7));\n  print(word(\"one two six\", 8, 11));\n  \
+         var t = \"a\";\n  for i in 0..4 {\n    print(grown(edit t));\n    print(t);\n  }\n  \
+         let u = Named { name: to_text(7), other: Option.Some { value: to_text(8) } };\n  match u.name {\n    \"7\" => {\n      print(\"seven\");\n    }\n    _ => {\n    }\n  }\n  \
+         match u.other {\n    Option.Some { value } => {\n      print(match value { \"7\" => 1, \"8\" => 2, _ => 3 });\n    }\n    Option.None => {\n    }\n  }\n  \
+         var n = 0;\n  print(match \"abc\"[bump(edit n)..bump(edit n)] { \"b\" => n, _ => 0 });\n  match t { _ => { print(\"all\"); } }\n  match t[0..1] { _ => { print(\"all\"); } }\n  \
+         while true {\n    match make_text(n)[0..1] { \"5\" => { break; } \"4\" => { n = 5; continue; } _ => { n = n + 1; } }\n  }\n  print(n);",
+    );
+    assert_eq!(out, "0\n1\n-1\n2\n3\n4\n-1\n1\ntw\n-\n2\nab\n8\n12345678\n8\na\n2\nab\nseven\n2\n2\nall\nall\n5\n");
+}
+
+/// Row P1: a case that owns the text frees it once, whichever runs.
+#[test]
+fn match_on_a_text_that_is_taken() {
+    let functions = "fn f(take t: Text, n: Int) -> Text\n  errors E\n{\n  match take t {\n    \"1\" => {\n      return risky(n)?;\n    }\n    \"2\" => {\n      print_nothing();\n    }\n    _ => {\n      fail E.Stop { at: n };\n    }\n  }\n  return \"two\";\n}\nfn print_nothing() {\n}\n\
+         fn g(take t: Text) -> Text {\n  var x = take t;\n  x = match take x { \"1\" => \"one\", \"2\" => to_text(22), _ => make_text(33) };\n  return x;\n}\n";
+    let out = parts(
+        "P1",
+        functions,
+        "  match make_text(1) {\n    \"a\" => {\n      print(1);\n    }\n    _ => {\n      print(2);\n    }\n  }\n  match make_text(5) {\n    \"5\" => {\n      print(5);\n    }\n    _ => {\n    }\n  }\n  \
+         for n in 0..4 {\n    print(f(make_text(n), n) catch {\n      E.Stop { at } => to_text(at * 100),\n    });\n    print(g(make_text(n)));\n  }\n  \
+         var t = make_text(9);\n  match take t {\n    \"9\" => {\n      t = \"again\";\n    }\n    _ => {\n      t = \"\";\n    }\n  }\n  print(t);\n  \
+         print(match \"lit\" { \"lit\" => 1, _ => 0 });\n  match make_text(1) { _ => { print(\"all\"); } }\n  for n in 0..3 {\n    match (make_text(n + 10))[1..2] { \"1\" => { continue; } _ => { print(n); } }\n  }\n  \
+         print(match (take t)[0..1] { \"a\" => make_text(6), _ => make_text(7) });",
+    );
+    assert_eq!(out, "2\n5\n0\n33\n100\none\ntwo\n22\n300\n33\nagain\n1\nall\n0\n2\n6\n");
+}
+
+/// A case of an `Option` owns the text, and then a case for the text ends it.
+#[test]
+fn match_on_a_text_inside_an_option() {
+    let functions = "fn word(take o: Option<Text>) -> Text {\n  match take o {\n    Option.Some { value } => {\n      return match take value { \"1\" => \"one\", _ => to_text(2) };\n    }\n    Option.None => {\n    }\n  }\n  return \"none\";\n}\n";
+    let out = parts("match-option", functions, "  print(word(Option.Some { value: make_text(1) }));\n  print(word(Option.Some { value: make_text(5) }));\n  print(word(Option.None));");
+    assert_eq!(out, "one\n2\nnone\n");
+}
+
+/// The cases do not nest in C, so their number has no limit there.
+#[test]
+fn match_with_many_texts() {
+    let cases: String = (0..3000).map(|i| format!("    \"{i}\" => {i},\n")).collect();
+    let out = parts("match-many", &format!("fn number(read t: Text) -> Int {{\n  return match t {{\n{cases}    _ => -1,\n  }};\n}}\n"), "  print(number(make_text(2999)));\n  print(number(\"3000\"));");
+    assert_eq!(out, "2999\n-1\n");
+}
+
 #[test]
 fn part_out_of_range_is_r003() {
     let one = |from: &str, to: &str| format!("  let t = make_text(12345);\n  let a = {from};\n  let b = {to};\n  print(\"before\");\n  print(t[a..b]);");

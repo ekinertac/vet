@@ -333,13 +333,14 @@ impl<'a> Rules<'a> {
         out
     }
 
-    /// C004. `arm` is what follows `=>` in a suggested case.
-    fn cases(&mut self, word: &str, at: Span, missing: Vec<String>, pats: &[&TPattern], arm: &str) {
+    /// C004. `arm` is what follows `=>` in a suggested case. `rest` says what `_` stands for
+    /// if only `_` can cover it.
+    fn cases(&mut self, word: &str, at: Span, missing: Vec<String>, rest: &str, pats: &[&TPattern], arm: &str) {
         if missing.is_empty() || pats.iter().any(|p| matches!(p.kind, TPatternKind::Wildcard)) {
             return;
         }
         let fix = if missing == ["_"] {
-            format!("add `_ => {arm}` for all other numbers")
+            format!("add `_ => {arm}` for all other {rest}")
         } else {
             let arms: Vec<String> = missing.iter().map(|m| format!("`{m} => {arm}`")).collect();
             format!("add {}, or `_ => {arm}` for all other cases", arms.join(", "))
@@ -349,17 +350,18 @@ impl<'a> Rules<'a> {
     }
 
     fn match_cases(&mut self, scrutinee: ExprId, at: Span, pats: &[&TPattern], arm: &str) {
-        let missing = match self.p.types.get(self.p.exprs[scrutinee as usize].ty as usize) {
+        let ty = self.p.exprs[scrutinee as usize].ty;
+        let missing = match self.p.types.get(ty as usize) {
             Some(Ty::Enum(e)) | Some(Ty::Error(e)) => self.missing(&[*e], pats),
             Some(Ty::Bool) => [true, false]
                 .iter()
                 .filter(|b| !pats.iter().any(|p| matches!(p.kind, TPatternKind::Bool(x) if x == **b)))
                 .map(|b| b.to_string())
                 .collect(),
-            Some(Ty::Int) => vec!["_".to_string()],
+            Some(Ty::Int | Ty::Text) => vec!["_".to_string()],
             _ => vec![],
         };
-        self.cases("match", at, missing, pats, arm);
+        self.cases("match", at, missing, if ty == TEXT { "texts" } else { "numbers" }, pats, arm);
     }
 
     fn cases_in_block(&mut self, stmts: &[StmtId]) {
@@ -394,7 +396,7 @@ impl<'a> Rules<'a> {
                     let errors = &p.funcs[f as usize].errors;
                     if !errors.contains(&UNKNOWN) {
                         let missing = self.missing(errors, &pats);
-                        self.cases("catch", e.span, missing, &pats, "..");
+                        self.cases("catch", e.span, missing, "errors", &pats, "..");
                     }
                 }
             }

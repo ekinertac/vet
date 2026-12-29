@@ -919,7 +919,7 @@ impl<'a> Emitter<'a> {
                 self.free_down_to(alive);
             }
             TStmtKind::Match { scrutinee, arms } => {
-                let value = self.value(*scrutinee);
+                let value = self.matched(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, &a.body)).collect();
                 self.switch(*scrutinee, &value, &cases, |e, body| e.block(body));
                 self.free_down_to(alive);
@@ -1104,7 +1104,7 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ match
 
-    /// Runs the first arm that fits. `value` comes from `value` of the scrutinee. It is
+    /// Runs the first arm that fits. `value` comes from `matched` of the scrutinee. It is
     /// used many times, so it must be a plain place.
     fn switch<B: Copy>(&mut self, scrutinee: ExprId, value: &str, arms: &[(&TPattern, B)], body: impl Fn(&mut Self, B)) {
         let ty = self.p.exprs[scrutinee as usize].ty;
@@ -1122,7 +1122,11 @@ impl<'a> Emitter<'a> {
             }
             return self.close("}");
         }
-        let on = if ty == INT { value.to_string() } else { format!("{value}.tag") };
+        let on = match ty {
+            INT => value.to_string(),
+            TEXT => self.text_case(value, owned.is_some(), arms.iter().map(|a| a.0)),
+            _ => format!("{value}.tag"),
+        };
         self.open(&format!("switch ({on}) {{"));
         for (i, (pattern, b)) in arms.iter().enumerate() {
             let case = match pattern.kind {
@@ -1130,6 +1134,7 @@ impl<'a> Emitter<'a> {
                 // one takes the rest.
                 _ if i + 1 == arms.len() => "default".to_string(),
                 TPatternKind::Int(n) => format!("case {}", int_text(n)),
+                TPatternKind::Text(_) => format!("case {i}"),
                 TPatternKind::Variant { variant, .. } => format!("case {variant}"),
                 _ => unreachable!("`_` is the last arm, and only a Bool has Bool arms"),
             };
@@ -1141,6 +1146,28 @@ impl<'a> Emitter<'a> {
             });
         }
         self.close("}");
+    }
+
+    /// What a `match` works on. A text that has an owner already is only looked at.
+    fn matched(&mut self, scrutinee: ExprId) -> String {
+        if self.p.exprs[scrutinee as usize].ty == TEXT && !self.p.makes_value(scrutinee) { self.look(scrutinee) } else { self.value(scrutinee) }
+    }
+
+    /// The number of the case whose text is the one in `value`, or -1. All comparisons come
+    /// before the first case, which can free or change the text. They stand one after the
+    /// other, because Clang has a limit for an `else if` inside an `else if`.
+    fn text_case<'p>(&mut self, value: &str, is_owned: bool, patterns: impl Iterator<Item = &'p TPattern>) -> String {
+        let text = if is_owned { self.look_at(TEXT, value) } else { value.to_string() };
+        let case = self.temp(INT, "-1");
+        for (i, pattern) in patterns.enumerate() {
+            match &pattern.kind {
+                TPatternKind::Text(wanted) => self.line(&format!("if ({case} < 0 && vet_eq_text({text}, (vet_str){{{}}})) {case} = {i};", sized(wanted))),
+                // Clang warns about a part that nothing reads.
+                _ if i == 0 => self.line(&format!("(void){text};")),
+                _ => {}
+            }
+        }
+        case
     }
 
     /// One case of a `switch`. `value` is the enum or error that the pattern takes
@@ -1572,7 +1599,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             TExprKind::Match { scrutinee, arms } => {
-                let value = self.value(*scrutinee);
+                let value = self.matched(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, a)).collect();
                 self.switch(*scrutinee, &value,&cases, |e, a| e.arm_value(a, dest));
             }

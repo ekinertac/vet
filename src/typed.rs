@@ -424,6 +424,8 @@ pub enum TPatternKind {
     Wildcard,
     Int(i64),
     Bool(bool),
+    /// For a text or a part of one.
+    Text(String),
     /// `id` is an index into `Program::enums`. In a `catch` the arms can belong
     /// to different error types.
     Variant { id: u32, variant: u32, binds: Vec<Bind> },

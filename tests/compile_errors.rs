@@ -725,8 +725,6 @@ fn new_forms_are_refused() {
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
         ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
-        ("fn f(read t: Text) {\n  match t {\n    \"a\" => {\n    }\n    _ => {\n    }\n  }\n}\n", 2, "`match` on a text"),
-        ("fn f(read t: Text) -> Int {\n  return match t {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 2, "`match` on a text"),
         ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
         ("fn f(n: Int) {\n  insert(n, 1);\n}\n", 2, "function `insert`"),
@@ -1169,6 +1167,7 @@ const FIELDS: &str = "struct S { a: Text, b: Text } error E { Named { name: Text
     let problem = E.Named { name: take u }; if n > 2 { fail problem; } \
     var whole = take s; for c in whole.b { push(edit whole.a, c); } push(edit whole.b, 'é' + n); if n == 1 { return take whole.a; } \
     let a = take whole.a; whole.a = take a; \
+    match whole.a[0..1] { \"a\" => { whole.a = \"\"; } _ => { n = match take whole.a { \"b\" => 1, _ => 2 }; } } \
     let out = take whole.b; return out; }";
 
 const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> } fn h(n: Int) -> Option<Int> { return Option.Some { value: n }; } \

@@ -189,7 +189,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 | `swap(edit items, i, j)` (B) | List, array or `[T]`. A bad index is R003. `i == j` is allowed | B6 |
 
 - `==` and `!=` work on all types, with the limit of T3 for a `T` (B). `<` and its relatives work on `Int` and `Float`, and on `Text` (B), where texts compare byte by byte.
-- `match` also works on a `Text` or a part, with text literals and `_` last **(Q)**.
+- `match` also works on a `Text` or a part, with text literals and `_` last. It only looks at a place, and no name looks into the text, so a case can change it.
 - `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003. Only for `a = a + b;`, where `b` does not read `a`, the fix is "write `append(edit a, b)`", because `append` changes `a`. Else it is "write `var joined = copy(a); append(edit joined, b);` and use `joined`", without `copy` for a made value, and with one more `append` for each further `+ c`.
 - `Option` is `enum Option<T> { None, Some { value: T } }`. `None` is first, so it is the simplest value for shrinking. `Option` has no functions of its own. `Option<Int>` is plain, and `Option<Text>` is owned.
 - (B) `list [value; n]` makes `n` copies of a plain value. `n` is any `Int`. `pop` and `remove` need an owner of the list, not a `[T]`.
@@ -348,7 +348,7 @@ Each program of the review and each program that I found was tested against the 
 | N11 | `next(edit s) / next(edit s)` with 0 at the second call | R002, and the report lists both operands | I6 | A5 |
 | N12 | `match xs[0] { Item.Sized { size } => print(size + eat(take xs)), .. }` | Same: `size` was copied at the start of the case | O6, O8.4 | A8 |
 | N13 | `len(t) + grow(edit t)` | Same: the old length is used | O10 | A5 |
-| P1 | `match make_text() { "a" => { print(1); } _ => { print(2); } }` | Same: the text is freed once in each case **(Q)** | O6 | A6 |
+| P1 | `match make_text() { "a" => { print(1); } _ => { print(2); } }` | Same: the text is freed once in each case | O6 | A6 |
 | P2 | `eat(take line); while true { line = next(); if len(line) == 0 { break; } eat(take line); } print(line);` | Same: only the `break` leaves the loop, and `line` has a value there | O4 | A2 |
 | P3 | `a == b` with two `List<T>` and no `where` | C020 | T3 | B5 |
 
@@ -467,7 +467,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 - [ ] **Step 2:** Write failing compile error tests: `a_part_is_not_stored` (C016), `text_cannot_change_in_its_own_loop` (C018 for `append`, `take` and an assignment), `text_has_no_index` (C003 with `byte_at`), `text_part_cannot_be_edited` (C021), `end_of_a_part_changes_the_text` (C018), and the row H1h.
 - [ ] **Step 3:** Run them. Expected: fail. Implement. In the interpreter, a loop over a text keeps its byte position in the task, so a round costs 1 step.
 - [ ] **Step 4:** Extend the random programs with `parts`. Write into the reference that `for c in text` gives characters: a program that counts bytes in such a loop is wrong for text outside ASCII and must use `len` and `byte_at`. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
-- [ ] **Step 5 (Q):** `match` on a text or a part: `TPatternKind::Text(String)`, a chain of comparisons of length and bytes in C. Tests `match_on_a_part_of_a_text`, `text_match_needs_a_default` (C004), and the row P1, also with `match take t`. Until this step, a text pattern is `not_yet`; without it, the fix says "compare with `==`". Commit.
+- [x] **Step 5:** `match` on a text or a part: `TPatternKind::Text(String)`, a chain of comparisons of length and bytes in C, and then a `switch` over the number of the case. All comparisons come before the first case, so a case can free or change the text. The chain does not nest, because Clang has a limit for that. No name looks into the text, so `match t { "a" => { append(edit t, "b"); } _ => { } }` is right. Tests `match_on_a_part_of_a_text`, `text_match_needs_a_default` (C004), and the row P1, also with `match take t`. Commit.
 
 ### Task A7: Wanted types and `Option`
 

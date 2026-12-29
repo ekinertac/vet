@@ -1320,6 +1320,41 @@ fn push_checks_its_arguments() {
     one("fn f(edit t: Text)\n  requires push(t, 'a')\n{\n}\n", "C012", 2, "a contract cannot call `push`, because it changes `t`", "");
 }
 
+#[test]
+fn text_match_needs_a_default() {
+    let cases = |on: &str, cases: &str| body(&format!("  let x = match {on} {{ {cases} }};\n  return x;"));
+    let fix = "add `_ => ..` for all other texts";
+    one(&cases("t", "\"a\" => 1, \"b\" => 2"), "C004", 2, "this `match` misses `_`", fix);
+    one(&cases("t[0..1]", "\"a\" => 1"), "C004", 2, "this `match` misses `_`", fix);
+    one(&body("  match t { \"a\" => { } }\n  return 1;"), "C004", 2, "this `match` misses `_`", "add `_ => { .. }` for all other texts");
+    ok(&cases("t", "\"a\" => 1, _ => 2"));
+    one(&cases("t", "\"a\" => 1, \"b\" => 2, \"a\" => 3, _ => 4"), "C010", 2, "the case `\"a\"` appears twice", "remove one of the two cases");
+    // Other patterns.
+    one(&cases("t", "'a' => 1, _ => 2"), "C003", 2, "this `match` is on `Text`, but the case is a character, which is an `Int`", "write `\"a\"`");
+    one(&cases("t", "1 => 1, _ => 2"), "C003", 2, "this `match` is on `Text`, but the case is a number", "");
+    one(&cases("n", "\"a\" => 1, _ => 2"), "C003", 2, "this `match` is on `Int`, but the case is a text", "write `'a'`");
+    one(&cases("1.0", "1 => 1, _ => 2"), "C003", 2, "`match` works on `Int`, `Bool`, texts, enums and errors, not on `Float`", "");
+}
+
+/// A `match` on a text only looks at it, and has no names that look into it.
+#[test]
+fn text_match_looks_or_takes() {
+    let line = |line: &str| body(&format!("  {line}\n  return 1;"));
+    for right in [
+        "match t { \"a\" => { t = \"b\"; } \"b\" => { append(edit t, \"c\"); } _ => { let u = take t; } }",
+        "match t[0..1] { \"a\" => { t = \"\"; } _ => { push(edit t, 'c'); } }",
+        "match take t { \"a\" => { t = \"b\"; } _ => { } }",
+        "let x = match t { \"a\" => eat(take t), _ => 0 };",
+        "match t { \"a\" => { let u = take t; } _ => { } }",
+        "match (take t)[0..1] { \"a\" => { t = \"b\"; } _ => { } }",
+        "let u = match take t { \"a\" => \"b\", _ => \"c\" };",
+    ] {
+        ok(&line(right));
+    }
+    one(&line("match take t { \"a\" => { print_it(t); } _ => { } }").replace("print_it(t)", "let x = len(t)"), "C017", 2, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
+    one(&line("let x = mix(t, match take t { \"a\" => 1, _ => 2 });"), "C018", 2, "`take t` and `t` overlap in this call", "write `mix(t, match copy(t) { \"a\" => 1, _ => 2 })`");
+}
+
 /// O8.3, and rows H1h and H1g: a part is a look at its text, wherever it stands.
 #[test]
 fn end_of_a_part_changes_the_text() {
@@ -1577,8 +1612,11 @@ const CUTS: Group = Group {
         (2, 0, Writer::renew_from_cut),
         (1, 0, Writer::cut_and_change),
         (1, 0, Writer::cut_and_take),
+        (3, 1, Writer::match_text),
     ],
     gives: &[
+        (TEXT, 2, 1, |w, depth| w.text_value(TEXT, depth)),
+        (INT, 2, 1, |w, depth| w.text_value(INT, depth)),
         (TEXT, 3, 0, |w, _| Some(format!("make_mixed({})", w.give(INT, 0)))),
         (INT, 1, 0, Writer::byte),
     ],
@@ -2251,7 +2289,10 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 35] = [
+const SHAPES: [&str; 38] = [
+    "a `match` on a text",
+    "a `match` on a part of a text",
+    "a `match` on a text that it takes",
     "a new `Option` from the inside of the old one",
     "an `Option.None` that gets its type from its position",
     "a case that owns the value of an `Option`",
@@ -2984,9 +3025,9 @@ impl Writer {
     }
 
     /// Takes a field and then uses it, or the whole variable, or the field on one way. The
-    /// checker must always refuse it.
+    /// checker must always refuse it, but not after a `return`, where nothing is gone.
     fn take_and_use(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(8) {
+        if self.ways.dead || !self.one_in(8) {
             return None;
         }
         let height = self.loops.last().map_or(0, |l| l.height);
@@ -3388,6 +3429,44 @@ impl Writer {
         }
         self.locked.truncate(locked);
         Some((on, cases, ways))
+    }
+
+    /// Nothing is locked, because no name looks into the text: each case can change it.
+    fn on_text(&mut self, write: &dyn Fn(&mut Self) -> String) -> Cases {
+        let has_type = std::mem::replace(&mut self.has_type, false);
+        let on = if self.one_in(2) { self.give(TEXT, 1) } else { self.look(TEXT, 1) };
+        self.has_type = has_type;
+        // Without the word, the `match` would only look, and that can be right too.
+        let on = on.trim_start_matches(NEEDED).to_string();
+        self.shapes.insert(match (on.starts_with("take "), on.ends_with(']')) {
+            (true, _) => "a `match` on a text that it takes",
+            (_, true) => "a `match` on a part of a text",
+            _ => "a `match` on a text",
+        });
+        let before = self.ways.clone();
+        let (mut cases, mut ways) = (vec![], vec![]);
+        // Most texts of these programs are short and have only digits.
+        for (at, texts) in [["0", "1", "2"], ["3", "-", "ab"], ["", "4", "10"], ["_"; 3]].iter().enumerate() {
+            if at < 3 && self.one_in(3) {
+                continue;
+            }
+            self.ways = before.clone();
+            let body = write(self);
+            ways.push(self.ways.clone());
+            let text = self.pick(texts);
+            cases.push((if at == 3 { text.to_string() } else { format!("\"{text}\"") }, body));
+        }
+        (on, cases, ways)
+    }
+
+    fn match_text(&mut self, depth: u32) -> Option<String> {
+        let found = self.on_text(&|w| w.block(depth - 1));
+        Some(self.with_blocks(found))
+    }
+
+    fn text_value(&mut self, ty: TyId, depth: u32) -> Option<String> {
+        let found = self.on_text(&|w| w.give(ty, depth - 1));
+        Some(self.with_values(found))
     }
 
     fn match_state(&mut self, depth: u32) -> Option<String> {

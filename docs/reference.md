@@ -159,7 +159,7 @@ pub fn main()
 - `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
 - After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
-- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`), and there is no `t[i]` or `match` for texts. Instead of `+`, use `append`.
+- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`), and there is no `t[i]` for texts. Instead of `+`, use `append`.
 
 ## Changing a value of the caller
 
@@ -224,9 +224,9 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 ## Statements
 
 - `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over the elements of an array or count down. An `edit` in a `while` condition runs in each round.
-- `match` works on `Int`, `Bool`, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
+- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
-- A `match` covers all cases. On `Int` it needs `_`. Put `_` last.
+- A `match` covers all cases. On `Int` and texts it needs `_`. Put `_` last.
 
 Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only. `vet run` needs `fn main()` without parameters, result or errors.
 

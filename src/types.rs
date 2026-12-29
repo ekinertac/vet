@@ -91,6 +91,7 @@ struct Seen {
     after_wildcard: bool,
     ints: HashSet<i64>,
     bools: HashSet<bool>,
+    texts: HashSet<String>,
     variants: HashSet<(u32, u32)>,
 }
 
@@ -1293,15 +1294,10 @@ impl<'a> Checker<'a> {
 
     fn scrutinee(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
         let (e, ty) = self.value(id, None);
-        if ty == UNKNOWN || matches!(self.p.types[ty as usize], Ty::Int | Ty::Bool | Ty::Enum(_) | Ty::Error(_)) {
+        if ty == UNKNOWN || matches!(self.p.types[ty as usize], Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Error(_)) {
             return (e, ty);
         }
-        if ty == TEXT {
-            let fix = format!("compare with `==`, such as `if {} == \"a\" {{ .. }}`", self.source(id));
-            self.not_yet_but("`match` on a text", self.span(id), Some(fix));
-            return (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN);
-        }
-        let message = format!("`match` works on `Int`, `Bool`, enums and errors, not on `{}`", self.p.type_name(ty));
+        let message = format!("`match` works on `Int`, `Bool`, texts, enums and errors, not on `{}`", self.p.type_name(ty));
         self.report("C003", message, self.span(id), None);
         (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN)
     }
@@ -1397,19 +1393,20 @@ impl<'a> Checker<'a> {
             PatternKind::Char(n) => {
                 if known && subject != Some(INT) {
                     let message = expected(self, "a character, which is an `Int`");
-                    self.report("C003", message, at, None);
+                    let fix = char::from_u32(*n).filter(|_| subject == Some(TEXT)).map(|c| format!("write `{}`", text_lit(&c.to_string())));
+                    self.report("C003", message, at, fix);
                     return TPattern { kind: TPatternKind::Wildcard, span: at };
                 }
                 (TPatternKind::Int(*n as i64), seen.ints.insert(*n as i64), char_lit(*n))
             }
-            // On a text, `scrutinee` has reported the whole `match`, and the type is unknown.
             PatternKind::Text(t) => {
-                if known {
+                if known && subject != Some(TEXT) {
                     let message = expected(self, "a text");
                     let fix = one_char(t).filter(|_| subject == Some(INT)).map(|c| format!("write `{}`", char_lit(c as u32)));
                     self.report("C003", message, at, fix);
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
                 }
-                return TPattern { kind: TPatternKind::Wildcard, span: at };
+                (TPatternKind::Text(t.clone()), seen.texts.insert(t.clone()), text_lit(t))
             }
             PatternKind::Variant { path, fields } => {
                 let is_option = path.ty.name == "Option";
