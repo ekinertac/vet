@@ -1101,6 +1101,60 @@ fn jobs_do_not_change_the_output() {
     std::fs::remove_dir_all(&dir).expect("removable");
 }
 
+/// A process that ends together with the value, also when a test fails.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// How many threads a process has now, as the system sees it.
+fn threads(run: &Running) -> usize {
+    let id = run.0.id().to_string();
+    if cfg!(target_os = "linux") {
+        return std::fs::read_dir(format!("/proc/{id}/task")).map_or(0, |tasks| tasks.count());
+    }
+    let o = Command::new("ps").args(["-M", &id]).output().expect("ps runs");
+    // The first line has the names of the columns.
+    String::from_utf8_lossy(&o.stdout).lines().count().saturating_sub(1)
+}
+
+/// Equal output does not show that several threads work, so this test counts them. It
+/// measures no time: each function has so many open additions below each call that all
+/// of them together take over a minute in a debug build, and the test looks until
+/// every run has its threads. If the test itself is killed, the runs end alone.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn jobs_are_threads() {
+    let text: String = (0..8).map(|i| format!("fn f{i}(n: Int) -> Int {{\n  return f{i}(n){};\n}}\n", " + 1".repeat(90))).collect();
+    let dir = folder("threads", &text);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // The first thread of the process only waits for the one with the big stack.
+    let runs: Vec<(Running, usize)> = [(&["--jobs", "1"][..], 1), (&["--jobs", "4"], 4), (&[], cores.min(8))]
+        .into_iter()
+        .map(|(jobs, workers)| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_vet"));
+            command.args(["check", "t.vet"]).args(jobs).current_dir(&dir).stdout(std::process::Stdio::null());
+            (Running(command.spawn().expect("vet runs")), workers + 1)
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    loop {
+        let now: Vec<(usize, usize)> = runs.iter().map(|(run, wanted)| (threads(run), *wanted)).collect();
+        assert!(now.iter().all(|(n, wanted)| n <= wanted), "too many threads (found, wanted): {now:?}");
+        if now.iter().all(|(n, wanted)| n == wanted) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 30, "too few threads (found, wanted): {now:?}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(runs);
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
 /// The extra threads have a much smaller stack than the first one. The function is as
 /// deep as the parser allows, in its type and in its expression, and has a bug, so
 /// also the code that shrinks the input and writes the advice sees the whole depth.
