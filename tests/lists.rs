@@ -1,5 +1,7 @@
 // Tests for values that own memory: programs that move, copy, look at and free them
-// must do the same in both engines, and native programs must free everything once.
+// must do the same in both engines, and native programs must free everything once. The
+// first parts are about texts, and the last one is about `List<T>`, whose elements also
+// move when the list grows.
 //
 // Uses `tests/common`. Two tools find memory errors here: `VET_COUNT` makes a native
 // program that loses memory exit with 102, and `VET_CFLAGS` with the sanitizers finds
@@ -2085,11 +2087,46 @@ fn values_from_a_list_are_read_in_time() {
     assert_eq!(list_prints("list-in-time", functions, &body), want);
 }
 
+/// `push(edit vm, pop(edit vm)?)`: the outer call gets the list after the inner one. `pop`
+/// gives an `Option`, and `?` is for errors, so a function makes one from the other. After
+/// an error, the changes of the inner call stay and the outer call does not run.
+#[test]
+fn a_push_of_what_a_pop_gave() {
+    let functions = "error Empty {\n  Empty,\n}\nstruct Machine {\n  stack: List<Int>,\n  names: List<Text>,\n}\n\
+        fn pop_one(edit xs: List<Int>) -> Int\n  errors Empty\n{\n  match pop(edit xs) {\n    Option.Some { value } => {\n      return value;\n    }\n    Option.None => {\n      fail Empty.Empty;\n    }\n  }\n}\n\
+        fn pop_name(edit xs: List<Text>) -> Text\n  errors Empty\n{\n  match pop(edit xs) {\n    Option.Some { value } => {\n      return value;\n    }\n    Option.None => {\n      fail Empty.Empty;\n    }\n  }\n}\n\
+        fn add(edit m: Machine) -> Int\n  errors Empty\n{\n  push(edit m.stack, pop_one(edit m.stack)? + pop_one(edit m.stack)?);\n  return len(m.stack);\n}\n\
+        fn swap_names(edit m: Machine) -> Int\n  errors Empty\n{\n  insert(edit m.names, 0, pop_name(edit m.names)?);\n  insert(edit m.names, len(m.names) - 1, pop_name(edit m.names)?);\n  return len(m.names);\n}\n";
+    let out = list_prints(
+        "list-push-pop",
+        functions,
+        "  var m = Machine { stack: ints(4), names: words(3) };\n  for i in 0..5 {\n    print(add(edit m) catch {\n      _ => -1,\n    });\n    show_ints(m.stack);\n    print(swap_names(edit m) catch {\n      _ => -1,\n    });\n    show_words(m.names);\n  }\n  \
+         m.names = list [];\n  print(swap_names(edit m) catch {\n    _ => -1,\n  });",
+    );
+    // `len(m.names) - 1` is read before the inner call takes the last name.
+    assert_eq!(out, "3\n1 2 7 \n3\n3 1 2 \n2\n1 9 \n3\n2 3 1 \n1\n10 \n3\n1 2 3 \n-1\n\n3\n3 1 2 \n-1\n\n3\n2 3 1 \n-1\n");
+}
+
+/// A case without a name for an owned part has copies, so it can change or end the list
+/// that the `match` looked at.
+#[test]
+fn a_case_changes_the_list_of_its_match() {
+    let out = list_prints(
+        "list-match",
+        "",
+        "  var xs = list [Item.Wide { it: row(1) }, Item.Sized { size: 7 }, Item.Words { all: words(2) }];\n  for i in 0..3 {\n    match xs[i] {\n      Item.Wide { it } => {\n        \
+         for k in 0..20 {\n          push(edit xs, Item.Sized { size: k });\n        }\n        xs[0] = Item.Words { all: words(1) };\n        print(noise(8) + sum(it));\n      }\n      \
+         Item.Sized { size } => {\n        xs = list [Item.Empty, Item.Empty, Item.Words { all: words(4) }];\n        print(noise(9) + size);\n      }\n      \
+         Item.Words { all } => {\n        show_words(all);\n      }\n      Item.Empty => {\n        print(0);\n      }\n    }\n  }\n  print(len(xs));",
+    );
+    assert_eq!(out, "54321\n7\n1 2 3 4 \n3\n");
+}
+
 /// Row H4a and its variants: the result is ready before the list ends. In the functions
 /// with `errors` and `ensures`, the result has another place in C.
 #[test]
 fn results_from_a_list_that_ends() {
-    let functions = "fn first(n: Int) -> Int {\n  let xs = ints(n);\n  return xs[0];\n}\nfn size(n: Int) -> Int {\n  let xs = ints(n);\n  return len(xs);\n}\n\
+    let functions = "fn first(n: Int) -> Int {\n  let xs = ints(n);\n  return xs[0];\n}\nfn inside(n: Int) -> Int {\n  let xs = rows(n);\n  return xs[1].d;\n}\nfn deep(n: Int) -> Int {\n  let all = list [named(n), named(0)];\n  return all[0].rows[1].c + all[0].row.a;\n}\nfn deep_alone(n: Int) -> Int {\n  let all = list [named(n), named(0)];\n  return all[0].row.e;\n}\nfn size(n: Int) -> Int {\n  let xs = ints(n);\n  return len(xs);\n}\n\
         fn first_row(n: Int) -> Row {\n  let xs = rows(n);\n  return xs[0];\n}\nfn taken_row(take xs: List<Row>) -> Row {\n  return xs[len(xs) - 1];\n}\n\
         fn made_row(n: Int) -> Row {\n  return rows(n)[0];\n}\nfn made_pair(n: Int) -> Pair {\n  return list [Pair { a: n, b: n + 1 }, Pair { a: 0, b: 0 }][0];\n}\n\
         fn failing_row(n: Int) -> Row\n  errors E\n{\n  let xs = rows(n);\n  if n > 3 {\n    fail E.Stop { at: xs[3].a };\n  }\n  return xs[0];\n}\n\
@@ -2098,10 +2135,10 @@ fn results_from_a_list_that_ends() {
     let out = list_prints(
         "list-results",
         functions,
-        "  print(first(3));\n  print(size(3));\n  print(sum(first_row(2)));\n  print(sum(taken_row(rows(2))));\n  print(sum(made_row(2)));\n  print(made_pair(4).b);\n  \
+        "  print(first(3));\n  print(inside(3));\n  print(deep(3));\n  print(deep_alone(3));\n  print(size(3));\n  print(sum(first_row(2)));\n  print(sum(taken_row(rows(2))));\n  print(sum(made_row(2)));\n  print(made_pair(4).b);\n  \
          print(sum(failing_row(2) catch {\n    _ => row(0),\n  }));\n  print(sum(failing_row(5) catch {\n    E.Stop { at } => row(at),\n  }));\n  print(sum(checked_row(2)));\n  print(sum(from_case(1)));",
     );
-    assert_eq!(out, "1\n3\n54321\n65432\n54321\n5\n54321\n87654\n54321\n54321\n");
+    assert_eq!(out, "1\n5\n7\n7\n3\n54321\n65432\n54321\n5\n54321\n87654\n54321\n54321\n");
 }
 
 /// A contract can show a list, and so can the report of the caller.

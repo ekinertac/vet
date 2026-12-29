@@ -1,6 +1,6 @@
 // Tests for the interpreter: the output of every program in `programs/ok`, one
 // test per runtime bug code with its line and values, value origins, blame,
-// step and depth limits, and the text form of floats.
+// step and depth limits, what work on texts and lists costs, and the text form of floats.
 // Calls `vet::interp::call` and `vet::value`; depends on the parser, the type
 // checker and `vet::stack` for programs that are nested deeply.
 

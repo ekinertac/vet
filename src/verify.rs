@@ -954,7 +954,7 @@ fn distance(low: &str, high: &str) -> Option<u64> {
     if low == high { Some(0) } else { after(low, high, " + ").or_else(|| after(high, low, " - ")) }
 }
 
-/// The condition for an access that `text_access` found, without what is always true.
+/// The condition for an access that `access` found, without what is always true.
 /// `None` if the source shows that nothing can satisfy it.
 fn text_limits(ends: &[String], len: &str) -> Option<String> {
     let number = |e: &String| e.parse::<i64>().ok();
