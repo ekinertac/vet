@@ -624,16 +624,16 @@ fn debug_contract_is_removed() {
 #[test]
 fn contract_reports_match() {
     let code = "struct P {\n  x: Int,\n  f: Float,\n  ok: Bool,\n}\n\
-        enum E {\n  None,\n  One { n: Int },\n  Two { p: P, list: [Int; 12] },\n}\n\
+        enum E {\n  None,\n  One { n: Int },\n  Two { p: P, items: [Int; 12] },\n}\n\
         struct Big {\n  e: E,\n  rows: [[Int; 9]; 9],\n}\n\
         fn all(b: Big) -> Bool {\n  return b.rows[0][0] == 1;\n}\n\
         pub fn big(b: Big) -> Int\n  requires all(b)\n{\n  return 1;\n}\n\
         pub fn kept(b: Big) -> Big\n  ensures result.e == E.None && result.rows[1][1] == 5\n{\n  return b;\n}\n\
-        pub fn pick(e: E, k: Int) -> Int\n  requires match e {\n    E.None => k > 0,\n    E.One { n } => n > k,\n    E.Two { p, list } => p.x > k && list[k] == 0,\n  }\n{\n  return k;\n}\n\
+        pub fn pick(e: E, k: Int) -> Int\n  requires match e {\n    E.None => k > 0,\n    E.One { n } => n > k,\n    E.Two { p, items } => p.x > k && items[k] == 0,\n  }\n{\n  return k;\n}\n\
         pub fn low(p: P, q: P) -> Int\n  requires p.x > 0 && p.x > q.x || p.ok\n{\n  return p.x;\n}\n\
         pub fn outer(n: Int) -> Int\n  requires low(P { x: n, f: 0.5, ok: false }, P { x: 0, f: 0.0, ok: false }) > 0\n  ensures low(P { x: result, f: 0.5, ok: false }, P { x: 0, f: 0.0, ok: false }) > 0\n{\n  return n - 5;\n}\n";
     let p = "P { x: 1, f: 2.5, ok: true }";
-    let two = format!("E.Two {{ p: {p}, list: [7; 12] }}");
+    let two = format!("E.Two {{ p: {p}, items: [7; 12] }}");
     let cases = [
         "big(Big { e: E.None, rows: [[0; 9]; 9] })".to_string(),
         format!("big(Big {{ e: {two}, rows: [[0; 9]; 9] }})"),
@@ -672,7 +672,7 @@ fn contract_on_main() {
 #[test]
 fn odd_programs() {
     let code = "enum Color {\n  Red,\n  Green,\n  Blue,\n}\n\
-        fn swap(a: [Int; 2]) -> [Int; 2] {\n  return [a[1], a[0]];\n}\n\
+        fn turned(a: [Int; 2]) -> [Int; 2] {\n  return [a[1], a[0]];\n}\n\
         fn nothing() {\n}\n\
         fn early(n: Int) {\n  if n > 0 {\n    return;\n  }\n  nothing();\n}\n\
         fn forever() -> Int {\n  while true {\n    return 3;\n  }\n}\n\
@@ -680,7 +680,7 @@ fn odd_programs() {
         fn both(b: Bool) -> Int {\n  match b {\n    false => {\n      return 0;\n    }\n    true => {\n      return 1;\n    }\n  }\n}\n\
         fn name(c: Color) -> Int {\n  return match c {\n    Color.Blue => 3,\n    _ => 0,\n  };\n}\n\
         fn one(c: Color) -> Int {\n  return match c {\n    _ => 9,\n  };\n}\n";
-    let body = "  var a = [1, 2];\n  a = a;\n  a = [a[1], a[0]];\n  print(a[0]);\n  a = swap(a);\n  print(a[0]);\n  a[0] = a[0];\n  a[0] = a[1];\n  print(a[0]);\n  \
+    let body = "  var a = [1, 2];\n  a = a;\n  a = [a[1], a[0]];\n  print(a[0]);\n  a = turned(a);\n  print(a[0]);\n  a[0] = a[0];\n  a[0] = a[1];\n  print(a[0]);\n  \
         var x = 5;\n  x = x;\n  print(x == x);\n  print(x < x);\n  print(5 == 5);\n  print(1.5 != 1.5);\n  print(true == true);\n  \
         let unused = 1;\n  var unread = 1;\n  unread = 2;\n  while false {\n    print(1);\n  }\n  nothing();\n  early(1);\n  early(0);\n  print(forever());\n  \
         if false {\n    print(never(1));\n  }\n  print(both(true));\n  print(both(false));\n  print(name(Color.Blue) + name(Color.Red) + one(Color.Green));\n  \
@@ -695,15 +695,15 @@ fn odd_programs() {
 
 #[test]
 fn errors_match() {
-    let code = "error A {\n  One,\n  Two { list: [Int; 5], n: Int },\n}\nerror B {\n  Three { ok: Bool },\n  Four,\n}\n\
-        fn low(n: Int) -> [Int; 3]\n  errors A, B\n{\n  if n == 1 {\n    fail A.One;\n  }\n  if n == 2 {\n    fail A.Two { list: [n; 5], n: n };\n  }\n  if n == 3 {\n    fail B.Three { ok: n > 0 };\n  }\n  if n == 4 {\n    fail B.Four;\n  }\n  return [n, n, n];\n}\n\
+    let code = "error A {\n  One,\n  Two { items: [Int; 5], n: Int },\n}\nerror B {\n  Three { ok: Bool },\n  Four,\n}\n\
+        fn low(n: Int) -> [Int; 3]\n  errors A, B\n{\n  if n == 1 {\n    fail A.One;\n  }\n  if n == 2 {\n    fail A.Two { items: [n; 5], n: n };\n  }\n  if n == 3 {\n    fail B.Three { ok: n > 0 };\n  }\n  if n == 4 {\n    fail B.Four;\n  }\n  return [n, n, n];\n}\n\
         fn mid(n: Int) -> Int\n  errors B, A\n{\n  return low(n)?[2] + low(n + 1)?[0];\n}\n\
         pub fn unit(n: Int)\n  errors B, A\n  requires n < 9\n{\n  let x = mid(n)?;\n  if x > 14 {\n    let e = B.Four;\n    fail e;\n  }\n}\n\
         pub fn checked(n: Int) -> [Int; 3]\n  errors A, B\n  ensures result[0] < 7\n{\n  return low(n)?;\n}\n\
         fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\n";
-    let body = "  for i in -1..9 {\n    print(mid(i) catch {\n      B.Four => 104,\n      A.One => 101,\n      B.Three { ok } => match ok {\n        true => 103,\n        false => 0,\n      },\n      A.Two { n, list } => say(n) + list[4],\n    });\n    \
+    let body = "  for i in -1..9 {\n    print(mid(i) catch {\n      B.Four => 104,\n      A.One => 101,\n      B.Three { ok } => match ok {\n        true => 103,\n        false => 0,\n      },\n      A.Two { n, items } => say(n) + items[4],\n    });\n    \
         print(mid(i) catch {\n      B.Four => 4,\n      _ => 0,\n    });\n    unit(i) catch {\n      A.One => nothing(),\n      _ => nothing(),\n    };\n  }\n  \
-        let got = checked(3) catch {\n    A.One => [0, 0, 0],\n    A.Two { list } => [list[0], 0, 0],\n    B.Three { ok } => [5, 5, 5],\n    B.Four => [1, 1, 1],\n  };\n  print(got[2]);\n  \
+        let got = checked(3) catch {\n    A.One => [0, 0, 0],\n    A.Two { items } => [items[0], 0, 0],\n    B.Three { ok } => [5, 5, 5],\n    B.Four => [1, 1, 1],\n  };\n  print(got[2]);\n  \
         print(checked(0) catch {\n    _ => [1, 1, 1],\n  } == [0, 0, 0]);\n  let bad = checked(7) catch {\n    _ => [1, 1, 1],\n  };\n  print(bad[0]);";
     let err = report("errors", &format!("{code}fn nothing() {{\n}}\n{}", main_with(body)));
     assert!(err.starts_with("error R013: contract broken: result[0] < 7"), "{err}");
@@ -722,7 +722,7 @@ fn deep_nesting() {
     let _ = writeln!(body, "  if a == 0 {{\n    print(0);\n  }}{} else {{\n    print(a);\n  }}", " else if a == 1 {\n    print(1);\n  }".repeat(180));
     let nested = deep(60, "match a {\n0 => 0,\n_ => ", "a", ",\n}");
     let _ = writeln!(body, "  print({nested});");
-    let _ = writeln!(body, "  let list = {};\n  print(list{});", deep(150, "[", "7", "]"), "[0]".repeat(150));
+    let _ = writeln!(body, "  let rows = {};\n  print(rows{});", deep(150, "[", "7", "]"), "[0]".repeat(150));
     assert_same("deep", &main_with(&body));
 }
 
@@ -821,7 +821,7 @@ fn deep_recursion_with_large_frames() {
 
 #[test]
 fn ten_thousand_calls_with_a_few_values_fit() {
-    let code = "fn down(n: Int, list: [Int; 100]) -> Int {\n  if n == 0 {\n    return list[3];\n  }\n  var next = list;\n  next[n % 100] = n;\n  return down(n - 1, next) + next[n % 7] % 2;\n}\n";
+    let code = "fn down(n: Int, items: [Int; 100]) -> Int {\n  if n == 0 {\n    return items[3];\n  }\n  var next = items;\n  next[n % 100] = n;\n  return down(n - 1, next) + next[n % 7] % 2;\n}\n";
     assert_same("stack-fits", &format!("{code}{}", main_with("  print(down(9000, [1; 100]));")));
 }
 

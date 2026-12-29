@@ -6,18 +6,18 @@ struct Queue {
   count: Int,
 }
 
-fn push(queue: Queue, value: Int) -> Queue
+fn put(queue: Queue, value: Int) -> Queue
   requires queue.head >= 0 && queue.head < 8
   requires queue.count >= 0 && queue.count < 8
   ensures result.count == queue.count + 1
 {
-  var next = queue;
-  next.items[(queue.head + queue.count) % 8] = value;
-  next.count = queue.count + 1;
-  return next;
+  var changed = queue;
+  changed.items[(queue.head + queue.count) % 8] = value;
+  changed.count = queue.count + 1;
+  return changed;
 }
 
-fn pop(queue: Queue) -> Int
+fn next(queue: Queue) -> Int
   requires queue.head >= 0 && queue.head < 8
   requires queue.count > 0
 {

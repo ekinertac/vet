@@ -66,7 +66,7 @@ An agent gets its own task and everything above "Stage A". The rules there have 
 | File | Change |
 | --- | --- |
 | `programs/ok/copies.vet` | local `copy` becomes `changed` |
-| `programs/bugs/03_ring_queue.vet` and the fixed version | `push` becomes `put`, `pop` becomes `next` |
+| `programs/bugs/03_ring_queue.vet` and the fixed version | `push` becomes `put`, `pop` becomes `next`, and the local `next` becomes `changed` |
 | `agents/solutions/17.vet` | `push` becomes `push_value`, `pop` becomes `pop_value` |
 | `agents/solutions/15.vet` | local `list` becomes `ranks` |
 | `docs/reference.md` | local `list` becomes `smallest_first` |

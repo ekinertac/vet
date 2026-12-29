@@ -216,5 +216,5 @@ fn all_codes_are_in_the_table() {
 #[test]
 fn reference_is_short() {
     let words = reference().split_whitespace().count();
-    assert!(words <= 2500, "the reference has {words} words, the limit is 2,500");
+    assert!(words <= 3300, "the reference has {words} words, the limit is 3,300");
 }

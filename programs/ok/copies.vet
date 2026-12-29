@@ -10,9 +10,9 @@ enum Slot {
 }
 
 fn cleared(items: [Int; 3]) -> [Int; 3] {
-  var copy = items;
-  copy[0] = 0;
-  return copy;
+  var changed = items;
+  changed[0] = 0;
+  return changed;
 }
 
 pub fn main()

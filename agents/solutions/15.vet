@@ -56,7 +56,7 @@ fn score(cards: [Card; 5]) -> Int
   let counts = rank_counts(cards);
   // `groups[n]` is how many ranks occur n times.
   var groups = [0; 6];
-  var list = 0;
+  var ranks = 0;
   for turn in 0..5 {
     let times = 5 - turn;
     for down in 0..13 {
@@ -64,7 +64,7 @@ fn score(cards: [Card; 5]) -> Int
       if counts[rank] == times {
         groups[times] = groups[times] + 1;
         for i in 0..times {
-          list = list * 15 + rank;
+          ranks = ranks * 15 + rank;
         }
       }
     }
@@ -81,7 +81,7 @@ fn score(cards: [Card; 5]) -> Int
     category = 9;
   } else if top > 0 && is_flush {
     category = 8;
-    list = top;
+    ranks = top;
   } else if groups[4] == 1 {
     category = 7;
   } else if groups[3] == 1 && groups[2] == 1 {
@@ -90,13 +90,13 @@ fn score(cards: [Card; 5]) -> Int
     category = 5;
   } else if top > 0 {
     category = 4;
-    list = top;
+    ranks = top;
   } else if groups[3] == 1 {
     category = 3;
   } else {
     category = groups[2];
   }
-  return category * 759375 + list;
+  return category * 759375 + ranks;
 }
 
 fn best_score(cards: [Card; 5]) -> Int

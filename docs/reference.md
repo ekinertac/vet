@@ -87,9 +87,9 @@ pub fn main()
   };
   print("total");
   print(cents);
-  let list = sorted([5, 3, 9, 1, 7]);
-  for i in 0..len(list) {
-    print(list[i]);
+  let smallest_first = sorted([5, 3, 9, 1, 7]);
+  for i in 0..len(smallest_first) {
+    print(smallest_first[i]);
   }
   match orders[1].kind {
     Kind.Retail => {

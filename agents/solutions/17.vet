@@ -31,7 +31,7 @@ error Stop {
   Trap { number: Int },
 }
 
-fn push(m: Machine, value: Int) -> Machine
+fn push_value(m: Machine, value: Int) -> Machine
   errors Stop
   requires m.height >= 0 && m.height <= 6
 {
@@ -45,7 +45,7 @@ fn push(m: Machine, value: Int) -> Machine
 }
 
 /// The machine without its top number. The number is still in `stack[height]`.
-fn pop(m: Machine) -> Machine
+fn pop_value(m: Machine) -> Machine
   errors Stop
   requires m.height >= 0 && m.height <= 6
   ensures result.height >= 0 && result.height < 6
@@ -130,21 +130,21 @@ fn step(m: Machine, op: Op) -> Machine
       new.memory[m.r[b]] = m.r[a];
     }
     Op.Push { a } => {
-      new = push(new, m.r[a])?;
+      new = push_value(new, m.r[a])?;
     }
     Op.Pop { a } => {
-      new = pop(new)?;
+      new = pop_value(new)?;
       new.r[a] = new.stack[new.height];
     }
     Op.Jump { to } => {
       new.pc = to;
     }
     Op.Call { to } => {
-      new = push(new, new.pc)?;
+      new = push_value(new, new.pc)?;
       new.pc = to;
     }
     Op.Return => {
-      new = pop(new)?;
+      new = pop_value(new)?;
       new.pc = new.stack[new.height];
     }
     Op.Handler { to } => {
