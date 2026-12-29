@@ -124,7 +124,17 @@ def is_asked_again(event):
 
 
 class Session:
-    """One conversation with the model, in one `claude` process."""
+    """One conversation with the model, in one `claude` process.
+
+    `agents/bugs.py` has a class with another form of a reply: `schema` and `reply_in`.
+    """
+
+    schema = SCHEMA
+
+    def reply_in(self, output):
+        """The part of a structured output that the benchmark uses, or None if it is wrong."""
+        program = output.get("program")
+        return program if isinstance(program, str) else None
 
     def __init__(self, command, model, system, raw_file):
         self.model = model
@@ -135,7 +145,7 @@ class Session:
         self.is_checked = False
         # True after a slow reply that did not react to the interrupt: no more messages.
         self.is_dead = False
-        flags = ["-p", "--model", model, "--system-prompt", system, "--json-schema", json.dumps(SCHEMA)]
+        flags = ["-p", "--model", model, "--system-prompt", system, "--json-schema", json.dumps(self.schema)]
         flags += ["--safe-mode", "--setting-sources", "", "--strict-mcp-config", "--tools", "", "--no-chrome"]
         flags += ["--disable-slash-commands", "--no-session-persistence", "--verbose"]
         flags += ["--input-format", "stream-json", "--output-format", "stream-json"]
@@ -216,9 +226,9 @@ class Session:
             raise HarnessError("the model command did not say how the session started")
         if not set(self.usage) <= {self.model}:
             raise HarnessError(f"other models than {self.model} replied: {sorted(self.usage)}")
-        program = (event.get("structured_output") or {}).get("program")
-        if isinstance(program, str) and not event.get("is_error"):
-            return program, failures
+        reply = self.reply_in(event.get("structured_output") or {})
+        if reply is not None and not event.get("is_error"):
+            return reply, failures
         if event.get("subtype") == "error_max_structured_output_retries":
             # `claude` gave up. Each wrong reply is in `failures` already.
             return None, failures or ["no program"]
@@ -359,8 +369,8 @@ def is_correct(runs, expected):
     return is_program and is_complete and last["stdout"].rstrip() == expected.rstrip()
 
 
-def feedback(runs):
-    """What the model reads after a wrong attempt. It says nothing about the expected output."""
+def commands_text(runs):
+    """Each command with its output and its end, as the model reads it."""
     parts = []
     for run in runs:
         text = run["stdout"] + run["stderr"]
@@ -372,10 +382,15 @@ def feedback(runs):
         elif run["is_large"]:
             end = "(too much output)"
         parts.append(f"$ {run['command']}\n{text.rstrip()}\n{end}")
+    return "\n\n".join(parts)
+
+
+def feedback(runs):
+    """What the model reads after a wrong attempt. It says nothing about the expected output."""
     intro = "The program is not correct."
     if runs[-1]["exit"] == 0 and not runs[-1]["is_late"] and not runs[-1]["is_large"]:
         intro = "The program ran, but its output is not the correct result of the task."
-    return "\n\n".join([intro, *parts, "Return the complete corrected program."])
+    return "\n\n".join([intro, commands_text(runs), "Return the complete corrected program."])
 
 
 NO_PROGRAM = "The reply had no program. Return the source text of the complete program in the field `program`."

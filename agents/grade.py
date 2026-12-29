@@ -284,7 +284,7 @@ def literal(language, task, type_, value, scope=""):
 # --- Drivers ---------------------------------------------------------------------------
 
 PYTHON_DRIVER = r'''
-import importlib.util, json, os, sys
+import json, os, sys, types
 
 # Before the program runs, which can change these modules.
 put, leave, dumps = os.write, os._exit, json.dumps
@@ -332,9 +332,10 @@ def tokens(type_, value):
 
 
 try:
-    spec = importlib.util.spec_from_file_location("main", os.path.abspath("main.py"))
-    program = sys.modules["main"] = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(program)
+    program = sys.modules["main"] = types.ModuleType("main")
+    program.__file__ = "main.py"
+    with open("main.py", "rb") as file:
+        exec(compile(file.read(), "main.py", "exec"), program.__dict__)
     for name in [*STRUCTS, *setup["functions"]]:
         getattr(program, name)
     for name, variants in ENUMS.items():
