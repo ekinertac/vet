@@ -519,6 +519,42 @@ fn a_large_copy_costs_steps() {
     assert!(matches!(run_with(text, "f", vec![], 100_000).0, Outcome::Done(Value::Unit)));
 }
 
+/// A function that adds to a field of its caller works on the text itself. With a copy
+/// for each call, the steps and the time would grow with the square of the rounds. The
+/// time is only compared in `--release`, because other tests run at the same time.
+#[test]
+fn edit_does_not_copy() {
+    let text = "struct S {\n  out: Text,\n  n: Int,\n}\nfn add(edit s: S) {\n  append(edit s.out, \"x\");\n}\nfn deep(edit s: S) {\n  add(edit s);\n}\n\
+                fn f(rounds: Int) -> Int {\n  var s = S { out: copy(\"\"), n: 0 };\n  for i in 0..rounds {\n    deep(edit s);\n  }\n  return len(s.out);\n}\n";
+    let ends = |rounds: i64, steps: u64| match run_with(text, "f", vec![input(rounds)], steps).0 {
+        Outcome::Done(v) => {
+            assert!(matches!(v, Value::Int(n, _) if n == rounds), "{v:?}");
+            true
+        }
+        Outcome::NotFinished => false,
+        other => panic!("{other:?}"),
+    };
+    const LIMIT: u64 = 10_000_000;
+    assert!(ends(40_000, LIMIT));
+    let (mut few, mut enough) = (0, LIMIT);
+    while enough - few > 1 {
+        let middle = (few + enough) / 2;
+        if ends(20_000, middle) { enough = middle } else { few = middle }
+    }
+    assert!(ends(40_000, 2 * enough + 100) && !ends(40_000, 2 * enough - 100), "20,000 rounds need {enough} steps");
+    if !cfg!(debug_assertions) {
+        let time = |rounds: i64| {
+            (0..5).map(|_| {
+                let start = std::time::Instant::now();
+                assert!(ends(rounds, LIMIT));
+                start.elapsed()
+            }).min().expect("five times")
+        };
+        let (one, two) = (time(20_000), time(40_000));
+        assert!(two < 3 * one, "{one:?} and {two:?}");
+    }
+}
+
 #[test]
 fn a_wide_literal_costs_steps() {
     let items = vec!["0"; 1000].join(", ");

@@ -17,7 +17,8 @@
 //
 // Constraints:
 // - Every expression leaves exactly one value on the value stack, also a call
-//   without a result (`Value::Unit`). `?` and `catch` rely on this.
+//   without a result (`Value::Unit`). `?` and `catch` rely on this. Only an `Edit`
+//   leaves the indexes of its place, because its value moves later, see `lend`.
 // - Evaluation is left to right, see `typed.rs`.
 // - All steps are counted by `spend`. A statement, an operation and a loop round
 //   cost 1. A copy costs its `Value::size` divided by `COPY_PER_STEP` as well, and
@@ -27,8 +28,11 @@
 //   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied. It is
 //   read when its turn comes, from left to right. An expression can change a variable
-//   only with `take`, so a `take` after it does not change what it gave (rule O10 of
-//   `docs/plan-ownership.md`). The C output must do the same.
+//   with `take` and `edit`, and such a change after it does not change what it gave
+//   (rule O10 of `docs/plan-ownership.md`). The C output must do the same.
+// - The value of an `edit` argument moves into the slot of the parameter when the call
+//   starts, and back when it ends (`Loan`). Nothing reads the caller's place in between:
+//   the caller waits, and rule O8 refuses every other way to the value.
 // - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
 //   the slot, and nothing reads it again. The debug build checks both. A name of a
 //   pattern has a part of the value or of a clone of it; to Rust both are the same.
@@ -37,9 +41,10 @@
 use crate::ast::{BinOp, UnOp};
 use crate::lexer::{one_line, Span};
 use crate::report::{Created, Report};
-use crate::rules::children;
+use crate::rules::{children, has_edit};
 use crate::typed::*;
 use crate::value::{float_text, value_text, Chars, Origin, Value, INPUT};
+use std::collections::HashSet;
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
 /// depth 1.
@@ -96,6 +101,7 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
         values: args,
         slots: vec![],
         frames: vec![],
+        loans: vec![],
     };
     let start = m.enter(func, None);
     let outcome = m.go(start);
@@ -118,7 +124,8 @@ pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mu
         tasks: vec![],
         values: vec![],
         slots: vec![Value::Unit; f.locals.len() + 1],
-        frames: vec![Frame { func, call: None, slots: 0, tasks: 0, values: 0 }],
+        frames: vec![Frame { func, call: None, slots: 0, tasks: 0, values: 0, loans: 0 }],
+        loans: vec![],
     };
     m.tasks.push(Task::Judge(index));
     match m.comparison(example) {
@@ -205,6 +212,19 @@ struct Frame {
     /// Heights of the stacks when the call began.
     tasks: usize,
     values: usize,
+    loans: usize,
+}
+
+/// A value that a running call has from its caller, for an `edit` parameter. It goes back
+/// when the call ends, also with an error, so no value is copied.
+struct Loan<'a> {
+    /// The slot of the parameter.
+    slot: usize,
+    /// The first slot of the caller, and the place in it.
+    slots: usize,
+    place: &'a Place,
+    /// The indexes of the place, from left to right.
+    indexes: Vec<usize>,
 }
 
 /// `Err` ends the run.
@@ -223,6 +243,8 @@ struct Machine<'a, 'o> {
     /// The locals of all frames.
     slots: Vec<Value>,
     frames: Vec<Frame>,
+    /// Those of all frames.
+    loans: Vec<Loan<'a>>,
 }
 
 impl<'a> Machine<'a, '_> {
@@ -436,18 +458,8 @@ impl<'a> Machine<'a, '_> {
                 let value = self.pop();
                 self.free(frees);
                 let slot = self.slot(place.local);
-                let count = place.steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
-                let first = self.values.len() - count;
-                let mut indexes = self.values.drain(first..);
-                let mut target = &mut self.slots[slot];
-                for step in &place.steps {
-                    target = match (&step.kind, target) {
-                        (StepKind::Field(f), Value::Struct(fields)) => &mut fields[*f as usize],
-                        (StepKind::Index(_), Value::Array(items)) => &mut items[position(indexes.next().as_ref())],
-                        (_, other) => unreachable!("the checker allows no such place: {other:?}"),
-                    };
-                }
-                *target = value;
+                let indexes = self.pop_indexes(place);
+                *part(&mut self.slots[slot], place, &indexes) = value;
                 Ok(())
             }
             Task::If(s) => {
@@ -532,12 +544,7 @@ impl<'a> Machine<'a, '_> {
             TStmtKind::Assign { place, value, .. } => {
                 self.tasks.push(Task::Assign(id));
                 self.tasks.push(Task::Eval(*value));
-                for (n, step) in place.steps.iter().enumerate().rev() {
-                    if let StepKind::Index(index) = step.kind {
-                        self.tasks.push(Task::CheckStep(place, n as u32));
-                        self.tasks.push(Task::Eval(index));
-                    }
-                }
+                self.eval_indexes(place);
             }
             TStmtKind::Expr(e) => {
                 self.tasks.push(Task::Drop);
@@ -611,17 +618,70 @@ impl<'a> Machine<'a, '_> {
         Ok(())
     }
 
+    // ------------------------------------------------------------ places
+
+    /// Pushes the indexes of a place, each checked before the next one is evaluated.
+    fn eval_indexes(&mut self, place: &'a Place) {
+        for (n, step) in place.steps.iter().enumerate().rev() {
+            if let StepKind::Index(index) = step.kind {
+                self.tasks.push(Task::CheckStep(place, n as u32));
+                self.tasks.push(Task::Eval(index));
+            }
+        }
+    }
+
+    /// The indexes of this place, which are the last values.
+    fn pop_indexes(&mut self, place: &Place) -> Vec<usize> {
+        let count = place.steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
+        self.pop_many(count).iter().map(position).collect()
+    }
+
     // ------------------------------------------------------------ calls
+
+    /// Puts the values of the `edit` arguments among the last values, one for each argument.
+    /// They leave the caller only now, so every other argument could still read them.
+    fn lend(&mut self, args: &'a [ExprId]) {
+        if args.iter().all(|a| !matches!(self.expr(*a).kind, TExprKind::Edit { .. })) {
+            return;
+        }
+        let caller = self.frame().slots;
+        let mut values = vec![];
+        for (i, a) in args.iter().enumerate().rev() {
+            let TExprKind::Edit { place, .. } = &self.expr(*a).kind else {
+                values.push(self.pop());
+                continue;
+            };
+            let indexes = self.pop_indexes(place);
+            let value = std::mem::replace(part(&mut self.slots[caller + place.local as usize], place, &indexes), Value::Unit);
+            debug_assert!(!matches!(value, Value::Unit), "`{}` has no value to edit", self.text(place.span));
+            values.push(value);
+            self.loans.push(Loan { slot: self.slots.len() + i, slots: caller, place, indexes });
+        }
+        self.values.extend(values.into_iter().rev());
+    }
+
+    /// Gives the values of the `edit` parameters back. The slots of the call still exist.
+    fn give_back(&mut self, frame: Frame) {
+        for loan in self.loans.split_off(frame.loans) {
+            let value = std::mem::replace(&mut self.slots[loan.slot], Value::Unit);
+            debug_assert!(!matches!(value, Value::Unit), "`{}` comes back without a value", self.text(loan.place.span));
+            *part(&mut self.slots[loan.slots + loan.place.local as usize], loan.place, &loan.indexes) = value;
+        }
+    }
 
     /// Starts a call whose arguments are the last values.
     fn enter(&mut self, func: u32, call: Option<ExprId>) -> Step {
         let f = &self.p.funcs[func as usize];
         self.spend(f.locals.len() as u64 / COPY_PER_STEP)?;
+        let loans = self.loans.len();
+        if let Some(TExprKind::Call { args, .. }) = call.map(|e| &self.expr(e).kind) {
+            self.lend(args);
+        }
         let first = self.values.len() - f.params.len();
         let slots = self.slots.len();
         self.slots.extend(self.values.drain(first..));
         self.slots.resize(slots + f.locals.len() + 1, Value::Unit);
-        self.frames.push(Frame { func, call, slots, tasks: self.tasks.len(), values: first });
+        self.frames.push(Frame { func, call, slots, tasks: self.tasks.len(), values: first, loans });
         self.tasks.push(Task::End);
         self.tasks.push(Task::Block(&f.body));
         for (i, c) in f.requires.iter().enumerate().rev() {
@@ -667,6 +727,7 @@ impl<'a> Machine<'a, '_> {
     fn leave(&mut self) -> Step {
         let slot = self.result_slot();
         let value = std::mem::replace(&mut self.slots[slot], Value::Unit);
+        self.give_back(self.frame());
         self.slots.truncate(self.frame().slots);
         self.frames.pop();
         if self.frames.is_empty() {
@@ -682,6 +743,8 @@ impl<'a> Machine<'a, '_> {
             let frame = self.frame();
             self.tasks.truncate(frame.tasks);
             self.values.truncate(frame.values);
+            // The caller keeps the changes made before the error, and a `catch` sees them.
+            self.give_back(frame);
             self.slots.truncate(frame.slots);
             self.frames.pop();
             if self.frames.is_empty() {
@@ -724,7 +787,8 @@ impl<'a> Machine<'a, '_> {
             None => vec![(e, self.values.last().expect("the value of the example").clone())],
         };
         let result = self.pop();
-        if example.fails.is_none() && matches!(result, Value::Bool(true, _)) {
+        // Without a result it holds, because all contracts did.
+        if example.fails.is_none() && matches!(result, Value::Bool(true, _) | Value::Unit) {
             return Err(Box::new(Outcome::Done(Value::Unit)));
         }
         let (mut values, origin) = if self.expr(e).ty == UNIT { (vec![], None) } else { self.operands(&found) };
@@ -755,6 +819,11 @@ impl<'a> Machine<'a, '_> {
                 let TExprKind::Local(l) = self.expr(*x).kind else { unreachable!("only a variable can be taken") };
                 let value = self.take(l);
                 self.values.push(value);
+            }
+            TExprKind::Edit { place, init: None } => self.eval_indexes(place),
+            TExprKind::Edit { place, init: Some(value) } => {
+                self.tasks.push(Task::Store(place.local));
+                self.tasks.push(Task::Eval(*value));
             }
             TExprKind::Local(_) | TExprKind::Result => return self.load(id),
             TExprKind::Field { .. } | TExprKind::Index { .. } => {
@@ -804,7 +873,7 @@ impl<'a> Machine<'a, '_> {
                 }
                 _ => {
                     self.tasks.push(Task::Apply(id));
-                    self.tasks.push(Task::Eval(args[0]));
+                    self.eval_all(args.iter().copied());
                 }
             },
             TExprKind::Try { call, .. } => {
@@ -853,6 +922,10 @@ impl<'a> Machine<'a, '_> {
                 return self.binary(id, *op, (*lhs, a), (*rhs, b));
             }
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
+                (Builtin::Append, Value::Text(more, _)) => {
+                    self.append(args[0], more.as_str(), origin)?;
+                    Value::Unit
+                }
                 (Builtin::Print, value) => {
                     match value {
                         // Costs the same as a literal.
@@ -894,6 +967,23 @@ impl<'a> Machine<'a, '_> {
             other => unreachable!("not an operation: {other:?}"),
         };
         self.values.push(value);
+        Ok(())
+    }
+
+    /// `append`: the indexes of the place that the first argument edits are the last values.
+    fn append(&mut self, edit: ExprId, more: &str, origin: Origin) -> Step {
+        let TExprKind::Edit { place, .. } = &self.expr(edit).kind else { unreachable!("the first argument is an `edit`") };
+        let indexes = self.pop_indexes(place);
+        let slot = self.slot(place.local);
+        let Value::Text(text, _) = part(&mut self.slots[slot], place, &indexes) else { unreachable!("the checker allows only a text here") };
+        // After a `match` that looked at the text, its names still share the bytes.
+        let copied = if text.is_shared() { text.as_str().len() } else { 0 };
+        self.spend_bytes(more.len() + copied)?;
+        let Value::Text(text, made) = part(&mut self.slots[slot], place, &indexes) else { unreachable!("it was a text") };
+        text.append(more);
+        if !more.is_empty() {
+            *made = origin;
+        }
         Ok(())
     }
 
@@ -1069,14 +1159,23 @@ impl<'a> Machine<'a, '_> {
 
     /// The operands that are not literals, with their source text.
     fn operands(&self, operands: &[(ExprId, Value)]) -> (Vec<(String, String)>, Option<Origin>) {
-        let named = operands.iter().filter(|(e, _)| !self.is_literal(*e)).map(|(e, v)| (self.text(self.expr(*e).span), self.expr(*e).ty, v));
-        self.listed(named.collect())
+        let mut named: Vec<(String, TyId, &Value)> = vec![];
+        for (e, v) in operands.iter().filter(|(e, _)| !self.is_literal(*e)) {
+            let name = self.text(self.expr(*e).span);
+            // Two operands with the same text have the same value, unless they change something.
+            if has_edit(self.p, *e) || named.iter().all(|(n, ..)| *n != name) {
+                named.push((name, self.expr(*e).ty, v));
+            }
+        }
+        self.listed(named)
     }
 
     /// Each variable and field path of a contract, with its value.
     fn contract_values(&self, expr: ExprId) -> (Vec<(String, String)>, Option<Origin>) {
         let mut found = vec![];
         self.find_paths(expr, &mut found);
+        let mut seen = HashSet::new();
+        found.retain(|(name, ..)| seen.insert(name.clone()));
         self.listed(found)
     }
 
@@ -1109,17 +1208,15 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// The lines of a report, each name once, and the origin to show with them:
+    /// The lines of a report, and the origin to show with them:
     /// the first one that is not a literal, because a computed value explains
     /// more. If all are literals, the first one.
     fn listed(&self, found: Vec<(String, TyId, &Value)>) -> (Vec<(String, String)>, Option<Origin>) {
         let mut values: Vec<(String, String)> = vec![];
         let mut origins = vec![];
         for (name, ty, value) in found {
-            if values.iter().all(|(n, _)| *n != name) {
-                values.push((name, value_text(self.p, ty, value)));
-                origins.extend(self.common_origin(value));
-            }
+            values.push((name, value_text(self.p, ty, value)));
+            origins.extend(self.common_origin(value));
         }
         let computed = |o: &Origin| {
             o.func == INPUT || !self.p.exprs.iter().enumerate().any(|(i, e)| e.span == o.span && self.is_literal(i as ExprId))
@@ -1197,11 +1294,25 @@ fn compare<T: PartialOrd>(op: BinOp, a: &T, b: &T) -> bool {
 }
 
 /// An index that `check_index` accepted.
-fn position(index: Option<&Value>) -> usize {
+fn position(index: &Value) -> usize {
     match index {
-        Some(Value::Int(i, _)) => *i as usize,
+        Value::Int(i, _) => *i as usize,
         other => unreachable!("a checked index is an Int: {other:?}"),
     }
+}
+
+/// The part of the variable `root` that a place names.
+fn part<'v>(root: &'v mut Value, place: &Place, indexes: &[usize]) -> &'v mut Value {
+    let mut indexes = indexes.iter();
+    let mut target = root;
+    for step in &place.steps {
+        target = match (&step.kind, target) {
+            (StepKind::Field(f), Value::Struct(fields)) => &mut fields[*f as usize],
+            (StepKind::Index(_), Value::Array(items)) => &mut items[*indexes.next().expect("one for each index step")],
+            (_, other) => unreachable!("the checker allows no such place: {other:?}"),
+        };
+    }
+    target
 }
 
 /// Walks a path from its root to the part it names. The recursion is as deep as
@@ -1211,7 +1322,7 @@ fn follow<'v>(p: &Program, id: ExprId, root: &impl Fn(&TExprKind) -> &'v Value, 
         TExprKind::Field { base, field } => &follow(p, *base, root, indexes).parts()[*field as usize],
         TExprKind::Index { base, .. } => {
             let array = follow(p, *base, root, indexes);
-            &array.parts()[position(indexes.next())]
+            &array.parts()[position(indexes.next().expect("one for each index"))]
         }
         other => root(other),
     }
@@ -1230,7 +1341,7 @@ mod tests {
         let text = format!("fn f() -> Int {{\n{body}\n}}\n");
         let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
         let mut out = String::new();
-        let mut m = Machine { p: &p, out: &mut out, steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![] };
+        let mut m = Machine { p: &p, out: &mut out, steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![] };
         let start = m.enter(0, None);
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");

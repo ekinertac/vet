@@ -374,8 +374,10 @@ impl Checker<'_> {
         for (name, value) in self.named(func, args) {
             let listed = report.values.iter().find(|(n, _)| *n == name).map(|(_, v)| *v == value);
             // Names of another call can be equal and mean another value.
+            let is_fixed = !self.func(func).params.iter().any(|p| p.name == name && p.hold == Hold::Edit);
             match (depth, listed) {
-                (1, None) => report.values.push((name, value)),
+                // An `edit` parameter can have another value when the bug happens.
+                (1, None) if is_fixed => report.values.push((name, value)),
                 (1, Some(true)) => {}
                 _ => report.values.push((format!("{name} (input of {})", self.func(func).name), value)),
             }
@@ -518,12 +520,18 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             format!("`requires` on lines {} and {last} allow {values}, but {but}: {correct}, or correct the `requires`", first.join(", "))
         })
     };
-    // To check an expression with a `take` first would take the variable twice, so its
-    // value needs a `let`. `all` are the operands in their order: one that reads the same
-    // variable must be stored too, or it comes after the `take`.
+    // To check an expression with a `take` or an `edit` first would change the variable
+    // twice, so its value needs a `let`. `all` are the operands in their order: one that
+    // reads the same variable must be stored too, or it comes after the change. An inner
+    // `edit` before a checked operand counts as well, because the check would come too early.
     let to_store = |checked: &[ExprId], all: &[ExprId]| -> Vec<ExprId> {
-        let taken: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e)).map(|c| c.place.local).collect();
-        all.iter().copied().filter(|e| taken.iter().any(|l| uses_local(p, *e, *l))).collect()
+        let mut changed: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e, false)).map(|c| c.place.local).collect();
+        for e in checked {
+            let before = all.iter().take_while(|a| *a != e).flat_map(|a| changes(p, *a, false));
+            changed.extend(before.filter(|c| c.is_edit && c.call.is_some() && uses_local(p, *e, c.place.local)).map(|c| c.place.local));
+        }
+        // An `edit` argument stays where it is: it changes its place after the check.
+        all.iter().copied().filter(|e| !matches!(p.exprs[*e as usize].kind, TExprKind::Edit { .. }) && changed.iter().any(|l| uses_local(p, *e, *l))).collect()
     };
     let stored = |names: Vec<String>| format!("store {} in a `let`{}", names.join(" and "), if names.len() > 1 { " each" } else { "" });
     let quoted = |ids: &[ExprId]| ids.iter().map(|e| format!("`{}`", text(*e))).collect::<Vec<_>>();
@@ -587,7 +595,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&[index], &but, "correct the index") {
                 return Some(text);
             }
-            if !changes(p, index).is_empty() {
+            if !changes(p, index, false).is_empty() {
                 return Some(format!("{}, and correct it or check that it is from 0 to {last} before this access", stored(quoted(&[index]))));
             }
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
@@ -600,7 +608,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         "R004" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::ToInt, .. }))? else { return None };
-            if !changes(p, args[0]).is_empty() {
+            if !changes(p, args[0], false).is_empty() {
                 return Some(format!("{}, and check that it is a number inside the Int range before `to_int`", stored(quoted(args))));
             }
             (!is_constant(p, args[0])).then(|| format!("check that `{}` is a number inside the Int range before `to_int`", text(args[0])))
@@ -617,9 +625,13 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             // have them, or may use them for other values.
             let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
             let used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
-            // Before the call, the argument `take x` is still `x`.
-            let given = |a: ExprId| if let TExprKind::Take(x) = p.exprs[a as usize].kind { text(x) } else { text(a) };
-            let is_moved = |a: &ExprId| matches!(p.exprs[*a as usize].kind, TExprKind::Take(_));
+            // Before the call, the argument `take x` or `edit x` is still `x`.
+            let given = |a: ExprId| match &p.exprs[a as usize].kind {
+                TExprKind::Take(x) => text(*x),
+                TExprKind::Edit { place, .. } => source_text(p, place.span),
+                _ => text(a),
+            };
+            let is_moved = |a: &ExprId| matches!(p.exprs[*a as usize].kind, TExprKind::Take(_) | TExprKind::Edit { .. });
             let checked: Vec<ExprId> = used.iter().copied().filter(|a| !is_moved(a)).collect();
             let store = to_store(&checked, args);
             let names: Vec<String> = callee.params.iter().zip(args)
@@ -693,9 +705,10 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
             return Some((index, len(p.exprs[base as usize].ty)?));
         }
     }
-    // The target of an assignment is not an expression.
-    for s in &p.stmts {
-        let TStmtKind::Assign { place, .. } = &s.kind else { continue };
+    // The place of an assignment or an `edit` is not an expression.
+    let targets = p.stmts.iter().filter_map(|s| if let TStmtKind::Assign { place, .. } = &s.kind { Some(place) } else { None });
+    let edits = p.exprs.iter().filter_map(|e| if let TExprKind::Edit { place, .. } = &e.kind { Some(place) } else { None });
+    for place in targets.chain(edits) {
         for (n, step) in place.steps.iter().enumerate() {
             if let (StepKind::Index(index), true) = (&step.kind, step.span == at) {
                 let func = &p.funcs[function_at(p, at)? as usize];
@@ -795,10 +808,16 @@ fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec
     lines
 }
 
+/// Whether the variable is a parameter that keeps the value from the caller. An `edit`
+/// parameter can have another value here, and `requires` would limit only the first one.
+fn is_fixed_param(func: &Func, l: LocalId) -> bool {
+    func.params.get(l as usize).is_some_and(|p| p.hold != Hold::Edit)
+}
+
 /// A parameter or a field of one.
 fn is_param_path(p: &Program, func: &Func, e: ExprId) -> bool {
     match p.exprs[e as usize].kind {
-        TExprKind::Local(l) => (l as usize) < func.params.len(),
+        TExprKind::Local(l) => is_fixed_param(func, l),
         TExprKind::Field { base, .. } => is_param_path(p, func, base),
         _ => false,
     }
@@ -807,7 +826,7 @@ fn is_param_path(p: &Program, func: &Func, e: ExprId) -> bool {
 /// True when the value is the same in every run, so no check can change it.
 fn is_constant(p: &Program, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
-        TExprKind::Local(_) | TExprKind::Result | TExprKind::Call { .. } => false,
+        TExprKind::Local(_) | TExprKind::Result | TExprKind::Call { .. } | TExprKind::Edit { init: None, .. } => false,
         // The length of an array is in its type, whatever the array holds.
         TExprKind::Builtin { func: Builtin::Len, args } if p.exprs[args[0] as usize].ty != TEXT => true,
         _ => children(p, e).into_iter().all(|c| is_constant(p, c)),
@@ -815,12 +834,12 @@ fn is_constant(p: &Program, e: ExprId) -> bool {
 }
 
 /// True for an expression that `requires` can hold with the same value: only
-/// parameters, which never change, and plain operations. An index, a division or
+/// parameters that never change, and plain operations. An index, a division or
 /// `to_int` is not plain. The body may check it first, and in `requires` it would
 /// be a new bug.
 fn from_params(p: &Program, func: &Func, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
-        TExprKind::Local(l) => (*l as usize) < func.params.len(),
+        TExprKind::Local(l) => is_fixed_param(func, *l),
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Text(_) => true,
         TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. } | TExprKind::Builtin { func: Builtin::ToInt, .. } => false,
         TExprKind::Field { .. } | TExprKind::Unary { .. } | TExprKind::Binary { .. } | TExprKind::Builtin { .. } => {

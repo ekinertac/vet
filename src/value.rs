@@ -54,6 +54,19 @@ impl Chars {
     pub fn as_str(&self) -> &str {
         &self.all[self.start as usize..self.end as usize]
     }
+
+    /// Whether another value has the same bytes, so that `append` must copy them first.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.all) > 1
+    }
+
+    /// Puts `more` after the text. Only for the text of a variable, which covers all.
+    pub fn append(&mut self, more: &str) {
+        debug_assert!(self.start == 0 && self.end as usize == self.all.len(), "only an owner can append");
+        let all = Arc::make_mut(&mut self.all);
+        all.push_str(more);
+        self.end = u32::try_from(all.len()).expect("the step limit keeps texts short");
+    }
 }
 
 /// The type is not stored: the typed tree knows it everywhere.
@@ -62,7 +75,8 @@ pub enum Value {
     Int(i64, Origin),
     Float(f64, Origin),
     Bool(bool, Origin),
-    /// The origin is the literal or the call that made it.
+    /// The origin is the literal or the call that made it, or the last call of a built-in
+    /// function that changed its length.
     Text(Chars, Origin),
     Array(Vec<Value>),
     /// Fields in the order of the declaration.

@@ -404,12 +404,15 @@ VET_STOP void vet_bug_memory(const vet_site *site) {
   vet_bug_end(site->end);
 }
 
-static void *vet_alloc(size_t size, const vet_site *site) {
-  bool refused = size > PTRDIFF_MAX;
+VET_INLINE bool vet_is_refused(size_t size) {
 #ifdef VET_LIMIT
-  refused = refused || size > VET_LIMIT;
+  if (size > VET_LIMIT) return true;
 #endif
-  void *memory = refused ? NULL : malloc(size);
+  return size > PTRDIFF_MAX;
+}
+
+static void *vet_alloc(size_t size, const vet_site *site) {
+  void *memory = vet_is_refused(size) ? NULL : malloc(size);
   if (VET_RARE(memory == NULL)) vet_bug_memory(site);
   VET_BLOCKS(1);
   return memory;
@@ -418,6 +421,30 @@ static void *vet_alloc(size_t size, const vet_site *site) {
 static void vet_free(void *memory) {
   free(memory);
   VET_BLOCKS(-1);
+}
+
+// The next `cap` when `need` elements must fit: 4 or what is needed, then the double, so
+// that a loop which adds one element each time copies each element about once.
+static int64_t vet_next_cap(int64_t cap, int64_t need) {
+  int64_t next = cap > INT64_MAX / 2 ? INT64_MAX : cap * 2;
+  if (next < 4) next = 4;
+  return next < need ? need : next;
+}
+
+// Memory for `next` elements of `size` bytes that begins with the `len` elements of `a`.
+// With `cap` 0 the old bytes are a literal or `vet_empty`, so they are copied and never
+// go to `realloc`.
+static void *vet_grow(void *a, int64_t len, int64_t cap, int64_t next, size_t size, const vet_site *site) {
+  size_t bytes;
+  if (__builtin_mul_overflow((size_t)next, size, &bytes)) bytes = SIZE_MAX;
+  if (cap == 0) {
+    void *memory = vet_alloc(bytes, site);
+    memcpy(memory, a, (size_t)len * size);
+    return memory;
+  }
+  void *memory = vet_is_refused(bytes) ? NULL : realloc(a, bytes);
+  if (VET_RARE(memory == NULL)) vet_bug_memory(site);
+  return memory;
 }
 
 // ---------------------------------------------------------------- text
@@ -448,6 +475,21 @@ static vet_text vet_copy_text(vet_str s, const vet_site *site) {
 
 VET_INLINE void vet_free_text(vet_text t) {
   if (t.cap != 0) vet_free(t.a);
+}
+
+// `append`. The checker makes sure that `more` is no part of `t`. An empty `more` gets no
+// memory, because `t` can be a literal.
+static void vet_append(vet_text *restrict t, vet_str more, const vet_site *site) {
+  if (more.size == 0) return;
+  int64_t need;
+  if (__builtin_add_overflow(t->len, (int64_t)more.size, &need)) need = INT64_MAX;
+  if (need > t->cap) {
+    int64_t next = vet_next_cap(t->cap, need);
+    t->a = vet_grow(t->a, t->len, t->cap, next, 1, site);
+    t->cap = next;
+  }
+  memcpy(t->a + t->len, more.text, more.size);
+  t->len = need;
 }
 
 static vet_text vet_int_to_text(int64_t n, const vet_site *site) {

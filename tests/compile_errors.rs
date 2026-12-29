@@ -713,15 +713,12 @@ fn typed_tree_resolves_places_and_locals() {
 #[test]
 fn new_forms_are_refused() {
     for (text, line, what) in [
-        ("fn f(edit a: Text) {\n}\n", 1, "`edit` parameters"),
-        ("fn f(edit a: [Int; 2]) {\n}\n", 1, "`edit` parameters"),
-        ("fn f(edit a: Int) {\n  a = 1;\n}\n", 1, "`edit` parameters"),
+        ("fn f(edit a: List<Int>) {\n}\n", 1, "lists"),
         ("fn f(a: List<Int>) {\n}\n", 1, "lists"),
         ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
         ("fn f(a: List) {\n}\n", 1, "lists"),
         ("fn f() -> Option<Int> {\n  while true {\n  }\n}\n", 1, "`Option`"),
-        ("fn f(n: Int) {\n  f(edit n);\n}\n", 2, "`edit` arguments"),
-        ("fn f(n: Int) -> Int\n  example f(edit -5) == -5\n{\n  return n;\n}\n", 2, "`edit` arguments"),
+        ("fn f(edit n: Int) {\n  var m = n;\n  push(edit m, 1);\n}\n", 3, "function `push`"),
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
         ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts such as `x[a..b]`"),
@@ -737,7 +734,6 @@ fn new_forms_are_refused() {
         ("fn f(n: Int) {\n  match n {\n    Option.Some { value } => {\n      let a = value;\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`Option`"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
         ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
-        ("fn f(n: Int) {\n  append(n, \"a\");\n}\n", 2, "function `append`"),
         ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0) + byte_at(n, 0);\n}\n", 2, "function `pop`"),
     ] {
         let r = errs(text);

@@ -1,0 +1,184 @@
+// `edit` parameters: a function changes a value of its caller. Also after an error, with
+// fields and elements, and with the old value in the same expression.
+
+error QueueError {
+  Full { size: Int },
+  Empty,
+}
+
+struct Queue {
+  items: [Int; 4],
+  size: Int,
+  log: Text,
+}
+
+enum Light {
+  Off,
+  On { level: Int },
+}
+
+fn new_queue() -> Queue {
+  return Queue { items: [0; 4], size: 0, log: "" };
+}
+
+fn note(edit log: Text, read word: Text, n: Int)
+  ensures len(log) > len(word)
+{
+  append(edit log, word);
+  append(edit log, to_text(n));
+  append(edit log, ";");
+}
+
+// The log keeps the word of a call that fails.
+fn add(edit q: Queue, n: Int)
+  errors QueueError
+{
+  note(edit q.log, "add", n);
+  if q.size < 0 || q.size >= len(q.items) {
+    fail QueueError.Full { size: q.size };
+  }
+  q.items[q.size] = n;
+  q.size = q.size + 1;
+}
+
+fn next(edit q: Queue) -> Int
+  errors QueueError
+{
+  if q.size <= 0 || q.size > len(q.items) {
+    fail QueueError.Empty;
+  }
+  let first = q.items[0];
+  q.items = [q.items[1], q.items[2], q.items[3], 0];
+  q.size = q.size - 1;
+  note(edit q.log, "next", first);
+  return first;
+}
+
+fn trade(edit a: Int, edit b: Int) {
+  let kept = a;
+  a = b;
+  b = kept;
+}
+
+fn sort(edit xs: [Int; 4]) -> Int {
+  var swaps = 0;
+  for round in 0..3 {
+    for i in 0..3 {
+      if xs[i] > xs[i + 1] {
+        var left = xs[i];
+        trade(edit left, edit xs[i + 1]);
+        xs[i] = left;
+        swaps = swaps + 1;
+      }
+    }
+  }
+  return swaps;
+}
+
+fn bump(edit n: Int) -> Int
+  ensures result == n && n <= 1000
+  example bump(edit 4) == 5
+  example bump(edit 1000) == 0
+{
+  if n < 0 || n >= 1000 {
+    n = 0;
+  } else {
+    n = n + 1;
+  }
+  return n;
+}
+
+// Three elements, or no change: the error comes when one of them is ready.
+fn refill(edit xs: [Int; 3], edit q: Queue) -> Int
+  errors QueueError
+{
+  xs = [bump(edit xs[0]), next(edit q)?, next(edit q)?];
+  return xs[2];
+}
+
+fn brighter(edit light: Light) -> Bool {
+  let level = match light {
+    Light.Off => 0,
+    Light.On { level } => level,
+  };
+  if level >= 2 {
+    light = Light.Off;
+    return false;
+  }
+  light = Light.On { level: level + 1 };
+  return true;
+}
+
+fn renamed(edit name: Text, flag: Bool) -> Text {
+  let before = copy(name);
+  if flag {
+    name = "new";
+  }
+  append(edit name, "!");
+  return take before;
+}
+
+fn flip(edit on: Bool, edit x: Float) {
+  on = !on;
+  x = x * 2.0;
+}
+
+pub fn main()
+  effects Console
+{
+  var q = new_queue();
+  for n in 3..9 {
+    add(edit q, 10 - n) catch {
+      QueueError.Full { size } => print(size + n),
+      QueueError.Empty => print("empty"),
+    };
+  }
+  print(q.log);
+  print(sort(edit q.items));
+  print(q.items[0]);
+
+  // The operands run from left to right, and each one sees the changes before it.
+  let sum = next(edit q) catch {
+    _ => 0,
+  };
+  print(sum);
+  var n = 1;
+  print(n + bump(edit n) * 10 + n * 100);
+  for i in n..bump(edit n) + 1 {
+    print(i);
+  }
+
+  var xs = [7, 8, 9];
+  print(
+    refill(edit xs, edit q) catch {
+      _ => -1,
+    },
+  );
+  print(
+    refill(edit xs, edit q) catch {
+      _ => -1,
+    },
+  );
+  print(xs[0]);
+  print(xs[1]);
+  print(q.log);
+
+  var light = Light.Off;
+  while brighter(edit light) {
+    n = n + 1;
+  }
+  print(n);
+  print(light == Light.Off);
+
+  var name = to_text(42);
+  name = renamed(edit name, true);
+  print(name);
+  print(renamed(edit name, false));
+  print(name);
+
+  var on = true;
+  var x = 0.75;
+  flip(edit on, edit x);
+  print(on);
+  print(x);
+}

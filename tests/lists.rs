@@ -662,6 +662,210 @@ fn a_report_reads_no_taken_text() {
     }
 }
 
+// --- `edit`
+
+/// Functions with `edit` parameters. `big` makes an array of 100 numbers, which C passes
+/// as a pointer.
+const EDITS: &str = "\
+fn bump(edit n: Int) -> Int {
+  n = n + 1;
+  return n;
+}
+fn next(edit n: Int) -> Int
+  errors E
+{
+  n = n - 1;
+  if n < 0 {
+    fail E.Stop { at: n };
+  }
+  return n;
+}
+fn grow(edit t: Text) -> Int {
+  append(edit t, \"xy\");
+  return len(t);
+}
+fn shorten(edit s: Pair) -> Text {
+  let size = to_text(len(s.out));
+  s.out = to_text(7);
+  s.n = s.n + 1;
+  return take size;
+}
+fn change(edit xs: [Int; 100]) -> Int {
+  xs[0] = xs[0] + 1000;
+  xs[99] = 5;
+  return xs[0];
+}
+fn first(xs: [Int; 100], n: Int) -> Int {
+  return xs[0] * 10000 + n;
+}
+fn change_and_read(edit xs: [Int; 100], was: [Int; 100]) -> Int {
+  xs[0] = xs[0] + 1000;
+  return was[0];
+}
+fn read_and_change(was: [Int; 100], edit xs: [Int; 100]) -> Int {
+  xs[0] = xs[0] + 1000;
+  return was[0];
+}
+struct Pair {
+  out: Text,
+  n: Int,
+  sizes: [Int; 3],
+}
+fn make_pair(n: Int) -> Pair {
+  return Pair { out: to_text(n), n: n, sizes: [n, n + 1, n + 2] };
+}
+";
+
+fn edits(name: &str, functions: &str, body: &str) -> String {
+    prints(name, &format!("{EDITS}{functions}"), body)
+}
+
+#[test]
+fn edit_changes_a_plain_array_in_place() {
+    let out = edits(
+        "edit-array",
+        "fn fill(edit xs: [Int; 3], n: Int) {\n  for i in 0..3 {\n    xs[i] = xs[i] * n;\n  }\n}\nfn twice(edit xs: [Int; 3]) {\n  fill(edit xs, 2);\n  let kept = xs;\n  xs = [xs[2], xs[1], xs[0]];\n  fill(edit xs, kept[0]);\n}\n",
+        "  var xs = [1, 2, 3];\n  fill(edit xs, 10);\n  print(xs[2]);\n  let was = xs;\n  twice(edit xs);\n  print(xs[0]);\n  print(xs[2]);\n  print(was[0]);",
+    );
+    // 10, 20, 30, then twice as much, then turned, then 20 times as much.
+    assert_eq!(out, "30\n1200\n400\n10\n");
+    let out = edits("edit-bool", "fn flip(edit ok: Bool, edit x: Float) {\n  ok = !ok;\n  x = x * 2.0;\n}\n", "  var ok = true;\n  var x = 1.5;\n  flip(edit ok, edit x);\n  print(ok);\n  print(x);");
+    assert_eq!(out, "false\n3.0\n");
+}
+
+#[test]
+fn edit_of_a_field_and_an_element() {
+    let out = edits(
+        "edit-parts",
+        "fn both_parts(edit t: Text, edit n: Int) {\n  append(edit t, to_text(n));\n  n = len(t);\n}\nfn deep(edit ps: [Pair; 2], i: Int) {\n  both_parts(edit ps[i].out, edit ps[i].n);\n  ps[i].sizes[i] = bump(edit ps[i].n);\n}\n",
+        "  var ps = [make_pair(10), make_pair(20)];\n  both_parts(edit ps[1].out, edit ps[1].n);\n  print(ps[1].out);\n  print(ps[1].n);\n  deep(edit ps, 1);\n  print(ps[1].out);\n  print(ps[1].sizes[1]);\n  print(ps[0].out);\n  \
+         var i = 0;\n  bump(edit ps[i].sizes[bump(edit i)]);\n  print(ps[0].sizes[1]);\n  print(i);\n  var words = [to_text(1), to_text(2), \"\"];\n  grow(edit words[2]);\n  append(edit words[1], copy(words[1 + 1]));\n  print(words[1]);\n  print(words[0]);",
+    );
+    assert_eq!(out, "2020\n4\n20204\n6\n10\n12\n1\n2xy\n1\n");
+}
+
+/// The function changes its parameters and fails. The caller sees the changes, first in
+/// the `catch`.
+#[test]
+fn edit_is_kept_after_an_error() {
+    let out = edits(
+        "edit-error",
+        "fn add(edit t: Text, edit xs: [Int; 3], n: Int) -> Int\n  errors E\n{\n  append(edit t, \"!\");\n  xs[1] = n;\n  let got = risky(n)?;\n  t = take got;\n  xs = [n, n, n];\n  return len(t);\n}\n\
+         fn through(edit t: Text, edit xs: [Int; 3], n: Int) -> Int\n  errors E\n{\n  let sum = add(edit t, edit xs, n)? + add(edit t, edit xs, n + 2)?;\n  append(edit t, \"never\");\n  return sum;\n}\n",
+        "  var t = to_text(1);\n  var xs = [1, 2, 3];\n  print(add(edit t, edit xs, 9) catch {\n    E.Stop { at } => at * 10 + len(t) + xs[1] * 1000,\n  });\n  print(t);\n  print(xs[0]);\n  \
+         print(through(edit t, edit xs, 1) catch {\n    E.Stop { at } => at,\n  });\n  print(t);\n  print(xs[1]);\n  print(xs[0]);",
+    );
+    assert_eq!(out, "9092\n1!\n1\n3\n100!\n3\n1\n");
+}
+
+#[test]
+fn new_value_from_the_old_one() {
+    let out = edits(
+        "edit-renew",
+        "fn longer_one(edit t: Text) -> Text {\n  append(edit t, \"-\");\n  let made = copy(t);\n  t = to_text(0);\n  return take made;\n}\nfn renew(edit t: Text) {\n  t = same(take t);\n  t = longer_one(edit t);\n  t = same(longer_one(edit t));\n}\nfn turn(edit xs: [Int; 3]) -> [Int; 3] {\n  let was = xs;\n  xs = [0, 0, 0];\n  return [was[2], was[1], was[0]];\n}\nfn turn_in(edit xs: [Int; 3]) {\n  xs = turn(edit xs);\n}\n",
+        "  var t = to_text(5);\n  t = same(take t);\n  t = longer_one(edit t);\n  renew(edit t);\n  print(t);\n  var xs = [1, 2, 3];\n  xs = turn(edit xs);\n  print(xs[0]);\n  turn_in(edit xs);\n  print(xs[0]);\n  \
+         var s = make_pair(30);\n  s.out = longer_one(edit s.out);\n  print(s.out);\n  s.out = shorten(edit s);\n  print(s.out);\n  print(s.n);\n  s.n = grow(edit s.out) * 10 + s.n;\n  print(s.n);\n  s = Pair { out: shorten(edit s), n: s.n, sizes: turn(edit s.sizes) };\n  print(s.out);\n  print(s.n);\n  print(s.sizes[0]);",
+    );
+    assert_eq!(out, "5---\n3\n1\n30-\n3\n31\n61\n3\n62\n32\n");
+}
+
+#[test]
+fn operands_are_read_from_left_to_right() {
+    let out = edits(
+        "edit-order",
+        "fn pair(a: Int, b: Int) -> Int {\n  return a * 100 + b;\n}\nfn in_parts(edit s: Pair) -> Int {\n  s.sizes = [s.n, bump(edit s.n), s.n];\n  return pair(s.n, bump(edit s.n));\n}\nfn all(edit s: Pair) -> Int {\n  s.sizes = [9, 9, 9];\n  return 1;\n}\nfn sizes(xs: [Int; 3], n: Int) -> Int {\n  return xs[0] + n;\n}\n",
+        "  var n = 1;\n  print(n + bump(edit n));\n  print(pair(n, bump(edit n)));\n  print(pair(bump(edit n), n));\n  print(n - bump(edit n) * n);\n  print(n < bump(edit n));\n  \
+         var board = [1; 100];\n  print(first(board, change(edit board)));\n  print(change_and_read(edit board, board));\n  print(read_and_change(board, edit board));\n  print(board[0]);\n  \
+         print(board == [change(edit board); 100]);\n  let was = [board[0], change(edit board), board[0]];\n  print(was[0]);\n  print(was[2]);\n  \
+         var s = make_pair(3);\n  print(in_parts(edit s));\n  print(s.sizes[0]);\n  print(s.sizes[2]);\n  print(sizes(s.sizes, all(edit s)));\n  print(s.sizes == [9, all(edit s) * 9, 9]);\n  \
+         var grid = [[1, 2], [3, 4]];\n  var at = 0;\n  print(grid[at][bump(edit at)]);\n  grid[at][bump(edit at) - 2] = at * 10;\n  print(grid[1][0]);",
+    );
+    let want = "3\n203\n404\n-21\ntrue\n11001\n1001\n2001\n3001\nfalse\n4001\n5001\n405\n3\n4\n4\ntrue\n2\n20\n";
+    assert_eq!(out, want);
+}
+
+#[test]
+fn bump_twice_in_one_expression() {
+    let out = edits(
+        "edit-twice",
+        "fn three(a: Int, b: Int, c: Int) -> Int {\n  return a * 100 + b * 10 + c;\n}\n",
+        "  var n = 0;\n  print(bump(edit n) + bump(edit n) * bump(edit n));\n  print(three(bump(edit n), n, bump(edit n)));\n  print(bump(edit n) == bump(edit n));\n  if bump(edit n) > 100 && bump(edit n) > 0 {\n  }\n  print(n);\n  while bump(edit n) < 12 {\n  }\n  print(n);",
+    );
+    assert_eq!(out, "7\n445\nfalse\n8\n12\n");
+}
+
+/// In an example, `edit` can stand before a made value, and an example of a function
+/// without a result has no `==`.
+#[test]
+fn example_with_edit() {
+    let ok = "fn add(edit t: Text, edit xs: [Int; 2], n: Int) -> Int\n  ensures len(t) > 0 && xs[0] == n\n  example add(edit \"a\", edit [1, 2], 5) == 3\n{\n  append(edit t, \"b\");\n  xs[0] = n;\n  return xs[1] / 2 + 2;\n}\n\
+              fn clear(edit n: Int)\n  ensures n == 0\n  example clear(edit -5)\n  example clear(edit 5)\n{\n  n = 0;\n}\n";
+    let code = format!("{ok}{}", main_with("  var n = 3;\n  clear(edit n);\n  print(n);\n  var t = to_text(4);\n  var xs = [7, 8];\n  print(add(edit t, edit xs, 1));"));
+    assert_eq!(assert_same("edit-example", &code), ("0\n6\n".to_string(), String::new()));
+    let dir = folder("edit-example-check");
+    std::fs::write(dir.join("t.vet"), &code).expect("writable");
+    let out = vet(&dir, &["check", "t.vet"]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stdout), text(&out.stderr));
+    // The examples run: with a wrong body or a wrong number, each one is a report.
+    for (from, to, want) in [("  n = 0;", "  n = 1;", "n == 0"), ("5) == 3", "5) == 4", "== 4")] {
+        std::fs::write(dir.join("t.vet"), code.replace(from, to)).expect("writable");
+        let out = vet(&dir, &["check", "t.vet"]);
+        let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.code() == Some(1) && all.contains(want), "{all}");
+    }
+}
+
+/// The bytes of a literal are in the program file, and those of `\"\"` belong to all.
+#[test]
+fn append_to_a_literal() {
+    let out = edits(
+        "append",
+        "fn repeat(edit t: Text, n: Int) {\n  for i in 0..n {\n    append(edit t, to_text(i));\n    append(edit t, \"\");\n  }\n}\n",
+        "  for round in 0..2 {\n    var t = \"abc\";\n    var u = \"\";\n    append(edit t, \"\");\n    append(edit u, \"\");\n    print(len(u));\n    append(edit t, \"é\");\n    append(edit u, t);\n    print(t);\n    print(u);\n    print(len(t));\n    append(edit t, copy(t));\n    print(t);\n    repeat(edit u, 12);\n    print(u);\n    var v = copy(u);\n    append(edit v, \".\");\n    print(len(u) - len(v));\n    print(v == u);\n  }\n  print(\"abc\");",
+    );
+    let round = "0\nabcé\nabcé\n5\nabcéabcé\nabcé01234567891011\n-1\nfalse\n";
+    assert_eq!(out, format!("{round}{round}abc\n"));
+}
+
+#[test]
+fn rows_of_the_plan_with_edit() {
+    let run = |name: &str, functions: &str, body: &str, want: &str| assert_eq!(edits(name, functions, body), want, "{name}");
+    run("H5a", "", "  var start = 2;\n  for i in start..bump(edit start) + 1 {\n    print(i);\n  }\n  print(start);", "2\n3\n3\n");
+    run("H5c", "", "  var board = [4, 5, 6];\n  board = [board[1], bump(edit board[0]), 0];\n  print(board[0]);\n  print(board[1]);\n  print(board[2]);", "5\n5\n0\n");
+    run(
+        "H5c-whole",
+        "fn touch(edit b: [Int; 3]) -> Int {\n  b[1] = 70;\n  return b[1] + b[0];\n}\nfn inside(edit board: [Int; 3]) {\n  board = [board[1], touch(edit board), board[1]];\n}\n",
+        "  var board = [4, 5, 6];\n  board = [board[1], touch(edit board), 0];\n  print(board[0]);\n  print(board[1]);\n  inside(edit board);\n  print(board[0]);\n  print(board[1]);\n  print(board[2]);",
+        "5\n74\n74\n75\n70\n",
+    );
+    run("H6c", "", "  var s = make_pair(100);\n  s.out = shorten(edit s);\n  print(s.out);\n  print(s.n);", "3\n101\n");
+    run(
+        "N1",
+        "fn f(edit board: [Int; 3], edit left: Int)\n  errors E\n{\n  board = [1, next(edit left)?, 3];\n}\nfn g(edit s: Pair, edit left: Int)\n  errors E\n{\n  s.sizes = [1, next(edit left)?, 3];\n}\n",
+        "  var board = [7, 8, 9];\n  var left = 0;\n  f(edit board, edit left) catch {\n    E.Stop { at } => print(at + board[0]),\n  };\n  print(board[0]);\n  left = 5;\n  f(edit board, edit left) catch {\n    _ => print(\"never\"),\n  };\n  print(board[1]);\n  \
+         var s = make_pair(40);\n  left = 0;\n  g(edit s, edit left) catch {\n    _ => print(s.sizes[0]),\n  };",
+        "6\n7\n4\n40\n",
+    );
+    run("N13", "", "  var t = to_text(123);\n  print(len(t) + grow(edit t));\n  print(grow(edit t) - len(t));", "8\n0\n");
+    // I6: the operands have the same text and two values.
+    let body = "  var s = 2;\n  print(down(edit s) / down(edit s));";
+    let err = report("N11", &format!("fn down(edit n: Int) -> Int {{\n  n = n - 1;\n  return n;\n}}\n{}", main_with(body)));
+    assert_eq!(err.matches("down(edit s) = ").count(), 2, "{err}");
+    assert!(err.starts_with("error R002") && err.contains("down(edit s) = 1") && err.contains("down(edit s) = 0"), "{err}");
+}
+
+/// The report of a contract shows the value that an `edit` parameter has at that moment.
+#[test]
+fn contracts_with_edit() {
+    let function = "pub fn down(edit n: Int, edit t: Text) -> Int\n  requires n > 0 && len(t) < 9\n  ensures n >= 5 && result == n\n{\n  n = n - 3;\n  append(edit t, \"x\");\n  return n;\n}\n";
+    let main = |n: i64| main_with(&format!("  var n = {n};\n  var t = to_text(1);\n  print(down(edit n, edit t));\n  print(t);"));
+    assert_eq!(assert_same("edit-contract", &format!("{function}{}", main(8))).0, "5\n1x\n");
+    let err = report("edit-requires", &format!("{function}{}", main(0)));
+    assert!(err.starts_with("error R012") && err.contains("n = 0"), "{err}");
+    let err = report("edit-ensures", &format!("{function}{}", main(7)));
+    assert!(err.starts_with("error R013") && err.contains("n = 4"), "{err}");
+}
+
 /// Only a native program can get R008: the interpreter stops at its step limit.
 #[test]
 fn no_memory_is_r008() {

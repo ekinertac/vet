@@ -161,24 +161,40 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Index { base, index } => vec![*base, *index],
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.clone(),
         TExprKind::Take(e) | TExprKind::Try { call: e, .. } => vec![*e],
+        TExprKind::Edit { place, init } => init.iter().copied().chain(place_indexes(place)).collect(),
         TExprKind::Catch { call, arms, .. } | TExprKind::Match { scrutinee: call, arms } => {
             std::iter::once(*call).chain(arms.iter().map(|a| a.value)).collect()
         }
     }
 }
 
+fn place_indexes(place: &Place) -> impl Iterator<Item = ExprId> + '_ {
+    place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None })
+}
+
+/// Whether the expression reads, takes or edits the variable. The variable of an `Edit`
+/// is not among its `children`.
 pub(crate) fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {
-    matches!(p.exprs[e as usize].kind, TExprKind::Local(l) if l == local) || children(p, e).into_iter().any(|c| uses_local(p, c, local))
+    let is_it = match &p.exprs[e as usize].kind {
+        TExprKind::Local(l) => *l == local,
+        TExprKind::Edit { place, .. } => place.local == local,
+        _ => false,
+    };
+    is_it || children(p, e).into_iter().any(|c| uses_local(p, c, local))
+}
+
+/// Whether the expression changes a value through a call, at any depth. Two such
+/// expressions with the same text can have two values. Both engines ask this for the
+/// lines of a report.
+pub(crate) fn has_edit(p: &Program, e: ExprId) -> bool {
+    matches!(p.exprs[e as usize].kind, TExprKind::Edit { .. }) || children(p, e).into_iter().any(|c| has_edit(p, c))
 }
 
 /// The expressions and the blocks directly inside a statement.
 pub(crate) fn parts(p: &Program, id: StmtId) -> (Vec<ExprId>, Vec<&[StmtId]>) {
     match &p.stmts[id as usize].kind {
         TStmtKind::Let { init, .. } => (vec![*init], vec![]),
-        TStmtKind::Assign { place, value, .. } => {
-            let indexes = place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None });
-            (indexes.chain([*value]).collect(), vec![])
-        }
+        TStmtKind::Assign { place, value, .. } => (place_indexes(place).chain([*value]).collect(), vec![]),
         TStmtKind::Expr(e) | TStmtKind::Fail { value: e, .. } => (vec![*e], vec![]),
         TStmtKind::If { cond, then, otherwise } => (vec![*cond], vec![then, otherwise]),
         TStmtKind::While { cond, body, .. } => (vec![*cond], vec![body]),

@@ -1,8 +1,9 @@
 // Type checker: resolves every name and type of a syntax tree and builds the
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015,
-// C021 for a parameter with a wrong or missing mode, and C001 for the two syntax rules that need context (`break` outside a loop,
-// empty braces on a plain variant) and for each form that the parser and the
-// formatter already know, but no later stage (`not_yet`).
+// C021 for a parameter with a wrong or missing mode, and C001 for the two
+// syntax rules that need context (`break` outside a loop, empty braces on a plain variant)
+// and for each form that the parser and the formatter already know, but no later stage
+// (`not_yet`).
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
@@ -190,8 +191,17 @@ fn foreign_type(name: &str) -> Option<&'static str> {
     }
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+}
+
+/// Whether the expression is a name, then fields and elements of it.
+fn place_name(ast: &Ast, id: typed::ExprId) -> bool {
+    match &ast.exprs[id as usize].kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => place_name(ast, *base),
+        _ => false,
+    }
 }
 
 fn list(names: impl IntoIterator<Item = String>) -> String {
@@ -683,10 +693,7 @@ impl<'a> Checker<'a> {
         let (name, word) = (&p.name.name, p.mode.word());
         let is_owned = self.p.is_owned(ty);
         let hold = match p.mode {
-            Mode::Edit => {
-                self.not_yet("`edit` parameters", p.span);
-                Hold::Edit
-            }
+            Mode::Edit => Hold::Edit,
             Mode::None if is_owned => {
                 let fix = format!("write `read {name}: ..` to look, `edit` to change it, or `take` to own it");
                 self.report("C021", format!("the owned parameter `{name}` needs a mode"), p.span, Some(fix));
@@ -765,9 +772,7 @@ impl<'a> Checker<'a> {
                 if let Some(message) = reserved {
                     self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
                 }
-                // Not C009 for an assignment to an `edit` parameter: its form is refused,
-                // and the advice to copy it would be wrong.
-                self.add_local(&p.name, ty, p.mode == Mode::Edit, hold, "choose another name");
+                self.add_local(&p.name, ty, false, hold, "choose another name");
             }
             for clause in &f.clauses {
                 match clause {
@@ -805,11 +810,15 @@ impl<'a> Checker<'a> {
     }
 
     fn example(&mut self, id: typed::ExprId, fails: Option<&VariantPath>, span: Span) -> Example {
-        let Some(path) = fails else {
-            return Example { expr: self.contract(id, Part::Example), fails: None, span };
-        };
         self.part = Part::Example;
         let expr = self.expr(id);
+        let Some(path) = fails else {
+            // A call without a result only has to end normally.
+            if self.ty(expr) != UNIT {
+                self.expect(id, self.ty(expr), BOOL);
+            }
+            return Example { expr, fails: None, span };
+        };
         let mut fails = None;
         if let Some((e, v)) = self.variant(path) {
             let def = &self.p.enums[e as usize];
@@ -885,7 +894,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let mut inside = vec![];
-                let place = self.place(*target, &mut inside);
+                let place = self.place(*target, "an assignment to it", &mut inside);
                 let (v, got) = self.value(*value);
                 match place {
                     Some((place, want)) => {
@@ -989,9 +998,10 @@ impl<'a> Checker<'a> {
         Some(e)
     }
 
-    /// The target of an assignment and its type. `None` after a mistake.
-    /// `inside` gets every expression in it, for the hole that replaces it then.
-    fn place(&mut self, id: typed::ExprId, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
+    /// The target of an assignment or an `edit`, and its type. `None` after a mistake.
+    /// `change` names what the program does, for a value that is no place. `inside` gets
+    /// every expression in it, for the hole that replaces it then.
+    fn place(&mut self, id: typed::ExprId, change: &str, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
         let ast = self.ast;
         let e = &ast.exprs[id as usize];
         let (base, step) = match &e.kind {
@@ -1007,11 +1017,11 @@ impl<'a> Checker<'a> {
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
             _ => {
                 inside.push(self.expr(id));
-                self.report("C009", "this value is temporary, so an assignment to it has no effect".to_string(), e.span, Some("store it in a `var` first".to_string()));
+                self.report("C009", format!("this value is temporary, so {change} has no effect"), e.span, Some("store it in a `var` first".to_string()));
                 return None;
             }
         };
-        let place = self.place(base, inside);
+        let place = self.place(base, change, inside);
         let (kind, ty) = match step {
             ExprKind::Index { index, .. } => {
                 // The index is checked also when the base is wrong.
@@ -1042,7 +1052,7 @@ impl<'a> Checker<'a> {
 
     fn check_var(&mut self, l: LocalId, at: Span) {
         let local = &self.locals[l as usize];
-        if local.is_var || !self.c009.insert(l) {
+        if local.can_change() || !self.c009.insert(l) {
             return;
         }
         let name = local.name.clone();
@@ -1287,6 +1297,8 @@ impl<'a> Checker<'a> {
     /// How to turn the number `id` into the other number type or into a text.
     fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
+            // The function must change a place of the right type.
+            (_, _, ExprKind::Edit(_)) => None,
             (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
             (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),
             // Below 2^53 each whole Float is exactly that Int.
@@ -1336,11 +1348,7 @@ impl<'a> Checker<'a> {
                 }
                 self.add(TExprKind::Take(e), ty, at)
             }
-            ExprKind::Edit(x) => {
-                self.not_yet("`edit` arguments", at);
-                let (x, ty) = self.value(*x);
-                self.hole(ty, at, vec![x])
-            }
+            ExprKind::Edit(x) => self.edit(*x, at),
             ExprKind::List { elem, items } => {
                 self.not_yet("lists", at);
                 if let Some(ty) = elem {
@@ -1451,6 +1459,33 @@ impl<'a> Checker<'a> {
                 }
                 let (arms, ty) = self.arms(arms, Some(t), self.hold_of_names(s), None);
                 self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
+            }
+        }
+    }
+
+    /// `edit x`. The parser allows it only as an argument, and `own.rs` checks that the
+    /// parameter wants it.
+    fn edit(&mut self, x: typed::ExprId, at: Span) -> typed::ExprId {
+        match self.part {
+            Part::Requires | Part::Ensures => {
+                let (e, ty) = self.value(x);
+                self.report("C012", "a contract cannot change a value".to_string(), at, None);
+                self.hole(ty, at, vec![e])
+            }
+            // An example has no variable, so each value gets a hidden one. Nothing can
+            // name it, and the example never sees the change.
+            Part::Example => {
+                let (init, ty) = self.value(x);
+                let local = self.locals.len() as LocalId;
+                self.locals.push(Local { name: String::new(), span: at, ty, is_var: true, hold: Hold::Own });
+                self.add(TExprKind::Edit { place: Place { local, steps: vec![], span: self.span(x) }, init: Some(init) }, ty, at)
+            }
+            Part::Body => {
+                let mut inside = vec![];
+                match self.place(x, "a change of it", &mut inside) {
+                    Some((place, ty)) => self.add(TExprKind::Edit { place, init: None }, ty, at),
+                    None => self.hole(UNKNOWN, at, inside),
+                }
             }
         }
     }
@@ -1720,7 +1755,15 @@ impl<'a> Checker<'a> {
             // `%` on `Float` is refused: no decision gives it a meaning.
             let (fits, on) = if op == BinOp::Rem { (ty == INT, "`Int`") } else { (ty == INT || ty == FLOAT, "`Int` and `Float`") };
             if !fits {
-                self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, None);
+                let fix = (op == BinOp::Add && ty == TEXT).then(|| {
+                    let more = self.source(rhs);
+                    if place_name(self.ast, lhs) {
+                        format!("write `append(edit {}, {more})`", self.source(lhs))
+                    } else {
+                        format!("store the first text in a `var` and write `append(edit .., {more})`")
+                    }
+                });
+                self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, fix);
                 ty = UNKNOWN;
             }
         }
@@ -1793,6 +1836,12 @@ impl<'a> Checker<'a> {
         if let Some(problem) = problem {
             self.report("C012", format!("a contract cannot call `{name}`, because it {problem}"), at, None);
             return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
+        }
+        if matches!(self.part, Part::Requires | Part::Ensures) {
+            if let Some((arg, _)) = args.iter().zip(&params).find(|(_, p)| p.hold == Hold::Edit) {
+                self.no_change(name, *arg, at);
+                return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
+            }
         }
         self.add(TExprKind::Call { func: f, args: values.into_iter().map(|(e, _)| e).collect() }, ret, at)
     }

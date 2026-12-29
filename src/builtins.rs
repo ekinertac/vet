@@ -7,11 +7,13 @@
 //
 // Constraints:
 // - C012 for `print` is found here and not in `rules.rs`, see `types.rs`.
-// - All functions here only look at their argument. `own.rs` relies on it.
+// - No function here keeps an argument: each looks at it, and `append` changes its first
+//   one. `own.rs` checks the words with `Builtin::holds`.
 
+use crate::ast::ExprKind;
 use crate::lexer::Span;
 use crate::typed::{self, *};
-use crate::types::{Checker, Part};
+use crate::types::{plural, Checker, Part};
 
 /// All reserved names, also of functions that this version does not have yet. So a
 /// program needs no other names when they come.
@@ -21,7 +23,8 @@ pub(crate) const FUNC_NAMES: [&str; 14] = [
 
 /// Name, function, result type, and what the argument can be, for messages. The
 /// result of `copy` has the type of its argument, so its entry here is not used.
-const TABLE: [(&str, Builtin, TyId, &str); 7] = [
+/// `Builtin::holds` has the number of arguments and the word for each.
+const TABLE: [(&str, Builtin, TyId, &str); 8] = [
     ("print", Builtin::Print, UNIT, "an `Int`, a `Float`, a `Bool` or a text"),
     ("len", Builtin::Len, INT, "an array or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
@@ -29,6 +32,7 @@ const TABLE: [(&str, Builtin, TyId, &str); 7] = [
     ("to_int", Builtin::ToInt, INT, "a `Float`"),
     ("copy", Builtin::Copy, UNKNOWN, "a text, or a value with a text inside"),
     ("to_text", Builtin::ToText, TEXT, "an `Int`, a `Float` or a `Bool`"),
+    ("append", Builtin::Append, UNIT, "two texts"),
 ];
 
 /// `None` also for a reserved name whose function does not exist yet.
@@ -43,11 +47,17 @@ pub(crate) fn builtin_name(func: Builtin) -> &'static str {
 impl Checker<'_> {
     pub(crate) fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span) -> typed::ExprId {
         let (_, _, mut ret, takes) = *TABLE.iter().find(|row| row.1 == func).expect("each function has a row");
-        let [arg] = *args else {
+        let wanted = func.holds().len();
+        if args.len() != wanted {
             let inside = args.iter().map(|a| self.value(*a).0).collect();
-            self.report("C003", format!("`{name}` takes 1 argument, found {}", args.len()), at, None);
+            let fix = (func == Builtin::Append).then(|| "write `append(edit text, more)`".to_string());
+            self.report("C003", format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len()), at, fix);
             return self.hole(UNKNOWN, at, inside);
-        };
+        }
+        if func == Builtin::Append {
+            return self.append_call(args, at);
+        }
+        let arg = args[0];
         let (e, ty) = self.value(arg);
         let is_wrong = match func {
             Builtin::Print => {
@@ -85,11 +95,34 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
+            Builtin::Append => unreachable!("`append_call` checks it"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
         }
         self.add(TExprKind::Builtin { func, args: vec![e] }, ret, at)
+    }
+
+    fn append_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let mut values = vec![];
+        for a in args {
+            let (e, ty) = self.value(*a);
+            self.expect(*a, ty, TEXT);
+            values.push(e);
+        }
+        if matches!(self.part, Part::Requires | Part::Ensures) {
+            self.no_change("append", args[0], at);
+            return self.hole(UNKNOWN, at, values);
+        }
+        self.add(TExprKind::Builtin { func: Builtin::Append, args: values }, UNIT, at)
+    }
+
+    /// C012 for a call in a contract that changes the argument `arg`. An argument with
+    /// `edit` has its report already.
+    pub(crate) fn no_change(&mut self, name: &str, arg: typed::ExprId, at: Span) {
+        if !matches!(self.ast.exprs[arg as usize].kind, ExprKind::Edit(_)) {
+            self.report("C012", format!("a contract cannot call `{name}`, because it changes `{}`", self.source(arg)), at, None);
+        }
     }
 
     fn wrong_argument(&mut self, name: &str, takes: &str, arg: typed::ExprId, ty: TyId) {

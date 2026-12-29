@@ -13,21 +13,29 @@
 //   Every operation has its own temporary, because C does not fix the order of
 //   operands, and because deep nesting would break Clang's limit on parentheses.
 // - A path is not copied, although C reads it later than Vet does. This is safe only if
-//   no later part of the same expression, range or call changes the variable. The one
-//   thing that can is `take`. So a plain value that is still a path must go into a
-//   temporary when a later part takes its variable: rule O10 of
-//   `docs/plan-ownership.md`. So `len(t)` and each number inside an owned value always
-//   go into one. A larger plain part of an owned value stays a path: a `take` leaves
-//   the bytes of the variable as they are, and only texts are elsewhere. Lists will
-//   need more. `own.rs` refuses a call that takes and looks (C018).
+//   no later part of the same expression, range or call changes the variable: rule O10 of
+//   `docs/plan-ownership.md`. Two things can. For an `edit`, `value_before` puts the path
+//   into a temporary, and `call` does it for an argument that is passed as a pointer
+//   next to an `edit` of the same variable, before or after it. For a `take`, `len(t)`
+//   and each number inside an owned value always go into a temporary. A larger plain
+//   part of an owned value stays a path: a `take` leaves the bytes of the variable as
+//   they are, and only texts are elsewhere. Lists will need more. Owned values need
+//   nothing here, because `own.rs` refuses a call that changes one and looks at it (C018).
+// - The parts of an array, struct or variant go into their place one after the other
+//   (`into`), and each index into a temporary, so for these O10 needs nothing.
 // - `value` of an owned expression returns the place of a value that waits for an
 //   owner, and `look` returns a look at it. `emit_own.rs` explains who frees it.
 // - `into` builds an array, struct or variant directly in the variable that keeps
 //   it. A value can use 1 MiB, and the stack must not hold it twice. Only its owned
 //   parts are temporaries until all of them are ready, because a `?` in a later part
 //   must free them.
-// - An argument of more than 16 bytes is passed as a pointer. The called function
-//   cannot change a parameter, and the caller waits, so nobody sees the difference.
+// - An argument of more than 16 bytes is passed as a pointer. The called function cannot
+//   change such a parameter, and the caller waits, so nobody sees the difference.
+// - An `edit` parameter is a pointer to the variable of the caller for each type, also for
+//   an Int. `place` writes the argument, and never a temporary, which would lose the
+//   change. All pointers are `restrict`: no two arguments of a call have the same value,
+//   because of C018 and the temporaries above. A mistake there shows only in optimized
+//   code, and no sanitizer finds it.
 //
 // Names in C:
 //   v_NAME        function, field or variant of the user
@@ -53,7 +61,8 @@ use crate::ast::{BinOp, UnOp};
 use crate::interp::{is_literal, source_text};
 use crate::lexer::{Source, Span};
 use crate::report::{to_text, visible, Report};
-use crate::rules::children;
+use crate::own::{changes, place_of};
+use crate::rules::{children, has_edit, uses_local};
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
 use std::fmt::Write;
@@ -509,8 +518,8 @@ impl<'a> Emitter<'a> {
     fn int_site(&mut self, code: &'static str, message: String, id: ExprId, operands: &[ExprId]) -> String {
         let head = self.head(code, message, self.span(id));
         let a = self.operand_line(operands[0]);
-        // `a * a` lists `a` once.
-        let b = operands.get(1).map(|e| self.operand_line(*e)).filter(|b| *b != a).unwrap_or_default();
+        // `a * a` lists `a` once, but two calls with an `edit` can give two values.
+        let b = operands.get(1).map(|e| (*e, self.operand_line(*e))).filter(|(e, b)| *b != a || has_edit(self.p, *e)).map_or(String::new(), |(_, b)| b);
         let blame = self.blame();
         self.site(&head, [&a, &b], &blame)
     }
@@ -653,7 +662,12 @@ impl<'a> Emitter<'a> {
         let p = self.p;
         p.funcs[f as usize].params.iter().enumerate().map(|(i, l)| {
             let name = format!("v{i}_{}", l.name);
-            if l.hold == Hold::Look { self.look_param(l.ty, &name) } else { self.param(l.ty, &name) }
+            match l.hold {
+                Hold::Look => self.look_param(l.ty, &name),
+                Hold::Own => self.param(l.ty, &name),
+                // `restrict` is true because of rule O8 and the copies in `call`.
+                Hold::Edit => format!("{} *restrict {name}", self.type_name(l.ty)),
+            }
         }).collect()
     }
 
@@ -844,7 +858,7 @@ impl<'a> Emitter<'a> {
                 self.loop_body(body, exit_frees);
             }
             TStmtKind::For { local, start, end, body, exit_frees } => {
-                let start = self.value(*start);
+                let start = self.value_before(*start, &[*end]);
                 let end = self.value(*end);
                 let (name, last) = (self.local(*local), format!("t{}", self.number()));
                 // `end` can be a variable that the body changes, so the loop has a
@@ -982,9 +996,8 @@ impl<'a> Emitter<'a> {
         1 + self.p.funcs[self.func as usize].errors.iter().position(|e| *e == id).expect("the checker knows the errors of a function")
     }
 
-    /// `frees` is what is left of the old value of a variable. A field or an element is
-    /// always whole, so its old value is freed here.
-    fn assign(&mut self, place: &Place, value: ExprId, frees: &[OwnPath]) {
+    /// The C place of an assignment or an `edit`, and its type. Its indexes are ready.
+    fn place(&mut self, place: &Place) -> (String, TyId) {
         let root = &self.p.funcs[self.func as usize].locals[place.local as usize];
         let mut target = self.local(place.local);
         let (mut ty, mut name) = (root.ty, root.name.clone());
@@ -1002,11 +1015,21 @@ impl<'a> Emitter<'a> {
             ty = step.ty;
             name = self.text(step.span);
         }
-        // `a = [a[1], a[0]]` must read the old elements, so it is built elsewhere.
-        // If the value stops early, no code can see the half-built target: either the
-        // program ends or the function returns.
+        (target, ty)
+    }
+
+    /// `frees` is what is left of the old value of a variable. A field or an element is
+    /// always whole, so its old value is freed here.
+    fn assign(&mut self, place: &Place, value: ExprId, frees: &[OwnPath]) {
+        let (target, ty) = self.place(place);
+        // `a = [a[1], a[0]]` must read the old elements, and in `a = change(edit a)` the
+        // function has a pointer to `a`, so these are built elsewhere (`uses_local`). If the
+        // value stops early, no code can see a half-built variable: either the program ends
+        // or the function returns. But the caller sees the target of an `edit` parameter
+        // after an error, so a value with a `?` is built elsewhere too.
         let is_owned = self.p.is_owned(ty);
-        if !self.is_simple(ty) && !is_owned && !self.reads(value, place.local) {
+        let is_seen = self.p.funcs[self.func as usize].locals[place.local as usize].hold == Hold::Edit && self.can_leave(value);
+        if !self.is_simple(ty) && !is_owned && !is_seen && !uses_local(self.p, value, place.local) {
             return self.into(value, &target);
         }
         // An owned value is always finished first: it can read the old one, which ends
@@ -1023,8 +1046,9 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn reads(&self, id: ExprId, local: LocalId) -> bool {
-        matches!(self.p.exprs[id as usize].kind, TExprKind::Local(l) if l == local) || children(self.p, id).iter().any(|c| self.reads(*c, local))
+    /// Whether a `?` in the expression can end the function.
+    fn can_leave(&self, id: ExprId) -> bool {
+        matches!(self.p.exprs[id as usize].kind, TExprKind::Try { .. }) || children(self.p, id).iter().any(|c| self.can_leave(*c))
     }
 
     // ------------------------------------------------------------ match
@@ -1146,6 +1170,9 @@ impl<'a> Emitter<'a> {
         let func = &self.p.funcs[self.func as usize];
         let local = &func.locals[l as usize];
         let name = format!("v{l}_{}", local.name);
+        if local.hold == Hold::Edit {
+            return format!("(*{name})");
+        }
         if (l as usize) < func.params.len() { self.param_place(local.ty, &name) } else { name }
     }
 
@@ -1157,9 +1184,21 @@ impl<'a> Emitter<'a> {
         let f = &p.funcs[*func as usize];
         let mut given: Vec<String> = vec![];
         let mut kept: Vec<String> = vec![];
-        for (a, l) in args.iter().zip(&f.params) {
+        // The variables that the called function changes while it runs.
+        let edited: Vec<LocalId> = args.iter().filter_map(|a| if let TExprKind::Edit { place, .. } = &p.exprs[*a as usize].kind { Some(place.local) } else { None }).collect();
+        for (i, (a, l)) in args.iter().zip(&f.params).enumerate() {
+            if let TExprKind::Edit { place, .. } = &p.exprs[*a as usize].kind {
+                // The place itself: a temporary would lose the change.
+                let place = self.place(place).0;
+                given.push(format!("&{place}"));
+                continue;
+            }
             let looks = p.is_owned(l.ty) && l.hold == Hold::Look;
-            let value = if looks { self.look(*a) } else { self.value(*a) };
+            let mut value = if looks { self.look(*a) } else { self.value_before(*a, &args[i + 1..]) };
+            // The called function would see its own change through the other pointer.
+            if self.by_pointer(l.ty) && self.path_of(*a, &value).is_some_and(|l| edited.contains(&l)) {
+                value = self.temp(l.ty, &value);
+            }
             given.push(self.arg(l.ty, &value));
             if p.is_owned(l.ty) && !looks {
                 kept.push(value);
@@ -1219,6 +1258,24 @@ impl<'a> Emitter<'a> {
             self.alive.push((ty, ok.clone()));
         }
         ok
+    }
+
+    /// The variable that `value`, the C text of the plain expression `id`, reads when C
+    /// comes to it. `None` if the text is a temporary or a number.
+    fn path_of(&self, id: ExprId, value: &str) -> Option<LocalId> {
+        let e = &self.p.exprs[id as usize];
+        let is_temporary = value.starts_with('t') && value[1..].bytes().all(|b| b.is_ascii_digit());
+        if self.p.is_owned(e.ty) || is_temporary { None } else { place_of(self.p, id).map(|place| place.local) }
+    }
+
+    /// `value` of an expression that Vet runs before the expressions `later`. Rule O10: if
+    /// one of them edits the variable that the value still reads, the value is read now.
+    /// A `take` needs no care here, see the top of this file.
+    fn value_before(&mut self, id: ExprId, later: &[ExprId]) -> String {
+        let value = self.value(id);
+        let Some(local) = self.path_of(id, &value) else { return value };
+        let is_edited = later.iter().flat_map(|l| changes(self.p, *l, false)).any(|c| c.is_edit && c.place.local == local);
+        if is_edited { self.temp(self.p.exprs[id as usize].ty, &value) } else { value }
     }
 
     /// Writes the code that computes the expression, and returns C text for its
@@ -1296,7 +1353,7 @@ impl<'a> Emitter<'a> {
             }
             TExprKind::Binary { op, lhs, rhs, .. } => {
                 let looks = p.is_owned(p.exprs[*lhs as usize].ty);
-                let a = if looks { self.look(*lhs) } else { self.value(*lhs) };
+                let a = if looks { self.look(*lhs) } else { self.value_before(*lhs, &[*rhs]) };
                 let b = if looks { self.look(*rhs) } else { self.value(*rhs) };
                 self.binary(id, *op, (*lhs, &a), (*rhs, &b))
             }
@@ -1314,9 +1371,17 @@ impl<'a> Emitter<'a> {
                     self.line(&format!("vet_print_text({});", sized(&format!("{text}\n"))));
                     return String::new();
                 }
+                if let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind {
+                    let place = self.place(place).0;
+                    let more = self.look(args[1]);
+                    let append = self.append(&place, &more, e.span);
+                    self.line(&append);
+                    return String::new();
+                }
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
+                    Builtin::Append => unreachable!("its first argument is an `edit`"),
                     Builtin::Copy => {
                         let copy = self.copy_value(ty, &v, e.span);
                         self.owned_temp(ty, &copy)
@@ -1351,6 +1416,7 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            TExprKind::Edit { .. } => unreachable!("`call` and `append` write the place of an `edit`"),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
     }

@@ -18,7 +18,8 @@
 // - Evaluation is left to right. Fields of a struct literal are kept in source
 //   order for this reason, each with its field number. An assignment evaluates
 //   and range-checks each index of its place from left to right, then
-//   evaluates the value, then stores.
+//   evaluates the value, then stores. An `Edit` finds its place when its turn comes,
+//   and the called function gets it when all arguments are there.
 // - Each owned value (`Program::owned`) has one owner at each point. `own.rs` checks
 //   that and then writes into the tree where values are freed: `TStmtKind::Free`,
 //   `frees` and `exit_frees`. Both engines only follow these lists. A program
@@ -128,7 +129,8 @@ pub struct Local {
     pub hold: Hold,
 }
 
-/// What a function may do with the value of a local. It matters only for owned types.
+/// What a function may do with the value of a local. Apart from `Edit`, it matters only for
+/// owned types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
     /// The function owns the value: a `let`, a `var` or a `take` parameter, or a name in
@@ -138,11 +140,19 @@ pub enum Hold {
     /// The value belongs to something else: a `read` parameter, a name of a loop, or a
     /// name in a pattern when the `match` looks into a variable or a temporary.
     Look,
-    /// An `edit` parameter.
+    /// An `edit` parameter. The place belongs to the caller. The function can change it,
+    /// also when the type is plain, and an owned value must be there at each way out.
     Edit,
 }
 
-/// A variable, or a part of it, that a function owns.
+impl Local {
+    /// Whether an assignment and `edit` work on it.
+    pub fn can_change(&self) -> bool {
+        self.is_var || self.hold == Hold::Edit
+    }
+}
+
+/// A variable, or a part of it, that a function owns or has as `edit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnPath {
     pub local: LocalId,
@@ -184,8 +194,8 @@ pub struct Contract {
     pub span: Span,
 }
 
-/// Without `fails`, `expr` is a `Bool` and must be true. With it, `expr` can
-/// have any type, `UNIT` included, and must fail with that error type and
+/// Without `fails`, `expr` is a `Bool` and must be true, or it is `UNIT` and must end
+/// normally. With it, `expr` can have any type and must fail with that error type and
 /// variant number. Calls in `expr` can fail without `Try` or `Catch`. An
 /// example cannot read the parameters.
 #[derive(Clone, Debug)]
@@ -232,7 +242,8 @@ pub enum TStmtKind {
     Free(Vec<OwnPath>),
 }
 
-/// The target of an assignment: a `var`, then fields and elements of it.
+/// The target of an assignment or an `Edit`: a `var` or an `edit` parameter, then fields
+/// and elements of it.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub local: LocalId,
@@ -285,6 +296,15 @@ pub enum Builtin {
     Copy,
     /// The text that `print` shows for an `Int`, a `Float` or a `Bool`.
     ToText,
+    /// Puts the second text after the first one, which is an `Edit`. Gives no value.
+    Append,
+}
+
+impl Builtin {
+    /// What the function does with each argument, in order.
+    pub fn holds(self) -> &'static [Hold] {
+        if self == Builtin::Append { &[Hold::Edit, Hold::Look] } else { &[Hold::Look] }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +335,10 @@ pub enum TExprKind {
     Builtin { func: Builtin, args: Vec<ExprId> },
     /// `take x`: the value moves out of the variable. The operand is a `Local`.
     Take(ExprId),
+    /// `edit x.y`, only as an argument for a parameter with `Hold::Edit`. The called
+    /// function changes the place itself. With `init`, which exists only in an example,
+    /// the place is a hidden variable that first gets this value.
+    Edit { place: Place, init: Option<ExprId> },
     /// `call?`. The operand is always a `Call`. `frees` is for the error.
     Try { call: ExprId, frees: Vec<OwnPath> },
     /// `call` is always a `Call`. The arms cover all its errors. `frees` is for the

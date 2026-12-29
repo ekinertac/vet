@@ -1,5 +1,6 @@
-// Compile errors of ownership: who owns a value, when it is gone, and which words a
-// program needs (C016, C017, C018, and the part of C021 that needs types). And random
+// Compile errors of ownership: who owns a value, when it is gone, who can change it, and
+// which words a program needs (C016, C017, C018, the part of C021 that needs types, and
+// C003, C009 and C012 for `edit`). And random
 // programs, which find a rule that is missing and memory that is freed wrongly.
 // `docs/plan-ownership.md` has the rules (O1 to O13) and the names of the test rows.
 //
@@ -8,9 +9,10 @@
 //
 // - `HELPERS` stands after each program with a mistake, so line 1 is the first line of
 //   the test.
-// - `random_program` writes programs. To add forms, write a `Group` and add it to
-//   `GROUPS` and `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`. A
-//   new owned type also needs a row in `owned_type`, a choice in `any_type`, a contract
+// - `written` writes programs. To add forms, write a `Group` and add it to `GROUPS` and
+//   `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`. A form that breaks a
+//   rule in each program goes into `Writer::broken`, so the loss of the rule shows also
+//   where no output changes. A new type also needs a row in `owned_type`, a choice in `any_type`, a contract
 //   in `part_clause`, and its parts in `PARTS`.
 // - Only native code can lose or reuse memory, and only if the text owns some. So most
 //   random texts are made when the program runs, and literals are rare.
@@ -695,12 +697,311 @@ fn fail_follows_return() {
     ok(&program("Bad.Named { name: make() }"));
 }
 
+// ---------------------------------------------------------------- `edit`
+
+/// Functions that change a value. Stands after the program, with `TYPES`.
+const EDITS: &str = "\
+fn bump(edit n: Int) -> Int {
+  n = n + 1;
+  return n;
+}
+fn cut(edit t: Text) -> Int {
+  let old = len(t);
+  t = \"\";
+  return old;
+}
+fn grow(edit t: Text, read more: Text) {
+  append(edit t, more);
+}
+fn two(edit a: Int, edit b: Int) {
+  a = b;
+}
+fn pay(edit a: User, edit b: User, n: Int) {
+  a.age = b.age - n;
+}
+fn change(edit xs: [Int; 3]) -> Int {
+  xs[0] = xs[1];
+  return xs[2];
+}
+fn sum(a: [Int; 3], n: Int) -> Int {
+  return a[0] + n;
+}
+fn all(edit xs: [Int; 3], x: Int, n: Int) -> Int {
+  xs[0] = x + n;
+  return n;
+}
+fn trim(edit t: Text, n: Int) {
+  t = to_text(n);
+}
+fn next_state(edit s: State) -> Int {
+  s = State.Empty;
+  return 1;
+}
+fn cut_names(edit a: [Text; 3]) -> Int {
+  a[0] = \"\";
+  return 0;
+}
+fn change_load(edit l: Load) -> Int {
+  l.note = \"\";
+  return 0;
+}
+fn add(take t: Text) -> Text
+  errors E
+{
+  if len(t) > 9 {
+    fail E.A;
+  }
+  return take t;
+}
+fn next(n: Int) -> Int
+  errors E
+{
+  if n > 9 {
+    fail E.B;
+  }
+  return n;
+}
+";
+
+/// `typed` with `var n2`, `var xs: [Int; 3]`, `var users: [User; 2]` and `EDITS`.
+fn edits(text: &str) -> String {
+    typed(&format!("  var n2 = n; var xs = [n, 2, 3]; var users = [make_user(), make_user()];\n{text}\n  return 1;")) + EDITS
+}
+
+/// A program that begins with a function of its own.
+fn with_edits(text: &str) -> String {
+    format!("{text}{TYPES}{EDITS}")
+}
+
+const LET_FIRST: &str = "store the inner result in a `let` first";
+
+#[test]
+fn edit_needs_a_var() {
+    ok(&edits("  let x = bump(edit n2) + bump(edit xs[1]) + bump(edit u.age) + bump(edit users[n].age) + cut(edit users[0].name) + cut(edit a[2]);"));
+    ok(&with_edits("fn f(edit t: Text, edit n: Int, edit l: Load) -> Int {\n  grow(edit t, \"a\");\n  return bump(edit n) + bump(edit l.sizes[n]) + cut(edit l.note);\n}\n"));
+    one(&edits("  let x = 1;\n  let y = bump(edit x);"), "C009", 4, "`x` is declared with `let`, so it cannot change", "write `var x` on line 3");
+    one(&edits("  let x = bump(edit n);"), "C009", 3, "`n` is a parameter, so it cannot change", "copy it first: `var new_n = n;`");
+    // Row F3: this costs nothing.
+    one(&with_edits("fn f(take out: Text) -> Int {\n  return cut(edit out);\n}\n"), "C009", 2, "`out` is a parameter, so it cannot change", "write `var new_out = take out;`");
+    one(&with_edits("fn f(read out: Load) -> Int {\n  return cut(edit out.note);\n}\n"), "C009", 2, "`out` is a parameter, so it cannot change", "copy it first: `var new_out = copy(out);`");
+    let made = "this value is temporary, so a change of it has no effect";
+    // The parser refuses the values that do not begin with a name.
+    for value in ["make_user().age", "bump(edit n2)", "make_load().sizes[0]"] {
+        one(&edits(&format!("  let x = bump(edit {value});")), "C009", 3, made, "store it in a `var` first");
+    }
+    one(&edits("  match s {\n    State.Named { name } => {\n      let x = cut(edit name);\n    }\n    _ => {\n    }\n  }"), "C009", 5, "`name` is set by a loop or a pattern, so it cannot change", "copy it first: `var new_name = copy(name);`");
+}
+
+#[test]
+fn edit_is_repeated_in_the_call() {
+    one(&edits("  let x = bump(n2);"), "C021", 3, "`bump` changes `n2`", "write `edit n2`");
+    one(&edits("  let x = cut(a[n]);"), "C021", 3, "`cut` changes `a[n]`", "write `edit a[n]`");
+    one(&edits("  grow(u.name, \"a\");"), "C021", 3, "`grow` changes `u.name`", "write `edit u.name`");
+    one(&edits("  let x = cut(take t2);").replace("var n2", "var t2 = \"\"; var n2"), "C021", 3, "`cut` changes `t2`", "write `edit t2`");
+    one(&edits("  append(l.note, \"a\");"), "C021", 3, "`append` changes `l.note`", "write `edit l.note`");
+    one(&edits("  let x = bump(5);"), "C021", 3, "`bump` changes `5`", "store it in a `var` first, and pass that with `edit`");
+    one(&edits("  let x = mix(edit u.name, 1);"), "C021", 3, "`mix` does not change `u.name`", "remove `edit`");
+    one(&edits("  let x = sum(edit xs, 1);"), "C021", 3, "`sum` does not change `xs`", "remove `edit`");
+    one(&edits("  let x = len(edit u.name);"), "C021", 3, "`len` does not change `u.name`", "remove `edit`");
+    one(&edits("  grow(edit u.name, edit l.note);"), "C021", 3, "`grow` does not change `l.note`", "remove `edit`");
+    one(&edits("  append(edit u.name, edit l.note);"), "C021", 3, "`append` does not change `l.note`", "remove `edit`");
+    one(&edits("  let x = eat_user(edit u);"), "C021", 3, "`eat_user` takes `u`, and does not change it for the caller", "write `take u` to give it away, or `copy(u)`");
+    one(&edits("  let x = eat(edit u.name);"), "C021", 3, "`eat` takes `u.name`, and does not change it for the caller", "write `copy(u.name)`");
+    // A wrong word is the first mistake, so an overlap waits.
+    one(&edits("  let x = mix(edit u.name, len(u.name));"), "C021", 3, "`mix` does not change `u.name`", "remove `edit`");
+}
+
+#[test]
+fn append_checks_its_arguments() {
+    ok(&edits("  append(edit u.name, \"a\"); append(edit a[0], a[1] ); ").replace("a[1] )", "u.name)"));
+    one(&edits("  append(edit n2, \"a\");"), "C003", 3, "expected `Text`, found `Int`", "");
+    one(&edits("  append(edit u.name, 5);"), "C003", 3, "expected `Text`, found `Int`", "write `to_text(..)`");
+    one(&edits("  append(edit u.name);"), "C003", 3, "`append` takes 2 arguments, found 1", "write `append(edit text, more)`");
+    one(&edits("  let x = append(edit u.name, \"a\");"), "C003", 3, "this gives no value, because the function has no result type", "");
+    one(&edits("  append(edit u.name, take u2);").replace("var n2", "var u2 = \"\"; var n2"), "C021", 3, "`append` only looks at `u2`, so `take` would throw it away", "remove `take`");
+    one(&edits("  let x = u.name + l.note;"), "C003", 3, "`+` works on `Int` and `Float`, not on `Text`", "write `append(edit u.name, l.note)`");
+    one(&edits("  let x = \"a\" + u.name;"), "C003", 3, "`+` works on `Int` and `Float`, not on `Text`", "store the first text in a `var` and write `append(edit .., u.name)`");
+}
+
+/// Rows H1c and H1g, and the other parts of O8.1.
+#[test]
+fn edit_overlaps_another_argument() {
+    for (call, message, fix) in [
+        // H1c, H1a.
+        ("append(edit u.name, u.name);", "`edit u.name` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
+        ("grow(edit u.name, u.name);", "`edit u.name` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
+        ("trim(edit x, eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
+        ("trim(edit x, cut(edit x));", "`edit x` and `edit x` overlap in this call", LET_FIRST),
+        ("let y = mix(x, cut(edit x));", "`edit x` and `x` overlap in this call", LET_FIRST),
+        ("let y = mix(u.name, change_user(edit u));", "`edit u` and `u.name` overlap in this call", LET_FIRST),
+        // For `edit` the type does not matter.
+        ("two(edit n2, edit n2);", "`edit n2` and `edit n2` overlap in this call", "pass `edit n2` once"),
+        ("let y = plus(edit n2, bump(edit n2));", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
+        ("let y = plus_first(bump(edit n2), edit n2);", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
+        ("let y = all(edit xs, 1, bump(edit xs[0]));", "`edit xs[0]` and `edit xs` overlap in this call", LET_FIRST),
+        // Two elements.
+        ("pay(edit users[0], edit users[1], 5);", "`edit users[1]` and `edit users[0]` overlap in this call", "pass `edit users` and both indexes"),
+        ("two(edit xs[n], edit xs[1]);", "`edit xs[1]` and `edit xs[n]` overlap in this call", "pass `edit xs` and both indexes"),
+        ("two(edit l.sizes[0], edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l.sizes[0]` overlap in this call", "pass `edit l.sizes` and both indexes"),
+        ("let y = load_and(edit l, edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l` overlap in this call", "pass `edit l` once"),
+    ] {
+        let more = "fn change_user(edit u: User) -> Int {\n  u.age = 1;\n  return 1;\n}\nfn plus(edit a: Int, b: Int) -> Int {\n  a = b;\n  return b;\n}\nfn plus_first(b: Int, edit a: Int) -> Int {\n  a = b;\n  return b;\n}\nfn load_and(edit l: Load, edit n: Int) -> Int {\n  l.note = \"\";\n  n = 1;\n  return n;\n}\n";
+        one(&(edits(&format!("  var x = make();\n  {call}")) + more), "C018", 4, message, fix);
+    }
+}
+
+#[test]
+fn edit_overlaps_an_operand() {
+    one(&edits("  let x = u.name == cut_and_give(edit u.name);").replace("var n2", "var n2").replace("fn bump", "fn cut_and_give(edit t: Text) -> Text {\n  t = \"\";\n  return \"\";\n}\nfn bump"), "C018", 3, "`edit u.name` and `u.name` overlap in this comparison", LET_FIRST);
+    // A plain operand is read when its turn comes.
+    ok(&edits("  let x = n2 + bump(edit n2); let y = u.age == bump(edit u.age); let z = len(u.name) + cut(edit u.name);"));
+}
+
+#[test]
+fn edit_inside_a_place() {
+    let index = |a: &str, b: &str| format!("`edit {a}` and `{b}` overlap in this index");
+    one(&edits("  let x = xs[change(edit xs)];"), "C018", 3, &index("xs", "xs"), LET_FIRST);
+    one(&edits("  let x = xs[bump(edit xs[0])];"), "C018", 3, &index("xs[0]", "xs"), LET_FIRST);
+    one(&edits("  xs[change(edit xs)] = 1;"), "C018", 3, &index("xs", "xs"), LET_FIRST);
+    one(&edits("  let x = bump(edit xs[change(edit xs)]);"), "C018", 3, &index("xs", "xs"), LET_FIRST);
+    one(&edits("  let x = cut(edit a[cut_names(edit a)]);"), "C018", 3, &index("a", "a"), LET_FIRST);
+    let target = |a: &str, b: &str| format!("`edit {a}` and `{b}` overlap in this assignment");
+    one(&edits("  xs[0] = change(edit xs);"), "C018", 3, &target("xs", "xs[0]"), LET_FIRST);
+    one(&edits("  l.sizes[0] = change_load(edit l);"), "C018", 3, &target("l", "l.sizes[0]"), LET_FIRST);
+    one(&edits("  a[0] = to_text(cut_names(edit a));"), "C018", 3, &target("a", "a[0]"), LET_FIRST);
+    // A field is found after the value. An index is read before it.
+    ok(&edits("  u.age = bump(edit u.age); l.sizes[n2] = bump(edit n2); xs[0] = bump(edit l.sizes[0]);"));
+    ok(&edits("  let x = xs[bump(edit l.sizes[0])] + l.sizes[cut(edit l.note)];"));
+}
+
+/// Row N13 of the plan is in `tests/lists.rs`. Here: a name of a pattern looks into the
+/// value that changes.
+#[test]
+fn edit_inside_a_match() {
+    let message = "`s` cannot change while the `match` on line 2 reads it";
+    let program = |text: &str| text.to_string() + EDITS;
+    one(&program(&case("s", "Named { name }", "let x = next_state(edit s);")), "C018", 4, message, "write `match copy(s)`");
+    one(&program(&value_case("s", "Named { name }", "next_state(edit s) + len(name)")), "C018", 2, message, "write `match copy(s)`");
+    one(&program(&case("l.state", "Named { name }", "let x = change_load(edit l);")), "C018", 4, "`l` cannot change while the `match` on line 2 reads `l.state`", "write `match copy(l.state)`");
+    ok(&program(&case("copy(s)", "Named { name }", "let x = next_state(edit s);")));
+    ok(&program(&case("s", "Sized { size }", "let x = next_state(edit s);")));
+    ok(&program(&case("l.state", "Named { name }", "let x = cut(edit l.note); append(edit l.note, name);")));
+}
+
+#[test]
+fn different_fields_do_not_overlap() {
+    ok(&edits("  grow(edit u.name, l.note); grow(edit l.note, u.name); two(edit u.age, edit n2); two(edit l.sizes[0], edit u.age);"));
+    ok(&with_edits("struct Pair {\n  a: Text,\n  b: Text,\n  n: Int,\n}\nfn f(edit p: Pair) -> Int {\n  append(edit p.a, p.b);\n  grow(edit p.b, p.a);\n  return mix(p.a, cut(edit p.b)) + mix(p.b, bump(edit p.n));\n}\n"));
+}
+
+#[test]
+fn elements_overlap_and_their_fields_do_not() {
+    ok(&edits("  append(edit users[0].name, to_text(users[0].age)); two(edit users[0].age, edit l.sizes[1]);"));
+    ok(&with_edits("struct Pair {\n  a: Text,\n  b: Text,\n}\nfn f(edit ps: [Pair; 2]) {\n  append(edit ps[0].a, ps[1].b);\n}\n"));
+    one(&edits("  append(edit users[0].name, users[1].name);"), "C018", 3, "`edit users[0].name` and `users[1].name` overlap in this call", "store `copy(users[1].name)` in a `let` first");
+    one(&edits("  append(edit a[0], a[1]);"), "C018", 3, "`edit a[0]` and `a[1]` overlap in this call", "store `copy(a[1])` in a `let` first");
+}
+
+/// A plain value is copied when its turn comes. Row N11 is in `tests/lists.rs`.
+#[test]
+fn plain_arguments_do_not_overlap() {
+    ok(&edits("  let x = all(edit xs, xs[0], len(xs)); let y = sum(xs, change(edit xs)); let z = bump(edit n2) + bump(edit n2);"));
+    ok(&with_edits("fn g(edit a: [Int; 3], b: [Int; 3], c: [Int; 3]) {\n  a = b;\n  a[1] = c[1];\n}\nfn f(edit xs: [Int; 3]) {\n  g(edit xs, xs, xs);\n}\n"));
+    ok(&edits("  trim(edit u.name, len(u.name)); trim(edit u.name, u.age);"));
+}
+
+/// O4, with rows F5 and N10.
+#[test]
+fn edit_parameter_is_complete_at_each_way_out() {
+    let program = |rest: &str| {
+        let errors = if rest.contains("?") || rest.contains("fail") { "errors E" } else { "" };
+        with_edits(&format!("fn f(edit t: Text, n: Int) -> Int\n  {errors}\n{{\n  {rest}\n}}\n"))
+    };
+    let fix = |line: u32| format!("write `copy(t)` on line {line}, or give `t` a new value first");
+    one(&program("let x = eat(take t);\n  return x;"), "C017", 5, "`t` has no value at this `return`", &fix(4));
+    one(&program("return eat(take t) + next(n)?;"), "C017", 4, "`t` has no value at this `?`", "calculate `next(n)?` in a `let` before the `take`");
+    one(&program("if n > 0 {\n    let x = eat(take t);\n    fail E.A;\n  }\n  return next(n)?;"), "C017", 6, "`t` has no value at this `fail`", &fix(5));
+    one(&program("let x = eat(take t);\n  let y = next(n)?;\n  t = \"\";\n  return x + y;"), "C017", 5, "`t` has no value at this `?`", &fix(4));
+    // F5 and N10.
+    one(&program("t = add(take t)?;\n  return 1;"), "C017", 4, "`t` has no value at this `?`", "pass `edit t`, so that it keeps a value after an error");
+    one(&program("let x = give(take t, next(n)?);\n  t = \"\";\n  return x;"), "C017", 4, "`t` has no value at this `?`", "calculate `next(n)?` in a `let` before the `take`");
+    ok(&program("let y = next(n)?;\n  let x = give(take t, y);\n  t = \"\";\n  return x;"));
+    ok(&program("t = add(take t) catch {\n    _ => \"\",\n  };\n  return 1;"));
+    ok(&program("t = same(take t);\n  t = same(same(take t));\n  let old = take t;\n  t = \"\";\n  if n > 0 {\n    let more = take t;\n    t = take old;\n    return eat(take more);\n  }\n  return 1;"));
+    // The end of the body, and a way that never arrives there.
+    one(&with_edits("fn f(edit t: Text) {\n  let x = eat(take t);\n}\n"), "C017", 2, "`t` has no value at the end of `f`", &fix(2));
+    ok(&with_edits("fn f(edit t: Text, ok: Bool) {\n  while true {\n    let x = eat(take t);\n    t = make();\n    if ok {\n      return;\n    }\n  }\n}\n"));
+    one(&with_edits("fn f(edit t: Text) -> Text {\n  return take t;\n}\n"), "C017", 2, "`t` has no value at this `return`", &fix(2));
+    one(&with_edits("fn f(edit t: Text, ok: Bool) {\n  if ok {\n    let x = eat(take t);\n  }\n}\n"), "C017", 3, "`t` has no value at the end of `f`", &fix(3));
+    // A variable of the function can stay without a value.
+    ok(&with_edits("fn f(take first: Text) -> Int\n  errors E\n{\n  var t = take first;\n  t = add(take t)?;\n  return give(take t, next(1)?);\n}\n"));
+    one(&with_edits("fn f(edit l: Load) {\n  let x = take l.note;\n}\n"), "C021", 2, "`l.note` is a part of `l`, and `take` moves only a whole variable", "write `copy(l.note)`");
+    one(&with_edits("fn f(edit t: Text) -> Text {\n  return t;\n}\n"), "C016", 2, NOT_COPIED, "write `copy(t)`");
+}
+
+/// Row F1: the change of the caller's variable after a `take`.
+#[test]
+fn edit_needs_a_value() {
+    one(&edits("  let old = take u;\n  let x = cut(edit u.name);"), "C017", 4, "`u` was taken on line 3", "write `copy(u)` on line 3, or give `u` a new value first");
+    one(&edits("  let old = take u; let x = bump(edit u.age);"), "C017", 3, "`u` was taken on line 3", "write `copy(u)` on line 3, or give `u` a new value first");
+    ok(&edits("  let old = take u; u = take users[0];").replace("take users[0]", "make_user(); let x = cut(edit u.name)"));
+}
+
+#[test]
+fn contract_cannot_edit() {
+    let program = |clause: &str| with_edits(&format!("fn f(edit n: Int, edit t: Text) -> Int\n  {clause}\n{{\n  t = \"\";\n  return bump(edit n);\n}}\n"));
+    let message = "a contract cannot change a value";
+    for clause in ["requires bump(edit n) > 0", "ensures bump(edit n) > 0", "ensures cut(edit t) > 0", "requires eat(take t) > 0"] {
+        let fix = if clause.contains("take") { "write `copy(t)`" } else { "" };
+        one(&program(clause), "C012", 2, message, fix);
+    }
+    one(&program("requires append(edit t, \"\")"), "C012", 2, message, "");
+    one(&program("requires grow(edit t, \"\")"), "C012", 2, message, "");
+    one(&program("requires bump(n) > 0"), "C012", 2, "a contract cannot call `bump`, because it changes `n`", "");
+    one(&program("requires append(t, \"a\")"), "C012", 2, "a contract cannot call `append`, because it changes `t`", "");
+    // `ensures` reads the new value.
+    ok(&program("requires n > 0 && len(t) > 0\n  ensures n == result && len(t) == 0"));
+}
+
+#[test]
+fn example_edits_a_made_value() {
+    let program = |clause: &str| with_edits(&format!("fn f(edit n: Int, edit t: Text)\n  {clause}\n{{\n  t = \"\";\n  n = 1;\n}}\nfn g(edit xs: [Int; 2]) -> Int\n  example g(edit [2, 1]) == 1\n{{\n  return xs[1];\n}}\n"));
+    ok(&program("example f(edit -5, edit \"a\")"));
+    ok(&program("example f(edit bump(edit 5), edit make_user().name)").replace("make_user().name", "copy(make_user().name)"));
+    ok(&program("example append(edit \"a\", \"b\")"));
+    one(&program("example f(edit n, edit \"a\")"), "C002", 2, "an `example` cannot read the parameter `n`", "write a value, because an example chooses its own inputs");
+    one(&program("example f(5, edit \"a\")"), "C021", 2, "`f` changes `5`", "write `edit 5`");
+    one(&program("example 5"), "C003", 2, "expected `Bool`, found `Int`", "");
+    one(&program("example f(edit 1, edit make_user().name)"), "C016", 2, &is_owned("make_user().name"), "write `copy(make_user().name)`");
+}
+
+/// The fix for the part that stays without a word corrects both, so it is the only one.
+#[test]
+fn a_part_of_a_taken_value_gets_one_report() {
+    one(&typed("  return mix(u.name, eat((take u).name));"), "C016", 2, &is_owned("(take u).name"), "write `copy(u.name)`");
+    one(&typed("  if u.name == same((take u).name) {\n  }\n  return 1;"), "C016", 2, &is_owned("(take u).name"), "write `copy(u.name)`");
+    ok(&typed("  return mix(u.name, eat(copy(u.name)));"));
+    // The `take` works where a look is enough, so this one is an overlap.
+    one(&typed("  return mix(u.name, show((take u).name));"), "C018", 2, "`take u` and `u.name` overlap in this call", "write `show((copy(u)).name)`");
+}
+
+/// `return x;` in `Hold::Edit` and the rules about jumps work as for a variable.
+#[test]
+fn edit_parameters_in_loops_and_cases() {
+    let program = |rest: &str| with_edits(&format!("fn f(edit s: State, edit t: Text, n: Int) {{\n  {rest}\n}}\n"));
+    ok(&program("for i in 0..n {\n    if i == 3 {\n      let x = eat(take t);\n      t = \"\";\n      break;\n    }\n    append(edit t, \"a\");\n  }"));
+    one(&program("for i in 0..n {\n    if i == 3 {\n      let x = eat(take t);\n      break;\n    }\n  }"), "C017", 4, "`t` has no value at the end of `f`", "write `copy(t)` on line 4, or give `t` a new value first");
+    ok(&program("while eat(take t) > 0 {\n    t = \"\";\n  }\n  t = \"b\";"));
+    ok(&program("match take s {\n    State.Named { name } => {\n      s = State.Named { name: take name };\n    }\n    _ => {\n      s = State.Empty;\n    }\n  }"));
+    one(&program("match s {\n    State.Named { name } => {\n      s = State.Empty;\n    }\n    _ => {\n    }\n  }"), "C018", 4, "`s` cannot change while the `match` on line 2 reads it", "write `match copy(s)`");
+}
+
 // ---------------------------------------------------------------- random programs: the forms
 
 /// The groups of forms that a random program can have. A later task switches its group
 /// on in `FORMS` and adds it to `GROUPS`.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The groups without forms are for tasks A5 to A9.
+#[allow(dead_code)] // The groups without forms are for tasks A6 to A9.
 struct Forms {
     texts: bool,
     fields: bool,
@@ -711,7 +1012,7 @@ struct Forms {
     loops: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: false, parts: false, options: false, lists: false, loops: false };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: false, options: false, lists: false, loops: false };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -729,7 +1030,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -776,13 +1077,15 @@ const TEXTS: Group = Group {
 const USER: TyId = 6;
 const STATE: TyId = 7;
 const BOX: TyId = 8;
+const BIG: TyId = 9;
+const PACK: TyId = 10;
 /// After `[State; 2]`, which stands first.
-const NAMES: TyId = 10;
+const NAMES: TyId = 12;
 
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (1, 0, Writer::change_and_read)],
+    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (3, 0, Writer::change_and_read)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -835,9 +1138,45 @@ const FIELDS: Group = Group {
     ],
 };
 
+/// Changes of a variable inside an expression or by a function. The functions of
+/// `EDIT_TOOLS` come into the programs through `Writer::call`.
+const EDIT: Group = Group {
+    is_on: |f| f.edit,
+    statements: &[
+        (3, 0, Writer::append_to),
+        (3, 0, Writer::read_then_edit),
+        (2, 0, Writer::edit_and_look),
+        (2, 0, Writer::fill_big),
+    ],
+    gives: &[
+        (BIG, 2, 0, |w, _| Some(w.made(BIG))),
+        (BIG, 6, 0, |w, _| w.name_of(BIG)),
+        (BIG, 3, 0, |w, _| w.part(BIG)),
+        (BIG, 3, 1, |w, depth| Some(w.literal("Big", &[("a", INT), ("b", INT), ("c", INT), ("d", INT), ("e", INT)], depth))),
+        (BIG, 3, 1, |w, depth| w.call(BIG, depth, false)),
+        (BIG, 1, 1, |w, depth| Some(w.match_value(BIG, depth))),
+        (PACK, 2, 0, |w, _| Some(w.made(PACK))),
+        (PACK, 6, 0, |w, _| w.take(PACK)),
+        (PACK, 1, 0, |w, depth| Some(w.copy(PACK, depth))),
+        (PACK, 3, 1, |w, depth| Some(w.literal("Pack", &[("note", TEXT), ("big", BIG)], depth))),
+        (PACK, 3, 1, |w, depth| w.call(PACK, depth, false)),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(BIG, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(PACK, &["==", "!="], depth))),
+    ],
+    looks: &[
+        (PACK, 6, 0, |w, _| w.name_of(PACK)),
+        (PACK, 1, 0, |w, _| Some(w.made(PACK))),
+    ],
+};
+
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
 /// an index.
-const PARTS: [(TyId, TyId, &str); 9] = [
+const PARTS: [(TyId, TyId, &str); 14] = [
+    (BIG, INT, ".a"),
+    (BIG, INT, ".e"),
+    (PACK, TEXT, ".note"),
+    (PACK, BIG, ".big"),
+    (PACK, INT, ".big.c"),
     (USER, TEXT, ".name"),
     (USER, TEXT, ".nick"),
     (USER, INT, ".age"),
@@ -849,8 +1188,8 @@ const PARTS: [(TyId, TyId, &str); 9] = [
     (NAMES, TEXT, "[]"),
 ];
 
-/// What the writer needs for each owned type: its name, a function that makes a value
-/// from an Int, and one that prints all its texts.
+/// What the writer needs for each type except Int: its name, a function that makes a
+/// value from an Int, and one that prints all its parts.
 fn owned_type(ty: TyId) -> (&'static str, &'static str, &'static str) {
     match ty {
         TEXT => ("Text", "to_text", "print"),
@@ -858,8 +1197,15 @@ fn owned_type(ty: TyId) -> (&'static str, &'static str, &'static str) {
         STATE => ("State", "make_state", "show_state"),
         BOX => ("Box", "make_box", "show_box"),
         NAMES => ("[Text; 2]", "make_names", "show_names"),
-        _ => unreachable!("no owned type"),
+        BIG => ("Big", "make_big", "show_big"),
+        PACK => ("Pack", "make_pack", "show_pack"),
+        _ => unreachable!("a type without tools"),
     }
+}
+
+/// These have no `take`, `copy` or `read`.
+fn is_plain(ty: TyId) -> bool {
+    matches!(ty, INT | BIG)
 }
 
 /// Follows `TOOLS` in each program.
@@ -1001,9 +1347,182 @@ fn risky_state(read s: State, take t: Text) -> State
 }
 ";
 
+/// Functions that change values of their caller, after `FIELD_TOOLS`. `Big` has 40 bytes,
+/// so C passes it as a pointer. Those with a second argument change the first one and then
+/// print or return the other one, and `renewed` and its sisters give the old value in new
+/// memory: only then two names for one value are seen.
+const EDIT_TOOLS: &str = "\
+struct Big {
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+}
+struct Pack {
+  note: Text,
+  big: Big,
+}
+fn make_big(n: Int) -> Big {
+  return Big { a: n % 100, b: 1, c: 2, d: n % 7, e: 5 };
+}
+fn make_pack(n: Int) -> Pack {
+  return Pack { note: to_text(n), big: make_big(n + 1) };
+}
+fn show_big(b: Big) -> Int
+  effects Console
+{
+  print(b.a);
+  print(b.b * 1000000 + b.c * 10000 + b.d * 100 + b.e);
+  return b.a;
+}
+fn show_pack(read p: Pack) -> Int
+  effects Console
+{
+  print(p.note);
+  return show_big(p.big);
+}
+fn bump(edit n: Int) -> Int {
+  n = (n + 1) % 100;
+  return n;
+}
+fn trade(edit a: Int, edit b: Int) -> Int {
+  let kept = a;
+  a = b;
+  b = kept;
+  return a * 2 % 100 + b % 100;
+}
+fn bump_big(edit b: Big) -> Int {
+  b.a = (b.a + 1) % 100;
+  b.e = (b.e + b.a) % 100;
+  return b.e;
+}
+fn turned(edit b: Big) -> Big {
+  let was = b;
+  b = Big { a: was.e, b: was.d, c: was.c, d: was.b, e: was.a };
+  return was;
+}
+fn big_before(edit b: Big, was: Big) -> Int {
+  b.a = (b.a + 1) % 100;
+  return was.a * 100 + b.a;
+}
+fn big_after(was: Big, edit b: Big) -> Int {
+  b.a = (b.a + 1) % 100;
+  return was.a * 100 + b.a;
+}
+fn sum_big(b: Big, n: Int) -> Int {
+  return b.a % 100 + b.e % 100 + n % 100;
+}
+fn renewed(edit t: Text) -> Text {
+  let was = take t;
+  t = to_text(len(was) + 100);
+  return take was;
+}
+fn grow(edit t: Text, read more: Text) -> Int
+  effects Console
+{
+  if len(t) > 60 {
+    t = to_text(len(more));
+  }
+  append(edit t, \"+\");
+  print(more);
+  append(edit t, more);
+  return len(t);
+}
+fn cut(read more: Text, edit t: Text) -> Int
+  effects Console
+{
+  t = to_text(len(t));
+  append(edit t, \"-\");
+  print(more);
+  return len(more);
+}
+fn two(edit a: Text, edit b: Text)
+  effects Console
+{
+  a = to_text(len(b));
+  print(b);
+  append(edit b, a);
+  print(a);
+}
+fn risky_grow(edit t: Text, n: Int) -> Int
+  errors E
+{
+  t = to_text(n);
+  if n % 3 == 1 {
+    fail E.Stop { at: n };
+  }
+  append(edit t, \"!\");
+  return len(t);
+}
+fn risky_number(n: Int) -> Int
+  errors E
+{
+  if n % 2 == 0 {
+    fail E.Full;
+  }
+  return n % 100;
+}
+fn risky_big(edit b: Big, n: Int) -> Int
+  errors E
+{
+  b = Big { a: 77, b: risky_number(n)?, c: 3, d: 4, e: 5 };
+  return b.b;
+}
+fn renewed_user(edit u: User) -> User {
+  let was = copy(u);
+  u.name = to_text(len(u.nick) + 200);
+  u.age = (u.age + 1) % 100;
+  return take was;
+}
+fn age_up(edit u: User, read t: Text) -> Int
+  effects Console
+{
+  u.age = (u.age + 1) % 100;
+  u.nick = to_text(u.age);
+  print(t);
+  return u.age;
+}
+fn next_state(edit s: State) -> Text {
+  let was = match s {
+    State.Empty => \"empty\",
+    State.Named { name } => copy(name),
+    State.Full { note } => copy(note),
+  };
+  s = make_state(len(was));
+  return take was;
+}
+fn swapped(edit s: State, take other: State) -> State {
+  let was = take s;
+  s = take other;
+  return take was;
+}
+fn renewed_names(edit all: [Text; 2]) -> [Text; 2] {
+  let was = take all;
+  all = make_names(len(was[0]) + 300);
+  return take was;
+}
+fn change_names(edit all: [Text; 2]) -> Int {
+  all[1] = to_text(len(all[0]) + 400);
+  all[0] = \"\";
+  return 1;
+}
+fn change_box(edit b: Box, n: Int) -> Text {
+  bump(edit b.user.age);
+  let was = next_state(edit b.states[place(n)]);
+  b.user.name = copy(was);
+  return take was;
+}
+fn change_pack(edit p: Pack) -> Int {
+  p.note = to_text(p.big.a);
+  p.big.c = 9;
+  return bump_big(edit p.big);
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -1077,7 +1596,7 @@ fn risky_eat(take t: Text, n: Int) -> Int
 // ---------------------------------------------------------------- random programs: the writer
 
 /// Stands before a word that the program needs: a `take` or `copy` of an owned place in
-/// a position that gives. `Written` removes it.
+/// a position that gives, or an `edit`. `Written` removes it.
 const NEEDED: char = '\u{1}';
 
 /// One in this many choices breaks a rule. More would leave too few programs that the
@@ -1091,7 +1610,12 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 15] = [
+const SHAPES: [&str; 20] = [
+    "an `edit` of a variable that the statement uses",
+    "an `edit` of a part",
+    "a call with an `edit` as an argument",
+    "a plain value that is read before an `edit`",
+    "a value with a `?` for an `edit` parameter",
     "a new value from a part of the old one",
     "a `?` while a literal waits",
     "a new value for a part",
@@ -1115,10 +1639,14 @@ struct Written {
     /// The text to replace, and what stays of it, to forget one word.
     needed: Vec<(Range<usize>, String)>,
     shapes: BTreeSet<&'static str>,
+    /// Statements that break O8 in each program. The loss of some parts of the rule
+    /// changes no output today: both engines find an element of an array after they have
+    /// its index. With lists, they would read memory that is gone.
+    broken: Vec<String>,
 }
 
 impl Written {
-    fn new(marked: &str, shapes: BTreeSet<&'static str>) -> Written {
+    fn new(marked: &str, shapes: BTreeSet<&'static str>, broken: Vec<String>) -> Written {
         let (mut text, mut needed) = (String::new(), vec![]);
         for (i, part) in marked.split(NEEDED).enumerate() {
             let at = text.len();
@@ -1126,10 +1654,10 @@ impl Written {
             if i == 0 {
                 continue;
             }
-            if part.starts_with("take ") {
+            if part.starts_with("take ") || part.starts_with("edit ") {
                 needed.push((at..at + 5, String::new()));
             } else {
-                let inside = part.strip_prefix("copy(").expect("the mark is before `take` or `copy`");
+                let inside = part.strip_prefix("copy(").expect("the mark is before `take`, `edit` or `copy`");
                 // A path can have a call inside, as in `copy(x1[place(n)])`.
                 let mut open = 1;
                 let end = inside.find(|c| {
@@ -1142,15 +1670,14 @@ impl Written {
                 }
             }
         }
-        Written { text, needed, shapes }
+        Written { text, needed, shapes, broken }
     }
 }
 
 #[derive(Clone)]
 struct Sig {
     name: String,
-    /// The type, and whether the function only looks.
-    params: Vec<(TyId, bool)>,
+    params: Vec<(TyId, Hold)>,
     ret: TyId,
     fails: bool,
     prints: bool,
@@ -1161,6 +1688,8 @@ struct Var {
     ty: TyId,
     can_take: bool,
     can_change: bool,
+    /// An `edit` parameter. It must have a value at each way out of the function.
+    is_edit: bool,
 }
 
 /// What the writer believes at one point: the variables without a value, as indexes
@@ -1198,6 +1727,7 @@ struct Writer {
     sigs: Vec<Sig>,
     names: usize,
     shapes: BTreeSet<&'static str>,
+    broken: Vec<String>,
     // The function that is written now.
     vars: Vec<Var>,
     ways: Ways,
@@ -1211,6 +1741,12 @@ struct Writer {
     near: Vec<usize>,
     /// Variables that a call or comparison around this point looks at.
     looked: Vec<usize>,
+    /// Variables that a call around this point has as `edit`. Nothing owned can look at
+    /// them, but a plain part can still be read.
+    held: Vec<usize>,
+    /// Variables that get a new value for a field: their `edit` is right, and `take` not.
+    /// All `edit` parameters, while the values of a way out are written.
+    kept: Vec<usize>,
     /// How many arguments with an owned value wait for their call.
     waiting: usize,
     /// How many owned parts wait for the end of their literal.
@@ -1221,20 +1757,16 @@ struct Writer {
 
 /// A program with four functions and `main`, after `all_tools`. It parses, its types are
 /// right, and it ends without a bug, but it can break the rules of ownership.
-fn random_program(rng: &mut Rng, forms: &Forms) -> String {
-    written(rng, forms).text
-}
-
 fn written(rng: &mut Rng, forms: &Forms) -> Written {
     static SIGS: OnceLock<Vec<Sig>> = OnceLock::new();
     let sigs = SIGS.get_or_init(|| {
         let tools = program(&Source::new("t.vet", &all_tools()));
-        for ty in [USER, STATE, BOX, NAMES] {
+        for ty in [USER, STATE, BOX, NAMES, BIG, PACK] {
             assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
         }
         let sig = |f: &Func| Sig {
             name: f.name.clone(),
-            params: f.params.iter().map(|p| (p.ty, p.hold == Hold::Look)).collect(),
+            params: f.params.iter().map(|p| (p.ty, p.hold)).collect(),
             ret: f.ret,
             fails: !f.errors.is_empty(),
             prints: f.uses_console,
@@ -1247,6 +1779,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         sigs: sigs.clone(),
         names: 0,
         shapes: BTreeSet::new(),
+        broken: vec![],
         vars: vec![],
         ways: Ways::default(),
         loops: vec![],
@@ -1256,13 +1789,15 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         prints: false,
         near: vec![],
         looked: vec![],
+        held: vec![],
+        kept: vec![],
         waiting: 0,
         building: 0,
         locked: vec![],
     };
     let functions: String = (0..4).map(|i| w.function(i)).collect();
     let main = w.main();
-    Written::new(&format!("{}{functions}{main}", all_tools()), w.shapes)
+    Written::new(&format!("{}{functions}{main}", all_tools()), w.shapes, w.broken)
 }
 
 impl Writer {
@@ -1329,6 +1864,12 @@ impl Writer {
         if to_take && !self.one_in(6) {
             fit.retain(|i| !self.looked.contains(i));
         }
+        if !is_plain(ty) && !self.held.is_empty() && !self.one_in(20) {
+            fit.retain(|i| !self.held.contains(i));
+        }
+        if to_take && !self.one_in(20) {
+            fit.retain(|i| !self.kept.contains(i));
+        }
         if to_take && !self.one_in(20) {
             fit.retain(|i| !self.locked.contains(i));
         }
@@ -1368,13 +1909,18 @@ impl Writer {
     /// The type of a new variable, parameter or result: mostly an owned one.
     fn any_type(&mut self) -> TyId {
         let with_parts = self.forms.fields && self.one_in(2);
-        if with_parts { self.pick(&[USER, STATE, BOX, NAMES]) } else { self.pick(&[TEXT, TEXT, INT]) }
+        match (with_parts, self.forms.edit) {
+            (true, true) => self.pick(&[USER, STATE, BOX, NAMES, PACK]),
+            (true, false) => self.pick(&[USER, STATE, BOX, NAMES]),
+            (false, true) => self.pick(&[TEXT, TEXT, INT, BIG]),
+            (false, false) => self.pick(&[TEXT, TEXT, INT]),
+        }
     }
 
     fn new_variable(&mut self, ty: TyId, can_change: bool) -> String {
         self.names += 1;
         let name = format!("x{}", self.names);
-        self.vars.push(Var { name: name.clone(), ty, can_take: true, can_change });
+        self.vars.push(Var { name: name.clone(), ty, can_take: true, can_change, is_edit: false });
         name
     }
 
@@ -1404,11 +1950,55 @@ impl Writer {
         format!("{mark}copy({looked})")
     }
 
-    /// A call that gives this type, with its error handled. With `takes`, a `take` of a
-    /// variable stands somewhere in its arguments, if the writer finds one.
+    /// The variables that `edit` can stand before, each with the steps to a part of the
+    /// type. Without `free`, also those that the rules forbid at this point.
+    fn editable(&self, ty: TyId, free: bool) -> Vec<(usize, &'static str)> {
+        let is_free = |i: usize| !free || ![&self.ways.gone.iter().copied().collect(), &self.looked, &self.held, &self.locked].iter().any(|l: &&Vec<usize>| l.contains(&i));
+        let mut fit = vec![];
+        for (i, v) in self.vars.iter().enumerate().filter(|(i, v)| v.can_change && is_free(*i)) {
+            if v.ty == ty {
+                fit.push((i, ""));
+            }
+            fit.extend(PARTS.iter().filter(|p| p.0 == v.ty && p.1 == ty).map(|p| (i, p.2)));
+        }
+        fit
+    }
+
+    /// An `edit` argument. `call` has checked that one exists.
+    fn edited(&mut self, ty: TyId) -> String {
+        let free = !self.one_in(20);
+        let mut fit = self.editable(ty, free);
+        if fit.is_empty() {
+            fit = self.editable(ty, false);
+        }
+        let near: Vec<_> = fit.iter().copied().filter(|f| self.near.contains(&f.0)).collect();
+        if !near.is_empty() && !self.one_in(3) {
+            self.shapes.insert("an `edit` of a variable that the statement uses");
+            fit = near;
+        }
+        let (i, steps) = self.pick(&fit);
+        self.near.push(i);
+        let name = self.vars[i].name.clone();
+        let place = self.path(&name, steps);
+        if !steps.is_empty() {
+            self.shapes.insert("an `edit` of a part");
+        }
+        self.held.push(i);
+        format!("{NEEDED}edit {place}")
+    }
+
+    /// A call that gives this type, with its error handled. With `takes`, a `take` or
+    /// `edit` of a variable stands somewhere in its arguments, if the writer finds one.
     fn call(&mut self, ty: TyId, depth: u32, takes: bool) -> Option<String> {
+        let is_change = |(ty, hold): &(TyId, Hold)| *hold == Hold::Edit || *hold == Hold::Own && !is_plain(*ty);
         let fit: Vec<usize> = (0..self.sigs.len())
-            .filter(|i| self.sigs[*i].ret == ty && (!takes || self.sigs[*i].params.iter().any(|(ty, looks)| *ty != INT && !looks)))
+            .filter(|i| self.sigs[*i].ret == ty && (!takes || self.sigs[*i].params.iter().any(is_change)))
+            .filter(|i| {
+                // Each `edit` needs a variable of its own.
+                let edits: Vec<TyId> = self.sigs[*i].params.iter().filter(|p| p.1 == Hold::Edit).map(|p| p.0).collect();
+                let has_variables = |ty: &TyId| self.editable(*ty, true).iter().map(|f| f.0).collect::<BTreeSet<_>>().len() >= edits.len();
+                edits.is_empty() || self.forms.edit && edits.iter().all(has_variables)
+            })
             .collect();
         if fit.is_empty() {
             return None;
@@ -1417,22 +2007,28 @@ impl Writer {
         let chosen = self.pick(&fit).min(self.pick(&fit));
         let sig = self.sigs[chosen].clone();
         self.prints |= sig.prints;
-        let looked = self.looked.len();
+        let (looked, held) = (self.looked.len(), self.held.len());
         let waiting = self.waiting;
         let mut args = vec![];
-        for (ty, looks) in &sig.params {
-            let arg = self.argument(*ty, *looks, depth);
-            if *looks {
+        for (ty, hold) in &sig.params {
+            if *hold == Hold::Edit {
+                let arg = self.edited(*ty);
+                args.push(arg);
+                continue;
+            }
+            let arg = self.argument(*ty, *hold == Hold::Look, depth);
+            if *hold == Hold::Look {
                 self.looks_at(&arg);
             }
             // A value that this statement owns is a call or a `take`. A name and a
             // literal have no parenthesis and no space.
-            if *ty != INT && arg.contains(['(', ' ']) {
+            if !is_plain(*ty) && arg.contains(['(', ' ']) {
                 self.waiting += 1;
             }
             args.push(arg);
         }
         self.looked.truncate(looked);
+        self.held.truncate(held);
         self.waiting = waiting;
         let call = format!("{}({})", sig.name, args.join(", "));
         Some(if sig.fails { self.handled(call, ty, depth) } else { call })
@@ -1445,6 +2041,9 @@ impl Writer {
                 if call.contains("take ") {
                     self.shapes.insert("a call with a `take` as an argument");
                 }
+                if call.contains("edit ") {
+                    self.shapes.insert("a call with an `edit` as an argument");
+                }
                 return call;
             }
         }
@@ -1452,7 +2051,9 @@ impl Writer {
     }
 
     fn handled(&mut self, call: String, ty: TyId, depth: u32) -> String {
-        if self.can_fail && !self.one_in(3) {
+        // A `?` can leave, and then each `edit` parameter needs a value.
+        let owes = self.ways.gone.iter().any(|i| self.vars[*i].is_edit) && !self.one_in(20);
+        if self.can_fail && !owes && !self.one_in(3) {
             self.fails = true;
             if self.waiting > 0 {
                 self.shapes.insert("a `?` while an argument waits");
@@ -1467,7 +2068,7 @@ impl Writer {
         let mut arms = String::new();
         // A pattern cannot use a name that is visible.
         if !self.vars.iter().any(|v| v.name == "at") {
-            self.vars.push(Var { name: "at".to_string(), ty: INT, can_take: false, can_change: false });
+            self.vars.push(Var { name: "at".to_string(), ty: INT, can_take: false, can_change: false, is_edit: false });
             arms = format!("E.Stop {{ at }} => {}, ", self.case(ty, depth));
             ways.push(std::mem::replace(&mut self.ways, before.clone()));
             self.vars.pop();
@@ -1515,8 +2116,8 @@ impl Writer {
         let looked = self.looked.len();
         let mut sides = [String::new(), String::new()];
         for side in &mut sides {
-            *side = if ty == INT { self.give(ty, below) } else { self.look(ty, below) };
-            if ty != INT {
+            *side = if is_plain(ty) { self.give(ty, below) } else { self.look(ty, below) };
+            if !is_plain(ty) {
                 self.looks_at(side);
             }
         }
@@ -1543,12 +2144,15 @@ impl Writer {
     fn part(&mut self, ty: TyId) -> Option<String> {
         let fit: Vec<_> = PARTS.iter().filter(|p| p.1 == ty).collect();
         let (whole, _, steps) = *self.pick(&fit);
+        // A plain part is read at once, so `f(edit x, x.age)` is right.
+        let held = if is_plain(ty) { std::mem::take(&mut self.held) } else { self.held.clone() };
         let base = match self.rng.below(12) {
-            0 => self.taken_base(whole)?,
-            1 | 2 => format!("({})", self.call(whole, 1, false)?),
-            _ => self.name_of(whole)?,
+            0 if !is_plain(whole) => self.taken_base(whole),
+            1 | 2 => self.call(whole, 1, false).map(|call| format!("({call})")),
+            _ => self.name_of(whole),
         };
-        Some(self.path(&base, steps))
+        self.held = held;
+        Some(self.path(&base?, steps))
     }
 
     /// `(take x)` before a field. Without the word it is right too, so it has no mark.
@@ -1598,7 +2202,7 @@ impl Writer {
         for (field, ty) in fields {
             let value = self.small_part(ty, depth - 1);
             out.push(format!("{field}: {value}"));
-            self.building += usize::from(ty != INT);
+            self.building += usize::from(!is_plain(ty));
         }
         (self.waiting, self.building) = (waiting, building);
         format!("{name} {{ {} }}", out.join(", "))
@@ -1627,7 +2231,8 @@ impl Writer {
         format!("Box {{ user: {user}, states: {states} }}")
     }
 
-    /// `x.name = value;`. The value can read `x`, but not take it.
+    /// `x.name = value;`. The value can read `x`, and edit it if the target has no index,
+    /// but not take it.
     fn assign_part(&mut self, _: u32) -> Option<String> {
         let free = !self.one_in(20);
         let fit: Vec<usize> = (0..self.vars.len())
@@ -1641,11 +2246,13 @@ impl Writer {
         let parts: Vec<_> = PARTS.iter().filter(|p| p.0 == self.vars[i].ty).collect();
         let (_, ty, steps) = *self.pick(&parts);
         self.near.push(i);
-        self.looked.push(i);
         let name = self.vars[i].name.clone();
         let place = self.path(&name, steps);
+        let list = if place.contains('[') { &mut self.looked } else { &mut self.kept };
+        list.push(i);
         let value = self.small_part(ty, 2);
-        self.looked.pop();
+        let list = if place.contains('[') { &mut self.looked } else { &mut self.kept };
+        list.pop();
         self.shapes.insert("a new value for a part");
         Some(format!("{place} = {value};\n"))
     }
@@ -1685,9 +2292,6 @@ impl Writer {
     /// Changes a variable while a name of a case looks into it, and then reads the name.
     /// The checker must always refuse it.
     fn change_and_read(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(4) {
-            return None;
-        }
         let i = *self.locked.last()?;
         let name = self.vars.iter().position(|v| ["name", "user", "note"].contains(&v.name.as_str()) && !v.can_take)?;
         if !self.vars[i].can_change {
@@ -1695,13 +2299,112 @@ impl Writer {
         }
         self.prints = true;
         let show = owned_type(self.vars[name].ty).2;
-        Some(format!("{}{show}({});\n", self.renew(i), self.vars[name].name))
+        let variable = &self.vars[i];
+        let change = match variable.ty {
+            STATE if self.forms.edit && self.rng.below(2) == 0 => format!("next_state(edit {});\n", variable.name),
+            BOX if self.forms.edit && self.rng.below(2) == 0 => format!("change_box(edit {0}, 0);\nchange_box(edit {0}, 1);\n", variable.name),
+            _ => self.renew(i),
+        };
+        // The new texts of `both` use the memory that the change has freed.
+        let text = format!("{change}both(to_text(98765), to_text(87654));\n{show}({});\n", self.vars[name].name);
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    // ------------------------------------------------------------ `edit`
+
+    fn append_to(&mut self, _: u32) -> Option<String> {
+        if self.editable(TEXT, true).is_empty() {
+            return None;
+        }
+        let held = self.held.len();
+        let place = self.edited(TEXT);
+        let more = self.look(TEXT, 2);
+        self.held.truncate(held);
+        Some(format!("append({place}, {more});\n"))
+    }
+
+    /// A plain variable that is read before an `edit` of it in the same expression: with
+    /// the old value (O10). Accepted, so a value that is read too late shows.
+    fn read_then_edit(&mut self, _: u32) -> Option<String> {
+        let ty = self.pick(&[INT, BIG]);
+        let fit: Vec<_> = self.editable(ty, true).into_iter().filter(|f| !f.1.contains('[')).collect();
+        if fit.is_empty() {
+            return None;
+        }
+        self.shapes.insert("a plain value that is read before an `edit`");
+        self.prints = true;
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        let form = self.rng.below(6);
+        Some(match (ty, form) {
+            (INT, 0) => format!("print({x} + bump(edit {x}) * {x});\n"),
+            (INT, 1) => format!("for k in {x}..bump(edit {x}) + 1 {{\nprint(k);\n}}\n"),
+            (INT, 2) => format!("for k in [{x}, bump(edit {x}), {x}][1]..{x} + 2 {{\nprint(k);\n}}\n"),
+            (INT, 3) => format!("{x} = {x} - bump(edit {x});\n"),
+            (INT, 4) => format!("print([{x}, bump(edit {x}), {x}][0]);\n"),
+            (INT, _) => format!("print({x} != bump(edit {x}));\n"),
+            (_, 0) => format!("print(sum_big({x}, bump_big(edit {x})));\n"),
+            (_, 1) => format!("print(big_before(edit {x}, {x}));\n"),
+            (_, 2) => format!("print(big_after({x}, edit {x}));\n"),
+            (_, 3) => format!("print({x} == turned(edit {x}));\n"),
+            (_, 4) => format!("{x} = Big {{ a: {x}.e, b: bump_big(edit {x}), c: 1, d: {x}.a, e: 2 }};\n"),
+            _ => format!("{x} = turned(edit {x});\nprint({x}.a);\n"),
+        })
+    }
+
+    /// Always breaks O8 with an `edit`: two arguments, two operands, or an index of the
+    /// variable that changes. `change_and_read` has the form for a `match`.
+    fn edit_and_look(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(12) {
+            return None;
+        }
+        let ty = self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]);
+        let fit = self.editable(ty, true);
+        let fit: Vec<_> = fit.into_iter().filter(|f| !f.1.contains('[')).collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        self.prints = true;
+        let text = match (ty, self.rng.below(6)) {
+            (TEXT, 0) => format!("print(grow(edit {x}, {x}));\n"),
+            (TEXT, 1) => format!("print(cut({x}, edit {x}));\n"),
+            (TEXT, 2) => format!("two(edit {x}, edit {x});\n"),
+            (TEXT, 3) => format!("print(show({x}) + mixed({x}, renewed(edit {x})));\n"),
+            (TEXT, _) => format!("print({x} == renewed(edit {x}));\n"),
+            (USER, 0) => format!("print(age_up(edit {x}, {x}.nick));\n"),
+            (USER, _) => format!("print({x} == renewed_user(edit {x}));\n"),
+            (_, 0) => format!("print({x}[change_names(edit {x})]);\n"),
+            (_, 1) => format!("{x}[change_names(edit {x})] = \"new\";\n"),
+            (_, 2) => format!("print(cut({x}[0], edit {x}[1]));\n"),
+            (_, 3 | 4) => format!("{x}[0] = renewed(edit {x}[1]);\n"),
+            _ => format!("print({x} == renewed_names(edit {x}));\n"),
+        };
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    /// A `?` inside a plain value for a variable: if it leaves, nothing has changed. The
+    /// caller of a function sees it if the variable is an `edit` parameter.
+    fn fill_big(&mut self, _: u32) -> Option<String> {
+        let fit: Vec<_> = self.editable(BIG, true).into_iter().filter(|f| self.vars[f.0].is_edit).collect();
+        let owes = self.ways.gone.iter().any(|i| self.vars[*i].is_edit);
+        if fit.is_empty() || !self.can_fail || owes {
+            return None;
+        }
+        self.shapes.insert("a value with a `?` for an `edit` parameter");
+        self.fails = true;
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        Some(format!("{x} = Big {{ a: 98, b: risky_number({})?, c: 97, d: 96, e: 95 }};\n", self.give(INT, 1)))
     }
 
     /// Runs `write` with the names of a pattern.
     fn with_names(&mut self, names: &[(&str, TyId)], owns: bool, write: impl FnOnce(&mut Self) -> String) -> String {
         let height = self.vars.len();
-        self.vars.extend(names.iter().map(|(name, ty)| Var { name: name.to_string(), ty: *ty, can_take: owns && *ty != INT, can_change: false }));
+        self.vars.extend(names.iter().map(|(name, ty)| Var { name: name.to_string(), ty: *ty, can_take: owns && *ty != INT, can_change: false, is_edit: false }));
         let out = write(self);
         if owns && !self.ways.dead {
             let is_gone = (height..self.vars.len()).any(|i| self.ways.gone.contains(&i));
@@ -1775,6 +2478,8 @@ impl Writer {
             USER => format!("copy({name}).nick == {name}.nick && {name} == copy({name})"),
             STATE => format!("match {name} {{ State.Named {{ name }} => name == copy(name), State.Full {{ user, note }} => user.name == copy(user).name || note == \"\", _ => {name} == State.Empty }}"),
             BOX => format!("match copy({name}.states[0]) {{ State.Full {{ user }} => len(user.name) > 0 || len({name}.user.nick) >= 0, _ => {name}.user == copy({name}.user) }}"),
+            BIG => format!("{name}.a == {name}.a && {name} == {name}"),
+            PACK => format!("copy({name}).big == {name}.big && {name}.note == copy({name}.note)"),
             _ => format!("{name}[0] == copy({name})[0]"),
         }
     }
@@ -2008,6 +2713,7 @@ impl Writer {
         }
         if self.can_fail && self.one_in(4) {
             self.fails = true;
+            let ready = self.ready_to_leave();
             let error = if self.one_in(3) {
                 "E.Full".to_string()
             } else if self.forms.fields && self.one_in(2) {
@@ -2016,7 +2722,8 @@ impl Writer {
                 format!("E.Stop {{ at: {} }}", self.give(INT, 2))
             };
             self.ways = Ways::dead();
-            return Some(format!("fail {error};\n"));
+            self.kept.clear();
+            return Some(format!("{ready}fail {error};\n"));
         }
         if self.loops.is_empty() || self.one_in(3) {
             return Some(self.leave());
@@ -2037,9 +2744,24 @@ impl Writer {
         Some(out)
     }
 
+    /// Before a way out: new values for the `edit` parameters that have none. The rest of
+    /// the statement does not take them, until `kept` is empty again.
+    fn ready_to_leave(&mut self) -> String {
+        let mut out = String::new();
+        for i in 0..self.vars.len() {
+            if self.vars[i].is_edit {
+                if self.ways.gone.contains(&i) && !self.one_in(20) {
+                    out.push_str(&self.renew(i));
+                }
+                self.kept.push(i);
+            }
+        }
+        out
+    }
+
     /// Prints all variables that have a value, so each of them must still be right.
     fn leave_function(&mut self) -> String {
-        let mut out = String::new();
+        let mut out = self.ready_to_leave();
         for i in 0..self.vars.len() {
             if !self.ways.gone.contains(&i) {
                 self.prints = true;
@@ -2049,6 +2771,7 @@ impl Writer {
         }
         let value = if self.ret == UNIT { String::new() } else { format!(" {}", self.returned()) };
         self.ways = Ways::dead();
+        self.kept.clear();
         format!("{out}return{value};\n")
     }
 
@@ -2056,7 +2779,7 @@ impl Writer {
     /// `take`. The word is not marked as needed here, so an answer changes only this.
     fn returned(&mut self) -> String {
         // The whole variable can leave, also when a case looks into it.
-        let whole = self.locked.iter().copied().find(|i| self.vars[*i].ty == self.ret && self.vars[*i].can_take && !self.ways.gone.contains(i));
+        let whole = self.locked.iter().copied().find(|i| self.vars[*i].ty == self.ret && self.vars[*i].can_take && !self.ways.gone.contains(i) && !self.kept.contains(i));
         if let (Some(i), true) = (whole, self.one_in(2)) {
             return format!("take {}", self.vars[i].name);
         }
@@ -2074,14 +2797,23 @@ impl Writer {
         self.can_fail = !self.one_in(3);
         (self.fails, self.prints) = (false, false);
         let mut params = vec!["n: Int".to_string()];
-        self.vars.push(Var { name: "n".to_string(), ty: INT, can_take: false, can_change: false });
+        self.vars.push(Var { name: "n".to_string(), ty: INT, can_take: false, can_change: false, is_edit: false });
+        let mut types = vec![(INT, Hold::Own)];
         for name in ["a", "b", "c"].into_iter().take(1 + self.rng.below(3) as usize) {
-            let looks = self.one_in(3);
-            let ty = Some(self.any_type()).filter(|ty| *ty != INT).unwrap_or(TEXT);
-            params.push(format!("{} {name}: {}", if looks { "read" } else { "take" }, owned_type(ty).0));
-            self.vars.push(Var { name: name.to_string(), ty, can_take: !looks, can_change: false });
+            let hold = if self.forms.edit && self.one_in(3) { Hold::Edit } else { self.pick(&[Hold::Look, Hold::Own, Hold::Own]) };
+            let ty = Some(self.any_type()).filter(|ty| *ty != INT || hold == Hold::Edit).unwrap_or(TEXT);
+            let hold = if ty == BIG && hold == Hold::Look { Hold::Own } else { hold };
+            let word = match hold {
+                Hold::Edit => "edit ",
+                _ if is_plain(ty) => "",
+                Hold::Look => "read ",
+                Hold::Own => "take ",
+            };
+            params.push(format!("{word}{name}: {}", if ty == INT { "Int" } else { owned_type(ty).0 }));
+            let is_edit = hold == Hold::Edit;
+            self.vars.push(Var { name: name.to_string(), ty, can_take: hold != Hold::Look && !is_plain(ty), can_change: is_edit, is_edit });
+            types.push((ty, hold));
         }
-        let types = self.vars.iter().map(|v| (v.ty, v.ty != INT && !v.can_take)).collect();
         let clauses = if self.one_in(3) { self.clauses() } else { String::new() };
         let mut body: String = (0..2).map(|_| self.declare(0).expect("it always fits")).collect();
         while !self.ways.dead && body.lines().count() < 12 {
@@ -2119,9 +2851,11 @@ impl Writer {
             out.push_str(&format!("  ensures {name} == again({name}) || len(copy({name})) < 0\n"));
         }
         for v in self.vars.iter().filter(|v| v.ty != INT && v.ty != TEXT) {
-            let word = if v.can_take { "requires" } else { "ensures" };
+            // An `edit` parameter is there at the end, with its new value.
+            let is_first = v.can_take && !v.is_edit;
+            let word = if is_first { "requires" } else { "ensures" };
             let clause = format!("  {word} {}\n", Writer::part_clause(v.ty, &v.name));
-            if v.can_take { out.insert_str(0, &clause) } else { out.push_str(&clause) }
+            if is_first { out.insert_str(0, &clause) } else { out.push_str(&clause) }
         }
         out.push_str(&match self.ret {
             TEXT => "  ensures len(result) < 0 || again(result) == result\n".to_string(),
@@ -2136,10 +2870,20 @@ impl Writer {
     fn main(&mut self) -> String {
         let mut body = "let t = make_text(1234);\nfor k in 0..4 {\n".to_string();
         for sig in self.sigs.iter().filter(|s| s.name.starts_with('f')) {
+            // What an `edit` parameter left there is printed too, also after an error.
+            let (mut before, mut after) = (String::new(), String::new());
+            for (i, (ty, _)) in sig.params.iter().enumerate().filter(|(_, p)| p.1 == Hold::Edit) {
+                let name = format!("{}_{i}", sig.name);
+                let (value, show) = if *ty == INT { (format!("k + {i}"), "print") } else { (format!("{}(k + {i})", owned_type(*ty).1), owned_type(*ty).2) };
+                before.push_str(&format!("var {name} = {value};\n"));
+                after.push_str(&format!("{show}({name});\n"));
+            }
+            body.push_str(&before);
             let args: Vec<String> = sig.params.iter().enumerate().map(|(i, p)| match (*p, i % 2) {
+                ((_, Hold::Edit), _) => format!("edit {}_{i}", sig.name),
                 ((INT, _), _) => "k".to_string(),
-                ((TEXT, true), 0) => "t".to_string(),
-                ((TEXT, true), _) => "make_text(k * 7)".to_string(),
+                ((TEXT, Hold::Look), 0) => "t".to_string(),
+                ((TEXT, Hold::Look), _) => "make_text(k * 7)".to_string(),
                 ((TEXT, _), 0) => "to_text(k)".to_string(),
                 ((TEXT, _), _) => "copy(\"abcd\")".to_string(),
                 ((ty, _), i) => format!("{}(k + {i})", owned_type(ty).1),
@@ -2157,6 +2901,7 @@ impl Writer {
                 INT => format!("print({call});\n"),
                 ty => format!("{}({call});\n", owned_type(ty).2),
             });
+            body.push_str(&after);
         }
         format!("fn main()\n  effects Console\n{{\n{body}}}\nprint(t);\n}}\n")
     }
@@ -2251,9 +2996,10 @@ fn random_batch(seed: u64) -> usize {
     while texts.len() < BATCH {
         written += 1;
         assert!(written < 100 * BATCH, "only {} of {written} programs are accepted", texts.len());
-        let text = random_program(&mut rng, &FORMS);
+        let Written { text, broken, .. } = self::written(&mut rng, &FORMS);
         let name = format!("seed {seed}, written program {written}");
         let Some(p) = accepted(&text, &name) else { continue };
+        assert!(broken.is_empty(), "{name} is accepted, although this breaks O8:\n{}\n{text}", broken.join("\n"));
         let src = Source::new("t.vet", &text);
         let run = || expected(&strip(&p), &src, index_of(&p, "main"), vec![], 300_000);
         let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| panic!("the interpreter panics for {name}\n{text}"));

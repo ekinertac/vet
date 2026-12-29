@@ -1,8 +1,8 @@
 // Ownership: decides at each point of a function which variables still have their
 // value, and writes into the tree where each value ends. Reports C016 (a value would
 // be copied silently), C017 (a value is gone), C018 (a value is used in two ways at
-// the same time) and C021 (`take` in a wrong place). `docs/plan-ownership.md` has the
-// rules O1 to O13.
+// the same time) and C021 (`take` or `edit` in a wrong place or missing).
+// `docs/plan-ownership.md` has the rules O1 to O13.
 //
 // Called by: `types.rs`, as the last pass of `check_types`.
 // Depends on: `typed.rs` (the tree), `rules.rs` for walks over it and `has_hole`,
@@ -19,6 +19,11 @@
 // names of a `match` own the parts of a made value, and look into any other: then
 // `readings` holds the place, which cannot change until the case ends.
 //
+// `edit`: the function can take an `edit` parameter like its own variable, but never
+// frees it, and must give it a value before each way out (`way_out`). The rules about
+// overlap count for an `edit` of a plain value too, because the C output passes a
+// `restrict` pointer. The same `changes` tells the C output what to read early.
+//
 // Constraints:
 // - A mistake here is a double free, a leak or a use of freed memory in a native
 //   program. The interpreter sets a gone variable to `Unit` and stops when it reads
@@ -31,6 +36,7 @@
 //   start, so the first round stands for all rounds.
 // - A function with a `Hole` is skipped, because its values are not known. A program
 //   without owned variables gets no new statement and no list.
+// - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree.
 // - One mistake gives one report, so a variable counts as present after its C017.
 
 use crate::ast::BinOp;
@@ -133,6 +139,11 @@ struct Owner<'a> {
     state: State,
     /// The variables in scope that the function owns.
     scope: Vec<LocalId>,
+    /// The owned `edit` parameters. They can be gone too, but no way out frees them, so
+    /// they are not in `scope`. Only the ways that meet and an assignment do.
+    edits: Vec<LocalId>,
+    /// The statement that runs now.
+    stmt_at: Span,
     loops: Vec<Loop>,
     /// What cannot change here, because a name of a pattern looks into it.
     readings: Vec<Reading>,
@@ -154,6 +165,8 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
         reads_result: false,
         state: State::default(),
         scope: vec![],
+        edits: vec![],
+        stmt_at: Span { start: 0, end: 0 },
         loops: vec![],
         readings: vec![],
         calls: vec![],
@@ -172,7 +185,7 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
 // ---------------------------------------------------------------- places
 
 /// The place that an expression names: a variable, then fields and elements of it.
-fn place_of(p: &Program, id: ExprId) -> Option<Place> {
+pub(crate) fn place_of(p: &Program, id: ExprId) -> Option<Place> {
     let e = &p.exprs[id as usize];
     let (base, kind) = match e.kind {
         TExprKind::Local(local) => return Some(Place { local, steps: vec![], span: e.span }),
@@ -208,35 +221,92 @@ fn overlaps(a: &Place, b: &Place) -> bool {
 
 // ---------------------------------------------------------------- changes
 
-/// A `take` inside an expression, at any depth.
+/// A `take` or an `edit` inside an expression, at any depth.
 pub(crate) struct Change {
     pub place: Place,
-    /// The whole `take x`.
+    pub is_edit: bool,
+    /// The whole `take x` or `edit x`.
     pub at: Span,
     /// The innermost call of a function around it, if it is inside the expression.
     pub call: Option<Span>,
 }
 
 /// Everything in an expression that changes a variable. The rules about overlap (O8)
-/// ask this, and the C output must ask it too before it reads a variable late (O10).
-pub(crate) fn changes(p: &Program, id: ExprId) -> Vec<Change> {
+/// ask this, and the C output asks it too before it reads a variable late (O10).
+/// `keeps` says whether the position of the expression keeps an owned value.
+pub(crate) fn changes(p: &Program, id: ExprId, keeps: bool) -> Vec<Change> {
     let mut out = vec![];
-    find_changes(p, id, None, &mut out);
+    find_changes(p, id, keeps, None, &mut out);
     out
 }
 
-fn find_changes(p: &Program, id: ExprId, call: Option<Span>, out: &mut Vec<Change>) {
+fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &mut Vec<Change>) {
     let e = &p.exprs[id as usize];
-    if let TExprKind::Take(x) = e.kind {
-        // `take` of a part has its own report.
-        out.extend(owned_place(p, x).filter(|place| place.steps.is_empty()).map(|place| Change { place, at: e.span, call }));
-        return;
+    match &e.kind {
+        TExprKind::Take(x) => {
+            // `take` of a part has its own report.
+            out.extend(owned_place(p, *x).filter(|place| place.steps.is_empty()).map(|place| Change { place, is_edit: false, at: e.span, call }));
+            return;
+        }
+        TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call }),
+        // `(take u).name` gets a C016 where the value is kept, and its fix has no `take`.
+        // So this `take` does not count, or one mistake would give two reports.
+        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
+            let mut path = id;
+            loop {
+                match p.exprs[path as usize].kind {
+                    TExprKind::Field { base, .. } => path = base,
+                    TExprKind::Index { base, index } => {
+                        find_changes(p, index, false, call, out);
+                        path = base;
+                    }
+                    _ => return,
+                }
+            }
+        }
+        _ => {}
     }
     let call = if matches!(e.kind, TExprKind::Call { .. }) { Some(e.span) } else { call };
-    for c in children(p, id) {
-        find_changes(p, c, call, out);
+    for (i, c) in children(p, id).into_iter().enumerate() {
+        let keeps = match &e.kind {
+            TExprKind::Array(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
+            TExprKind::Call { func, .. } => p.funcs[*func as usize].params.get(i).is_some_and(|l| l.hold == Hold::Own),
+            // The first one is what the cases look at.
+            TExprKind::Match { .. } | TExprKind::Catch { .. } => i > 0,
+            _ => false,
+        };
+        find_changes(p, c, keeps, call, out);
     }
 }
+
+/// What a position does with its operand, or that the operand has the wrong word for it.
+/// Then the rules about overlap leave it out, because the word is the first mistake.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Look,
+    Edit,
+    Keep,
+    Wrong,
+}
+
+fn use_of(p: &Program, id: ExprId, hold: Hold) -> Use {
+    match (hold, &p.exprs[id as usize].kind) {
+        (Hold::Edit, TExprKind::Edit { .. }) => Use::Edit,
+        (Hold::Edit, _) | (_, TExprKind::Edit { .. }) | (Hold::Look, TExprKind::Take(_)) => Use::Wrong,
+        (Hold::Look, _) => Use::Look,
+        (Hold::Own, _) => Use::Keep,
+    }
+}
+
+/// What changes a place that a name of a pattern looks into.
+enum By {
+    Take,
+    Edit,
+    /// An assignment of this value.
+    Value(ExprId),
+}
+
+const LET_FIRST: &str = "store the inner result in a `let` first";
 
 fn reads_result(p: &Program, id: ExprId) -> bool {
     matches!(p.exprs[id as usize].kind, TExprKind::Result) || children(p, id).into_iter().any(|c| reads_result(p, c))
@@ -319,24 +389,71 @@ impl Owner<'_> {
         format!("write `{}`", joined_call(&format!("{before}copy({name}){after}")))
     }
 
-    /// C018 for a `take` next to a use of `looked`. `what` names the thing around both,
-    /// and `call` is that thing if it is a call.
-    fn overlapping(&mut self, change: &Change, looked: &Place, what: &str, call: Option<Span>) {
+    /// C018 for a change next to a use of `looked`, which is an `edit` too with `is_edit`.
+    /// `what` names the thing around both, and `call` is that thing if it is a call.
+    fn overlapping(&mut self, change: &Change, looked: &Place, is_edit: bool, what: &str, call: Option<Span>) {
         let name = self.place_text(&change.place);
-        let message = format!("`take {name}` and `{}` overlap in this {what}", self.place_text(looked));
-        let fix = self.with_copy(&name, change.at, change.call.or(call));
+        let shown = self.place_text(looked);
+        let words = (if change.is_edit { "edit" } else { "take" }, if is_edit { "edit " } else { "" });
+        let message = format!("`{} {name}` and `{}{shown}` overlap in this {what}", words.0, words.1);
+        // An `edit` stands always in a call. If that is the one around both, it is an
+        // argument of it.
+        let fix = if !change.is_edit {
+            self.with_copy(&name, change.at, change.call.or(call))
+        } else if change.call.is_some() || call.is_none() {
+            LET_FIRST.to_string()
+        } else if is_edit {
+            self.one_edit(&change.place, looked)
+        } else {
+            format!("store `copy({shown})` in a `let` first")
+        };
         self.report("C018", message, change.at, fix);
     }
 
-    /// C017 for a value that the `take` at `taken` moved away.
-    fn gone(&mut self, l: LocalId, taken: Span, at: Span, message: String) {
+    /// The fix for two `edit` arguments of one call.
+    fn one_edit(&self, a: &Place, b: &Place) -> String {
+        let is_index = |s: &PlaceStep| matches!(s.kind, StepKind::Index(_));
+        if let Some(i) = a.steps.iter().zip(&b.steps).position(|(x, y)| is_index(x) && is_index(y)) {
+            let before = Place { local: a.local, steps: a.steps[..i].to_vec(), span: i.checked_sub(1).map_or(a.span, |last| a.steps[last].span) };
+            return format!("pass `edit {}` and both indexes", self.place_text(&before));
+        }
+        let shorter = if a.steps.len() < b.steps.len() { a } else { b };
+        format!("pass `edit {}` once", self.place_text(shorter))
+    }
+
+    /// C017 for a value that the `take` at `taken` moved away. `fix` is for a mistake that
+    /// has a better one than the usual.
+    fn gone(&mut self, l: LocalId, taken: Span, at: Span, message: String, fix: Option<String>) {
         if !self.reported.insert((l, taken)) {
             return;
         }
         let name = self.name(l);
-        let again = if self.local(l).is_var { format!(", or give `{name}` a new value first") } else { String::new() };
-        let fix = format!("write `copy({name})` on line {}{again}", self.line(taken));
+        let again = if self.local(l).can_change() { format!(", or give `{name}` a new value first") } else { String::new() };
+        let fix = fix.unwrap_or_else(|| format!("write `copy({name})` on line {}{again}", self.line(taken)));
         self.report("C017", message, at, fix);
+    }
+
+    /// C017 for each `edit` parameter without a value at a way out of the function: the
+    /// caller gets the variable back there. `call` is the call before a `?`.
+    fn way_out(&mut self, way: &str, at: Option<Span>, call: Option<ExprId>) {
+        for l in self.edits.clone() {
+            let Some(taken) = self.state.gone.remove(&l) else { continue };
+            let is_inside = |outer: Span| outer.start <= taken.start && taken.end <= outer.end;
+            let fix = match (call, at) {
+                (Some(call), _) if self.is_taken_by(call, l) => Some(format!("pass `edit {}`, so that it keeps a value after an error", self.name(l))),
+                // Another argument of a call around the `?`, or a field of a literal.
+                (Some(_), Some(at)) if is_inside(self.stmt_at) && !is_inside(at) => Some(format!("calculate `{}` in a `let` before the `take`", self.source(at))),
+                _ => None,
+            };
+            let message = format!("`{}` has no value at {way}", self.name(l));
+            self.gone(l, taken, at.unwrap_or(taken), message, fix);
+        }
+    }
+
+    /// Whether the variable goes into this call as `take l`.
+    fn is_taken_by(&self, call: ExprId, l: LocalId) -> bool {
+        let TExprKind::Call { args, .. } = &self.p.exprs[call as usize].kind else { return false };
+        args.iter().any(|a| matches!(self.p.exprs[*a as usize].kind, TExprKind::Take(x) if matches!(self.p.exprs[x as usize].kind, TExprKind::Local(m) if m == l)))
     }
 
     // ------------------------------------------------------------ states
@@ -384,10 +501,13 @@ impl Owner<'_> {
         }
         self.part = Part::Body;
         self.state = State::default();
+        self.edits = (0..params).filter(|l| self.local(*l).hold == Hold::Edit && self.p.is_owned(self.local(*l).ty)).collect();
         for l in 0..params {
             self.declare(l);
         }
         self.block(&mut body, 0);
+        let end = format!("the end of `{}`", self.p.funcs[f].name);
+        self.way_out(&end, None, None);
         self.p.funcs[f].body = body;
     }
 
@@ -426,7 +546,7 @@ impl Owner<'_> {
                 state.gone.remove(l);
             });
             // What the other exits need is known only after the loop.
-            let free = (!self.scope.is_empty() && !state.dead).then(|| self.free(frees));
+            let free = (!(self.scope.is_empty() && self.edits.is_empty()) && !state.dead).then(|| self.free(frees));
             stmts.extend(free);
             self.loops.last_mut().expect("a loop is open").breaks.push((free, state));
         }
@@ -454,7 +574,7 @@ impl Owner<'_> {
         for (l, taken) in self.state.gone.clone() {
             if !entry.gone.contains_key(&l) {
                 let message = format!("`{}` may be gone: an earlier round of this loop takes it on line {}{way}", self.name(l), self.line(taken));
-                self.gone(l, taken, taken, message);
+                self.gone(l, taken, taken, message, None);
             }
         }
         self.state.missing(&entry)
@@ -536,9 +656,8 @@ impl Owner<'_> {
         }
     }
 
-    /// C018 for a change of a place that a name of a pattern looks into: an assignment of
-    /// `value`, or a `take`.
-    fn is_read(&mut self, place: &Place, at: Span, value: Option<ExprId>) -> bool {
+    /// C018 for a change of a place that a name of a pattern looks into.
+    fn is_read(&mut self, place: &Place, at: Span, by: By) -> bool {
         let Some(r) = self.readings.iter().find(|r| overlaps(&r.place, place)) else { return false };
         let (changed, read) = (self.place_text(place), self.place_text(&r.place));
         let what = if changed == read { "it".to_string() } else { format!("`{read}`") };
@@ -546,9 +665,10 @@ impl Owner<'_> {
         // `match take x` leaves `x` without a value, so it is a C017 if something uses
         // `x` before the next assignment.
         let can_take = r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own;
-        let fix = match value {
-            None => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
-            Some(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
+        let fix = match by {
+            By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
+            By::Edit => format!("write `match copy({read})`"),
+            By::Value(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
             _ if r.is_renewed => format!("write `match take {read}` or `match copy({read})`"),
             _ => format!("write `match copy({read})`, or `match take {read}` if nothing uses `{read}` after it"),
         };
@@ -556,7 +676,25 @@ impl Owner<'_> {
         true
     }
 
+    /// Walks the indexes of a target or an `edit` from left to right. Returns whether
+    /// there is one.
+    fn indexes(&mut self, place: &Place) -> bool {
+        let mut before = Place { local: place.local, steps: vec![], span: place.span };
+        let mut has_index = false;
+        for step in &place.steps {
+            if let StepKind::Index(i) = step.kind {
+                has_index = true;
+                self.walk(i);
+                self.taken_inside(i, false, &before, "index");
+            }
+            before.steps.push(step.clone());
+            before.span = step.span;
+        }
+        has_index
+    }
+
     fn stmt(&mut self, id: StmtId) {
+        self.stmt_at = self.p.stmts[id as usize].span;
         // The walk changes the rest of the tree too, so the node is taken out.
         let mut kind = std::mem::replace(&mut self.p.stmts[id as usize].kind, TStmtKind::Free(vec![]));
         match &mut kind {
@@ -567,25 +705,20 @@ impl Owner<'_> {
             TStmtKind::Assign { place, value, frees } => {
                 // First, because its fix also allows a `take` of this place inside the
                 // new value. So that `take` gets no report of its own.
-                let hidden = self.is_read(place, place.span, Some(*value)).then(|| self.readings.clone());
+                let hidden = self.is_read(place, place.span, By::Value(*value)).then(|| self.readings.clone());
                 if hidden.is_some() {
                     self.readings.retain(|r| !overlaps(&r.place, place));
                 }
                 let reports = self.reports.len();
-                let mut before = Place { local: place.local, steps: vec![], span: place.span };
-                let mut has_index = false;
-                for step in &place.steps {
-                    if let StepKind::Index(i) = step.kind {
-                        has_index = true;
-                        self.walk(i);
-                        self.taken_inside(i, &before, "index");
-                    }
-                    before.steps.push(step.clone());
-                    before.span = step.span;
-                }
+                let has_index = self.indexes(place);
                 self.give(*value);
                 if let Some(all) = hidden {
                     self.readings = all;
+                }
+                // An element is found before the value is made. A field is found after
+                // it, but then its struct must still be there.
+                if has_index && self.reports.len() == reports {
+                    self.taken_inside(*value, true, place, "assignment");
                 }
                 if !self.p.is_owned(self.local(place.local).ty) {
                     // Nothing here can be gone.
@@ -598,11 +731,6 @@ impl Owner<'_> {
                     // The fix for the new value or an index can correct this too.
                     self.forget(&[place.local]);
                 } else {
-                    // An element is found before the value is made. A field is found
-                    // after it, but then its struct must still be there.
-                    if has_index {
-                        self.taken_inside(*value, place, "assignment");
-                    }
                     self.is_gone(place.local, place.span);
                 }
             }
@@ -640,11 +768,13 @@ impl Owner<'_> {
                     // `Fail` follows the same rule.
                     self.give_out(*v);
                 }
+                self.way_out("this `return`", Some(self.stmt_at), None);
                 *frees = self.alive(0);
                 self.state = State::dead();
             }
             TStmtKind::Fail { value, frees } => {
                 self.give_out(*value);
+                self.way_out("this `fail`", Some(self.stmt_at), None);
                 *frees = self.alive(0);
                 self.state = State::dead();
             }
@@ -715,6 +845,10 @@ impl Owner<'_> {
             }
             TExprKind::Local(_) => {}
             TExprKind::Take(x) if matches!(self.p.exprs[x as usize].kind, TExprKind::Local(_)) => {}
+            TExprKind::Edit { ref place, .. } => {
+                let place = place.clone();
+                self.indexes(&place);
+            }
             _ => self.walk(id),
         }
     }
@@ -722,15 +856,15 @@ impl Owner<'_> {
     fn index(&mut self, base: ExprId, index: ExprId) {
         self.walk(index);
         if let Some(place) = place_of(self.p, base) {
-            self.taken_inside(index, &place, "index");
+            self.taken_inside(index, false, &place, "index");
         }
     }
 
-    /// C018 if this expression takes the variable of a place that is found before the
-    /// expression runs, and used after it.
-    fn taken_inside(&mut self, inside: ExprId, place: &Place, what: &str) {
-        if let Some(c) = changes(self.p, inside).into_iter().find(|c| overlaps(&c.place, place)) {
-            self.overlapping(&c, place, what, None);
+    /// C018 if this expression changes a place that is found before the expression runs,
+    /// and used after it. This counts for plain types too. `keeps` is for `changes`.
+    fn taken_inside(&mut self, inside: ExprId, keeps: bool, place: &Place, what: &str) {
+        if let Some(c) = changes(self.p, inside, keeps).into_iter().find(|c| overlaps(&c.place, place)) {
+            self.overlapping(&c, place, false, what, None);
             self.forget(&[place.local]);
         }
     }
@@ -767,7 +901,7 @@ impl Owner<'_> {
         }
         let Some(taken) = self.state.gone.remove(&l) else { return false };
         let message = format!("`{}` was taken on line {}", self.name(l), self.line(taken));
-        self.gone(l, taken, at, message);
+        self.gone(l, taken, at, message, None);
         true
     }
 
@@ -796,7 +930,7 @@ impl Owner<'_> {
             };
             return self.report("C021", format!("`{name}` {why}"), at, format!("write `copy({name})`{more}"));
         }
-        if !leaves && self.is_read(&place, at, None) {
+        if !leaves && self.is_read(&place, at, By::Take) {
             return;
         }
         if !self.is_gone(l, at) && !self.state.dead {
@@ -804,34 +938,93 @@ impl Owner<'_> {
         }
     }
 
-    /// C018: an operand looks at a place that another one takes. Each operand comes
-    /// with whether it only looks, and `call` is the call around them. The order does
-    /// not matter, because a call gets all its arguments at the same time. Returns the
-    /// variables of these places.
-    fn overlap(&mut self, operands: &[(ExprId, bool)], call: Option<Span>) -> Vec<LocalId> {
+    /// The place that an operand shares with the function that gets it: one that it edits,
+    /// or an owned one that it looks at. A plain value that it looks at is copied.
+    fn shared_place(&self, id: ExprId, how: Use) -> Option<Place> {
+        match (how, &self.p.exprs[id as usize].kind) {
+            (Use::Edit, TExprKind::Edit { place, .. }) => Some(place.clone()),
+            (Use::Look, _) => owned_place(self.p, id),
+            _ => None,
+        }
+    }
+
+    /// C018: an operand edits a place, or looks at an owned one, that another operand
+    /// changes. `call` is the call around them. The order does not matter, because a call
+    /// gets all its arguments at the same time. Returns the variables of these places.
+    fn overlap(&mut self, operands: &[(ExprId, Use)], call: Option<Span>) -> Vec<LocalId> {
         let mut found = vec![];
-        for (i, (e, looks)) in operands.iter().enumerate() {
-            let Some(place) = owned_place(self.p, *e) else { continue };
-            if !looks || found.contains(&place.local) {
+        for (i, (e, how)) in operands.iter().enumerate() {
+            let Some(place) = self.shared_place(*e, *how) else { continue };
+            if found.contains(&place.local) {
                 continue;
             }
-            // A direct `take` where a look is enough gets a C021.
-            let others = operands.iter().enumerate().filter(|(j, (o, looks))| *j != i && !(*looks && matches!(self.p.exprs[*o as usize].kind, TExprKind::Take(_))));
-            let change = others.flat_map(|(_, (o, _))| changes(self.p, *o)).find(|c| overlaps(&c.place, &place));
+            let others = operands.iter().enumerate().filter(|(j, (_, how))| *j != i && *how != Use::Wrong);
+            let change = others.flat_map(|(_, (o, how))| changes(self.p, *o, *how == Use::Keep)).find(|c| overlaps(&c.place, &place));
             let Some(c) = change else { continue };
             found.push(place.local);
-            self.overlapping(&c, &place, if call.is_some() { "call" } else { "comparison" }, call);
+            self.overlapping(&c, &place, *how == Use::Edit, if call.is_some() { "call" } else { "comparison" }, call);
         }
         found
     }
 
     /// An operand that `overlap` has reported. Only its indexes can have more mistakes.
-    fn is_reported(&mut self, id: ExprId, found: &[LocalId]) -> bool {
-        let is_reported = owned_place(self.p, id).is_some_and(|place| found.contains(&place.local));
+    fn is_reported(&mut self, id: ExprId, how: Use, found: &[LocalId]) -> bool {
+        let is_reported = self.shared_place(id, how).is_some_and(|place| found.contains(&place.local));
         if is_reported {
             self.walk_inside(id);
         }
         is_reported
+    }
+
+    /// The arguments of the call at `at`, with the type and the word of each parameter.
+    fn arguments(&mut self, name: &str, args: &[ExprId], params: &[(TyId, Hold)], at: Span) {
+        let operands: Vec<(ExprId, Use)> = args.iter().zip(params).map(|(a, p)| (*a, use_of(self.p, *a, p.1))).collect();
+        let found = self.overlap(&operands, Some(at));
+        self.calls.push(at);
+        for ((a, how), (ty, hold)) in operands.into_iter().zip(params) {
+            // The type is unknown when the parameter has a mistake. Then nobody knows which
+            // word is right here.
+            if *ty == UNKNOWN || self.is_reported(a, how, &found) {
+                continue;
+            }
+            match (how, hold) {
+                (Use::Wrong, Hold::Edit) => self.needs_edit(a, name),
+                (Use::Wrong, _) if matches!(self.p.exprs[a as usize].kind, TExprKind::Edit { .. }) => self.needs_no_edit(a, name, *hold == Hold::Own && self.p.is_owned(*ty)),
+                (Use::Wrong | Use::Look, _) => self.look(a, name),
+                (Use::Keep, _) => self.give(a),
+                (Use::Edit, _) => self.walk(a),
+            }
+        }
+        self.calls.pop();
+        self.forget(&found);
+    }
+
+    /// C021 for an argument without the word `edit`.
+    fn needs_edit(&mut self, id: ExprId, name: &str) {
+        // `edit` replaces the wrong word.
+        let x = if let TExprKind::Take(x) = self.p.exprs[id as usize].kind { x } else { id };
+        let text = self.source(self.p.exprs[x as usize].span);
+        let fix = if self.part != Part::Body || place_of(self.p, x).is_some() {
+            format!("write `edit {text}`")
+        } else {
+            "store it in a `var` first, and pass that with `edit`".to_string()
+        };
+        self.report("C021", format!("`{name}` changes `{text}`"), self.p.exprs[id as usize].span, fix);
+        self.walk_inside(x);
+    }
+
+    /// C021 for an argument with `edit` that the function looks at, copies or takes.
+    fn needs_no_edit(&mut self, id: ExprId, name: &str, takes: bool) {
+        let TExpr { kind: TExprKind::Edit { place, .. }, span, .. } = &self.p.exprs[id as usize] else { return };
+        let (text, at) = (self.source(place.span), *span);
+        let (message, fix) = if !takes {
+            (format!("`{name}` does not change `{text}`"), "remove `edit`".to_string())
+        } else {
+            let take = if place.steps.is_empty() && self.local(place.local).hold == Hold::Own { format!("write `take {text}` to give it away, or `copy({text})`") } else { format!("write `copy({text})`") };
+            (format!("`{name}` takes `{text}`, and does not change it for the caller"), take)
+        };
+        self.report("C021", message, at, fix);
+        self.walk_inside(id);
     }
 
     /// The cases of a `match` or `catch` that gives a value. With `ok`, there is one
@@ -894,9 +1087,10 @@ impl Owner<'_> {
                 self.state = joined;
             }
             TExprKind::Binary { op, lhs, rhs, .. } => {
-                let found = self.overlap(&[(*lhs, true), (*rhs, true)], None);
-                for side in [*lhs, *rhs] {
-                    if !self.is_reported(side, &found) {
+                let sides = [*lhs, *rhs].map(|e| (e, use_of(self.p, e, Hold::Look)));
+                let found = self.overlap(&sides, None);
+                for (side, how) in sides {
+                    if !self.is_reported(side, how, &found) {
                         self.look(side, op.symbol());
                     }
                 }
@@ -910,25 +1104,27 @@ impl Owner<'_> {
             TExprKind::Call { func, args } => {
                 let callee = &self.p.funcs[*func as usize];
                 let name = callee.name.clone();
-                let params: Vec<(TyId, bool)> = callee.params.iter().map(|l| (l.ty, l.hold == Hold::Look)).collect();
-                let operands: Vec<(ExprId, bool)> = args.iter().zip(&params).map(|(a, p)| (*a, p.1)).collect();
-                let found = self.overlap(&operands, Some(at));
-                self.calls.push(at);
-                for ((a, looks), (ty, _)) in operands.into_iter().zip(params) {
-                    // The type is unknown when the parameter has a mistake. Then nobody
-                    // knows which word is right here.
-                    if ty == UNKNOWN || (looks && self.is_reported(a, &found)) {
-                        continue;
-                    }
-                    if looks { self.look(a, &name) } else { self.give(a) }
-                }
-                self.calls.pop();
-                self.forget(&found);
+                let params: Vec<(TyId, Hold)> = callee.params.iter().map(|l| (l.ty, l.hold)).collect();
+                self.arguments(&name, args, &params, at);
             }
-            TExprKind::Builtin { func, args } => args.iter().for_each(|a| self.look(*a, builtin_name(*func))),
+            TExprKind::Builtin { func, args } => {
+                let params: Vec<(TyId, Hold)> = args.iter().zip(func.holds()).map(|(a, hold)| (self.p.exprs[*a as usize].ty, *hold)).collect();
+                self.arguments(builtin_name(*func), args, &params, at);
+            }
             TExprKind::Take(x) => self.take(*x, at, false),
+            TExprKind::Edit { place, init } => {
+                if let Some(value) = init {
+                    self.give(*value);
+                } else {
+                    self.indexes(place);
+                    if !self.is_read(place, at, By::Edit) && self.p.is_owned(self.local(place.local).ty) {
+                        self.is_gone(place.local, place.span);
+                    }
+                }
+            }
             TExprKind::Try { call, frees } => {
                 self.walk(*call);
+                self.way_out("this `?`", Some(at), Some(*call));
                 *frees = self.alive(0);
             }
             TExprKind::Catch { call, arms, frees } => {

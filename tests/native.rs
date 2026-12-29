@@ -26,7 +26,7 @@ use vet::inputs::{draw, Range, Rng};
 use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::native::build_with;
-use vet::typed::{Program, Ty, TyId, BOOL, FLOAT, INT, TEXT, UNIT};
+use vet::typed::{Hold, Program, Ty, TyId,BOOL, FLOAT, INT, TEXT, UNIT};
 use vet::value::{float_text, Value};
 
 // ---------------------------------------------------------------- helpers
@@ -110,9 +110,14 @@ fn show_functions(p: &Program) -> String {
             }
             _ => continue,
         };
-        let _ = write!(out, "fn show_{i}(all: {})\n  effects Console\n{{\n{body}}}\n", p.type_name(i as TyId));
+        let _ = write!(out, "fn show_{i}({})\n  effects Console\n{{\n{body}}}\n", looks(p, "all", i as TyId));
     }
     out
+}
+
+/// A parameter that only looks at its value.
+fn looks(p: &Program, name: &str, ty: TyId) -> String {
+    format!("{}{name}: {}", if p.is_owned(ty) { "read " } else { "" }, p.type_name(ty))
 }
 
 /// `failed_F_E_V` for each error that function `f` can fail with: prints the error
@@ -122,7 +127,7 @@ fn failure_functions(p: &Program, f: u32, rng: &mut Rng) -> String {
     let mut out = String::new();
     for e in &func.errors {
         for (n, v) in p.enums[*e as usize].variants.iter().enumerate() {
-            let params: Vec<String> = v.fields.iter().map(|f| format!("{}: {}", f.name, p.type_name(f.ty))).collect();
+            let params: Vec<String> = v.fields.iter().map(|f| looks(p, &f.name, f.ty)).collect();
             let fields: String = v.fields.iter().map(|f| format!("  {}\n", show(f.ty, &f.name))).collect();
             let (ret, end) = if func.ret == UNIT {
                 (String::new(), String::new())
@@ -162,9 +167,18 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
             let range = if round % 4 == 3 { Range::Full } else { Range::Small };
             let args: Vec<Value> = f.params.iter().map(|l| draw(&p, l.ty, range, &mut rng)).collect();
             // A copy owns memory, and a literal does not: only then a lost text counts.
-            let given: Vec<String> = f.params.iter().zip(&args).map(|(l, v)| {
+            let mut vars = String::new();
+            // What an `edit` parameter left in the variable, also after an error.
+            let mut left = String::new();
+            let given: Vec<String> = f.params.iter().zip(&args).enumerate().map(|(n, (l, v))| {
                 let value = literal(&p, l.ty, v);
-                if l.ty == TEXT { format!("copy({value})") } else { value }
+                let value = if p.is_owned(l.ty) { format!("copy({value})") } else { value };
+                if l.hold != Hold::Edit {
+                    return value;
+                }
+                let _ = writeln!(vars, "  var a{n} = {value};");
+                let _ = writeln!(left, "  {}", show(l.ty, &format!("a{n}")));
+                format!("edit a{n}")
             }).collect();
             // Native code has no step limit, so an endless call must not get into it.
             match call(&stripped, i as u32, args, &Limits { steps: STEPS, depth: MAX_DEPTH }, &mut String::new()) {
@@ -182,7 +196,7 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
             let catch = if arms.is_empty() { String::new() } else { format!(" catch {{\n{arms}  }}") };
             let run = format!("{}({}){catch}", f.name, given.join(", "));
             let body = if f.ret == UNIT { format!("  {run};\n  print(\"done\");\n") } else { format!("  let got = {run};\n  {}\n", show(f.ret, "got")) };
-            let _ = write!(code, "fn case_{cases}()\n  effects Console\n{{\n{body}}}\n");
+            let _ = write!(code, "fn case_{cases}()\n  effects Console\n{{\n{vars}{body}{left}}}\n");
             cases += 1;
             found += 1;
         }
@@ -459,6 +473,30 @@ fn lost_memory_is_counted() {
     assert_eq!(run_c("lost", use_it, ""), ("vet: 1 blocks were not freed\n".to_string(), Some(102)));
     assert_eq!(run_c("not-lost", &format!("{use_it} vet_free((void *)a);"), ""), (String::new(), Some(0)));
     assert_eq!(run_c("no-memory", "vet_free(vet_alloc(8, &site)); vet_free(vet_alloc(9, &site));", "-DVET_LIMIT=8"), ("head\nend\n".to_string(), Some(101)));
+}
+
+/// Memory for elements of any size: a literal is copied and stays as it is, the old
+/// elements come along, and each way to ask for too much is R008.
+#[test]
+fn memory_grows() {
+    let numbers = "int64_t two[2] = {7, 8}; int64_t *a = vet_grow(two, 2, 0, 4, 8, &site); a[2] = 9; a = vet_grow(a, 3, 4, 1000, 8, &site); a[999] = 1; \
+                   bool ok = a[0] == 7 && a[1] == 8 && a[2] == 9 && two[0] == 7; vet_free(a); if (!ok) exit(1);";
+    assert_eq!(run_c("grow", numbers, ""), (String::new(), Some(0)));
+    let sizes = "if (vet_next_cap(0, 1) != 4 || vet_next_cap(0, 9) != 9 || vet_next_cap(4, 5) != 8 || vet_next_cap(8, 17) != 17 || vet_next_cap(INT64_MAX - 1, INT64_MAX) != INT64_MAX) exit(1);";
+    assert_eq!(run_c("next-cap", sizes, ""), (String::new(), Some(0)));
+    let text = "vet_text t = vet_literal(\"12345678\", 8); vet_append(&t, (vet_str){\"\", 0}, &site); if (t.cap != 0) exit(1); vet_append(&t, (vet_str){\"9\", 1}, &site); vet_free_text(t);";
+    assert_eq!(run_c("append", text, ""), (String::new(), Some(0)));
+    let no_memory = ("head\nend\n".to_string(), Some(101));
+    // First new memory, then more of it, then a size that no computer has, then one that
+    // is more than a number can hold.
+    assert_eq!(run_c("append-limit", text, "-DVET_LIMIT=8"), no_memory);
+    let more = "vet_text t = vet_literal(\"\", 0); for (int i = 0; i < 9; i++) vet_append(&t, (vet_str){\"9\", 1}, &site); vet_free_text(t);";
+    assert_eq!(run_c("append-more-limit", more, "-DVET_LIMIT=8"), no_memory);
+    assert_eq!(run_c("append-more", more, "-DVET_LIMIT=16"), (String::new(), Some(0)));
+    for next in ["INT64_MAX", "INT64_MAX / 8 + 1", "INT64_MAX / 4"] {
+        let huge = format!("void *a = vet_alloc(32, &site); a = vet_grow(a, 4, 4, {next}, 8, &site); vet_free(a);");
+        assert_eq!(run_c("grow-huge", &huge, ""), no_memory, "{next}");
+    }
 }
 
 // ---------------------------------------------------------------- contracts

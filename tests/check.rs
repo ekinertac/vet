@@ -202,6 +202,43 @@ fn a_fix_repeats_no_take() {
     }
 }
 
+/// The value of an `edit` parameter can have changed, so a `requires` about the value at
+/// the start could be wrong advice, and running an `edit` twice too.
+#[test]
+fn a_fix_knows_edit() {
+    let tools = "fn bump(edit n: Int) -> Int {\n  if n > 1000 || n < -1000 {\n    n = 0;\n  }\n  n = n + 1;\n  return n;\n}\nfn less(n: Int, m: Int) -> Int\n  requires n < m\n{\n  return m;\n}\n";
+    for (i, (body, code, fix)) in [
+        ("return 7 / n;", "R002", "check `n != 0` before the division"),
+        ("n = n / 2;\n  return 7 / n;", "R002", "check `n != 0` before the division"),
+        ("return [1, 2][n];", "R003", "correct the index `n`, which must be from 0 to 1, or check it before this access"),
+        ("return 7 / bump(edit n);", "R002", "store `bump(edit n)` in a `let`, and check it before the division"),
+        ("return n % bump(edit n);", "R002", "store `n` and `bump(edit n)` in a `let` each, and check the divisor before the division"),
+        ("return less(5, bump(edit n));", "R012", "store `bump(edit n)` (`m`) in a `let`, and check `n < m` before the call, where `n` is `5`"),
+        ("return less(n, bump(edit n) - 5);", "R012", "store `n` (`n`) and `bump(edit n) - 5` (`m`) in a `let` each, and check `n < m` before the call"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("edit-fix-{i}"), &format!("{tools}fn f(edit n: Int) -> Int {{\n  {body}\n}}\n"), &["t.f"]);
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+        assert!(!r.out.contains("requires n"), "{}", r.out);
+    }
+}
+
+/// Each function with an `edit` parameter gets inputs, and a broken `ensures` shows both
+/// values of the parameter. The replay token finds the same bug.
+#[test]
+fn edit_parameters_get_inputs() {
+    let text = "fn half(edit n: Int)\n  ensures n < 50\n{\n  n = n / 2;\n}\n";
+    let dir = folder("edit-inputs", text);
+    let r = vet(&dir, &["check", "t.vet"]);
+    assert_has(&r, 1, &["error R013: contract broken: n < 50\n", "  value     n = 50\n", "  value     n (input of half) = 100\n"]);
+    let replay = r.out.lines().find_map(|l| l.strip_prefix("  replay    vet ")).expect("a replay line").to_string();
+    let again = vet(&dir, &replay.split(' ').collect::<Vec<_>>());
+    assert_has(&again, 1, &["  value     n = 50\n"]);
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
 /// A `let` of the part alone is C016, so the fix copies it.
 #[test]
 fn a_fix_stores_a_copy_of_an_owned_part() {

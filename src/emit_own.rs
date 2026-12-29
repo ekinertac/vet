@@ -6,6 +6,8 @@
 //
 // Who frees what:
 // - Variables: `own.rs` has decided it, and the tree holds the lists. `frees` writes one.
+//   An `edit` parameter is freed only before it gets a new value: the rest belongs to
+//   the caller. `append` can move its text to larger memory.
 // - Temporaries: `Emitter::alive` holds each owned one that has a value, in the order
 //   in which they were made. `value` adds a value that a call or an operation made, or
 //   that `take` moved out of a variable. A position that keeps the value removes it
@@ -159,6 +161,12 @@ impl Emitter<'_> {
                 format!("vet_{}_to_text({value}, {site})", if ty == INT { "int" } else { "float" })
             }
         }
+    }
+
+    /// The statement for `append` to the text in a C place.
+    pub(crate) fn append(&mut self, place: &str, more: &str, at: Span) -> String {
+        let site = self.memory_site(at);
+        format!("vet_append(&{place}, {more}, {site});")
     }
 
     /// Only native programs can have this bug: the interpreter stops at its step limit
