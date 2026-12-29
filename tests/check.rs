@@ -1914,6 +1914,42 @@ fn the_experiment_changes_only_one_field() {
     assert_has(&r, 1, &["error R002", "  value     s = S { n: 0, on: true }\n", "`requires` on line 6 allows `s.n = 0`"]);
 }
 
+/// A program without a new form keeps its inputs, reports and replay tokens, byte for
+/// byte. `tests/data/bugs.txt` is from the compiler before `Option` existed. Write it
+/// again only for a change that is meant to change these reports:
+/// `VET_SAVE=1 cargo test --test check same_output`.
+#[test]
+fn same_output_as_before() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (bugs, file) = (root.join("programs/bugs"), root.join("tests/data/bugs.txt"));
+    let mut names: Vec<String> = std::fs::read_dir(&bugs)
+        .expect("programs/bugs exists")
+        .map(|e| e.expect("an entry").file_name().into_string().expect("UTF-8"))
+        .filter(|n| n.ends_with(".vet"))
+        .collect();
+    names.sort();
+    let mut now = String::new();
+    for name in &names {
+        let r = vet(&bugs, &["check", name]);
+        assert_eq!(r.err, "", "{name}");
+        now += &format!("== {name}: exit code {}\n{}", r.code, r.out);
+    }
+    if std::env::var_os("VET_SAVE").is_some() {
+        std::fs::create_dir_all(root.join("tests/data")).expect("writable");
+        std::fs::write(&file, &now).expect("writable");
+    }
+    let before = std::fs::read_to_string(&file).expect("the saved output exists");
+    // Programs that came later have no saved output. Those that are saved must be there.
+    let parts = |text: &str| text.split("== ").skip(1).map(String::from).collect::<Vec<_>>();
+    let (before, now) = (parts(&before), parts(&now));
+    assert!(before.len() >= 20, "found only {} saved programs", before.len());
+    for old in before {
+        let name = old.split(':').next().expect("a name");
+        let new = now.iter().find(|n| n.starts_with(&format!("{name}:"))).unwrap_or_else(|| panic!("{name} is gone"));
+        assert_eq!(*new, old);
+    }
+}
+
 #[test]
 fn ok_programs_have_no_errors() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

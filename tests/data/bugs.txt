@@ -1,0 +1,323 @@
+== 01_board_cell.vet: exit code 1
+error R003: index 9 is outside an array of length 9
+  at        01_board_cell.cell_at, line 6: board[row * 3 + col]
+  value     row * 3 + col = 9
+  value     len(board) = 9
+  value     board = [0, 0, 0, 0, 0, 0, 0, 0, ... 1 more]
+  value     row = 2
+  value     col = 3
+  created   01_board_cell.cell_at, line 6: return board[row * 3 + col]
+  blame     cell_at
+  fix       `requires` on line 4 allows `row * 3 + col = 9`, but the last index is 8: correct the index, or correct that `requires`
+  replay    vet check 01_board_cell.cell_at --replay r1_6c83000904069207
+
+warning R001: overflow: the result of row * 3 does not fit in an Int, found only with a number beyond 32 bits
+  at        01_board_cell.cell_at, line 6: row * 3
+  value     row = 3074457345618258603
+  value     board = [0, 0, 0, 0, 0, 0, 0, 0, ... 1 more]
+  value     col = 0
+  created   01_board_cell.cell_at, generated input
+  blame     cell_at
+  fix       `requires` on line 4 allows `row = 3074457345618258603`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 01_board_cell.cell_at --replay r1_6c830009d6aad5aad5aad5aa55defb
+
+warning R001: overflow: the result of row * 3 + col does not fit in an Int, found only with a number beyond 32 bits
+  at        01_board_cell.cell_at, line 6: row * 3 + col
+  value     row * 3 = 6616636435936368408
+  value     col = 2606735600918407400
+  value     board = [0, 0, 0, 0, 0, 0, 0, 0, ... 1 more]
+  value     row = 2205545478645456136
+  created   01_board_cell.cell_at, line 6: return board[row * 3 + col]
+  blame     cell_at
+  fix       `requires` on line 4 allows `row * 3 = 6616636435936368408` and `col = 2606735600918407400`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 01_board_cell.cell_at --replay r1_6c83000990f48ceaacfbd59b3dd0a3d9c1f98dfeac48a8b2
+
+warning R001: overflow: the result of sum + cell_at(board, row, col) does not fit in an Int, found only with a number beyond 32 bits
+  at        01_board_cell.row_total, line 14: sum + cell_at(board, row, col)
+  value     sum = 1
+  value     cell_at(board, row, col) = 9223372036854775807
+  value     board = [1, 9223372036854775807, 0, 0, 0, 0, 0, 0, ... 1 more]
+  value     row = 0
+  created   01_board_cell.row_total, line 14: sum = sum + cell_at(board, row, col)
+  blame     row_total
+  fix       `requires` on line 10 allows `row = 0`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 01_board_cell.row_total --replay r1_2e4902feffffffffffffffff01417a
+== 02_largest_jump.vet: exit code 1
+error R003: index 8 is outside an array of length 8
+  at        02_largest_jump.largest_jump, line 8: readings[i + 1]
+  value     i + 1 = 8
+  value     len(readings) = 8
+  value     readings = [0, 0, 0, 0, 0, 0, 0, 0]
+  created   02_largest_jump.largest_jump, line 8: jump = readings[i + 1] - readings[i]
+  blame     largest_jump
+  fix       correct the index `i + 1`, which must be from 0 to 7, or check it before this access
+  replay    vet check 02_largest_jump.largest_jump --replay r1_d0f2d791
+
+warning R001: overflow: the result of readings[i + 1] - readings[i] does not fit in an Int, found only with a number beyond 32 bits
+  at        02_largest_jump.largest_jump, line 8: readings[i + 1] - readings[i]
+  value     readings[i + 1] = 5530994085152114782
+  value     readings[i] = -3692377951702661026
+  value     readings = [-3692377951702661026, 5530994085152114782, 0, 0, 0, 0, 0, 0]
+  created   02_largest_jump.largest_jump, generated input
+  blame     largest_jump
+  fix       check the size of `readings[i + 1]` and `readings[i]` before this operation
+  replay    vet check 02_largest_jump.largest_jump --replay r1_d0f2c3dec5bbe38bfbbd66bca1bac49cf484c29901d58a
+== 03_ring_queue.vet: exit code 1
+error R003: index 8 is outside an array of length 8
+  at        03_ring_queue.put, line 15: changed.items[queue.head + queue.count]
+  value     queue.head + queue.count = 8
+  value     len(changed.items) = 8
+  value     queue = Queue { items: [0, 0, 0, 0, 0, 0, 0, 0], head: 4, count: 4 }
+  value     value = 0
+  created   03_ring_queue.put, line 15: changed.items[queue.head + queue.count] = value
+  blame     put
+  fix       correct the index `queue.head + queue.count`, which must be from 0 to 7, or check it before this access
+  replay    vet check 03_ring_queue.put --replay r1_967400080808792b
+== 04_score_bands.vet: exit code 1
+error R003: index 10 is outside an array of length 10
+  at        04_score_bands.band_count, line 6: counts[score / 10]
+  value     score / 10 = 10
+  value     len(counts) = 10
+  value     counts = [0, 0, 0, 0, 0, 0, 0, 0, ... 2 more]
+  value     score = 100
+  created   04_score_bands.band_count, line 6: return counts[score / 10]
+  blame     band_count
+  fix       `requires` on line 4 allows `score = 100`, but the last index is 9: correct the index, or correct that `requires`
+  replay    vet check 04_score_bands.band_count --replay r1_b6eb000ac801fda8
+
+warning R001: overflow: the result of total + counts[band] does not fit in an Int, found only with a number beyond 32 bits
+  at        04_score_bands.passed, line 12: total + counts[band]
+  value     total = 1
+  value     counts[band] = 9223372036854775807
+  value     counts = [0, 0, 0, 0, 0, 0, 0, 0, ... 2 more]
+  created   04_score_bands.passed, line 12: total = total + counts[band]
+  blame     passed
+  fix       check the size of `total` and `counts[band]` before this operation
+  replay    vet check 04_score_bands.passed --replay r1_e7f4000802feffffffffffffffff01bc2b
+== 05_pace.vet: exit code 1
+error R002: division by zero: metres / (end - start)
+  at        05_pace.pace, line 8: metres / (end - start)
+  value     metres = 0
+  value     end - start = 0
+  value     start = 0
+  value     end = 0
+  created   05_pace.pace, line 8: return metres / (end - start)
+  blame     pace
+  fix       `requires` on line 4 allows `end - start = 0`, but the divisor must not be 0: correct the divisor, or correct that `requires`
+  replay    vet check 05_pace.pace --replay r1_f77943fa
+== 06_win_rate.vet: exit code 1
+error R002: division by zero: wins * 100 / games
+  at        06_win_rate.win_rate, line 9: wins * 100 / games
+  value     wins * 100 = 0
+  value     games = 0
+  value     wins = 0
+  value     losses = 0
+  created   06_win_rate.win_rate, line 8: games = wins + losses
+  blame     win_rate
+  fix       `requires` on lines 4 and 5 allow `wins = 0` and `losses = 0`, but the divisor must not be 0: correct the divisor, or correct the `requires`
+  replay    vet check 06_win_rate.win_rate --replay r1_9d842f75
+== 07_round_robin.vet: exit code 1
+error R002: division by zero: (team + round) % (teams - 1)
+  at        07_round_robin.opponent, line 9: (team + round) % (teams - 1)
+  value     team + round = 0
+  value     teams - 1 = 0
+  value     round = 0
+  value     team = 0
+  value     teams = 1
+  created   07_round_robin.opponent, line 9: return (team + round) % (teams - 1)
+  blame     opponent
+  fix       `requires` on lines 4 and 5 allow `teams - 1 = 0`, but the divisor must not be 0: correct the divisor, or correct the `requires`
+  replay    vet check 07_round_robin.opponent --replay r1_f7790002023c38
+== 08_factorial.vet: exit code 1
+warning R001: overflow: the result of n + 1 does not fit in an Int, found only with a number beyond 32 bits
+  at        08_factorial.orderings, line 8: n + 1
+  value     n = 9223372036854775807
+  created   08_factorial.orderings, generated input
+  blame     orderings
+  fix       `requires` on line 4 allows `n = 9223372036854775807`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 08_factorial.orderings --replay r1_75bafeffffffffffffffff01089a
+
+error R001: overflow: the result of total * i does not fit in an Int
+  at        08_factorial.orderings, line 9: total * i
+  value     total = 2432902008176640000
+  value     i = 21
+  value     n = 21
+  created   08_factorial.orderings, line 9: total = total * i
+  blame     orderings
+  fix       `requires` on line 4 allows `n = 21`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 08_factorial.orderings --replay r1_75ba2a79d2
+== 09_savings.vet: exit code 1
+note N001: 8 of 250 inputs did not finish in 100000 steps
+  at        09_savings.balance_after, line 3: balance_after
+  value     start = 6
+  value     rate_percent = 0
+  value     years = 1694963748
+
+error R001: overflow: the result of balance * rate_percent does not fit in an Int
+  at        09_savings.balance_after, line 9: balance * rate_percent
+  value     balance = 144115188075855872
+  value     rate_percent = 100
+  value     start = 1
+  value     years = 58
+  created   09_savings.balance_after, line 9: balance = balance + balance * rate_percent / 100
+  blame     balance_after
+  fix       `requires` on line 4 allows `start = 1` and `rate_percent = 100`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 09_savings.balance_after --replay r1_f77902c801741a1f
+== 10_checksum.vet: exit code 1
+error R001: overflow: the result of hash * 31 does not fit in an Int
+  at        10_checksum.checksum, line 6: hash * 31
+  value     hash = -297528130233505119
+  value     packet = [-335235941, -190935, 0, 0, 0, 0, 0, 0]
+  created   10_checksum.checksum, line 6: hash = hash * 31 + packet[i]
+  blame     checksum
+  fix       check the size of `hash` before this operation
+  replay    vet check 10_checksum.checksum --replay r1_d0f2c9addabf02ada717de60
+
+warning R001: overflow: the result of hash * 31 + packet[i] does not fit in an Int, found only with a number beyond 32 bits
+  at        10_checksum.checksum, line 6: hash * 31 + packet[i]
+  value     hash * 31 = 486695567
+  value     packet[i] = 9223372036368080241
+  value     packet = [0, 0, 0, 0, 9223372036368080241, 0, 0, 0]
+  created   10_checksum.checksum, line 6: hash = hash * 31 + packet[i]
+  blame     checksum
+  fix       check the size of `hash * 31` and `packet[i]` before this operation
+  replay    vet check 10_checksum.checksum --replay r1_d0f20004e2f5ecaffcffffffff018be6
+== 11_class_average.vet: exit code 1
+warning R001: overflow: the result of sum + marks[i] does not fit in an Int, found only with a number beyond 32 bits
+  at        11_class_average.class_average, line 14: sum + marks[i]
+  value     sum = -3030022714724586657
+  value     marks[i] = -6193349322130189152
+  value     marks = [-3030022714724586657, -6193349322130189152, 0, 0, 0, 0]
+  value     absent = 0
+  created   11_class_average.class_average, line 14: sum = sum + marks[i]
+  blame     class_average
+  fix       check the size of `sum` and `marks[i]` before this operation
+  replay    vet check 11_class_average.class_average --replay r1_b2a8c1d2b0c8dee6e68c54bfadcfb7a19999f3ab01ef86
+
+error R012: contract broken: count > 0
+  at        11_class_average.class_average, line 16: average(sum, 6 - absent)
+  value     count = 0
+  value     marks = [0, 0, 0, 0, 0, 0]
+  value     absent = 6
+  created   11_class_average.class_average, line 16: return average(sum, 6 - absent)
+  blame     caller
+  fix       check `count > 0` before the call, where `count` is `6 - absent`
+  replay    vet check 11_class_average.class_average --replay r1_b2a800060cf3e9
+== 12_shop_stock.vet: exit code 1
+error R012: contract broken: wanted >= 0 && wanted <= available
+  at        12_shop_stock.checkout, line 13: reserve(stock, cart + extras)
+  value     wanted = 1
+  value     available = 0
+  value     stock = 0
+  value     cart = 0
+  value     extras = 1
+  created   12_shop_stock.checkout, line 13: return reserve(stock, cart + extras)
+  blame     caller
+  fix       check `wanted >= 0 && wanted <= available` before the call, where `available` is `stock` and `wanted` is `cart + extras`
+  replay    vet check 12_shop_stock.checkout --replay r1_f7790002023c38
+
+warning R001: overflow: the result of cart + extras does not fit in an Int, found only with a number beyond 32 bits
+  at        12_shop_stock.checkout, line 13: cart + extras
+  value     cart = 1
+  value     extras = 9223372036854775807
+  value     stock = 0
+  created   12_shop_stock.checkout, generated input
+  blame     checkout
+  fix       `requires` on line 11 allows `cart = 1` and `extras = 9223372036854775807`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 12_shop_stock.checkout --replay r1_f779000102feffffffffffffffff01a6bd
+== 13_calendar.vet: exit code 1
+error R012: contract broken: month >= 1 && month <= 12
+  at        13_calendar.days_next_month, line 19: days_in_month(month + 1)
+  value     month = 13
+  value     month (input of days_next_month) = 12
+  created   13_calendar.days_next_month, line 19: return days_in_month(month + 1)
+  blame     caller
+  fix       check `month >= 1 && month <= 12` before the call, where `month` is `month + 1`
+  replay    vet check 13_calendar.days_next_month --replay r1_75ba1888bc
+== 14_discount.vet: exit code 1
+error R013: contract broken: result >= 0 && result <= price
+  at        14_discount.discounted, line 6: result >= 0 && result <= price
+  value     result = 100
+  value     price = 1
+  value     percent = 0
+  created   14_discount.discounted, line 8: return price * (100 - percent)
+  blame     discounted
+  fix       correct the body so that `result >= 0 && result <= price` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check 14_discount.discounted --replay r1_9d8402c170
+== 15_health.vet: exit code 1
+error R013: contract broken: result >= 0 && result <= max_health
+  at        15_health.after_hit, line 7: result >= 0 && result <= max_health
+  value     result = -1
+  value     max_health = 1
+  value     health = 0
+  value     damage = 1
+  created   15_health.after_hit, line 9: return health - damage
+  blame     after_hit
+  fix       correct the body so that `result >= 0 && result <= max_health` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check 15_health.after_hit --replay r1_f779000102029635
+== 16_smallest.vet: exit code 1
+error R013: contract broken: result <= prices[0]
+  at        16_smallest.cheapest, line 4: result <= prices[0]
+  value     result = 0
+  value     prices = [-1, 0, 0, 0, 0]
+  created   16_smallest.cheapest, generated input
+  blame     cheapest
+  fix       correct the body so that `result <= prices[0]` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check 16_smallest.cheapest --replay r1_7fe9015f5c
+
+error R013: contract broken: result <= prices[4]
+  at        16_smallest.cheapest, line 5: result <= prices[4]
+  value     result = 1
+  value     prices = [1, 0, 0, 0, 0]
+  created   16_smallest.cheapest, generated input
+  blame     cheapest
+  fix       correct the body so that `result <= prices[4]` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check 16_smallest.cheapest --replay r1_7fe902bfb5
+== 17_withdraw.vet: exit code 1
+error R013: contract broken: result >= 0 && result <= balance
+  at        17_withdraw.withdraw, line 6: result >= 0 && result <= balance
+  value     result = -1
+  value     balance = 0
+  value     amount = 0
+  created   17_withdraw.withdraw, line 12: return balance - total
+  blame     withdraw
+  fix       correct the body so that `result >= 0 && result <= balance` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check 17_withdraw.withdraw --replay r1_9d842f75
+== 18_countdown.vet: exit code 1
+error R006: calls are nested deeper than 10000
+  at        18_countdown.turn_points, line 9: turn_points(n - 1)
+  value     n (input of turn_points) = -1
+  blame     turn_points
+  fix       make sure that the calls stop before this depth, or use a loop
+  replay    vet check 18_countdown.turn_points --replay r1_75ba014523
+
+warning R001: overflow: the result of n - 1 does not fit in an Int, found only with a number beyond 32 bits
+  at        18_countdown.turn_points, line 9: n - 1
+  value     n = -9223372036854775808
+  value     n (input of turn_points) = -9223372036854767613
+  created   18_countdown.turn_points, line 9: return n + turn_points(n - 1)
+  blame     turn_points
+  fix       `requires` on line 4 allows `n = -9223372036854775808`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
+  replay    vet check 18_countdown.turn_points --replay r1_75baf9fffeffffffffffff0105e3
+== 19_tiles.vet: exit code 1
+error R004: nan does not fit in an Int
+  at        19_tiles.tiles_per_wall, line 6: to_int(sqrt(room_area) / tile)
+  value     sqrt(room_area) / tile = nan
+  value     room_area = -1.0
+  value     tile = 1.0
+  created   19_tiles.tiles_per_wall, line 6: return to_int(sqrt(room_area) / tile)
+  blame     tiles_per_wall
+  fix       check that `sqrt(room_area) / tile` is a number inside the Int range before `to_int`
+  replay    vet check 19_tiles.tiles_per_wall --replay r1_256101bff0000000000000013ff000000000000076d0
+== 20_rare_id.vet: exit code 0
+warning R001: overflow: the result of id - first_routed() does not fit in an Int, found only with a number beyond 32 bits
+  at        20_rare_id.shard_load, line 12: id - first_routed()
+  value     id = -9223371968135299056
+  value     first_routed() = 68719476753
+  value     requests = 0
+  created   20_rare_id.shard_load, generated input
+  blame     shard_load
+  fix       check the size of `id` and `first_routed()` before this operation
+  replay    vet check 20_rare_id.shard_load --replay r1_9d84dffffffffffbffffff01ed65
+
+checked 2 functions with 251 inputs: no errors
