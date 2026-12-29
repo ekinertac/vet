@@ -329,7 +329,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 
-`vet check` also has `--seed N` for other inputs, `--json` and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program. A native bug report goes to stderr, without `created`, `fix` and `replay`.
+`vet check` also has `--json`, `--seed N` for other inputs and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program. A native bug report goes to stderr, without `created`, `fix` and `replay`.
 
 ## Limits
 
