@@ -5,6 +5,7 @@
 __pycache__
 
 # mkdown artifacts (auto-managed)
+docs/benchmark.html
 docs/design.html
 README.html
 docs/reference.html
