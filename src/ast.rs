@@ -275,9 +275,16 @@ pub enum PatternKind {
     /// The number of the character in `'c'`.
     Char(u32),
     Text(String),
-    /// `Shape.Circle` or `Shape.Circle { radius }`. Each name in `fields` is a
-    /// field of the variant and binds a local of the same name.
-    Variant { path: VariantPath, fields: Vec<Ident> },
+    /// `Shape.Circle`, `Shape.Circle { radius }` or `Shape.Circle { radius: r }`.
+    Variant { path: VariantPath, fields: Vec<PatternField> },
+}
+
+/// A field in a pattern, and the local that it binds. `{ radius }` has the same name
+/// two times, and so has `{ radius: radius }`: the formatter writes the short form.
+#[derive(Clone, Debug)]
+pub struct PatternField {
+    pub field: Ident,
+    pub name: Ident,
 }
 
 // ---------------------------------------------------------------- expressions

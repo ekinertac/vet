@@ -529,9 +529,77 @@ fn result_is_only_for_ensures() {
 #[test]
 fn a_pattern_cannot_shadow_result_in_ensures() {
     let e = "enum E { A { result: Int }, B }\n";
-    one_fix(&format!("{e}fn f(e: E) -> E\n  ensures match result {{ E.A {{ result }} => result > 0, E.B => true }}\n{{\n  return e;\n}}\n"), "C010", 3, "rename the field");
+    one_fix(&format!("{e}fn f(e: E) -> E\n  ensures match result {{ E.A {{ result }} => result > 0, E.B => true }}\n{{\n  return e;\n}}\n"), "C010", 3, "write `result: x`, and use `x` for this field in the case");
+    ok(&format!("{e}fn f(e: E) -> E\n  ensures match result {{ E.A {{ result: x }} => x > 0, E.B => true }}\n{{\n  return e;\n}}\n"));
     // `result` means nothing in a body or in `requires`, so there it is free.
     ok(&format!("{e}fn f(e: E) -> Int\n  requires match e {{ E.A {{ result }} => result > 0, E.B => true }}\n{{\n  return match e {{ E.A {{ result }} => result, E.B => 0 }};\n}}\n"));
+}
+
+/// A field under another name: each kind of `match` and `catch`, and the facts of the tree.
+#[test]
+fn a_pattern_binds_a_field_under_another_name() {
+    let p = ok("enum E {\n  A { size: Int, name: Text },\n  B,\n}\nerror F {\n  C { size: Int },\n}\nfn g(n: Int) -> Int\n  errors F\n{\n  fail F.C { size: n };\n}\nfn size(take e: E, n: Int) -> Int {\n  \
+        let a = g(n) catch { F.C { size: m } => m };\n  let b = match e { E.A { name: size1, size: s } => s + len(size1), E.B => 0 };\n  match take e {\n    E.A { size: n1, name } => {\n      return n1 + len(name);\n    }\n    E.B => {\n    }\n  }\n  return a + b;\n}\n");
+    let f = &p.funcs[1];
+    let named: Vec<_> = f.locals.iter().map(|l| (l.name.as_str(), l.ty)).collect();
+    assert_eq!(named[2..], [("m", INT), ("a", INT), ("size1", TEXT), ("s", INT), ("b", INT), ("n1", INT), ("name", TEXT)]);
+    let at = f.locals[4].span;
+    assert_eq!(&p.text[at.start as usize..at.end as usize], "size1");
+    // The new name is the only one, and nobody can change it.
+    let o = |inside: &str| format!("fn f(o: Option<Int>) -> Int {{\n  match o {{\n    Option.Some {{ value: x }} => {{\n      {inside}\n    }}\n    _ => {{\n    }}\n  }}\n  return 0;\n}}\n");
+    ok(&o("return x;"));
+    one(&o("return value;"), "C002", 4);
+    one_fix(&o("x = 1;"), "C009", 4, "`var new_x = x;`");
+    one(&o("let x = 1;"), "C010", 4);
+}
+
+/// Each row is what comes before the function `f`, its parameter besides `e`, the two
+/// names of the pattern, the message, the fix, and the pattern after the fix.
+#[test]
+fn a_name_in_a_pattern_must_be_new() {
+    let around = |before: &str, param: &str, pattern: &str, x: &str| {
+        format!("enum E {{ A {{ size: Int, count: Int }}, B }} {before}\nfn f(e: E{param}) -> Int {{\n  return match e {{\n    E.A {{ {pattern} }} => {x},\n    E.B => 0,\n  }};\n}}\n")
+    };
+    let both = |field: &str, x: &str| format!("write `{field}: {x}`, and use `{x}` for this field in the case");
+    for (before, param, pattern, line, name, fix, right, x) in [
+        // Issue 17: a function has the name of the field.
+        ("fn size() { }", "", "size", 1, "size", both("size", "x"), "size: x", "x"),
+        ("struct x { a: Int }", "", "size: x", 1, "x", both("size", "y"), "size: y", "y"),
+        ("", ", size: Int", "count, size", 2, "size", both("size", "x"), "count, size: x", "x"),
+        ("", ", n: Int", "size: n", 2, "n", both("size", "x"), "size: x", "x"),
+        // One pattern cannot bind a name two times. The word `x` is in the function.
+        ("", "", "size: x, count: x", 4, "x", both("count", "y"), "size: x, count: y", "x + y"),
+        ("", "", "size: count, count", 4, "count", both("count", "x"), "size: count, count: x", "x"),
+    ] {
+        let r = one(&around(before, param, pattern, "1"), "C010", 4);
+        assert_eq!((r.message.as_str(), r.fix.as_deref()), (format!("the name `{name}` is already used on line {line}").as_str(), Some(fix.as_str())), "{pattern}");
+        ok(&around(before, param, right, x));
+    }
+    let r = one(&around("", "", "size: len", "1"), "C010", 4);
+    assert_eq!((r.message.as_str(), r.fix), ("`len` is the name of a built-in function", Some(both("size", "x"))));
+    // Two mistakes in one function get two names, so both fixes work together.
+    let r = errs(&around("", ", size: Int, count: Int", "size, count", "size"));
+    assert_eq!(r.iter().map(|r| r.fix.clone().unwrap()).collect::<Vec<_>>(), [both("size", "x"), both("count", "y")]);
+    ok(&around("", ", size: Int, count: Int", "size: x, count: y", "x + y"));
+    // The field counts, not the name.
+    let r = one(&around("", "", "size: a, size: b", "a + b"), "C010", 4);
+    assert_eq!(r.message, "the field `size` appears twice");
+    one(&around("", "", "width: a", "a"), "C002", 4);
+}
+
+/// The proposed name is free for the whole case, also behind the pattern.
+#[test]
+fn nested_options_get_new_names() {
+    let program = |b: &str, c: &str, sum: &str| {
+        format!("fn f(a: Option<Int>, b: Option<Int>, c: Option<Int>) -> Int {{\n  match a {{\n    Option.Some {{ value }} => {{\n      match b {{\n        Option.Some {{ {b} }} => {{\n          return match c {{\n            Option.Some {{ {c} }} => {sum},\n            _ => 0,\n          }};\n        }}\n        _ => {{\n          let y = 1;\n        }}\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return 0;\n}}\n")
+    };
+    let r = errs(&program("value", "value", "value"));
+    let found: Vec<_> = r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap())).collect();
+    assert_eq!(found, [
+        ("C010", "the name `value` is already used on line 3", "write `value: x`, and use `x` for this field in the case"),
+        ("C010", "the name `value` is already used on line 5", "write `value: z`, and use `z` for this field in the case"),
+    ]);
+    ok(&program("value: x", "value: z", "value + x + z"));
 }
 
 #[test]
@@ -868,32 +936,32 @@ fn type_that_contains_itself_through_option() {
 fn patterns_of_an_option() {
     let missing = "this `match` misses `Option.None`";
     let add = "add `Option.None => { .. }`, or `_ => { .. }` for all other cases";
-    let nested = "move the inner `match` into a function: two patterns cannot both bind `value` in one place";
+    let nested = "write `value: y`, and use `y` for this field in the case";
     option_fixes(&[
         ("  match opt {\n    Option.Some { value } => {\n      int(value);\n    }\n  }", "C004", missing, add, "  match opt {\n    Option.Some { value } => {\n      int(value);\n    }\n    Option.None => {\n    }\n  }"),
         ("  match n {\n    Option.None => {\n    }\n    _ => {\n    }\n  }", "C003", "this `match` is on `Int`, but the case is a variant of `Option`", "", "  match n {\n    0 => {\n    }\n    _ => {\n    }\n  }"),
         ("  match opt {\n    Option.Nothing => {\n    }\n    _ => {\n    }\n  }", "C002", "`Option` has no variant `Nothing`", "the variants are `None`, `Some`", "  match opt {\n    Option.None => {\n    }\n    _ => {\n    }\n  }"),
-        ("  match opt {\n    Option.Some { it } => {\n    }\n    _ => {\n    }\n  }", "C002", "`Option.Some` has no field `it`", "the fields are `value`", "  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }"),
+        ("  match opt {\n    Option.Some { it } => {\n    }\n    _ => {\n    }\n  }", "C002", "`Option.Some` has no field `it`", "write `value: it`", "  match opt {\n    Option.Some { value: it } => {\n    }\n    _ => {\n    }\n  }"),
         ("  match opt {\n    Option.None => {\n    }\n    Option.None => {\n    }\n    _ => {\n    }\n  }", "C010", "the case `Option.None` appears twice", "remove one of the two cases", "  match opt {\n    Option.None => {\n    }\n    _ => {\n    }\n  }"),
         (
             "  match opt {\n    Option.Some { value } => {\n      match find(value) {\n        Option.Some { value } => {\n        }\n        _ => {\n        }\n      }\n    }\n    _ => {\n    }\n  }",
             "C010",
             "the name `value` is already used on line 25",
             nested,
-            "  match opt {\n    Option.Some { value } => {\n      use(find(value));\n    }\n    _ => {\n    }\n  }",
+            "  match opt {\n    Option.Some { value } => {\n      match find(value) {\n        Option.Some { value: y } => {\n        }\n        _ => {\n        }\n      }\n    }\n    _ => {\n    }\n  }",
         ),
         (
             "  let value = 1;\n  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }",
             "C010",
             "the name `value` is already used on line 24",
-            "a pattern uses the name of the field, so rename the other one",
-            "  let first = 1;\n  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }",
+            nested,
+            "  let value = 1;\n  match opt {\n    Option.Some { value: y } => {\n    }\n    _ => {\n    }\n  }",
         ),
     ]);
-    // Nobody can rename the `value` of an `Option`, also when the inner type is another one.
+    // A field of another type can have the name `value` too.
     let program = |inner: &str| format!("enum E {{\n  A {{ value: Int }},\n}}\nfn g(e: E) -> Int {{\n  return match e {{\n    E.A {{ value }} => value,\n  }};\n}}\nfn f(o: Option<E>) -> Int {{\n  return match o {{\n    Option.Some {{ value }} => {inner},\n    _ => 0,\n  }};\n}}\n");
-    one_fix(&program("match value { E.A { value } => value }"), "C010", 11, nested);
-    ok(&program("g(value)"));
+    one_fix(&program("match value { E.A { value } => value }"), "C010", 11, "write `value: x`, and use `x` for this field in the case");
+    ok(&program("match value { E.A { value: x } => x }"));
     one("error E {\n  A,\n}\nfn f()\n  errors E\n{\n  fail E.A;\n}\nfn g() {\n  f() catch {\n    Option.None => g(),\n    _ => g(),\n  };\n}\n", "C003", 11);
     one("fn f() -> Int\n  example f() fails Option.None\n{\n  return 1;\n}\n", "C003", 2);
 }
@@ -1054,20 +1122,46 @@ fn option_of_an_array_is_owned_like_its_elements() {
     assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C016"]);
 }
 
-/// The names in the cases are always `value`, so a fix for another name says that too.
+/// The fixes with a `match` where `value` is no free name. The function around the rows has
+/// the word `x`, so the first free name is `y`.
+#[test]
+fn a_fix_with_a_match_takes_a_free_name() {
+    let get = "write `match opt { Option.Some { value: y } => y, Option.None => .. }`";
+    let and_owned = ", and for an owned value write `match take opt` and `take y`";
+    let right = "  let value = 1;\n  int(match opt { Option.Some { value: y } => y, Option.None => 0 });";
+    option_fixes(&[
+        ("  let value = 1;\n  int(opt);", "C003", "expected `Int`, found `Option<Int>`", get, right),
+        ("  let value = 1;\n  int(opt.unwrap());", "C001", "only a function name can be called", &format!("{get}{and_owned}"), right),
+        (
+            "  let value = 1;\n  eat(text(1));",
+            "C003",
+            "expected `Text`, found `Option<Text>`",
+            "write `match text(1) { Option.Some { value: y } => take y, Option.None => .. }`",
+            "  let value = 1;\n  eat(match text(1) { Option.Some { value: y } => take y, Option.None => \"\" });",
+        ),
+        (
+            "  if let Some(n) = opt {\n    int(n);\n  }",
+            "C001",
+            "Vet has no `if let`",
+            "write `match opt { Option.Some { value: y } => { .. } Option.None => { .. } }`, and use `y` for `n`. To give an owned `y` away, write `match take opt` and `take y`",
+            "  match opt {\n    Option.Some { value: y } => {\n      int(y);\n    }\n    Option.None => {\n    }\n  }",
+        ),
+    ]);
+}
+
+/// The fix keeps the name of the writer, so the case needs no change.
 #[test]
 fn cases_of_an_option_from_other_languages() {
     let on = |some: &str, none: &str, x: &str| format!("  match opt {{\n    {some} => {{\n      int({x});\n    }}\n    {none} => {{\n    }}\n  }}");
-    let right = on("Option.Some { value }", "Option.None", "value");
     let not = "a case names the variant as `Type.Variant { field }`";
-    let rename = "write `Option.Some { value }`, and use `value` for `x` in this case";
+    let rename = "write `Option.Some { value: x }`";
     // A case that only looks at an owned value needs no `take`.
-    let away = ". To give an owned `value` away, write `match take opt` and `take value`";
-    let get = "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }`, and use `value` for `x`";
+    let away = |x: &str| format!(". To give an owned `{x}` away, write `match take opt` and `take {x}`");
+    let get = "write `match opt { Option.Some { value: x } => { .. } Option.None => { .. } }`";
     let (get, get_value, get_rest) = (
-        &format!("{get}{away}"),
-        &format!("write `match opt {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ .. }} }}`{away}"),
-        &format!("write `match opt {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ .. }} }}` with the rest of the block in the first case, and use `value` for `x`{away}"),
+        &format!("{get}{}", away("x")),
+        &format!("write `match opt {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ .. }} }}`{}", away("value")),
+        &format!("{get} with the rest of the block in the first case{}", away("x")),
     );
     let rows = [
         (on("Some(x)", "None", "x"), not, rename),
@@ -1078,7 +1172,9 @@ fn cases_of_an_option_from_other_languages() {
         (on("Some(1)", "_", "1"), not, "write `Option.Some { value }`, and test `value` inside the case"),
         (on("Option.Some { value }", "None", "value"), not, "write `Option.None`"),
         (on("Option.Some { value }", "null", "value"), not, "write `Option.None`"),
-        (on("Option.Some { value: x }", "Option.None", "x"), not, rename),
+        (on("Option::Some { value: x }", "Option.None", "x"), "Vet has no `::`", rename),
+        (on("Option::Some { value: x, }", "Option.None", "x"), "Vet has no `::`", rename),
+        (on("Option<Int>.Some { value: x }", "Option.None", "x"), not, rename),
         ("  if let Some(x) = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let Option::Some(x) = opt {\n    int(x);\n  } else {\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let x = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
@@ -1086,21 +1182,24 @@ fn cases_of_an_option_from_other_languages() {
         ("  let Some(x) = opt else {\n    return 0;\n  };\n  int(x);".to_string(), "Vet has no `let` with a pattern", get_rest),
         ("  if let P.A = p {\n  }".to_string(), "Vet has no `if let`", "write a `match`"),
     ];
-    let rows: Vec<_> = rows.iter().map(|(wrong, message, fix)| (wrong.as_str(), "C001", *message, *fix, right.as_str())).collect();
+    // The body of the case stays as it is.
+    let (renamed, short) = (on("Option.Some { value: x }", "Option.None", "x"), on("Option.Some { value }", "Option.None", "value"));
+    let right = |fix: &str| if fix.contains("value: x") { renamed.as_str() } else { short.as_str() };
+    let rows: Vec<_> = rows.iter().map(|(wrong, message, fix)| (wrong.as_str(), "C001", *message, *fix, right(fix))).collect();
     option_fixes(&rows);
     option_fixes(&[(
         "  while let Some(x) = find(n) {\n    int(x);\n  }",
         "C001",
         "Vet has no `while let`",
-        "write `while true { match find(n) { Option.Some { value } => { .. } Option.None => { break; } } }`, and use `value` for `x`. To give an owned `value` away, write `take value`",
-        "  while true {\n    match find(n) {\n      Option.Some { value } => {\n        int(value);\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }",
+        "write `while true { match find(n) { Option.Some { value: x } => { .. } Option.None => { break; } } }`. To give an owned `x` away, write `take x`",
+        "  while true {\n    match find(n) {\n      Option.Some { value: x } => {\n        int(x);\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }",
     )]);
     option_fixes(&[(
         "  if let Some(x) = title {\n    eat(take x);\n  }",
         "C001",
         "Vet has no `if let`",
-        "write `match title { Option.Some { value } => { .. } Option.None => { .. } }`, and use `value` for `x`. To give an owned `value` away, write `match take title` and `take value`",
-        "  match take title {\n    Option.Some { value } => {\n      eat(take value);\n    }\n    Option.None => {\n    }\n  }",
+        "write `match title { Option.Some { value: x } => { .. } Option.None => { .. } }`. To give an owned `x` away, write `match take title` and `take x`",
+        "  match take title {\n    Option.Some { value: x } => {\n      eat(take x);\n    }\n    Option.None => {\n    }\n  }",
     )]);
 }
 

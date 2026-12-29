@@ -115,6 +115,17 @@ error R002: division by zero: total / count
     assert_eq!(count(&r, "error"), 1, "{}", r.out);
 }
 
+/// The report writes the name that the code uses, and the fix fits the function.
+#[test]
+fn a_field_with_another_name_in_a_report() {
+    let head = "error E {\n  Stop { at: Int },\n}\nfn stop(n: Int) -> Int\n  errors E\n{\n  fail E.Stop { at: n };\n}\n";
+    let r = check("renamed", &format!("{head}fn part(o: Option<Int>) -> Int {{\n  return match o {{\n    Option.Some {{ value: count }} => 10 / count,\n    Option.None => 0,\n  }};\n}}\n"));
+    let start = "error R002: division by zero: 10 / count\n  at        t.part, line 11: 10 / count\n  value     count = 0\n  value     o = Option.Some { value: 0 }\n  created   t.part, generated input\n";
+    assert!(r.out.starts_with(start) && r.out.contains("`count != 0`"), "{}", r.out);
+    let r = check("renamed-catch", &format!("{head}fn part() -> Int {{\n  let zero = 0;\n  return stop(zero) catch {{ E.Stop {{ at: line }} => 10 / line }};\n}}\n"));
+    assert_has(&r, 1, &["  value     line = 0\n  created   t.part, line 10: zero = 0\n"]);
+}
+
 #[test]
 fn shrinks_to_smallest() {
     let text = "fn f(n: Int) -> Int {\n  if n > 100 {\n    let zero = 0;\n    return 1 / zero;\n  }\n  return n;\n}\n";

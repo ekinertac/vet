@@ -3,7 +3,8 @@
 //
 // Called by: the CLI and the formatter (Task 3), the type checker (Task 4),
 // tests. Depends on: `lexer.rs` (tokens), `ast.rs` (tree), `report.rs` (C001
-// and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place).
+// and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place),
+// `builtins.rs` (only the reserved names).
 //
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
@@ -34,6 +35,8 @@
 //   `Some(x) =>`) are refused here, because they are no Vet syntax. A call such as
 //   `Some(x)` or `o.unwrap()` parses or is C001 as any other call, and `types.rs`
 //   refuses the names that it can look up.
+// - The parser knows the visible names (`scope`) only for the fixes of such forms. The
+//   report about a name that is used two times comes from `types.rs`.
 // - Reports have no `func`: the parser does not know the function for a
 //   syntax error, and the lexer's C001 has none either.
 // - Layout of `dump`: one top-level form per item; a function has its clauses
@@ -43,6 +46,7 @@
 use std::cell::Cell;
 
 use crate::ast::*;
+use crate::builtins::FUNC_NAMES;
 use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 
@@ -94,6 +98,36 @@ fn is_upper(name: &str) -> bool {
     name.starts_with(char::is_uppercase)
 }
 
+/// Whether the writer of a pattern means a variant or a constant with this name, as in
+/// `Some(None)`. As a new name it would fit each value without a report.
+fn is_variant(name: &str) -> bool {
+    is_upper(name) || NULLS.contains(&name)
+}
+
+/// A name for a fix that needs a new one: the first of `x`, `y`, `z`, `x1`, `x2` ..
+pub(crate) fn unused_name(is_used: impl Fn(&str) -> bool) -> String {
+    let numbered = (1..).map(|i| format!("x{i}"));
+    ["x", "y", "z"].map(String::from).into_iter().chain(numbered).find(|n| !is_used(n)).expect("the numbers do not end")
+}
+
+/// How a pattern binds a field under this name.
+pub(crate) fn bound(field: &str, name: &str) -> String {
+    if field == name { field.to_string() } else { format!("{field}: {name}") }
+}
+
+/// The fix for a field whose name cannot be bound. The rest of the case must change too:
+/// the old name there can mean another variable now.
+pub(crate) fn other_name(field: &str, name: &str) -> String {
+    format!("write `{}`, and use `{name}` for this field in the case", bound(field, name))
+}
+
+/// The end of a fix that could not keep each name of the writer. The pairs are the new
+/// name and the wanted one.
+fn instead(names: &[(String, String)]) -> String {
+    let changed: Vec<String> = names.iter().filter(|(new, wanted)| new != wanted).map(|(new, wanted)| format!("`{new}` for `{wanted}`")).collect();
+    if changed.is_empty() { String::new() } else { format!(", and use {} in this case", changed.join(" and ")) }
+}
+
 fn misplaced_edit(at: Span, fix: &str) -> Box<Report> {
     report("C021", "`edit` stands only before a variable in a call".to_string(), at, Some(fix.to_string()))
 }
@@ -122,8 +156,6 @@ enum NamePlace {
 enum Inside {
     /// It has no name for it: `Some(_)`.
     Nothing,
-    /// It names it `value`, as Vet does.
-    Value,
     Name(String),
     /// It tests it: `Some(1)`, `Some(None)`.
     Test,
@@ -133,7 +165,8 @@ enum Inside {
 struct OptionPattern {
     is_some: bool,
     inside: Inside,
-    /// `Option.None` or `Option.Some { x }`. The type checker knows whether `x` is right.
+    /// `Option.None`, `Option.Some { x }` or `Option.Some { x: y }`. The type checker knows
+    /// whether `x` is right.
     is_right: bool,
     /// The place behind it.
     end: usize,
@@ -147,6 +180,8 @@ struct Parser<'a> {
     no_struct: bool,
     /// Inside an `example`, where `edit` can stand before a made value.
     in_example: bool,
+    /// The names of parameters, locals and patterns that are visible here.
+    scope: Vec<String>,
     ast: Ast,
     /// Height of each expression, parallel to `ast.exprs`.
     heights: Vec<u32>,
@@ -165,6 +200,7 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         depth: 0,
         no_struct: false,
         in_example: false,
+        scope: Vec::new(),
         ast: Ast { text: src.text.clone(), ..Ast::default() },
         heights: Vec::new(),
         reports: Vec::new(),
@@ -348,10 +384,7 @@ impl<'a> Parser<'a> {
             names.push(name);
             n += 3;
         }
-        let is_declared = |name: &str, has_kind: fn(&T) -> bool| {
-            self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
-        };
-        let has_variants = |name: &str| is_declared(name, |k| matches!(k, T::Enum | T::Error));
+        let has_variants = |name: &str| self.is_declared(name, |k| matches!(k, T::Enum | T::Error));
         let fix = match (place, &names[..]) {
             (NamePlace::Type, [name]) if is_upper(name) => format!("write `{name}`"),
             (NamePlace::Type, [.., module, name]) if !is_upper(module) && is_upper(name) => format!("write `{name}`"),
@@ -363,7 +396,7 @@ impl<'a> Parser<'a> {
             (NamePlace::Plain, [.., name]) => format!("write only `{name}`"),
             (NamePlace::Errors | NamePlace::Plain, []) => "write one name without `::`".to_string(),
             // `::Red` alone does not say which type it belongs to.
-            (NamePlace::Value, [name]) if !is_upper(name) || is_declared(name, is_item_start) => format!("write `{name}`"),
+            (NamePlace::Value, [name]) if !is_upper(name) || self.is_declared(name, is_item_start) => format!("write `{name}`"),
             (NamePlace::Value, [.., "Option", "None"]) => "write `Option.None`".to_string(),
             (NamePlace::Value, [.., "Option", "Some"]) => match self.in_parentheses(n) {
                 Some((value, _)) => self.some_of("Option", value),
@@ -408,16 +441,40 @@ impl<'a> Parser<'a> {
         format!("write `{open}{name}.Some {{ value: {value} }}{close}`")
     }
 
-    /// How a case gives the `value` of the `Option` `of` away if it is owned. The parser
-    /// does not know the type, so the fix names both ways.
-    fn for_owned(&self, of: ExprId) -> String {
+    /// How a case gives the value of the `Option` `of`, which it calls `name`, away if it is
+    /// owned. The parser does not know the type, so the fix names both ways.
+    fn for_owned(&self, of: ExprId, name: &str) -> String {
         match &self.ast.exprs[of as usize].kind {
-            ExprKind::Name(n) => format!("`match take {n}` and `take value`"),
+            ExprKind::Name(n) => format!("`match take {n}` and `take {name}`"),
             // `take` works for a field only if the function owns the variable, and never for
             // an element. The parser does not know who owns it.
-            ExprKind::Field { .. } | ExprKind::Index { .. } => "`copy(value)`".to_string(),
-            _ => "`take value`".to_string(),
+            ExprKind::Field { .. } | ExprKind::Index { .. } => format!("`copy({name})`"),
+            _ => format!("`take {name}`"),
         }
+    }
+
+    /// Whether a token of this kind stands before the name somewhere, as in `enum Color`.
+    fn is_declared(&self, name: &str, has_kind: fn(&T) -> bool) -> bool {
+        self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
+    }
+
+    /// Whether a pattern can bind this name here.
+    fn is_free(&self, name: &str) -> bool {
+        let is_reserved = is_built_in_type(name) || FUNC_NAMES.contains(&name) || self.in_example && name == "edit";
+        !is_reserved && !self.scope.iter().any(|n| n == name) && !self.is_declared(name, is_item_start)
+    }
+
+    /// The name for a fix: the wanted one if a pattern can bind it here, next to `others`.
+    /// Else one that this function uses nowhere, so also not later in the case.
+    fn name_for(&self, wanted: &str, others: &[(String, String)]) -> String {
+        let is_other = |name: &str| others.iter().any(|(n, _)| n == name);
+        if self.is_free(wanted) && !is_other(wanted) {
+            return wanted.to_string();
+        }
+        let start = self.toks[..self.pos].iter().rposition(|t| is_item_start(&t.kind)).map_or(0, |n| n + 1);
+        let end = self.toks[start..].iter().position(|t| is_item_start(&t.kind)).map_or(self.toks.len(), |n| start + n);
+        let is_in_item = |name: &str| self.toks[start..end].iter().any(|t| matches!(&t.kind, T::Ident(n) if n == name));
+        unused_name(|n| is_in_item(n) || is_other(n) || !self.is_free(n))
     }
 
     /// A variant of `Option` at the token `n`, where a pattern stands. Names that this
@@ -445,10 +502,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         let of_name = |x: &str| match x {
-            "value" => Inside::Value,
-            _ if is_upper(x) => Inside::Test,
+            _ if is_variant(x) => Inside::Test,
             _ => Inside::Name(x.to_string()),
         };
+        // `pattern_field` reports what is wrong behind a colon.
         let mut is_right = has_dot;
         let (inside, end) = match (self.peek_at(end), self.peek_at(end + 1), self.peek_at(end + 2)) {
             (Some(T::LParen), Some(T::Underscore), Some(T::RParen)) => (Inside::Nothing, end + 3),
@@ -456,9 +513,9 @@ impl<'a> Parser<'a> {
             (Some(T::LParen), ..) => (Inside::Test, self.in_parentheses(end)?.1),
             (Some(T::LBrace), Some(T::Ident(x)), Some(T::RBrace)) => (of_name(x), end + 3),
             (Some(T::LBrace), Some(T::Ident(_)), Some(T::Colon)) => {
-                is_right = false;
-                match (self.peek_at(end + 3), self.peek_at(end + 4)) {
-                    (Some(T::Ident(x)), Some(T::RBrace)) => (of_name(x), end + 5),
+                let close = end + 4 + usize::from(self.peek_at(end + 4) == Some(&T::Comma));
+                match (self.peek_at(end + 3), self.peek_at(close)) {
+                    (Some(T::Ident(x)), Some(T::RBrace)) => (of_name(x), close + 1),
                     _ => (Inside::Test, end + 3),
                 }
             }
@@ -474,9 +531,14 @@ impl<'a> Parser<'a> {
         let fix = match found.inside {
             _ if !found.is_some => "write `Option.None`".to_string(),
             Inside::Nothing => "write `Option.Some`".to_string(),
-            Inside::Value => "write `Option.Some { value }`".to_string(),
-            Inside::Name(x) => format!("write `Option.Some {{ value }}`, and use `value` for `{x}` in this case"),
-            Inside::Test => "write `Option.Some { value }`, and test `value` inside the case".to_string(),
+            Inside::Name(x) => {
+                let name = self.name_for(&x, &[]);
+                format!("write `Option.Some {{ {} }}`{}", bound("value", &name), instead(&[(name, x)]))
+            }
+            Inside::Test => {
+                let name = self.name_for("value", &[]);
+                format!("write `Option.Some {{ {} }}`, and test `{name}` inside the case", bound("value", &name))
+            }
         };
         if self.is_double(1, &T::Colon) {
             let at = Span { start: self.toks[self.pos + 1].span.start, end: self.toks[self.pos + 2].span.end };
@@ -491,12 +553,13 @@ impl<'a> Parser<'a> {
     fn let_with_pattern(&mut self, start: u32, word: &str) -> R<Box<Report>> {
         self.pos += 1;
         let found = self.option_pattern(0);
-        let mut name = String::new();
-        if let (None, Some(T::Ident(x)), Some(T::Eq)) = (&found, self.peek(), self.peek_at(1)) {
+        let wanted = match (&found, self.peek(), self.peek_at(1)) {
+            (Some(OptionPattern { inside: Inside::Name(x), .. }), ..) => Some(x.clone()),
             // `if let x = f()`.
-            name = x.clone();
-        }
-        let is_known = found.is_some() || !name.is_empty();
+            (None, Some(T::Ident(x)), Some(T::Eq)) => Some(x.clone()),
+            _ => None,
+        };
+        let is_known = found.is_some() || wanted.is_some();
         self.pos += found.as_ref().map_or(usize::from(self.peek().is_some()), |f| f.end);
         let at = self.span_from(start);
         let message = match word {
@@ -512,10 +575,9 @@ impl<'a> Parser<'a> {
             return Ok(c001(message, at, Some(format!("write `{word} {x} == Option.None`"))));
         }
         let found = found.map(|f| f.inside);
-        if let Some(Inside::Name(x)) = &found {
-            name = x.clone();
-        }
-        let cases = |none: &str| format!("match {x} {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ {none} }} }}");
+        let wanted = wanted.unwrap_or("value".to_string());
+        let name = self.name_for(&wanted, &[]);
+        let cases = |none: &str| format!("match {x} {{ Option.Some {{ {} }} => {{ .. }} Option.None => {{ {none} }} }}", bound("value", &name));
         let mut fix = match word {
             "while" => format!("write `while true {{ {} }}`", cases("break;")),
             _ => format!("write `{}`", cases("..")),
@@ -524,12 +586,12 @@ impl<'a> Parser<'a> {
             fix += " with the rest of the block in the first case";
         }
         if found == Some(Inside::Test) {
-            fix += ", and test `value` inside the first case";
-        } else if !name.is_empty() && name != "value" {
-            fix += &format!(", and use `value` for `{name}`");
+            fix += &format!(", and test `{name}` inside the first case");
+        } else if found != Some(Inside::Nothing) && name != wanted {
+            fix += &format!(", and use `{name}` for `{wanted}`");
         }
         if found != Some(Inside::Nothing) {
-            fix += &format!(". To give an owned `value` away, write {}", self.for_owned(of));
+            fix += &format!(". To give an owned `{name}` away, write {}", self.for_owned(of, &name));
         }
         Ok(c001(message, at, Some(fix)))
     }
@@ -686,6 +748,7 @@ impl<'a> Parser<'a> {
         let start = self.start();
         let is_pub = self.eat(&T::Pub);
         self.expect(&T::Fn)?;
+        self.scope.clear();
         let name = self.ident()?;
         self.expect(&T::LParen)?;
         let params = self.delimited(&T::RParen, |p| p.param())?;
@@ -713,6 +776,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let name = self.ident()?;
+        self.scope.push(name.name.clone());
         self.expect(&T::Colon)?;
         let ty = self.ty()?;
         Ok(Param { mode, name, ty, span: self.span_from(start) })
@@ -770,7 +834,12 @@ impl<'a> Parser<'a> {
                     if rank == 0 { Clause::Effects { names, span } } else { Clause::Errors { names, span } }
                 }
                 2 | 3 => {
+                    let visible = self.scope.len();
+                    if rank == 3 {
+                        self.scope.push("result".to_string());
+                    }
                     let expr = self.header_expr()?;
+                    self.scope.truncate(visible);
                     let span = self.span_from(cstart);
                     if rank == 2 { Clause::Requires { debug, expr, span } } else { Clause::Ensures { debug, expr, span } }
                 }
@@ -937,6 +1006,7 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.expect(&T::LBrace)?;
         let saved = std::mem::replace(&mut self.no_struct, false);
+        let visible = self.scope.len();
         let mut stmts = Vec::new();
         loop {
             if self.eat(&T::RBrace) {
@@ -947,8 +1017,17 @@ impl<'a> Parser<'a> {
             }
             stmts.push(self.stmt()?);
         }
+        self.scope.truncate(visible);
         self.no_struct = saved;
         Ok(Block { stmts, span: self.span_from(start) })
+    }
+
+    /// The block of a `for`, where its variable is visible.
+    fn rounds(&mut self, var: &Ident) -> R<Block> {
+        self.scope.push(var.name.clone());
+        let body = self.block()?;
+        self.scope.pop();
+        Ok(body)
     }
 
     /// An expression in a header, where `{` starts a block.
@@ -984,6 +1063,7 @@ impl<'a> Parser<'a> {
                 self.expect(&T::Eq)?;
                 let init = self.expr()?;
                 self.expect(&T::Semi)?;
+                self.scope.push(name.name.clone());
                 Ok(self.push_stmt(StmtKind::Let { is_var, name, init }, start))
             }
             Some(T::If) => self.if_stmt(),
@@ -1005,14 +1085,14 @@ impl<'a> Parser<'a> {
                     if let Expr { kind: ExprKind::Int(n), span } = &self.ast.exprs[from as usize] {
                         return Err(c001("`for` needs a range or a list, not a number".to_string(), *span, Some(format!("write `0..{n}`"))));
                     }
-                    let body = self.block()?;
+                    let body = self.rounds(&var)?;
                     return Ok(self.push_stmt(StmtKind::ForEach { var, items: from, body }, start));
                 }
                 if !self.eat(&T::DotDot) {
                     return Err(self.expected("`..` or `{`"));
                 }
                 let to = self.header_expr()?;
-                let body = self.block()?;
+                let body = self.rounds(&var)?;
                 Ok(self.push_stmt(StmtKind::For { var, start: from, end: to, body }, start))
             }
             Some(T::Match) => {
@@ -1022,12 +1102,14 @@ impl<'a> Parser<'a> {
                 let mut arms = Vec::new();
                 while !self.eat(&T::RBrace) {
                     let astart = self.start();
+                    let visible = self.scope.len();
                     let pat = self.pattern()?;
                     self.expect(&T::FatArrow)?;
                     if !self.at(&T::LBrace) {
                         return Err(self.expected("a block `{ .. }` after `=>` in a `match` statement"));
                     }
                     let body = self.block()?;
+                    self.scope.truncate(visible);
                     self.eat(&T::Comma);
                     arms.push(StmtArm { pat, body, span: self.span_from(astart) });
                 }
@@ -1142,10 +1224,11 @@ impl<'a> Parser<'a> {
             }
             Some(T::Ident(_)) => {
                 self.no_foreign_pattern()?;
+                self.no_parentheses()?;
                 let path = self.variant_path()?;
                 let mut fields = Vec::new();
                 if self.eat(&T::LBrace) {
-                    fields = self.delimited(&T::RBrace, |p| p.ident())?;
+                    fields = self.delimited(&T::RBrace, |p| p.pattern_field(&path))?;
                     if fields.is_empty() {
                         return Err(c001(
                             "a pattern with braces needs at least one field".to_string(),
@@ -1154,9 +1237,8 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     // `g(edit - 1)` in the arm would have two meanings.
-                    if let Some(edit) = fields.iter().find(|f| self.in_example && f.name == "edit") {
-                        let fix = "move the `match` or `catch` into a function, and call it in the `example`";
-                        return Err(c001(EDIT_IN_EXAMPLE.to_string(), edit.span, Some(fix.to_string())));
+                    if let Some(PatternField { field, name }) = fields.iter().find(|f| self.in_example && f.name.name == "edit") {
+                        return Err(c001(EDIT_IN_EXAMPLE.to_string(), name.span, Some(other_name(&field.name, &self.name_for("edit", &[])))));
                     }
                 }
                 PatternKind::Variant { path, fields }
@@ -1169,8 +1251,143 @@ impl<'a> Parser<'a> {
         Ok(Pattern { kind, span: self.span_from(start) })
     }
 
+    /// `radius` or `radius: r`.
+    fn pattern_field(&mut self, path: &VariantPath) -> R<PatternField> {
+        let field = self.ident()?;
+        let name = if self.eat(&T::Colon) {
+            self.only_a_name(path, &field.name)?;
+            self.ident()?
+        } else {
+            field.clone()
+        };
+        self.scope.push(name.name.clone());
+        Ok(PatternField { field, name })
+    }
+
+    /// Called behind the colon of a field in a pattern. Other languages have more forms
+    /// there, and each gets a fix.
+    fn only_a_name(&self, path: &VariantPath, field: &str) -> R<()> {
+        // The place of the `,` or `}` behind it. Without one, the next error is another one.
+        let mut end = 0;
+        let mut open = 0;
+        loop {
+            match self.peek_at(end) {
+                Some(T::Comma | T::RBrace) if open == 0 => break,
+                Some(T::LBrace | T::LParen | T::LBracket) => open += 1,
+                Some(T::RBrace | T::RParen | T::RBracket) if open > 0 => open -= 1,
+                None | Some(T::Semi | T::FatArrow | T::RParen | T::RBracket) => return Ok(()),
+                _ => {}
+            }
+            end += 1;
+        }
+        let at = Span { start: self.start(), end: self.toks[self.pos + end.max(1) - 1].span.end };
+        let write = |wanted: &str| {
+            let name = self.name_for(wanted, &[]);
+            (format!("write `{}`", bound(field, &name)), name)
+        };
+        let mut code = "C001";
+        let mut message = format!("after `{field}:` a pattern has only a new name");
+        let fix = match (self.peek(), self.peek_at(1)) {
+            _ if end == 0 => return Ok(()),
+            (Some(T::Ident(n)), _) if end == 1 && !is_variant(n) => return Ok(()),
+            (Some(T::Underscore), _) if end == 1 => {
+                message = "`_` is not a name".to_string();
+                let is_first = self.toks[self.pos - 3].kind == T::LBrace;
+                let is_last = self.peek_at(1) == Some(&T::RBrace) || self.peek_at(2) == Some(&T::RBrace);
+                if is_first && is_last {
+                    format!("write `{}`", vpath(path))
+                } else {
+                    format!("remove `{field}: _`, because a pattern can leave out fields")
+                }
+            }
+            (Some(word), Some(T::Ident(n))) if end == 2 && !is_variant(n) && matches!(self.text(self.here()), "read" | "edit" | "take" | "mut" | "ref" | "let" | "var") => {
+                message = format!("{} cannot stand in a pattern", show(word));
+                if matches!(self.text(self.here()), "read" | "edit" | "take") {
+                    code = "C021";
+                }
+                let (fix, name) = write(n);
+                fix + &instead(&[(name, n.clone())])
+            }
+            // A keyword that the writer wants as a name.
+            (Some(word), _) if end == 1 && !matches!(word, T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::True | T::False) => {
+                let (fix, name) = write(field);
+                fix + &instead(&[(name, self.text(at).to_string())])
+            }
+            (Some(T::Ident(n)), _) if is_variant(n) => {
+                let (fix, name) = write(field);
+                format!("{fix}, and use a second `match` on `{name}` inside the case")
+            }
+            _ => {
+                let (fix, name) = write(field);
+                format!("{fix}, and test `{name}` inside the case")
+            }
+        };
+        Err(report(code, message, at, Some(fix)))
+    }
+
+    /// The report for `Shape::Circle(r)` and `Shape.Circle(r)` where a pattern stands, if
+    /// this file declares the variant with so many fields. Else the next check has one
+    /// without their names.
+    fn no_parentheses(&self) -> R<()> {
+        let mut n = 0;
+        while self.is_double(n + 1, &T::Colon) {
+            n += 3;
+        }
+        let has_dot = self.peek_at(n + 1) == Some(&T::Dot);
+        let (ty, variant) = if has_dot { (n, n + 2) } else { (n.saturating_sub(3), n) };
+        let (Some(T::Ident(ty)), Some(T::Ident(variant_name)), Some((_, end))) = (self.peek_at(ty), self.peek_at(variant), self.in_parentheses(variant + 1)) else {
+            return Ok(());
+        };
+        let parts: Vec<&[Token]> = self.toks[self.pos + variant + 2..self.pos + end - 1].split(|t| t.kind == T::Comma).collect();
+        let Some(fields) = self.fields_of(ty, variant_name).filter(|f| f.len() == parts.len()) else { return Ok(()) };
+        let mut binds = vec![];
+        let mut names = vec![];
+        for (part, field) in parts.into_iter().zip(fields) {
+            match part {
+                [Token { kind: T::Underscore, .. }] => {}
+                [Token { kind: T::Ident(x), .. }] if !is_variant(x) => {
+                    let name = self.name_for(x, &names);
+                    binds.push(bound(field, &name));
+                    names.push((name, x.clone()));
+                }
+                _ => return Ok(()),
+            }
+        }
+        let binds = if binds.is_empty() { String::new() } else { format!(" {{ {} }}", binds.join(", ")) };
+        let fix = format!("write `{ty}.{variant_name}{binds}`{}", instead(&names));
+        if self.is_double(1, &T::Colon) {
+            let at = Span { start: self.toks[self.pos + 1].span.start, end: self.toks[self.pos + 2].span.end };
+            return Err(c001("Vet has no `::`".to_string(), at, Some(fix)));
+        }
+        let at = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
+        Err(c001("a case names the variant as `Type.Variant { field }`".to_string(), at, Some(fix)))
+    }
+
+    /// The fields that the program declares for a variant. The declaration can come later,
+    /// so this reads the tokens.
+    fn fields_of(&self, ty: &str, variant: &str) -> Option<Vec<&str>> {
+        let is_name = |t: &Token, name: &str| matches!(&t.kind, T::Ident(n) if n == name);
+        let start = self.toks.windows(3).position(|t| matches!(t[0].kind, T::Enum | T::Error) && is_name(&t[1], ty) && t[2].kind == T::LBrace)?;
+        let mut fields = vec![];
+        let mut open = 0;
+        let mut is_inside = false;
+        for t in self.toks[start + 2..].windows(2) {
+            match (&t[0].kind, &t[1].kind) {
+                (T::LBrace, _) => open += 1,
+                (T::RBrace, _) if is_inside => return Some(fields),
+                (T::RBrace, _) if open == 1 => return None,
+                (T::RBrace, _) => open -= 1,
+                (T::Ident(n), T::LBrace) if open == 1 => is_inside = n == variant,
+                (T::Ident(n), T::Colon) if is_inside => fields.push(n.as_str()),
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn expr_arm(&mut self) -> R<ExprArm> {
         let start = self.start();
+        let visible = self.scope.len();
         let pat = self.pattern()?;
         self.expect(&T::FatArrow)?;
         if self.at(&T::LBrace) {
@@ -1181,6 +1398,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let value = self.expr()?;
+        self.scope.truncate(visible);
         Ok(ExprArm { pat, value, span: self.span_from(start) })
     }
 
@@ -1625,7 +1843,9 @@ impl<'a> Parser<'a> {
         let x = self.expr_text(base);
         let (open, close) = if is_operand { ("(", ")") } else { ("", "") };
         let unwrap = |other: &str| {
-            format!("write `match {x} {{ Option.Some {{ value }} => value, Option.None => {other} }}`, and for an owned value write {}", self.for_owned(base))
+            let value = self.name_for("value", &[]);
+            let field = bound("value", &value);
+            format!("write `match {x} {{ Option.Some {{ {field} }} => {value}, Option.None => {other} }}`, and for an owned value write {}", self.for_owned(base, &value))
         };
         Some(match (name, args) {
             ("is_some", []) => format!("write `{open}{x} != Option.None{close}`"),
@@ -1858,7 +2078,10 @@ fn pat_str(p: &Pattern) -> String {
         PatternKind::Char(c) => format!("(char {c})"),
         PatternKind::Text(s) => format!("{s:?}"),
         PatternKind::Variant { path, fields } if fields.is_empty() => format!("({})", vpath(path)),
-        PatternKind::Variant { path, fields } => format!("({} {})", vpath(path), names(fields)),
+        PatternKind::Variant { path, fields } => {
+            let field = |f: &PatternField| if f.name.name == f.field.name { f.name.name.clone() } else { format!("({} {})", f.field.name, f.name.name) };
+            format!("({} {})", vpath(path), fields.iter().map(field).collect::<Vec<_>>().join(" "))
+        }
     }
 }
 

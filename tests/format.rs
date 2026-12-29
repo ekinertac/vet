@@ -256,6 +256,16 @@ fn new_forms_are_canonical() {
     ] {
         assert_eq!(expr_fmt(input), expected, "input `{input}`");
     }
+    // A field under its own name has one spelling.
+    for (input, expected) in [
+        ("match o{E.A{a:b ,c,}=>b}", "  let x = match o {\n    E.A { a: b, c } => b,\n  };\n"),
+        ("g()catch{E.A{a :a, b: a1}=>a}", "  let x = g() catch {\n    E.A { a, b: a1 } => a,\n  };\n"),
+    ] {
+        let out = fmt_checked(&format!("fn f() {{ let x = {input}; }}"));
+        assert!(out.contains(expected), "{out}");
+    }
+    let out = fmt_checked("fn f() { match o { E.A { a : b, // why\n c: c } => { } } }");
+    assert!(out.contains("    // why\n    E.A { a: b, c } => {}\n"), "{out}");
     let out = fmt_checked("fn f() { for x in (R { a: 1 }).a { } match (Option<Int>.Some { value: 1 }) { _ => { } } }");
     assert!(out.contains("for x in (R { a: 1 }).a {}") && out.contains("match (Option<Int>.Some { value: 1 }) {"), "{out}");
 }

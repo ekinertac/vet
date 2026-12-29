@@ -619,6 +619,118 @@ fn character_and_text_patterns() {
 }
 
 #[test]
+fn a_pattern_can_give_a_field_another_name() {
+    assert_eq!(expr_dump("match o { Option.Some { value: x } => x, _ => 0 }"), "(match o (arm (Option.Some (value x)) x) (arm _ 0))");
+    assert_eq!(expr_dump("g() catch { E.A { a, b: c, } => c }"), "(catch (call g) (arm (E.A a (b c)) c))");
+    // One spelling has one tree.
+    assert_eq!(expr_dump("match o { E.A { a: a } => a }"), "(match o (arm (E.A a) a))");
+    assert_eq!(body_dump("match o { E.A { a: take, read: edit, c: old } => { } }"), "(match o (arm (E.A (a take) (read edit) (c old)) (body)))");
+}
+
+/// After the colon stands only a new name. Each fix gives a program that compiles.
+#[test]
+fn only_a_name_stands_behind_the_colon_of_a_pattern() {
+    let message = "after `value:` a pattern has only a new name";
+    let around = |pattern: &str, inside: &str| {
+        format!("enum Kind {{ Red, Blue {{ value: Int, size: Int }}, Deep {{ value: Option<Int> }} }} fn f(k: Kind, n: Int) {{ match k {{ Kind.{pattern} => {{ {inside} }} _ => {{ }} }} }}")
+    };
+    let test = "write `value`, and test `value` inside the case";
+    let nested = "write `value`, and use a second `match` on `value` inside the case";
+    for (wrong, code, message, fix, right, inside) in [
+        ("Blue { value: 1 }", "C001", message, test, "Blue { value }", "if value == 1 { }"),
+        ("Blue { value: -1, size }", "C001", message, test, "Blue { value, size }", "if value == -1 { }"),
+        ("Blue { value: 'a' }", "C001", message, test, "Blue { value }", "if value == 'a' { }"),
+        ("Blue { value: \"a\" }", "C001", message, test, "Blue { value }", "if value == 1 { }"),
+        ("Blue { value: true }", "C001", message, test, "Blue { value }", "if value == 1 { }"),
+        ("Deep { value: Option.Some { value: x } }", "C001", message, nested, "Deep { value }", "match value { Option.Some { value: x } => { } _ => { } }"),
+        ("Deep { value: Some(x) }", "C001", message, nested, "Deep { value }", "match value { Option.Some { value: x } => { } _ => { } }"),
+        // As a name it would fit each value, and the case would say something else.
+        ("Deep { value: None }", "C001", message, nested, "Deep { value }", "match value { Option.None => { } _ => { } }"),
+        ("Deep { value: null }", "C001", message, nested, "Deep { value }", "match value { Option.None => { } _ => { } }"),
+        ("Blue { value: fails }", "C001", message, "write `value`, and use `value` for `fails` in this case", "Blue { value }", "if value == 1 { }"),
+        ("Blue { value: _ }", "C001", "`_` is not a name", "write `Kind.Blue`", "Blue", ""),
+        ("Blue { value: _, }", "C001", "`_` is not a name", "write `Kind.Blue`", "Blue", ""),
+        ("Blue { size, value: _ }", "C001", "`_` is not a name", "remove `value: _`, because a pattern can leave out fields", "Blue { size }", ""),
+        ("Blue { value: take x }", "C021", "`take` cannot stand in a pattern", "write `value: x`", "Blue { value: x }", "if x == 1 { }"),
+        ("Blue { value: edit value }", "C021", "`edit` cannot stand in a pattern", "write `value`", "Blue { value }", ""),
+        ("Blue { value: read n }", "C021", "`read` cannot stand in a pattern", "write `value: x`, and use `x` for `n` in this case", "Blue { value: x }", "if x == n { }"),
+        ("Blue { value: mut x }", "C001", "`mut` cannot stand in a pattern", "write `value: x`", "Blue { value: x }", ""),
+        ("Blue { value: var x }", "C001", "`var` cannot stand in a pattern", "write `value: x`", "Blue { value: x }", ""),
+    ] {
+        let r = errs(&around(wrong, ""));
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref())).collect::<Vec<_>>(), [(code, message, Some(fix))], "{wrong}");
+        let right = around(right, inside);
+        let checked = vet::types::check_types(&ok(&right));
+        assert!(checked.is_ok(), "{right}: {:?}", checked.err());
+    }
+    // The name of the field is used already.
+    let r = messages("fn f(o: Option<Int>, value: Int) { match o { Option.Some { value: 1 } => { } _ => { } } }");
+    assert_eq!(r[0].1.as_deref(), Some("write `value: x`, and test `x` inside the case"));
+    assert_eq!(messages("fn f() { match o { E.A { a: } => { } } }")[0].0, "expected a name, found `}`");
+}
+
+/// Variants with `(..)`, as other languages write them. The declaration gives the names
+/// of the fields, also when it comes later.
+#[test]
+fn a_pattern_with_parentheses_gets_the_names_of_the_fields() {
+    let types = "enum Shape { Circle { r: Int }, Box { w: Option<Int>, h: Int }, Dot }";
+    let around = |pattern: &str, inside: &str| format!("fn f(s: Shape, n: Int) {{ match s {{ {pattern} => {{ {inside} }} _ => {{ }} }} }} {types}");
+    let (double, form) = ("Vet has no `::`", "a case names the variant as `Type.Variant { field }`");
+    for (wrong, message, fix, right, inside) in [
+        ("Shape::Circle(x)", double, "write `Shape.Circle { r: x }`", "Shape.Circle { r: x }", "if x == 1 { }"),
+        ("Shape.Circle(x)", form, "write `Shape.Circle { r: x }`", "Shape.Circle { r: x }", "if x == 1 { }"),
+        ("shapes::Shape::Circle(x)", double, "write `Shape.Circle { r: x }`", "Shape.Circle { r: x }", ""),
+        ("Shape::Circle(r)", double, "write `Shape.Circle { r }`", "Shape.Circle { r }", "if r == 1 { }"),
+        ("Shape::Box(a, b)", double, "write `Shape.Box { w: a, h: b }`", "Shape.Box { w: a, h: b }", "if b == 1 { }"),
+        ("Shape::Box(_, h)", double, "write `Shape.Box { h }`", "Shape.Box { h }", ""),
+        ("Shape::Box(_, _)", double, "write `Shape.Box`", "Shape.Box", ""),
+        ("Shape::Circle(n)", double, "write `Shape.Circle { r: x }`, and use `x` for `n` in this case", "Shape.Circle { r: x }", "if x == n { }"),
+        ("Shape::Box(n, s)", double, "write `Shape.Box { w: x, h: y }`, and use `x` for `n` and `y` for `s` in this case", "Shape.Box { w: x, h: y }", ""),
+        ("Shape::Box(a)", double, "write `Shape.Box { .. }` with the name of each field", "Shape.Box { w: a }", ""),
+        ("Shape::Circle(1)", double, "write `Shape.Circle { .. }` with the name of each field", "Shape.Circle { r }", ""),
+    ] {
+        assert_eq!(messages(&around(wrong, "")), [(message.to_string(), Some(fix.to_string()))], "{wrong}");
+        let checked = vet::types::check_types(&ok(&around(right, inside)));
+        assert!(checked.is_ok(), "{right}: {:?}", checked.err());
+    }
+}
+
+/// A fix takes the name of the writer only if nothing visible has it.
+#[test]
+fn a_fix_for_a_pattern_knows_the_visible_names() {
+    let own = "write `Option.Some { value: x }`";
+    let other = "write `Option.Some { value: y }`, and use `y` for `x` in this case";
+    for (before, fix) in [
+        ("", own),
+        // These names have ended.
+        ("if b { let x = 1; }", own),
+        ("for x in 0..3 { }", own),
+        ("for x in t { }", own),
+        ("match o { Option.Some { value: x } => { } _ => { } }", own),
+        ("let a = match o { Option.Some { value: x } => x, _ => 0 };", own),
+        ("let a = g() catch { E.A { x } => x };", own),
+        ("let x = 1;", other),
+        ("let y = 1; let x = 1;", "write `Option.Some { value: z }`, and use `z` for `x` in this case"),
+        ("let x = 1; let y = 1; let z = 1;", "write `Option.Some { value: x1 }`, and use `x1` for `x` in this case"),
+    ] {
+        let r = messages(&format!("fn f(b: Bool) {{ {before} match o {{ Some(x) => {{ }} _ => {{ }} }} }}"));
+        assert_eq!(r[0].1.as_deref(), Some(fix), "{before}");
+    }
+    let one = |text: &str| messages(text)[0].1.clone().expect("a fix");
+    assert_eq!(one("fn f(x: Option<Int>) { match x { Some(x) => { } _ => { } } }"), other);
+    assert_eq!(one("fn f() { match o { Some(x) => { } _ => { } } } fn x() { }"), other);
+    assert_eq!(one("fn f() { for x in 0..3 { match o { Some(x) => { } _ => { } } } }"), other);
+    assert_eq!(one("fn f() { let a = match o { E.A { x } => match p { Some(x) => 1, _ => 2 } }; }"), other);
+    assert_eq!(one("fn f() { match o { Some(len) => { } _ => { } } }"), "write `Option.Some { value: x }`, and use `x` for `len` in this case");
+    // Another function has its own names.
+    assert_eq!(one("fn g(x: Int) { } fn f() { match o { Some(x) => { } _ => { } } }"), own);
+    // `result` has a meaning only in `ensures`.
+    let clause = |word: &str| one(&format!("fn f() -> Int {word} match o {{ Some(result) => true, _ => false }} {{ return 1; }}"));
+    assert_eq!(clause("requires"), "write `Option.Some { value: result }`");
+    assert_eq!(clause("ensures"), "write `Option.Some { value: x }`, and use `x` for `result` in this case");
+}
+
+#[test]
 fn old_is_free_for_locals() {
     assert_eq!(body_dump("let old = copy(prices);"), "(let old (call copy prices))");
     ok("struct S { old: Int }");
@@ -715,19 +827,19 @@ fn list_as_a_name_is_c001() {
 #[test]
 fn an_example_reads_no_value_named_edit() {
     let message = "in an `example`, `edit` marks an argument that can change";
-    let fix = "move the `match` or `catch` into a function, and call it in the `example`";
+    let fix = "write `edit: x`, and use `x` for this field in the case";
     assert_fixes("C001", &[
         (
             "fn f() example g(match mk(3) { E.A { edit } => edit - 1, E.B => 0 }) == 2 { }",
             message,
             fix,
-            "fn h(e: E) -> Int { return match e { E.A { edit } => edit - 1, E.B => 0 }; } fn f() example g(h(mk(3))) == 2 { }",
+            "fn f() example g(match mk(3) { E.A { edit: x } => x - 1, E.B => 0 }) == 2 { }",
         ),
         (
-            "fn f() example g(h() catch { E.A { n, edit } => n }) == 2 { }",
+            "fn f() example g(h() catch { E.A { n: edit, x } => x }) == 2 { }",
             message,
-            fix,
-            "fn i() -> Int { return h() catch { E.A { n, edit } => n }; } fn f() example g(i()) == 2 { }",
+            "write `n: y`, and use `y` for this field in the case",
+            "fn f() example g(h() catch { E.A { n: y, x } => x }) == 2 { }",
         ),
     ]);
     let fix = "write `edit` only at the start of an argument, before its value";

@@ -1561,8 +1561,50 @@ fn option_in_a_struct_and_as_a_result() {
     assert_eq!(out, "727\n3-3\n7-\n77\ntrue\nfalse\n1\nnobody\n949\n219\n");
 }
 
-/// Two patterns cannot bind `value` in the same place, so a function looks into the inner
-/// one.
+/// New names in every kind of `match` and `catch`: looked at, taken, given away, not
+/// named, and next to a value that changes.
+#[test]
+fn a_field_under_another_name() {
+    let functions = format!("{OPTIONS}{}", "\
+        error Lost {\n  At { name: Text, line: Int },\n}\n\
+        enum Item {\n  Pair { a: Text, b: Text, size: Int },\n  Nothing,\n}\n\
+        fn size_of(n: Int) -> Int {\n  return n;\n}\n\
+        fn item(n: Int) -> Item {\n  return Item.Pair { a: to_text(n), b: to_text(n * 1000), size: n };\n}\n\
+        fn load(n: Int) -> Text\n  errors Lost\n{\n  fail Lost.At { name: to_text(n), line: n };\n}\n\
+        fn all_three(read a: Option<Text>, read b: Option<Text>, c: Option<Int>) -> Int {\n  return match a {\n    Option.Some { value: x } => match b {\n      Option.Some { value: y } => match c {\n        Option.Some { value } => len(x) * 100 + len(y) * 10 + value,\n        Option.None => -3,\n      },\n      Option.None => -2,\n    },\n    Option.None => -1,\n  };\n}\n\
+        fn longest(take a: Option<Text>, take b: Option<Text>, take c: Option<Text>) -> Text {\n  match take a {\n    Option.Some { value: x } => {\n      match take b {\n        Option.Some { value: y } => {\n          match take c {\n            Option.Some { value: z } => {\n              if len(z) > len(x) {\n                return z;\n              }\n            }\n            Option.None => {\n            }\n          }\n          if len(y) > len(x) {\n            return y;\n          }\n        }\n        _ => {\n        }\n      }\n      return x;\n   }\n    Option.None => {\n    }\n  }\n  return \"none\";\n}\n\
+        fn grow(edit o: Option<Text>) {\n  o = match take o {\n    Option.Some { value: old } => Option.Some { value: same(take old) },\n    Option.None => wrap(1),\n  };\n  match take o {\n    Option.Some { value: old } => {\n      var more = take old;\n      append(edit more, \"+\");\n      o = Option.Some { value: take more };\n    }\n    Option.None => {\n      o = Option.None;\n    }\n  }\n}\n\
+        fn deep(take o: Option<Option<Option<Text>>>) -> Text {\n  return match take o {\n    Option.Some { value: x } => match take x {\n      Option.Some { value: y } => match take y {\n        Option.Some { value: z } => take z,\n        Option.None => \"3\",\n      },\n      Option.None => \"2\",\n    },\n    Option.None => \"1\",\n  };\n}\n");
+    let out = prints(
+        "renamed",
+        &functions,
+        "  print(all_three(wrap(1), wrap(22), Option.Some { value: 5 }));\n  print(all_three(wrap(1), Option.None, Option.None));\n  \
+         print(longest(wrap(1), wrap(22), wrap(333)));\n  print(longest(wrap(1), wrap(22), Option.None));\n  print(longest(wrap(1), Option.None, wrap(4)));\n  print(longest(Option.None, wrap(2), wrap(3)));\n  \
+         var o = wrap(7);\n  grow(edit o);\n  match o {\n    Option.Some { value: text } => {\n      print(text);\n    }\n    _ => {\n    }\n  }\n  \
+         match item(5) {\n    Item.Pair { b: a, size: size1 } => {\n      print(a);\n      print(size_of(size1));\n    }\n    Item.Nothing => {\n    }\n  }\n  \
+         let one = item(6);\n  match take one {\n    Item.Pair { a: b, b: a, size: n } => {\n      print(eat(take a) + n);\n      print(b);\n    }\n    Item.Nothing => {\n    }\n  }\n  \
+         print(load(12) catch { Lost.At { name: text, line: at } => match at { 12 => take text, _ => \"no\" } });\n  print(load(13) catch { Lost.At { line: name } => to_text(name) });\n  \
+         print(deep(Option.Some { value: Option.Some { value: wrap(9) } }));\n  print(deep(Option.Some { value: Option.None }));",
+    );
+    assert_eq!(out, "125\n-2\n333\n22\n1\nnone\n7+\n5000\n5\n10\n6\n12\n13\n9\n2\n");
+}
+
+/// A report and the place of a value use the name in the code, not the field.
+#[test]
+fn reports_name_the_new_name() {
+    let code = "enum Shape {\n  Square { side: Int, name: Text },\n  Dot,\n}\n";
+    let body = "{\n  return match s {\n    Shape.Square { side: width, name: label } => (100 + len(label)) / width,\n    Shape.Dot => 0,\n  };\n}\n";
+    let call = |side: &str| main_with(&format!("  print(f(Shape.Square {{ side: {side}, name: \"abc\" }}));"));
+    let err = report("renamed-r002", &format!("{code}fn f(read s: Shape) -> Int {body}{}", call("0")));
+    assert!(err.starts_with("error R002") && err.contains("(100 + len(label)) / width") && err.contains("  value     width = 0\n") && !err.contains("side ="), "{err}");
+    for (clause, start) in [("requires", "error R012"), ("ensures", "error R013")] {
+        let rule = "match s { Shape.Square { side: width, name: label } => width > len(label), _ => true }";
+        let err = report(&format!("renamed-{clause}"), &format!("{code}pub fn f(read s: Shape) -> Int\n  {clause} {rule}\n{body}{}", call("2")));
+        assert!(err.starts_with(start) && err.contains("  value     width = 2\n") && err.contains("  value     label = \"abc\"\n"), "{err}");
+    }
+}
+
+/// Here a function looks into the inner one.
 #[test]
 fn option_of_an_option() {
     let functions = format!("{OPTIONS}{}", "\

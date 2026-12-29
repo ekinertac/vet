@@ -122,8 +122,19 @@ fn pattern_text(p: &Pattern) -> String {
         PatternKind::Text(s) => text_lit(s),
         PatternKind::Variant { path, fields } if fields.is_empty() => path_text(path),
         PatternKind::Variant { path, fields } => {
-            let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-            format!("{} {{ {} }}", path_text(path), names.join(", "))
+            let mut out = path_text(path);
+            let mut before = " { ";
+            for f in fields {
+                out.push_str(before);
+                out.push_str(&f.field.name);
+                if f.name.name != f.field.name {
+                    out.push_str(": ");
+                    out.push_str(&f.name.name);
+                }
+                before = ", ";
+            }
+            out.push_str(" }");
+            out
         }
     }
 }

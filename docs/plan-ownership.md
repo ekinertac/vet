@@ -51,7 +51,7 @@ An agent gets its own task and everything above "Stage A". The rules there have 
 
 - `read`, `edit` and `take` before a parameter name, `where` after the result type.
 - `take` in an expression if a name follows: `take x`.
-- `edit` at the start of an argument if a name follows: `f(edit x)`. In an `example` it is also the mode before a literal, `list`, `-` and `[`, as in `example bump(edit -5)`. An example can read the names that its own `match` and `catch` arms bind, so inside an `example` a pattern cannot bind the name `edit` (C001 at the name, with the fix "move the `match` or `catch` into a function, and call it in the `example`"). With this rule no value there has the name `edit`, and `edit` before `-` or `[` is always the mode, also in `(edit) - 1`, because the formatter removes such parentheses. In all other code `edit -5` stays a subtraction.
+- `edit` at the start of an argument if a name follows: `f(edit x)`. In an `example` it is also the mode before a literal, `list`, `-` and `[`, as in `example bump(edit -5)`. An example can read the names that its own `match` and `catch` arms bind, so inside an `example` a pattern cannot bind the name `edit` (C001 at the name, with the fix "write `edit: x`, and use `x` for this field in the case"). With this rule no value there has the name `edit`, and `edit` before `-` or `[` is always the mode, also in `(edit) - 1`, because the formatter removes such parentheses. In all other code `edit -5` stays a subtraction.
 - `edit (`, `take (` and `read (` are calls. So `fn take(..)`, a local `read` and `struct Order` stay valid.
 
 **G2. New built-in names** are `copy push pop insert remove append byte_at to_text`, `swap` (B), and the types `List` and `Option`. They are reserved like `len` today, so each name has one meaning in every program. `old` is reserved only as the name of a function or a parameter. A local, a field or a name in a pattern can be `old`, as in `let old = copy(prices);`. A1 reserves `swap` and `old` too, so that no program needs a second change. `Equal` and `Order` are known only inside `where` (B). These programs need new names (A1 does it):
@@ -74,7 +74,8 @@ primary   = "take" name { "." name } | list | Name "<" types ">" "." Variant [ f
 list      = "list" [ "<" type ">" ] "[" [ expr { "," expr } ] "]"
 postfix   = expr "[" expr ".." expr "]"
 for       = "for" name "in" expr [ ".." expr ] block
-pattern   = .. | 'c' | "text"
+pattern   = .. | 'c' | "text" | Type "." Variant [ "{" bind { "," bind } "}" ]
+bind      = field [ ":" name ]
 ```
 
 Stage B adds:

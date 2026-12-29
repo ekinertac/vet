@@ -7,7 +7,8 @@
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
-// (names and calls of the built-in functions), `parser.rs` (only `NULLS`), and two passes
+// (names and calls of the built-in functions), `parser.rs` (`NULLS` and the texts
+// of fixes for patterns), and two passes
 // that it runs on the result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who
 // owns each value.
 //
@@ -38,7 +39,7 @@ use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
-use crate::parser::NULLS;
+use crate::parser::{bound, other_name, unused_name, NULLS};
 use crate::report::Report;
 use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
@@ -126,6 +127,9 @@ pub(crate) struct Checker<'a> {
     layouts: HashMap<TyId, Option<Layout>>,
     /// Unknown names that already have a report, so each gets only one.
     unknown: HashSet<String>,
+    /// The new names that the fixes for patterns give, each with its function. So two
+    /// fixes in one function do not give the same one.
+    proposed: Vec<(usize, String)>,
 
     // State of the function being checked.
     func: usize,
@@ -157,6 +161,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         names: HashMap::new(),
         layouts: HashMap::new(),
         unknown: HashSet::new(),
+        proposed: vec![],
         func: 0,
         func_name: None,
         part: Part::Body,
@@ -959,19 +964,23 @@ impl<'a> Checker<'a> {
         Example { expr, fails, span }
     }
 
+    /// Why a local cannot have this name here.
+    fn used(&self, name: &str) -> Option<String> {
+        match self.lookup(name) {
+            Some(l) => {
+                let line = self.ast.line_of(self.locals[l as usize].span.start);
+                Some(format!("the name `{name}` is already used on line {line}"))
+            }
+            // Only a pattern can declare a name inside `ensures`.
+            None if name == "result" && self.part == Part::Ensures => Some("`result` is the returned value in `ensures`, so a pattern cannot use this name".to_string()),
+            None => self.taken(name),
+        }
+    }
+
     /// Declares a local. It exists also after a C010, so its uses are checked
     /// against the declaration that the writer sees last.
     fn add_local(&mut self, name: &Ident, ty: TyId, is_var: bool, hold: Hold, fix: &str) -> LocalId {
-        let taken = match self.lookup(&name.name) {
-            Some(l) => {
-                let line = self.ast.line_of(self.locals[l as usize].span.start);
-                Some(format!("the name `{}` is already used on line {line}", name.name))
-            }
-            // Only a pattern can declare a name inside `ensures`.
-            None if name.name == "result" && self.part == Part::Ensures => Some("`result` is the returned value in `ensures`, so a pattern cannot use this name".to_string()),
-            None => self.taken(&name.name),
-        };
-        if let Some(message) = taken {
+        if let Some(message) = self.used(&name.name) {
             self.report("C010", message, name.span, Some(fix.to_string()));
         }
         let id = self.locals.len() as LocalId;
@@ -1439,68 +1448,65 @@ impl<'a> Checker<'a> {
 
     /// Declares a local for each field that a pattern names. An unknown field
     /// gives a local too, so its uses stay silent.
-    fn binds(&mut self, variant: Option<(u32, u32)>, names: &[Ident], hold: Hold) -> Vec<Bind> {
+    fn binds(&mut self, variant: Option<(u32, u32)>, names: &[PatternField], hold: Hold) -> Vec<Bind> {
         let def = variant.map(|(e, v)| {
             let e = &self.p.enums[e as usize];
             let v = &e.variants[v as usize];
             (format!("{}.{}", e.plain_name(), v.name), v.fields.clone())
         });
-        let is_option = def.as_ref().is_some_and(|(owner, _)| owner == "Option.Some");
         let mut out: Vec<Bind> = vec![];
         let mut seen = HashSet::new();
-        for n in names {
+        for PatternField { field: n, name } in names {
             if !seen.insert(n.name.as_str()) {
                 self.report("C010", format!("the field `{}` appears twice", n.name), n.span, None);
+                if !self.is_local(&name.name) {
+                    self.add_local(name, UNKNOWN, false, hold, "choose another name");
+                }
                 continue;
             }
+            let free = self.name_for(&name.name, n.span);
             let mut field = None;
             if let Some((owner, fields)) = &def {
                 field = fields.iter().position(|f| f.name == n.name);
                 if field.is_none() {
-                    self.unknown_field(owner, fields, n);
+                    self.unknown_field(owner, fields, n, (names.len() == 1).then_some(&free));
                 }
             }
             let ty = match (&def, field) {
                 (Some((_, fields)), Some(i)) => fields[i].ty,
                 _ => UNKNOWN,
             };
-            let fix = match self.lookup(&n.name) {
-                Some(l) if is_option && self.is_from_pattern(l) || self.is_from_option(l) => "move the inner `match` into a function: two patterns cannot both bind `value` in one place",
-                None if !is_option => "rename the field, or leave it out of the pattern",
-                _ => "a pattern uses the name of the field, so rename the other one",
-            };
-            let local = self.add_local(n, ty, false, hold, fix);
+            let fix = if def.is_some() && field.is_none() { "choose another name".to_string() } else { other_name(&n.name, &free) };
+            if free != name.name {
+                self.proposed.push((self.func, free));
+            }
+            let local = self.add_local(name, ty, false, hold, &fix);
             out.push(Bind { field: field.unwrap_or(0) as u32, local });
         }
         out
     }
 
-    /// Every pattern of the program. Only used for reports, like `is_let`.
-    fn patterns(&self) -> impl Iterator<Item = &Pattern> {
-        let in_stmts = self.ast.stmts.iter().filter_map(|s| match &s.kind {
-            StmtKind::Match { arms, .. } => Some(arms.iter().map(|a| &a.pat)),
-            _ => None,
-        });
-        let in_exprs = self.ast.exprs.iter().filter_map(|e| match &e.kind {
-            ExprKind::Match { arms, .. } | ExprKind::Catch { arms, .. } => Some(arms.iter().map(|a| &a.pat)),
-            _ => None,
-        });
-        in_stmts.flatten().chain(in_exprs.flatten())
+    /// The name for a fix at `at`: the wanted one if a pattern can bind it here. Else one
+    /// that this function uses nowhere, so also not later in the case, and that no other
+    /// fix gives to it.
+    fn name_for(&self, wanted: &str, at: Span) -> String {
+        if self.used(wanted).is_none() {
+            return wanted.to_string();
+        }
+        let is_around = |s: Span| s.start <= at.start && at.end <= s.end;
+        let of = self.ast.items.iter().find_map(|i| if let Item::Fn(f) = i { Some(f.span).filter(|s| is_around(*s)) } else { None });
+        let text = of.map_or(&self.ast.text[..], |s| &self.ast.text[s.start as usize..s.end as usize]);
+        let words: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        unused_name(|n| words.contains(n) || self.used(n).is_some() || self.proposed.iter().any(|(f, p)| *f == self.func && p == n))
     }
 
-    fn is_from_pattern(&self, l: LocalId) -> bool {
-        let span = self.locals[l as usize].span;
-        self.patterns().any(|p| matches!(&p.kind, PatternKind::Variant { fields, .. } if fields.iter().any(|f| f.span == span)))
-    }
-
-    /// Whether the local is the `value` of an `Option.Some`, a name that nobody can change.
-    fn is_from_option(&self, l: LocalId) -> bool {
-        let span = self.locals[l as usize].span;
-        self.patterns().any(|p| matches!(&p.kind, PatternKind::Variant { path, fields } if path.ty.name == "Option" && fields.iter().any(|f| f.span == span)))
-    }
-
-    fn unknown_field(&mut self, owner: &str, fields: &[FieldDef], name: &Ident) {
+    /// `bind` is the name that the only field of a pattern gets.
+    fn unknown_field(&mut self, owner: &str, fields: &[FieldDef], name: &Ident, bind: Option<&String>) {
         let fix = similar(&name.name, fields.iter().map(|f| f.name.as_str()))
+            .or_else(|| match (fields, bind) {
+                ([field], Some(bind)) => Some(format!("write `{}`", bound(&field.name, bind))),
+                _ => None,
+            })
             .or_else(|| (!fields.is_empty()).then(|| format!("the fields are {}", list(fields.iter().map(|f| f.name.clone())))));
         self.unknown(format!("member {owner}.{}", name.name), format!("`{owner}` has no field `{}`", name.name), name.span, fix);
     }
@@ -1749,14 +1755,15 @@ impl<'a> Checker<'a> {
                 return format!("write `{open}{value}{close}`{declare}");
             }
         }
+        let name = self.name_for("value", self.span(id));
         let value = if !self.p.is_owned(inner) {
-            "value"
+            name.clone()
         } else if place_name(self.ast, id) || self.part != Part::Body {
-            "copy(value)"
+            format!("copy({name})")
         } else {
-            "take value"
+            format!("take {name}")
         };
-        format!("write `match {} {{ Option.Some {{ value }} => {value}, Option.None => .. }}`", self.source(id))
+        format!("write `match {} {{ Option.Some {{ {} }} => {value}, Option.None => .. }}`", self.source(id), bound("value", &name))
     }
 
     /// What in a signature gives the position of the expression its type, also through the
@@ -2124,7 +2131,7 @@ impl<'a> Checker<'a> {
                 if let Some(f) = fields.iter().position(|f| f.name == name.name) {
                     return Some((f as u32, fields[f].ty));
                 }
-                self.unknown_field(&type_name, &fields, name);
+                self.unknown_field(&type_name, &fields, name, None);
                 return None;
             }
             Ty::Array { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
@@ -2286,7 +2293,7 @@ impl<'a> Checker<'a> {
             all.push(value);
             let Some(i) = field else {
                 wrong_name = true;
-                self.unknown_field(owner, defs, &init.name);
+                self.unknown_field(owner, defs, &init.name, None);
                 continue;
             };
             if out.iter().any(|f| f.field == i as u32) {
