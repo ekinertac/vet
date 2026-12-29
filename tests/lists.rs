@@ -2087,6 +2087,53 @@ fn values_from_a_list_are_read_in_time() {
     assert_eq!(list_prints("list-in-time", functions, &body), want);
 }
 
+/// Lists at each place where another value can be: in an error, an `Option`, an array and an
+/// `edit` parameter, as a result of a `match`, and as an index of another list.
+#[test]
+fn lists_inside_other_values() {
+    let mut body = String::new();
+    let mut want = String::new();
+    for (lines, shown) in [
+        ("var xs = list [2, 0, 1]; print(xs[xs[xs[0]]]); xs[xs[0]] = xs[xs[1]]; show_ints(xs);", "0\n2 0 2 "),
+        ("var xs = list [2, 7, 1]; insert(edit xs, xs[2], xs[0]); show_ints(xs); print(remove(edit xs, xs[1])); show_ints(xs);", "2 2 7 1 \n7\n2 2 1 "),
+        ("var g = list [ints(2), ints(3)]; push(edit g[0], g[1][2]); insert(edit g[0], g[0][0], len(g[0])); push(edit g[1], len(g[1])); show_ints(g[0]); show_ints(g[1]);", "1 3 2 3 \n1 2 3 3 "),
+        ("var xs = ints(5); print(remove(edit xs, 0) * 10 + remove(edit xs, 0)); show_ints(xs);", "12\n3 4 5 "),
+        ("var xs = list [to_text(5), to_text(5), to_text(6)]; print(remove(edit xs, 0) == remove(edit xs, 0)); show_words(xs);", "true\n6 "),
+        ("var xs = words(1); print(pop(edit xs) == Option.None); print(pop(edit xs) == Option.None); print(len(xs));", "false\ntrue\n0"),
+        ("let o = Option.Some { value: words(2) }; print(match o { Option.Some { value } => len(value[1]) + len(value), Option.None => 0 }); let p = o == Option.None; print(p);", "3\nfalse"),
+        ("let o = Option.Some { value: words(2) }; let all = match take o { Option.Some { value } => take value, Option.None => list [] }; show_words(all);", "1 2 "),
+        ("let xs = ints(2); print((match len(xs) { 2 => take xs, _ => ints(1) })[1]);", "2"),
+        ("show_words(gather(3) catch { Bad.List { all, n } => take all, });", "1 2 3 "),
+        ("print(gather(3) catch { Bad.List { all } => list [copy(all[0]), copy(all[2])], } == list [to_text(1), to_text(3)]);", "true"),
+        ("var wide = list<[Int; 1000]> []; for i in 0..9 { push(edit wide, [i; 1000]); } push(edit wide, wide[3]); wide[0] = wide[9]; print(wide[0][999] + wide[9][0] * 10); print(match pop(edit wide) { Option.Some { value } => value[500], Option.None => -1 });", "33\n3"),
+        ("var fs = list [1.5, -0.0, 2.0]; push(edit fs, fs[0]); fs[1] = fs[3] * 2.0; print(fs[1]); print(fs == list [1.5, 3.0, 2.0, 1.5]);", "3.0\ntrue"),
+        ("var bs = list [true, false]; insert(edit bs, 1, !bs[0]); print(bs == list [true, false, false]);", "true"),
+        ("var s = named(2); change(edit s); show_rows(s.rows); print(s.name); s.rows = list []; print(len(s.rows));", "65432 54321 \n22\n0"),
+        ("var xs = ints(3); let ys = take xs; xs = list []; show_ints(xs); show_ints(ys);", "\n1 2 3 "),
+        ("let xs = words(3); let ys = copy(xs); let k = drop_all(take xs) + noise(4); show_words(ys); print(k);", "1 2 3 \n3"),
+    ] {
+        body.push_str(&format!("  if true {{\n    {lines}\n  }}\n"));
+        want.push_str(&format!("{shown}\n"));
+    }
+    let functions = "error Bad {\n  List { all: List<Text>, n: Int },\n}\nfn gather(n: Int) -> List<Text>\n  errors Bad\n{\n  var all = list<Text> [];\n  for i in 0..10 {\n    if i == n {\n      fail Bad.List { all: take all, n: i };\n    }\n    push(edit all, to_text(i + 1));\n  }\n  return all;\n}\n\
+        fn drop_all(take xs: List<Text>) -> Int {\n  var all = take xs;\n  let n = len(all);\n  while len(all) > 0 {\n    pop(edit all);\n  }\n  return n;\n}\n\
+        fn change(edit s: Named) {\n  push(edit s.rows, remove(edit s.rows, 0));\n  let was = take s.name;\n  s.name = copy(was);\n  append(edit s.name, was);\n}\n";
+    assert_eq!(list_prints("list-inside", functions, &body), want);
+}
+
+/// Lists in contracts and examples, which a native program checks too.
+#[test]
+fn contracts_with_lists() {
+    let code = "pub fn add(edit xs: List<Int>, n: Int) -> Int\n  requires len(xs) < 3 || xs[0] == 1\n  ensures xs[len(xs) - 1] == n && result == len(xs)\n  example add(edit list [1, 2], 5) == 3\n  example add(edit list [], 5) == 1\n{\n  push(edit xs, n);\n  return len(xs);\n}\n\
+        pub fn halves(take xs: List<Text>) -> List<Text>\n  requires len(xs) > 0 && copy(xs)[0] == xs[0]\n  ensures len(result) > 0 && result == copy(result)\n  example halves(list [\"a\", \"b\"]) == list [\"a\"]\n{\n  var all = take xs;\n  while len(all) > 1 {\n    pop(edit all);\n  }\n  return all;\n}\n";
+    let program = format!("{code}{}", main_with("  var xs = list [1, 2];\n  print(add(edit xs, 5));\n  print(len(halves(list [to_text(1), to_text(2)])));"));
+    assert_eq!(assert_same("list-contracts", &program), ("3\n1\n".to_string(), String::new()));
+    let dir = folder("list-contracts-check");
+    std::fs::write(dir.join("t.vet"), &program).expect("writable");
+    let out = vet(&dir, &["check", "t.vet"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+}
+
 /// `push(edit vm, pop(edit vm)?)`: the outer call gets the list after the inner one. `pop`
 /// gives an `Option`, and `?` is for errors, so a function makes one from the other. After
 /// an error, the changes of the inner call stay and the outer call does not run.

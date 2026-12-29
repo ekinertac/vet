@@ -1593,6 +1593,9 @@ fn rename(edit t: Text, n: Int) {
 fn set(edit n: Int, m: Int) {
   n = m;
 }
+fn trade(edit a: Int, edit b: Int) {
+  a = b;
+}
 fn eat_list(take xs: List<Int>) -> Int {
   return len(xs);
 }
@@ -1630,12 +1633,33 @@ fn a_change_moves_the_list() {
         ("us[0] = remove(edit us, 0);", "`edit us` and `us[0]` overlap in this assignment", LET_FIRST, "let u = remove(edit us, 0); us[0] = take u;"),
         ("xs[0] = remove(edit xs, 0);", "`edit xs` and `xs[0]` overlap in this assignment", LET_FIRST, "let k = remove(edit xs, 0); xs[0] = k;"),
         ("xs[0] = pop_one(edit xs)?;", "`edit xs` and `xs[0]` overlap in this assignment", LET_FIRST, "let k = pop_one(edit xs)?; xs[0] = k;"),
-        // Two elements can be the same one.
+        // The change is in an index of the other argument, or deeper in the same path.
+        ("trade(edit xs[0], edit b.sizes[grow(edit xs)]);", "`edit xs` and `edit xs[0]` overlap in this call", LET_FIRST, "let i = grow(edit xs); trade(edit xs[0], edit b.sizes[i]);"),
+        ("trade(edit b.sizes[grow(edit xs)], edit xs[0]);", "`edit xs` and `edit xs[0]` overlap in this call", LET_FIRST, "let i = grow(edit xs); trade(edit b.sizes[i], edit xs[0]);"),
+        ("let k = len(b.rows[cut(edit b.rows)].name);", "`edit b.rows` and `b.rows` overlap in this index", LET_FIRST, "let i = cut(edit b.rows); let k = len(b.rows[i].name);"),
+        ("rename(edit us[cut(edit us)].name, 1);", "`edit us` and `us` overlap in this index", LET_FIRST, "let i = cut(edit us); rename(edit us[i].name, 1);"),
         ("push(edit xs, eat_list(take xs));", "`take xs` and `edit xs` overlap in this call", "write `eat_list(copy(xs))`", "push(edit xs, eat_list(copy(xs)));"),
     ] {
         one(&lists(&format!("  {wrong}")), "C018", 2, message, fix);
         ok(&lists(&format!("  {right}")));
     }
+}
+
+/// A `match` or a loop holds the list as long as a name of it can still look into it. A
+/// case without such a name can change it.
+#[test]
+fn a_list_stays_while_a_name_looks_into_it() {
+    let enums = "enum Item {\n  Named { name: Text, size: Int },\n  Empty,\n}\n";
+    let program = |body: &str| lists(&format!("  var items = list [Item.Named {{ name: make(), size: 1 }}, Item.Empty];\n  match items[0] {{\n    {body}\n    _ => {{\n    }}\n  }}")) + enums;
+    for change in ["push(edit items, Item.Empty);", "pop(edit items);", "items[1] = Item.Empty;", "items = list<Item> [];", "let k = take items;"] {
+        let r = check(&program(&format!("Item.Named {{ name }} => {{ {change} let l = len(name); }}")));
+        assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C018"], "{change}: {r:#?}");
+        ok(&program(&format!("Item.Named {{ size }} => {{ {change} let l = size; }}")));
+    }
+    let wrong = program("Item.Named { name } => { push(edit items, Item.Empty); }");
+    let r = check(&wrong);
+    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C018", Some("write `match copy(items[0])`")));
+    ok(&wrong.replace("match items[0]", "match copy(items[0])"));
 }
 
 /// The exception of O8.1 for lists: the outer place has only fields, so the outer call gets
