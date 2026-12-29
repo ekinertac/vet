@@ -694,11 +694,156 @@ fn list_as_a_name_is_c001() {
     ]);
 }
 
+/// An example can read the names of its own `match` and `catch` arms, so none of them
+/// can be `edit`: `g(edit - 1)` would have two meanings there.
 #[test]
-fn an_example_reads_no_variable_named_edit() {
-    let r = assert_c001("fn f() example g(1 + edit[0]) == 1 { }");
-    assert_eq!(r.message, "an `example` cannot read a variable");
-    assert_c001("fn f() example edit - 5 == 1 { }");
+fn an_example_reads_no_value_named_edit() {
+    let message = "in an `example`, `edit` marks an argument that can change";
+    let fix = "move the `match` or `catch` into a function, and call it in the `example`";
+    assert_fixes("C001", &[
+        (
+            "fn f() example g(match mk(3) { E.A { edit } => edit - 1, E.B => 0 }) == 2 { }",
+            message,
+            fix,
+            "fn h(e: E) -> Int { return match e { E.A { edit } => edit - 1, E.B => 0 }; } fn f() example g(h(mk(3))) == 2 { }",
+        ),
+        (
+            "fn f() example g(h() catch { E.A { n, edit } => n }) == 2 { }",
+            message,
+            fix,
+            "fn i() -> Int { return h() catch { E.A { n, edit } => n }; } fn f() example g(i()) == 2 { }",
+        ),
+    ]);
+    let fix = "write `edit` only at the start of an argument, before its value";
+    for call in ["1 + edit[0]", "edit - 5", "g((edit) - 1)", "g((edit)[0])", "g(((edit)) - 1)", "g(x + (edit) - 1)", "[(edit)[0]]"] {
+        let r = assert_c001(&format!("fn f() example {call} == 1 {{ }}"));
+        assert_eq!((r.message.as_str(), r.fix.as_deref()), (message, Some(fix)), "{call}");
+    }
+    let text = "fn f() example g(match a { E.A { edit } => 1, }) == 2 { }";
+    let at = errs(text)[0].at;
+    assert_eq!(&text[at.start as usize..at.end as usize], "edit");
+    // A function and a type can have the name, and other names are free.
+    ok("fn f() example g(edit(5), (edit)(5), edit.A) == match a { E.A { take, read } => take - read, } { }");
+}
+
+/// `f(a < Int, B > (c))` has two readings. The answer comes from the names alone,
+/// because the formatter removes parentheses.
+#[test]
+fn types_in_comparisons_do_not_depend_on_parentheses() {
+    let two = "(call g (< a Int) (> c (* (+ 4 a) 2)))";
+    for text in ["g((a) < Int, c > (4 + a) * 2)", "g(a < Int, c > (4 + a) * 2)", "g((a < (Int)), ((c) > (4 + a) * 2))"] {
+        assert_eq!(expr_dump(text), two, "{text}");
+    }
+    assert_eq!(expr_dump("g(a < Int, c > (4 + a))"), "(call g (< a Int) (> c (+ 4 a)))");
+    assert_eq!(expr_dump("g(a < B, C > (4 + a))"), "(call g (< a B) (> C (+ 4 a)))");
+    for text in [
+        "g((a) < Kind, Int > (4 + a) * 2)",
+        "g(a < (Kind), Int > (4 + a) * 2)",
+        "g((a < Kind), (Int > (4 + a) * 2))",
+        "[b && a < Int, [Kind; 2], (Kind > (4 + a) * 2) || b]",
+        "list [(a < Int), Kind > 4]",
+        "g(edit a < Int, (Kind > (4 + a) * 2))",
+    ] {
+        let r = errs(&format!("fn f() {{ let x = {text}; }}"));
+        assert_eq!(r.len(), 1, "{text}");
+        assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", "`Int` is a type, not a value", Some("compare with a value")), "{text}");
+    }
+}
+
+#[test]
+fn a_type_before_a_value_names_the_right_form() {
+    let double = "Vet has no `::`";
+    assert_fixes("C001", &[
+        ("fn f() { let a = List<Int> [1, 2]; }", "`List<Int>` is a type, not a value", "write `list<Int> [1, 2]`", "fn f() { let a = list<Int> [1, 2]; }"),
+        ("fn f() { let a = List<Int>[]; }", "`List<Int>` is a type, not a value", "write `list<Int> []`", "fn f() { let a = list<Int> []; }"),
+        ("fn f() { g(take List<[Int; 2]> [[1, 2]]); }", "`List<[Int; 2]>` is a type, not a value", "write `list<[Int; 2]> [[1, 2]]`", "fn f() { g(list<[Int; 2]> [[1, 2]]); }"),
+        ("fn f() { let a = List<Int>::new(); }", double, "write `list<Int> []`", "fn f() { let a = list<Int> []; }"),
+        ("fn f() { let a = Option<Int>::None; }", double, "write `Option<Int>.None`", "fn f() { let a = Option<Int>.None; }"),
+        ("fn f() { let a = Option<Int>::Some(1); }", double, "write `Option<Int>.Some { .. }` with the name of each field", "fn f() { let a = Option<Int>.Some { value: 1 }; }"),
+        ("fn f() { let a = Option<Int>::none; }", double, "write a variant as `Type.Variant`, and call a function by its plain name", "fn f() { let a = Option<Int>.None; }"),
+    ]);
+    // Not a list of two comparisons.
+    assert_eq!(expr_dump("g(a < B, C > [1])"), "(call g (< a B) (> C (array 1)))");
+}
+
+#[test]
+fn a_made_value_needs_no_take() {
+    let made = "`take` works on a variable or on a field of one, not on a made value";
+    let fix = "remove `take`: a made value needs no `take`";
+    let store = "store the made value in a `let` first";
+    assert_fixes("C021", &[
+        ("fn f() { g(take list [1, 2]); }", made, fix, "fn f() { g(list [1, 2]); }"),
+        ("fn f() { g(take list<Int> []); }", made, fix, "fn f() { g(list<Int> []); }"),
+        ("fn f() { g(take \"abc\"); }", made, fix, "fn f() { g(\"abc\"); }"),
+        ("fn f() { let a = take 'a'; }", made, fix, "fn f() { let a = 'a'; }"),
+        ("fn f() { let a = take 5; }", made, fix, "fn f() { let a = 5; }"),
+        ("fn f() { let a = take State { a: 1 }; }", made, fix, "fn f() { let a = State { a: 1 }; }"),
+        ("fn f() { let a = take E.A { a: 1 }; }", made, fix, "fn f() { let a = E.A { a: 1 }; }"),
+        ("fn f() { let a = take Option<Int>.None; }", made, fix, "fn f() { let a = Option<Int>.None; }"),
+        ("fn f() { let a = take Option<Int>.Some { value: 1 }; }", made, fix, "fn f() { let a = Option<Int>.Some { value: 1 }; }"),
+        ("fn f() { let a = take list [1][0]; }", made, store, "fn f() { let x = list [1]; let a = x[0]; }"),
+        ("fn f() { let a = take State { a: 1 }.a; }", made, store, "fn f() { let x = State { a: 1 }; let a = x.a; }"),
+        // `{` starts a block here.
+        ("fn f() { if x == take State { a: 1 } { } }", made, "remove `take`, and write the made value in parentheses", "fn f() { if x == (State { a: 1 }) { } }"),
+        ("fn f() { if x == take Option<Int>.Some { value: 1 } { } }", made, "remove `take`, and write the made value in parentheses", "fn f() { if x == (Option<Int>.Some { value: 1 }) { } }"),
+        ("fn f() { for x in take list [1] { } }", made, fix, "fn f() { for x in list [1] { } }"),
+    ]);
+    assert_eq!(body_dump("match take x { E.A => { } }"), "(match (take x) (arm (E.A) (body)))");
+    assert_eq!(body_dump("for x in take s.items { g(x); }"), "(each x (take (. s items)) (body (call g x)))");
+}
+
+/// `next()` changes something, so a fix with two calls has another meaning.
+#[test]
+fn the_fix_of_an_open_part_calls_nothing_twice() {
+    let message = "a part needs both ends";
+    let store = "store the value before the `[` in a `let` first, and write its length with `len(..)`";
+    assert_fixes("C001", &[
+        ("fn f() { g(xs[next()][1..]); }", message, store, "fn f() { let x = xs[next()]; g(x[1..len(x)]); }"),
+        ("fn f() { g(load().name[1..]); }", message, store, "fn f() { let x = load().name; g(x[1..len(x)]); }"),
+        ("fn f() { g(xs[a[next() + 1]].b[..]); }", message, store, "fn f() { let x = xs[a[next() + 1]].b; g(x[0..len(x)]); }"),
+        ("fn f() { g(xs[next()][..2]); }", message, "write `xs[next()][0..2]`", "fn f() { g(xs[next()][0..2]); }"),
+        ("fn f() { g(h(1), xs[(a + 1) * 2][1..]); }", message, "write `xs[(a + 1) * 2][1..len(xs[(a + 1) * 2])]`", "fn f() { g(h(1), xs[(a + 1) * 2][1..len(xs[(a + 1) * 2])]); }"),
+    ]);
+}
+
+#[test]
+fn modes_in_wrong_places() {
+    let read = "`read` stands only before a parameter, and a call has no word for it";
+    let edit = "`edit` stands only before a variable in a call";
+    let store = "store the value in a `var` first, and write `edit` before its name";
+    assert_fixes("C021", &[
+        ("fn f() { g(read x); }", read, "remove `read`", "fn f() { g(x); }"),
+        ("fn f() { g(1, read \"a\"); }", read, "remove `read`", "fn f() { g(1, \"a\"); }"),
+        ("fn f() { let a = read x; }", read, "remove `read`", "fn f() { let a = x; }"),
+        ("fn f() { let a = edit x; }", edit, "remove `edit`", "fn f() { let a = x; }"),
+        ("fn f() { edit x = 1; }", edit, "remove `edit`", "fn f() { x = 1; }"),
+        ("fn f() { g(1 + edit x); }", edit, "remove `edit`", "fn f() { g(1 + x); }"),
+        ("fn f() example edit x == 1 { }", edit, "remove `edit`", "fn f() example x == 1 { }"),
+        ("fn f() { g(edit 5); }", edit, store, "fn f() { var a = 5; g(edit a); }"),
+        ("fn f() { g(edit \"a\"); }", edit, store, "fn f() { var a = \"a\"; g(edit a); }"),
+        ("fn f() { g(edit [1, 2]); }", edit, store, "fn f() { var a = [1, 2]; g(edit a); }"),
+        ("fn f() { g(edit [0; 3]); }", edit, store, "fn f() { var a = [0; 3]; g(edit a); }"),
+        ("fn f() { g(edit []); }", edit, store, "fn f() { var a = list []; g(edit a); }"),
+    ]);
+}
+
+#[test]
+fn a_variant_is_not_called() {
+    let message = "only a function name can be called";
+    assert_fixes("C001", &[
+        ("fn f() { let a = Option.Some(1); }", message, "write `Option.Some { value: 1 }`", "fn f() { let a = Option.Some { value: 1 }; }"),
+        ("fn f() { let a = Option<Int>.Some(g(1) + 2); }", message, "write `Option<Int>.Some { value: g(1) + 2 }`", "fn f() { let a = Option<Int>.Some { value: g(1) + 2 }; }"),
+        ("fn f() { if a == Option.Some(1) { } }", message, "write `(Option.Some { value: 1 })`", "fn f() { if a == (Option.Some { value: 1 }) { } }"),
+        ("fn f() { let a = Option.None(); }", message, "write `Option.None`", "fn f() { let a = Option.None; }"),
+        ("fn f() { let a = Shape.Box(1, 2); }", message, "write `Shape.Box { .. }` with the name of each field", "fn f() { let a = Shape.Box { a: 1, b: 2 }; }"),
+    ]);
+    assert_eq!(assert_c001("fn f() { xs.push(1); }").fix, None);
+}
+
+#[test]
+fn for_over_a_number_shows_the_range() {
+    let message = "`for` needs a range or a list, not a number";
+    assert_fixes("C001", &[("fn f() { for i in 10 { } }", message, "write `0..10`", "fn f() { for i in 0..10 { } }")]);
 }
 
 /// Forms that come later, or never. Each one is a plain syntax error.
@@ -714,15 +859,12 @@ fn forms_outside_this_grammar_are_c001() {
         "fn f(a: List<Int,>) { }",
         "fn f(a: List<Int) { }",
         "fn f() { let a = Option<>.None; }",
-        "fn f() { let a = edit x; }",
-        "fn f() { g(edit 5); }",
         "fn f() { take x; }",
         "fn f() { take x = 1; }",
         "fn f() { let a = x[]; }",
         "fn f() { let a = x[1..=2]; }",
         "fn f() { for x items { } }",
         "fn f() { for x in items }",
-        "fn f() { let a = take 5; }",
         "fn f() { match a { -'a' => { } } }",
     ] {
         let r = errs(text);

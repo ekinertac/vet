@@ -3,7 +3,7 @@
 //
 // Called by: the CLI and the formatter (Task 3), the type checker (Task 4),
 // tests. Depends on: `lexer.rs` (tokens), `ast.rs` (tree), `report.rs` (C001
-// and C014 errors, and C021 for a `take` without a path).
+// and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place).
 //
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
@@ -11,6 +11,9 @@
 // - `Name <` starts types only if the matching `>` stands before a `.`. Before a `(`
 //   it is C001 if the names between can only be types. Everything else is a
 //   comparison, so no program without types changes its meaning.
+// - The tree has no parentheses, and the formatter writes only the needed ones. So no
+//   decision about names may depend on parentheses (`no_types_as_values`, and `edit`
+//   in an example).
 // - Recursive descent. Every recursive path counts against `MAX_DEPTH` (200):
 //   `expr`, unary operators, `stmt` (nested blocks, `else if` chains) and `ty`.
 //   Long left-leaning chains (`a + b + ..`, `a.b.c..`) use loops, not
@@ -75,11 +78,22 @@ fn show(k: &T) -> String {
     format!("`{s}`")
 }
 
-/// These names cannot be the name of a value, so `f(a < Int, b > (c))` is no pair of
+/// These names cannot be the name of a value, so `f(a < Int, B > (c))` is no pair of
 /// comparisons.
 fn is_built_in_type(name: &str) -> bool {
     matches!(name, "Int" | "Float" | "Bool" | "Text" | "List" | "Option")
 }
+
+fn is_upper(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+}
+
+fn misplaced_edit(at: Span, fix: &str) -> Box<Report> {
+    report("C021", "`edit` stands only before a variable in a call".to_string(), at, Some(fix.to_string()))
+}
+
+const STORE_FOR_EDIT: &str = "store the value in a `var` first, and write `edit` before its name";
+const EDIT_IN_EXAMPLE: &str = "in an `example`, `edit` marks an argument that can change";
 
 fn is_item_start(k: &T) -> bool {
     matches!(k, T::Fn | T::Pub | T::Struct | T::Enum | T::Error)
@@ -252,6 +266,18 @@ impl<'a> Parser<'a> {
         matches!(self.peek_at(n), Some(T::Ident(_) | T::List))
     }
 
+    /// Whether the token at `n` starts a value and cannot follow a name. So `take 5` is
+    /// no use of a variable with the name `take`, but `take [0]` and `take - 5` are.
+    fn is_value(&self, n: usize) -> bool {
+        self.is_name(n) || matches!(self.peek_at(n), Some(T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::True | T::False))
+    }
+
+    /// `{ name :`, which cannot start a block. But `{ Color::Red` can: it is a block
+    /// with a wrong pattern.
+    fn at_fields(&self) -> bool {
+        self.at(&T::LBrace) && matches!(self.peek_at(1), Some(T::Ident(_))) && self.peek_at(2) == Some(&T::Colon) && !self.is_double(2, &T::Colon)
+    }
+
     fn at_word(&self, word: &str) -> bool {
         matches!(self.peek(), Some(T::Ident(n)) if n == word)
     }
@@ -291,7 +317,6 @@ impl<'a> Parser<'a> {
             names.push(name);
             n += 3;
         }
-        let is_upper = |name: &str| name.starts_with(char::is_uppercase);
         let is_declared = |name: &str, has_kind: fn(&T) -> bool| {
             self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
@@ -627,41 +652,91 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    /// Called in an expression at a `<` after a name: the place behind the matching
-    /// `>`, if only the tokens of types stand between. The limit of levels also keeps
-    /// the search short in a long list of comparisons.
-    fn type_args_end(&self) -> Option<usize> {
-        let (mut angles, mut squares) = (0, 0);
-        let mut n = 0;
+    /// For a `<` after a name, at the token `n` in an expression: the place behind the
+    /// matching `>`, if types stand between. The limit of levels also keeps the search
+    /// short in a long list of comparisons.
+    fn type_args_end(&self, mut n: usize, level: u32) -> Option<usize> {
+        if level > MAX_DEPTH {
+            return None;
+        }
         loop {
+            n = self.type_end(n + 1, level)?;
             match self.peek_at(n)? {
-                T::Lt if angles < MAX_DEPTH => angles += 1,
-                T::Gt => {
-                    angles -= 1;
-                    if angles == 0 {
-                        return Some(n + 1);
-                    }
-                }
-                T::LBracket => squares += 1,
-                T::RBracket if squares > 0 => squares -= 1,
-                T::Semi | T::Int(_) if squares > 0 => {}
-                T::Ident(_) | T::Comma => {}
+                T::Comma => {}
+                T::Gt => return Some(n + 1),
                 _ => return None,
             }
-            n += 1;
+        }
+    }
+
+    /// The place behind the type at `n`.
+    fn type_end(&self, n: usize, level: u32) -> Option<usize> {
+        match self.peek_at(n)? {
+            T::Ident(_) if self.peek_at(n + 1) == Some(&T::Lt) => self.type_args_end(n + 1, level + 1),
+            T::Ident(_) => Some(n + 1),
+            T::LBracket if level < MAX_DEPTH => {
+                let end = self.type_end(n + 1, level + 1)?;
+                let has_len = self.peek_at(end) == Some(&T::Semi) && matches!(self.peek_at(end + 1), Some(T::Int(_)));
+                (has_len && self.peek_at(end + 2) == Some(&T::RBracket)).then_some(end + 3)
+            }
+            _ => None,
         }
     }
 
     /// Called with the place that `type_args_end` gave, when a `(` stands there.
-    /// `f(a < b, c > (d))` has the same tokens as a call with types and is valid, so a
+    /// `f(a < B, C > (d))` has the same tokens as a call with types and is valid, so a
     /// comma needs a name that can only be a type.
     fn is_call_with_types(&self, end: usize) -> bool {
         let inside = &self.toks[self.pos..self.pos + end];
         let has_comma = inside.iter().any(|t| t.kind == T::Comma);
-        inside.iter().any(|t| match &t.kind {
-            T::Ident(n) => is_built_in_type(n) || (!has_comma && n.starts_with(char::is_uppercase)),
-            _ => false,
-        })
+        let names = || inside.iter().filter_map(|t| if let T::Ident(n) = &t.kind { Some(n) } else { None });
+        names().all(|n| is_upper(n)) && (!has_comma || names().any(|n| is_built_in_type(n)))
+    }
+
+    /// Called with the elements of a list. `a < Int, B > c` can never be right, and its
+    /// text can look like a call with types after the formatter removed parentheses:
+    /// `(a < Int), (B > (c + 1) * 2)`. So this looks at the tree, which has none.
+    fn no_types_as_values(&self, items: &[ExprId]) -> R<()> {
+        let kind = |e: ExprId| &self.ast.exprs[e as usize].kind;
+        // The built-in type names since the last `<`.
+        let mut found: Option<Vec<ExprId>> = None;
+        for item in items {
+            let mut first = *item;
+            while let ExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, .. } = kind(first) {
+                first = *lhs;
+            }
+            if let (Some(names), ExprKind::Binary { op: BinOp::Gt, lhs, .. }) = (&mut found, kind(first)) {
+                if self.is_like_type(*lhs, names) {
+                    if let Some(name) = names.first() {
+                        let span = self.ast.exprs[*name as usize].span;
+                        return Err(c001(format!("`{}` is a type, not a value", self.text(span)), span, Some("compare with a value".to_string())));
+                    }
+                }
+            }
+            found = found.and_then(|mut names| self.is_like_type(*item, &mut names).then_some(names));
+            let mut last = *item;
+            while let ExprKind::Binary { op: BinOp::And | BinOp::Or, rhs: next, .. } | ExprKind::Edit(next) = kind(last) {
+                last = *next;
+            }
+            if let ExprKind::Binary { op: BinOp::Lt, rhs, .. } = kind(last) {
+                let mut names = Vec::new();
+                found = self.is_like_type(*rhs, &mut names).then_some(names);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the text of `e` can also be a type: `Kind` or `[Kind; 2]`. Adds a
+    /// built-in name to `found`.
+    fn is_like_type(&self, mut e: ExprId, found: &mut Vec<ExprId>) -> bool {
+        while let ExprKind::Repeat { elem, .. } = &self.ast.exprs[e as usize].kind {
+            e = *elem;
+        }
+        let ExprKind::Name(name) = &self.ast.exprs[e as usize].kind else { return false };
+        if is_built_in_type(name) {
+            found.push(e);
+        }
+        is_upper(name)
     }
 
     // ------------------------------------------------------------ statements
@@ -728,6 +803,9 @@ impl<'a> Parser<'a> {
                 self.expect(&T::In)?;
                 let from = self.header_expr()?;
                 if self.at(&T::LBrace) {
+                    if let Expr { kind: ExprKind::Int(n), span } = &self.ast.exprs[from as usize] {
+                        return Err(c001("`for` needs a range or a list, not a number".to_string(), *span, Some(format!("write `0..{n}`"))));
+                    }
                     let body = self.block()?;
                     return Ok(self.push_stmt(StmtKind::ForEach { var, items: from, body }, start));
                 }
@@ -869,6 +947,11 @@ impl<'a> Parser<'a> {
                             self.span_from(start),
                             Some("remove the empty braces".to_string()),
                         ));
+                    }
+                    // `g(edit - 1)` in the arm would have two meanings.
+                    if let Some(edit) = fields.iter().find(|f| self.in_example && f.name == "edit") {
+                        let fix = "move the `match` or `catch` into a function, and call it in the `example`";
+                        return Err(c001(EDIT_IN_EXAMPLE.to_string(), edit.span, Some(fix.to_string())));
                     }
                 }
                 PatternKind::Variant { path, fields }
@@ -1069,17 +1152,16 @@ impl<'a> Parser<'a> {
     }
 
     /// One argument of a call. `edit` is a word of the language only if a value
-    /// follows it: `edit (x)` is a call, and `edit - 5` is a subtraction. An example
-    /// cannot read a variable, so there `edit -5` can only be a changed value.
+    /// follows it: `edit (x)` is a call, and `edit - 5` is a subtraction. No value in
+    /// an example has the name `edit`, so there `edit -5` can only be a changed value.
     fn argument(&mut self) -> R<ExprId> {
         let is_edit = self.at_word("edit")
-            && match self.peek_at(1) {
-                Some(T::Ident(_) | T::List) => true,
-                Some(T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::True | T::False | T::Minus | T::LBracket) => self.in_example,
-                _ => false,
-            };
+            && (self.is_value(1) || (self.in_example && matches!(self.peek_at(1), Some(T::Minus | T::LBracket))));
         if !is_edit {
             return self.expr();
+        }
+        if !self.in_example && !self.is_name(1) {
+            return Err(misplaced_edit(self.here(), STORE_FOR_EDIT));
         }
         let start = self.start();
         self.pos += 1;
@@ -1093,29 +1175,51 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.pos += 1;
         let path_start = self.start();
-        let first = self.ident_at(NamePlace::Value)?;
-        let mut path = self.mk(ExprKind::Name(first.name), first.span, &[])?;
+        if self.at(&T::List) && !matches!(self.peek_at(1), Some(T::LBracket | T::Lt)) {
+            // `list` was meant as a name, so this always gives the report about it.
+            self.ident_at(NamePlace::Value)?;
+        }
+        let mut path = match self.peek().cloned() {
+            // Not `primary`: in `take take x`, the second word is a name.
+            Some(T::Ident(n)) => self.name(n)?,
+            _ => self.primary()?,
+        };
+        let is_made = !matches!(self.ast.exprs[path as usize].kind, ExprKind::Name(_));
         while self.eat(&T::Dot) {
             let name = self.ident()?;
             let span = self.span_from(path_start);
             path = self.mk(ExprKind::Field { base: path, name }, span, &[path])?;
         }
-        if self.at(&T::LParen) || self.at(&T::LBracket) {
-            return Err(self.bad_take(start, path_start, path)?);
+        let is_literal = self.path_of(path).is_some() && (self.at_fields() || (!self.no_struct && self.at(&T::LBrace)));
+        if is_made || is_literal || self.at(&T::LParen) || self.at(&T::LBracket) {
+            return Err(self.bad_take(start, path_start, path, is_made || is_literal)?);
         }
         let span = self.span_from(start);
         self.mk(ExprKind::Take(path), span, &[path])
     }
 
-    /// The report for `take f()` and `take xs[0]`, at the `(` or the `[`. The rest of
-    /// the expression decides what to write instead, so an error in it comes first.
-    fn bad_take(&mut self, start: u32, path_start: u32, path: ExprId) -> R<Box<Report>> {
-        let is_call = self.at(&T::LParen);
+    /// The report for `take f()`, `take xs[0]` and `take list [1]`, behind the path or
+    /// the made value. The rest of the expression decides what to write instead, so an
+    /// error in it comes first.
+    fn bad_take(&mut self, start: u32, path_start: u32, path: ExprId, is_made: bool) -> R<Box<Report>> {
+        let is_made = is_made || self.at(&T::LParen);
+        let in_header = self.no_struct && self.at_fields();
+        if in_header {
+            // Not the report about parentheses: with them, `take (..)` is a call.
+            self.no_struct = false;
+        }
         let whole = self.postfix_from(path_start, path)?;
+        self.no_struct |= in_header;
         let text = self.expr_text(whole);
-        let (message, fix) = if is_call {
-            let gives_all = matches!(self.ast.exprs[whole as usize].kind, ExprKind::Call { .. } | ExprKind::Try(_) | ExprKind::Catch { .. });
-            let fix = if gives_all { "remove `take`: a call already gives its value away" } else { "store the made value in a `let` first" };
+        let (message, fix) = if is_made {
+            let is_variant = |e: ExprId| matches!(self.ast.exprs[e as usize].kind, ExprKind::TypedName { .. });
+            let fix = match &self.ast.exprs[whole as usize].kind {
+                ExprKind::Call { .. } | ExprKind::Try(_) | ExprKind::Catch { .. } => "remove `take`: a call already gives its value away",
+                ExprKind::StructLit { .. } if in_header => "remove `take`, and write the made value in parentheses",
+                ExprKind::Field { base, .. } if !is_variant(*base) => "store the made value in a `let` first",
+                ExprKind::Index { .. } | ExprKind::Part { .. } => "store the made value in a `let` first",
+                _ => "remove `take`: a made value needs no `take`",
+            };
             ("`take` works on a variable or on a field of one, not on a made value", fix.to_string())
         } else {
             let fix = match self.ast.exprs[whole as usize].kind {
@@ -1134,9 +1238,17 @@ impl<'a> Parser<'a> {
     fn index_or_part(&mut self, start: u32, base: ExprId) -> R<ExprId> {
         // With the parentheses of `(a + b)[..2]`, which are not in the span of `base`.
         let base_span = self.span_from(start);
+        let is_edit = matches!(&self.ast.exprs[base as usize].kind, ExprKind::Name(n) if n == "edit");
         self.pos += 1;
+        if is_edit && self.at(&T::RBracket) {
+            return Err(misplaced_edit(base_span, STORE_FOR_EDIT));
+        }
         let saved = std::mem::replace(&mut self.no_struct, false);
         let from = if self.at(&T::DotDot) { None } else { Some(self.expr()?) };
+        if is_edit && (self.at(&T::Comma) || self.at(&T::Semi)) {
+            // `edit [1, 2]` is an array, and not an element of a variable `edit`.
+            return Err(misplaced_edit(base_span, STORE_FOR_EDIT));
+        }
         let e = if self.eat(&T::DotDot) {
             let to = if self.at(&T::RBracket) { None } else { Some(self.expr()?) };
             self.expect(&T::RBracket)?;
@@ -1144,10 +1256,15 @@ impl<'a> Parser<'a> {
             let (Some(from), Some(to)) = (from, to) else {
                 let x = self.text(base_span);
                 let from = from.map_or("0", |e| self.expr_text(e));
+                let is_in_base = |t: &Token| t.span.start >= base_span.start && t.span.end <= base_span.end;
+                let has_call = self.toks.windows(2).any(|t| {
+                    t.iter().all(is_in_base) && matches!(t[0].kind, T::Ident(_) | T::RParen) && t[1].kind == T::LParen
+                });
                 let fix = match to {
                     Some(to) => format!("write `{x}[{from}..{}]`", self.expr_text(to)),
-                    None if self.is_place(base) => format!("write `{x}[{from}..len({x})]`"),
-                    // The long form would make the value two times.
+                    None if self.is_place(base) && !has_call => format!("write `{x}[{from}..len({x})]`"),
+                    // The long form would make the value two times, and call its
+                    // functions two times.
                     None => "store the value before the `[` in a `let` first, and write its length with `len(..)`".to_string(),
                 };
                 return Err(c001("a part needs both ends".to_string(), span, Some(fix)));
@@ -1192,6 +1309,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(&T::LBracket)?;
         let items = self.delimited(&T::RBracket, |p| p.expr())?;
+        self.no_types_as_values(&items)?;
         let span = self.span_from(start);
         self.mk(ExprKind::List { elem, items: items.clone() }, span, &items)
     }
@@ -1199,31 +1317,86 @@ impl<'a> Parser<'a> {
     /// A name, or a name with types such as `Option<Int>` before a `.`.
     fn name(&mut self, name: String) -> R<ExprId> {
         let span = self.here();
-        // The formatter writes `(edit) - 5` without parentheses, and the start of an
-        // argument would then change its meaning. No variable is known here anyway.
-        if self.in_example && name == "edit" && matches!(self.peek_at(1), Some(T::Minus | T::LBracket)) {
-            return Err(c001("an `example` cannot read a variable".to_string(), span, Some("write a value, because an example chooses its own inputs".to_string())));
+        if self.in_example && name == "edit" {
+            // The formatter writes `(edit) - 5` without parentheses, and the start of an
+            // argument would then change its meaning. No value has this name here.
+            let mut n = 1;
+            while self.peek_at(n) == Some(&T::RParen) {
+                n += 1;
+            }
+            if matches!(self.peek_at(n), Some(T::Minus | T::LBracket)) {
+                let fix = "write `edit` only at the start of an argument, before its value";
+                return Err(c001(EDIT_IN_EXAMPLE.to_string(), span, Some(fix.to_string())));
+            }
         }
         self.pos += 1;
         self.no_double_colon(NamePlace::Value)?;
         if self.at(&T::Lt) {
-            if let Some(end) = self.type_args_end() {
+            if let Some(end) = self.type_args_end(0, 1) {
+                let types = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
+                let has_comma = self.toks[self.pos..self.pos + end].iter().any(|t| t.kind == T::Comma);
                 match self.peek_at(end) {
+                    // With a comma, `g(List < A, B > [1])` is a pair of comparisons.
+                    Some(T::LBracket) if name == "List" && !has_comma => {
+                        self.pos += end;
+                        let start = self.start();
+                        self.pos += 1;
+                        self.delimited(&T::RBracket, |p| p.expr())?;
+                        let items = self.text(self.span_from(start));
+                        let fix = format!("write `list{} {items}`", self.text(types));
+                        let ty = Span { start: span.start, end: types.end };
+                        return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(fix)));
+                    }
+                    Some(T::Colon) if self.is_double(end, &T::Colon) => {
+                        self.pos += end;
+                        let at = Span { start: self.start(), end: self.toks[self.pos + 1].span.end };
+                        let types = self.text(types);
+                        let fix = match self.peek_at(2) {
+                            _ if name == "List" => format!("write `list{types} []`"),
+                            Some(T::Ident(v)) if is_upper(v) && self.peek_at(3) == Some(&T::LParen) => {
+                                format!("write `{name}{types}.{v} {{ .. }}` with the name of each field")
+                            }
+                            Some(T::Ident(v)) if is_upper(v) => format!("write `{name}{types}.{v}`"),
+                            _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
+                        };
+                        return Err(c001("Vet has no `::`".to_string(), at, Some(fix)));
+                    }
                     Some(T::Dot) => {
                         let args = self.type_args()?;
                         let all = self.span_from(span.start);
                         return self.mk(ExprKind::TypedName { name: Ident { name, span }, args }, all, &[]);
                     }
                     Some(T::LParen) if self.is_call_with_types(end) => {
-                        let at = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
-                        let fix = format!("remove `{}`: the types follow from the arguments", self.text(at));
-                        return Err(c001("a call does not name types".to_string(), at, Some(fix)));
+                        let fix = format!("remove `{}`: the types follow from the arguments", self.text(types));
+                        return Err(c001("a call does not name types".to_string(), types, Some(fix)));
                     }
                     _ => {}
                 }
             }
         }
         self.mk(ExprKind::Name(name), span, &[])
+    }
+
+    /// The report for a call of something that is no name, at the `(`. Agents know
+    /// `Option.Some(1)` from other languages, so for a variant it shows the braces.
+    fn bad_callee(&mut self, e: ExprId) -> R<Box<Report>> {
+        let at = self.here();
+        let message = "only a function name can be called".to_string();
+        let is_variant = self.path_of(e).is_some_and(|(path, _)| path.len() == 2 && path.iter().all(|p| is_upper(&p.name)));
+        if !is_variant {
+            return Ok(c001(message, at, None));
+        }
+        self.pos += 1;
+        let args = self.delimited(&T::RParen, |p| p.argument())?;
+        let name = self.expr_text(e);
+        let is_some = name.starts_with("Option") && name.ends_with(".Some");
+        let (open, close) = if self.no_struct { ("(", ")") } else { ("", "") };
+        let fix = match args[..] {
+            [] => format!("write `{name}`"),
+            [value] if is_some => format!("write `{open}{name} {{ value: {} }}{close}`", self.expr_text(value)),
+            _ => format!("write `{open}{name} {{ .. }}{close}` with the name of each field"),
+        };
+        Ok(c001(message, at, Some(fix)))
     }
 
     fn postfix(&mut self) -> R<ExprId> {
@@ -1239,16 +1412,11 @@ impl<'a> Parser<'a> {
                 Some(T::LParen) => {
                     let callee = match &self.ast.exprs[e as usize] {
                         Expr { kind: ExprKind::Name(n), span } => Ident { name: n.clone(), span: *span },
-                        _ => {
-                            return Err(c001(
-                                "only a function name can be called".to_string(),
-                                self.here(),
-                                None,
-                            ))
-                        }
+                        _ => return Err(self.bad_callee(e)?),
                     };
                     self.pos += 1;
                     let args = self.delimited(&T::RParen, |p| p.argument())?;
+                    self.no_types_as_values(&args)?;
                     let span = self.span_from(start);
                     e = self.mk(ExprKind::Call { callee, args: args.clone() }, span, &args)?;
                 }
@@ -1279,9 +1447,8 @@ impl<'a> Parser<'a> {
                 Some(T::LBrace) => {
                     let Some((path, types)) = self.path_of(e) else { break };
                     if self.no_struct {
-                        // `{ name :` cannot start a block, so the writer meant a literal.
-                        // But `match c { Color::Red` is a block with a wrong pattern.
-                        if matches!(self.peek_at(1), Some(T::Ident(_))) && self.peek_at(2) == Some(&T::Colon) && !self.is_double(2, &T::Colon) {
+                        // The writer meant a literal.
+                        if self.at_fields() {
                             let at = self.ast.exprs[e as usize].span;
                             return Err(c001(
                                 "a struct literal here needs parentheses, because `{` starts a block".to_string(),
@@ -1335,7 +1502,13 @@ impl<'a> Parser<'a> {
                 self.mk(ExprKind::Char(c), span, &[])
             }
             Some(T::List) => self.list(),
-            Some(T::Ident(n)) if n == "take" && self.is_name(1) => self.take(),
+            Some(T::Ident(n)) if n == "take" && self.is_value(1) => self.take(),
+            // `argument` and `param` read these two words at their right places.
+            Some(T::Ident(n)) if n == "edit" && self.is_value(1) => Err(misplaced_edit(span, "remove `edit`")),
+            Some(T::Ident(n)) if n == "read" && self.is_value(1) => {
+                let message = "`read` stands only before a parameter, and a call has no word for it";
+                Err(report("C021", message.to_string(), span, Some("remove `read`".to_string())))
+            }
             Some(T::Ident(n)) => self.name(n),
             Some(T::LParen) => {
                 self.pos += 1;
@@ -1367,6 +1540,7 @@ impl<'a> Parser<'a> {
                         elems.push(self.expr()?);
                     }
                     self.expect(&T::RBracket)?;
+                    self.no_types_as_values(&elems)?;
                     let span = self.span_from(start);
                     self.mk(ExprKind::Array(elems.clone()), span, &elems)?
                 };

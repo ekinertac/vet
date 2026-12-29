@@ -33,7 +33,7 @@ fn archive(take prices: List<Int>) -> Report
 - `edit` is also allowed for plain types, so a function can change a large array without a copy.
 - The call repeats `edit` and `take`, so a reader sees what can change: `add_price(edit prices, 5);`.
 - Anywhere else, an owned value needs `take x` or `copy(x)`: `let old = copy(prices);`. After `take x`, the name `x` cannot be used until it gets a new value.
-- In one call, an `edit` argument cannot overlap another argument. Two different fields of a struct are fine. Two elements of one list are not, so there is `swap(edit list, i, j)`.
+- In one call, an `edit` argument cannot overlap another argument. Two different fields of a struct are fine. Two elements of one list are not, so there is `swap(edit prices, i, j)`.
 - A part of a list or text can be passed to a `read` or `edit` parameter: `total(prices[2..5])`. It is not copied.
 - Memory is freed when the owner ends. There is no code that runs at that moment.
 

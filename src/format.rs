@@ -58,7 +58,15 @@ fn width(s: &str) -> usize {
     s.chars().count()
 }
 
-fn in_any(pos: u32, ranges: &[(u32, u32)]) -> bool {
+/// The column behind `text`, which starts at column `col`.
+fn column_after(text: &str, col: usize) -> usize {
+    match text.rfind('\n') {
+        Some(i) => width(&text[i + 1..]),
+        None => col + width(text),
+    }
+}
+
+fn in_any(pos: u32,ranges: &[(u32, u32)]) -> bool {
     ranges.iter().any(|(lo, hi)| *lo <= pos && pos < *hi)
 }
 
@@ -854,11 +862,23 @@ impl<'a> Fmt<'a> {
                 Self::broken(self.list_head(*elem), texts, "]", ind)
             }
             ExprKind::Part { base, from, to } => {
-                let mut out = self.child(*base, 8, ind, col, 0, ns);
+                // The base breaks first, if the ends then fit behind its last line.
+                let mut ends = 0;
+                let mut after_from = 2;
+                if let Some(to) = self.flat(*to, false) {
+                    after_from = width(&to) + 3 + tail;
+                    if let Some(from) = self.flat(*from, false) {
+                        ends = 1 + width(&from) + after_from;
+                    }
+                }
+                if ind + 1 + ends > WIDTH {
+                    ends = 0;
+                }
+                let mut out = self.child(*base, 8, ind, col, ends, ns);
                 out.push('[');
-                out.push_str(&self.render(*from, ind, col + 1, 2, false));
+                out.push_str(&self.render(*from, ind, column_after(&out, col), after_from, false));
                 out.push_str("..");
-                out.push_str(&self.render(*to, ind, col + 3, tail + 1, false));
+                out.push_str(&self.render(*to, ind, column_after(&out, col), tail + 1, false));
                 out.push(']');
                 out
             }

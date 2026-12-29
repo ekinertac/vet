@@ -316,6 +316,19 @@ fn f() {
 }
 
 #[test]
+fn a_part_breaks_its_long_base() {
+    let base = "some_function(first_parameter, second_parameter, third_parameter_value)";
+    let input = format!("fn f() {{ let a = {base}[first_parameter..third]; let b = {base}[a..b]; let c = values[{base}..third_parameter]; let d = {base}[{base}..b]; }}");
+    let broken = |ind: &str| format!("some_function(\n{ind}  first_parameter,\n{ind}  second_parameter,\n{ind}  third_parameter_value,\n{ind})");
+    let expected = format!(
+        "fn f() {{\n  let a = {0}[first_parameter..third];\n  let b = {base}[a..b];\n  let c = values[{0}..third_parameter];\n  let d = {0}[{base}..b];\n}}\n",
+        broken("  ")
+    );
+    assert_fmt(&input, &expected);
+    assert!(expected.lines().all(|l| l.len() <= 100));
+}
+
+#[test]
 fn long_parts_and_modes_break() {
     let input = "fn a_long_function_name(edit first_parameter: List<Int>, take second_parameter: Text, read third: Text) { let part = some_function(first_parameter, second_parameter)[first_parameter + second_parameter..third_parameter + fourth]; add(edit some_function_name(first_parameter, second_parameter, third_parameter, fourth_parameter_value)); }";
     let out = fmt_checked(input);
@@ -464,10 +477,18 @@ const OPS: [&str; 13] = ["||", "&&", "==", "!=", "<", "<=", ">", ">=", "+", "-",
 
 /// A random expression, written with parentheses around every compound part,
 /// so it always parses and the tree is exactly what the text says.
+/// Stands for a variable with the name `edit`, which an example cannot have.
+const MARK: &str = "edit_name";
+
 /// `take` stands only before a path, and `edit` only in an argument.
 fn random_expr(r: &mut Rng, depth: u32) -> String {
     if depth == 0 || r.next(5) == 0 {
-        return match r.next(16) {
+        return match r.next(20) {
+            // Types and values share these places, and `edit` is a name and a mark.
+            16 => "Int".to_string(),
+            17 => "Kind".to_string(),
+            18 => MARK.to_string(),
+            19 => format!("g(({MARK}) - 1, ({MARK})[0])"),
             8 => ["'a'", "'\\n'", "'\\t'", "'\\r'", "'\\\\'", "'\\''", "'\"'", "'é'"][r.next(8) as usize].to_string(),
             9 => "take x".to_string(),
             10 => "take x.f.g".to_string(),
@@ -536,9 +557,20 @@ fn random_wrapped(r: &mut Rng) -> String {
 #[test]
 fn random_expressions_keep_their_meaning() {
     let mut r = Rng(20240229);
-    for n in 0..600 {
-        let e = random_wrapped(&mut r);
+    let (mut kept, mut refused) = (0, 0);
+    for n in 0..900 {
+        let marked = random_wrapped(&mut r);
+        let example = |e: &str| {
+            format!("fn f() example g(match m(1) {{ E.A {{ x, y }} => {e}, _ => h({e}), }}, h() catch {{ E.B {{ z }} => {e}, _ => 2, }}) == ({e}) {{ }}")
+        };
+        let as_name = marked.replace(MARK, "edit");
+        let e = &as_name;
         let contexts = [
+            example(&marked.replace(MARK, "x")),
+            // Refused, or `edit` has the same meaning after the formatter.
+            example(e),
+            example(e).replace("{ z }", "{ edit }"),
+            format!("fn f() {{ let v = match m {{ E.A {{ edit }} => {e}, _ => h() catch {{ E.B {{ edit }} => g({e}), }}, }}; }}"),
             format!("fn f() {{ let x = {e}; }}"),
             format!("fn f() {{ if {e} {{ }} }}"),
             format!("fn f() {{ while {e} {{ }} }}"),
@@ -548,16 +580,56 @@ fn random_expressions_keep_their_meaning() {
             format!("fn f() requires {e} {{ return {e}; }}"),
             format!("fn f() {{ g({e}, [{e}; 3]); }}"),
             // Long enough to break lines: a broken header, clauses and statements.
-            format!("pub fn f(alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int) -> Int errors E requires {e} && {e} ensures {e} example g({e}, {e}) == {e} {{ let x = h({e}, {e}, {e}); let y = [{e}, {e}, {e}]; if {e} || {e} {{ return {e} + {e}; }} return x; }}"),
+            format!("pub fn f(alpha_parameter: Int, beta_parameter: Int, gamma_parameter: Int, delta_parameter: Int) -> Int errors E requires {e} && {e} ensures {e} example g(x, y) == z {{ let x = h({e}, {e}, {e}); let y = [{e}, {e}, {e}]; if {e} || {e} {{ return {e} + {e}; }} return x; }}"),
         ];
         for text in contexts {
-            let tree = parsed(&text);
+            let tree = match parse(&Source::new("t.vet", &text)) {
+                Ok(tree) => tree,
+                // Only the two rules about these names can refuse a random expression, and
+                // the one about `for x in 10`.
+                Err(r) => {
+                    let is_known = |m: &str| {
+                        m == "`Int` is a type, not a value"
+                            || (m.starts_with("in an `example`, `edit`") && text.contains("edit"))
+                            || (m.starts_with("`for` needs") && text.contains("for x in"))
+                    };
+                    assert!(r.iter().all(|r| is_known(&r.message)), "case {n}: {r:?}\n{text}");
+                    refused += 1;
+                    continue;
+                }
+            };
             let once = format(&tree);
             let again = parse(&Source::new("t.vet", &once)).unwrap_or_else(|r| panic!("case {n}: formatted text does not parse: {r:?}\n{text}\n->\n{once}"));
             assert_eq!(dump(&tree), dump(&again), "case {n}: meaning changed\n{text}\n->\n{once}");
             assert_eq!(format(&again), once, "case {n}: not stable");
+            kept += 1;
         }
     }
+    assert!(kept > 8000 && refused > 500, "{kept} kept, {refused} refused");
+}
+
+/// Two neighbours of a list that look like `a < A, B > (c)`, with and without
+/// parentheses that the formatter removes.
+#[test]
+fn comparisons_in_a_list_parse_again() {
+    let names = ["a", "Int", "Kind", "(Kind)", "[Kind; 2]"];
+    let mut kept = 0;
+    for a in ["a", "(a)", "x && a", "s.a", "Kind"] {
+        for b in names {
+            for c in names {
+                for d in ["(4 + a) * 2", "4", "(match a { _ => 1, })", "[1]"] {
+                    for text in [format!("g({a} < {b}, {c} > {d})"), format!("g(({a} < {b}), ({c} > {d}))"), format!("[({a} < {b}), Kind, {c} > {d}]")] {
+                        let text = format!("fn f() {{ let x = {text}; }}");
+                        if parse(&Source::new("t.vet", &text)).is_ok() {
+                            fmt_checked(&text);
+                            kept += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept > 900, "only {kept} parse");
 }
 
 // ---------------------------------------------------------------- comments
