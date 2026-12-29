@@ -2530,6 +2530,7 @@ impl<'a> Checker<'a> {
                 (TEXT, INT) => self.as_character(op, rhs, lhs),
                 (INT, _) => self.convert(lhs, INT, rt),
                 (_, INT) => self.convert(rhs, INT, lt),
+                _ if equality => self.between_array_and_list(rhs, rt, lt).or_else(|| self.between_array_and_list(lhs, lt, rt)),
                 _ => None,
             };
             let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`", op.symbol(), self.p.type_name(lt), self.p.type_name(rt));
