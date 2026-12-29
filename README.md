@@ -44,7 +44,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 The sieve is slower because Vet has no slices and checks each index, and because Clang finds a slower form of one loop. The method and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
 
-**Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
+**Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A second benchmark tests functions with hidden inputs. Its first step, only in Rust and Python, found no bug in 30 sessions, so it could not show a difference either. See [docs/benchmark.md](docs/benchmark.md). A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
 
 ## What is missing
 

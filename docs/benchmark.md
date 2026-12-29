@@ -64,6 +64,16 @@ The full set has 10 tasks. At most half of them may be mainly about kinds 1 to 3
 
 Vet, its reference and its input generator do not change between the calibration and the end of the full run. If they must change, the full run starts again. If Vet is changed because of these results, later runs need new tasks.
 
+## Result of the calibration, 2026-12-29
+
+**0 of 30 sessions left a bug.** The model was claude-haiku-5-5, with 5 sessions for each task in Rust and in Python. Every hidden input gave the right result: 5,175 in Rust and 5,175 in Python. The tasks were `clinic`, `playlist` and `web_order`. No task was changed or dropped. All sessions together cost $0.19.
+
+29 of 30 sessions tested exactly one program and then finished. The mean cost of a session was $0.0069 in Rust and $0.0056 in Python.
+
+This is outside the range of 20 to 80 percent, so the full run did not start. Vet was not part of this step, so the result says nothing about Vet itself. It says that this model makes too few mistakes in functions of 40 to 100 lines with a complete and clear text. With 0 of 30, the real rate for such tasks is probably below 10 percent.
+
+The grading was tested before: 188 of 205 small changes to correct solutions were found by the hidden inputs, and nearly all of the others changed no result.
+
 ## Limits
 
 - One small model, small functions, tasks written by a model for models.
