@@ -5,6 +5,10 @@
 __pycache__
 
 # mkdown artifacts (auto-managed)
+agents/fixtures/basket/task.html
+agents/functions/web_order/task.html
+agents/functions/clinic/task.html
+agents/functions/playlist/task.html
 docs/benchmark.html
 docs/design.html
 README.html

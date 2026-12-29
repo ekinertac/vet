@@ -1,0 +1,128 @@
+// Second solution of the task `web_order`, written from task.md and not from solution.py.
+// It is compared with solution.py, to show places where the text is not clear.
+struct Line {
+  price: Int,
+  quantity: Int,
+  returned: Int,
+  reduced: Bool,
+}
+
+struct Order {
+  lines: [Line; 5],
+  voucher: Int,
+  shipping_fee: Int,
+  free_from: Int,
+}
+
+fn is_line(line: Line) -> Bool {
+  return line.price >= 0 && line.price <= 100000 && line.quantity >= 0 && line.quantity <= 100
+    && line.returned >= 0
+    && line.returned <= line.quantity;
+}
+
+fn is_order(order: Order) -> Bool {
+  for i in 0..5 {
+    if !is_line(order.lines[i]) {
+      return false;
+    }
+  }
+  return order.voucher >= 0 && order.voucher <= 10000000 && order.shipping_fee >= 0
+    && order.shipping_fee <= 5000
+    && order.free_from >= 0
+    && order.free_from <= 1000000;
+}
+
+fn sum(values: [Int; 5]) -> Int
+  requires values[0] >= 0 && values[0] <= 10000000 && values[1] >= 0 && values[1] <= 10000000
+  requires values[2] >= 0 && values[2] <= 10000000 && values[3] >= 0 && values[3] <= 10000000
+  requires values[4] >= 0 && values[4] <= 10000000
+{
+  return values[0] + values[1] + values[2] + values[3] + values[4];
+}
+
+pub fn line_totals(order: Order) -> [Int; 5]
+  requires is_order(order)
+{
+  // The value of each line that the voucher can lower, and 0 for the others.
+  var open = [0; 5];
+  for i in 0..5 {
+    if !order.lines[i].reduced {
+      open[i] = order.lines[i].price * order.lines[i].quantity;
+    }
+  }
+  let all_open = sum(open);
+  var rest = order.voucher;
+  if rest > all_open {
+    rest = all_open;
+  }
+  let used = rest;
+  var out = [0; 5];
+  for i in 0..5 {
+    out[i] = order.lines[i].price * order.lines[i].quantity;
+    if open[i] > 0 {
+      let part = open[i] * used / all_open;
+      out[i] = out[i] - part;
+      rest = rest - part;
+    }
+  }
+  // Takes the greatest open line again and again, and closes it.
+  while rest > 0 {
+    var greatest = 0;
+    for i in 1..5 {
+      if open[i] > open[greatest] {
+        greatest = i;
+      }
+    }
+    out[greatest] = out[greatest] - 1;
+    open[greatest] = 0;
+    rest = rest - 1;
+  }
+  return out;
+}
+
+pub fn refund(order: Order, pieces: [Int; 5]) -> Int
+  requires is_order(order)
+  requires pieces[0] >= 0 && pieces[1] >= 0 && pieces[2] >= 0 && pieces[3] >= 0 && pieces[4] >= 0
+  requires pieces[0] <= 200 && pieces[1] <= 200 && pieces[2] <= 200 && pieces[3] <= 200
+    && pieces[4] <= 200
+  ensures result >= 0
+{
+  let totals = line_totals(order);
+  let all = sum(totals);
+  var kept_before = all;
+  var kept_after = all;
+  var some_come = false;
+  var some_stay = false;
+  for i in 0..5 {
+    let line = order.lines[i];
+    if line.quantity == 0 {
+      continue;
+    }
+    var back = line.returned + pieces[i];
+    if back >= line.quantity {
+      back = line.quantity;
+    } else {
+      some_stay = true;
+    }
+    if back > line.returned {
+      some_come = true;
+    }
+    kept_before = kept_before - totals[i] * line.returned / line.quantity;
+    kept_after = kept_after - totals[i] * back / line.quantity;
+  }
+  if !some_come {
+    return 0;
+  }
+  var money = kept_before - kept_after;
+  if all < order.free_from {
+    if !some_stay {
+      money = money + order.shipping_fee;
+    }
+  } else if some_stay && kept_before >= order.free_from && kept_after < order.free_from {
+    money = money - order.shipping_fee;
+    if money < 0 {
+      money = 0;
+    }
+  }
+  return money;
+}

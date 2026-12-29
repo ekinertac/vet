@@ -1,0 +1,40 @@
+{
+  "structs": [
+    {
+      "name": "Line",
+      "fields": [
+        {"name": "price", "type": "Int"},
+        {"name": "quantity", "type": "Int"},
+        {"name": "returned", "type": "Int"},
+        {"name": "reduced", "type": "Bool"}
+      ]
+    },
+    {
+      "name": "Order",
+      "fields": [
+        {"name": "lines", "type": {"array": "Line", "length": 5}},
+        {"name": "voucher", "type": "Int"},
+        {"name": "shipping_fee", "type": "Int"},
+        {"name": "free_from", "type": "Int"}
+      ]
+    }
+  ],
+  "enums": [],
+  "functions": [
+    {
+      "name": "line_totals",
+      "params": [
+        {"name": "order", "type": "Order"}
+      ],
+      "result": {"array": "Int", "length": 5}
+    },
+    {
+      "name": "refund",
+      "params": [
+        {"name": "order", "type": "Order"},
+        {"name": "pieces", "type": {"array": "Int", "length": 5}}
+      ],
+      "result": "Int"
+    }
+  ]
+}

@@ -1,0 +1,131 @@
+// Second solution of the task `clinic`, written from task.md and not from solution.py.
+// It goes through the day minute by minute, and is compared with solution.py.
+enum Urgency {
+  Low,
+  Normal,
+  High,
+  Emergency,
+}
+
+struct Patient {
+  arrival: Int,
+  urgency: Urgency,
+  treatment: Int,
+  patience: Int,
+}
+
+fn is_valid(patient: Patient) -> Bool {
+  return patient.arrival >= 0 && patient.arrival <= 600 && patient.treatment >= 1
+    && patient.treatment <= 180
+    && patient.patience >= 0
+    && patient.patience <= 300;
+}
+
+// The level of a patient after a wait: 1 is Low, 4 is Emergency.
+fn level(urgency: Urgency, waited: Int) -> Int
+  requires waited >= 0
+{
+  var steps = 0;
+  match urgency {
+    Urgency.Low => {
+      steps = 1;
+    }
+    Urgency.Normal => {
+      steps = 2;
+    }
+    Urgency.High => {
+      return 3;
+    }
+    Urgency.Emergency => {
+      return 4;
+    }
+  }
+  if waited >= 30 {
+    steps = steps + 1;
+  }
+  if waited >= 60 {
+    steps = steps + 1;
+  }
+  if steps > 3 {
+    return 3;
+  }
+  return steps;
+}
+
+// The place of the patient who is next at this minute, or -1.
+fn next_patient(
+  patients: [Patient; 8],
+  count: Int,
+  closing: Int,
+  calls: [Int; 8],
+  minute: Int,
+) -> Int
+  requires count >= 0 && count <= 8
+  ensures result >= -1 && result < count
+{
+  var best = -1;
+  var best_level = 0;
+  for i in 0..count {
+    let patient = patients[i];
+    if calls[i] != -1 || patient.arrival > minute || patient.arrival >= closing {
+      continue;
+    }
+    let waited = minute - patient.arrival;
+    if patient.urgency != Urgency.Emergency && (minute >= closing || waited > patient.patience) {
+      continue;
+    }
+    let own = level(patient.urgency, waited);
+    if best == -1 || own > best_level
+      || own == best_level && patient.arrival < patients[best].arrival {
+      best = i;
+      best_level = own;
+    }
+  }
+  return best;
+}
+
+pub fn call_times(patients: [Patient; 8], count: Int, closing: Int) -> [Int; 8]
+  requires count >= 0 && count <= 8 && closing >= 1 && closing <= 600
+  requires is_valid(patients[0]) && is_valid(patients[1]) && is_valid(patients[2])
+    && is_valid(patients[3])
+  requires is_valid(patients[4]) && is_valid(patients[5]) && is_valid(patients[6])
+    && is_valid(patients[7])
+{
+  var calls = [-1; 8];
+  var busy_until = 0;
+  var in_treatment = false;
+  var work = 0;
+  var idle = 0;
+  // All work after the arrivals is at most 8 treatments and 8 breaks.
+  for minute in 0..2300 {
+    if minute < busy_until {
+      continue;
+    }
+    let next = next_patient(patients, count, closing, calls, minute);
+    if in_treatment {
+      in_treatment = false;
+      var emergency = false;
+      if next != -1 {
+        emergency = patients[next].urgency == Urgency.Emergency;
+      }
+      if work >= 120 && !emergency {
+        work = 0;
+        busy_until = minute + 15;
+        continue;
+      }
+    }
+    if next == -1 {
+      idle = idle + 1;
+      if idle >= 15 {
+        work = 0;
+      }
+    } else {
+      calls[next] = minute;
+      busy_until = minute + patients[next].treatment;
+      work = work + patients[next].treatment;
+      in_treatment = true;
+      idle = 0;
+    }
+  }
+  return calls;
+}

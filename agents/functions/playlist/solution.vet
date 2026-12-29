@@ -1,0 +1,165 @@
+// Second solution of the task `playlist`, written from task.md and not from solution.py.
+// It is compared with solution.py, to show places where the text is not clear.
+struct Playlist {
+  songs: [Int; 8],
+  count: Int,
+  playing: Int,
+}
+
+fn is_valid(playlist: Playlist) -> Bool {
+  return playlist.count >= 0 && playlist.count <= 8 && playlist.playing >= -1
+    && playlist.playing < playlist.count;
+}
+
+// Removes one entry. The entry that plays stays the same, or -1 plays if it was removed.
+fn drop_at(playlist: Playlist, place: Int) -> Playlist
+  requires is_valid(playlist) && place >= 0 && place < playlist.count
+  ensures result.count == playlist.count - 1 && is_valid(result)
+{
+  var out = playlist;
+  for i in place + 1..playlist.count {
+    out.songs[i - 1] = playlist.songs[i];
+  }
+  out.count = playlist.count - 1;
+  out.songs[out.count] = 0;
+  if playlist.playing == place {
+    out.playing = -1;
+  } else if playlist.playing > place {
+    out.playing = playlist.playing - 1;
+  }
+  return out;
+}
+
+fn cleared(playlist: Playlist) -> Playlist
+  requires is_valid(playlist)
+{
+  var out = playlist;
+  for i in playlist.count..8 {
+    out.songs[i] = 0;
+  }
+  return out;
+}
+
+// The number of songs that are really in the block.
+fn block_size(count: Int, start: Int, length: Int) -> Int
+  requires count >= 0 && count <= 8 && start >= 0 && start <= 8 && length >= 0 && length <= 8
+  ensures result >= 0 && result <= length
+{
+  if start >= count {
+    return 0;
+  }
+  if length > count - start {
+    return count - start;
+  }
+  return length;
+}
+
+// Calculates the new place of each entry, and writes the entry there.
+pub fn move_block(playlist: Playlist, start: Int, length: Int, target: Int) -> Playlist
+  requires is_valid(playlist) && start >= 0 && start <= 8 && length >= 0 && length <= 8
+    && target >= 0
+    && target <= 8
+  ensures is_valid(result) && result.count == playlist.count
+{
+  let size = block_size(playlist.count, start, length);
+  var out = cleared(playlist);
+  if size == 0 || target >= start && target <= start + size {
+    return out;
+  }
+  var gap = target;
+  if gap > playlist.count {
+    gap = playlist.count;
+  }
+  for i in 0..playlist.count {
+    var place = i;
+    if i >= start && i < start + size {
+      if gap < start {
+        place = i - start + gap;
+      } else {
+        place = i + gap - start - size;
+      }
+    } else if i >= gap && i < start {
+      place = i + size;
+    } else if i >= start + size && i < gap {
+      place = i - size;
+    }
+    out.songs[place] = playlist.songs[i];
+    if playlist.playing == i {
+      out.playing = place;
+    }
+  }
+  return out;
+}
+
+// Removes the songs one by one, always at the same place.
+pub fn remove_block(playlist: Playlist, start: Int, length: Int, repeat: Bool) -> Playlist
+  requires is_valid(playlist) && start >= 0 && start <= 8 && length >= 0 && length <= 8
+  ensures is_valid(result)
+{
+  let size = block_size(playlist.count, start, length);
+  var out = cleared(playlist);
+  if size == 0 {
+    return out;
+  }
+  for _i in 0..size {
+    out = drop_at(out, start);
+  }
+  if playlist.playing != -1 && out.playing == -1 {
+    if start < out.count {
+      out.playing = start;
+    } else if repeat && out.count > 0 {
+      out.playing = 0;
+    }
+  }
+  if start > 0 && start < out.count {
+    if out.songs[start - 1] == out.songs[start] {
+      let second_plays = out.playing == start;
+      out = drop_at(out, start);
+      if second_plays {
+        out.playing = start - 1;
+      }
+    }
+  }
+  return out;
+}
+
+pub fn skip(playlist: Playlist, first: Int, last: Int, steps: Int) -> Int
+  requires is_valid(playlist) && first >= 0 && first <= 7 && last >= 0 && last <= 7 && steps >= -50
+    && steps <= 50
+  ensures result >= -1 && result < playlist.count
+{
+  if playlist.count == 0 {
+    return -1;
+  }
+  let end = playlist.count - 1;
+  var loop_from = first;
+  var loop_to = last;
+  if loop_to > end {
+    loop_to = end;
+  }
+  if first > last || first > end {
+    loop_from = -5;
+    loop_to = -5;
+  }
+  var place = playlist.playing;
+  var rest = steps;
+  while rest > 0 {
+    rest = rest - 1;
+    if place == loop_to {
+      place = loop_from;
+    } else if place != end {
+      place = place + 1;
+    }
+  }
+  while rest < 0 {
+    rest = rest + 1;
+    if place == loop_from {
+      place = loop_to;
+    } else if place == -1 {
+      place = end;
+    } else if place != 0 {
+      place = place - 1;
+    }
+  }
+  return place;
+}

@@ -1,0 +1,45 @@
+{
+  "structs": [
+    {
+      "name": "Playlist",
+      "fields": [
+        {"name": "songs", "type": {"array": "Int", "length": 8}},
+        {"name": "count", "type": "Int"},
+        {"name": "playing", "type": "Int"}
+      ]
+    }
+  ],
+  "enums": [],
+  "functions": [
+    {
+      "name": "move_block",
+      "params": [
+        {"name": "playlist","type": "Playlist"},
+        {"name": "start", "type": "Int"},
+        {"name": "length", "type": "Int"},
+        {"name": "target", "type": "Int"}
+      ],
+      "result": "Playlist"
+    },
+    {
+      "name": "remove_block",
+      "params": [
+        {"name": "playlist","type": "Playlist"},
+        {"name": "start", "type": "Int"},
+        {"name": "length", "type": "Int"},
+        {"name": "repeat", "type": "Bool"}
+      ],
+      "result": "Playlist"
+    },
+    {
+      "name": "skip",
+      "params": [
+        {"name": "playlist","type": "Playlist"},
+        {"name": "first", "type": "Int"},
+        {"name": "last", "type": "Int"},
+        {"name": "steps", "type": "Int"}
+      ],
+      "result": "Int"
+    }
+  ]
+}

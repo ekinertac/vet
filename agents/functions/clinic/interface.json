@@ -1,0 +1,27 @@
+{
+  "structs": [
+    {
+      "name": "Patient",
+      "fields": [
+        {"name": "arrival", "type": "Int"},
+        {"name": "urgency", "type": "Urgency"},
+        {"name": "treatment", "type": "Int"},
+        {"name": "patience", "type": "Int"}
+      ]
+    }
+  ],
+  "enums": [
+    {"name": "Urgency", "variants": ["Low", "Normal", "High", "Emergency"]}
+  ],
+  "functions": [
+    {
+      "name": "call_times",
+      "params": [
+        {"name": "patients", "type": {"array": "Patient", "length": 8}},
+        {"name": "count", "type": "Int"},
+        {"name": "closing", "type": "Int"}
+      ],
+      "result": {"array": "Int", "length": 8}
+    }
+  ]
+}
