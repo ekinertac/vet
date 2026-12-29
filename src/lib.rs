@@ -13,6 +13,7 @@ pub mod types;
 
 pub mod inputs;
 pub mod interp;
+pub mod parallel;
 pub mod value;
 pub mod verify;
 

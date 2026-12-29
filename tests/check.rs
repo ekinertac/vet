@@ -552,7 +552,7 @@ fn draw(mode: Mode, count: Int, gap: Int) -> Int
 fn seeds_without_an_error(text: &str) -> Vec<u64> {
     let p = program(text);
     let found = |seed: &u64| {
-        let opts = CheckOptions { file: "t.vet".to_string(), seed: *seed, only: None, replay: None, examples_only: false };
+        let opts = CheckOptions { file: "t.vet".to_string(), seed: *seed, only: None, replay: None, examples_only: false, jobs: 1 };
         verify(&p, &opts).expect("the options are right").reports.iter().any(|r| r.severity == Severity::Error)
     };
     let found = &found;
@@ -1057,10 +1057,79 @@ fn examples_only_runs_no_generated_inputs() {
     assert_has(&only("examples-compile", &text.replace("10 / n", "true"), "t.vet"), 1, &["error C003"]);
 }
 
+// ---------------------------------------------------------------- jobs
+
+/// Functions with each kind of result. All copies call `share`, also in examples, so
+/// many runs reach the same bug and only one report of it may stay. `endless` is slow
+/// and comes first, so with several jobs its result arrives late.
+fn many_functions() -> String {
+    let mut text = "fn endless(n: Int) -> Int {\n  var x = n;\n  while x != 7 {\n    x = x + 0;\n  }\n  return x;\n}\n\
+        fn share(total: Int, count: Int) -> Int {\n  return total / count;\n}\n"
+        .to_string();
+    for i in 0..3 {
+        text.push_str(&format!(
+            "fn error_{i}(a: Int, b: Int) -> Int\n  example error_{i}(6, 0) == 6\n  example error_{i}(5, 0) == 5\n{{\n  return share(a, b) + 10 / (a - {i});\n}}\n\
+             fn warning_{i}(a: Int) -> Int {{\n  return a + {i};\n}}\n\
+             fn note_{i}(a: Int, b: Int) -> Int\n  requires a == b * 1000 + 77{i}\n  requires b > 5000\n{{\n  return a;\n}}\n\
+             fn fine_{i}(a: Int) -> Bool\n  example fine_{i}({i})\n{{\n  return a == {i};\n}}\n"
+        ));
+    }
+    text
+}
+
+#[test]
+fn jobs_do_not_change_the_output() {
+    let text = many_functions();
+    let dir = folder("jobs", &text);
+    for extra in [&[][..], &["--json"], &["--examples-only"]] {
+        let run = |jobs: &[&str]| {
+            let r = vet(&dir, &[&["check", "t.vet"], extra, jobs].concat());
+            (r.code, r.out, r.err)
+        };
+        let one = run(&["--jobs", "1"]);
+        assert!(one.0 == 1 && one.2.is_empty(), "{one:?}");
+        if extra.is_empty() {
+            for kind in ["error R002", "warning R001", "note N001", "note N002"] {
+                assert!(one.1.contains(kind), "no {kind} in:\n{}", one.1);
+            }
+            assert_eq!(one.1.matches("division by zero: total / count").count(), 1, "{}", one.1);
+        }
+        for jobs in [&["--jobs", "2"][..], &["--jobs", "100"], &[]] {
+            assert_eq!(run(jobs), one, "{extra:?} {jobs:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+/// The extra threads have a much smaller stack than the first one. The function is as
+/// deep as the parser allows, in its type and in its expression, and has a bug, so
+/// also the code that shrinks the input and writes the advice sees the whole depth.
+#[test]
+fn the_deepest_functions_fit_in_every_thread() {
+    let mut text = "struct S0 {\n  n: Int,\n}\n".to_string();
+    for i in 1..195 {
+        text.push_str(&format!("struct S{i} {{\n  s: S{},\n}}\n", i - 1));
+    }
+    let fields = |n: usize| ".s".repeat(n) + ".n";
+    for i in 0..8 {
+        text.push_str(&format!("fn f{i}(s: S194, t: S150) -> Int {{\n  return 7 / t{}{};\n}}\n", fields(150), " + 0".repeat(40)));
+        text.push_str(&format!("fn g{i}(a: Int, s: S194) -> Int {{\n  return 7 / ({}a{});\n}}\n", "-(".repeat(90), ")".repeat(90)));
+        text.push_str(&format!("fn h{i}(a: Int, s: S194) -> Int {{\n  return 7 / (a{});\n}}\n", " + 0".repeat(190)));
+    }
+    let run = |jobs| check_with("deep", &text, &["t.vet", "--jobs", jobs]);
+    let one = run("1");
+    assert_eq!((one.code, count(&one, "error R002")), (1, 24), "{}{}", one.out, one.err);
+    assert_eq!(run("8").out, one.out);
+}
+
 #[test]
 fn wrong_usage_is_exit_2() {
     let text = "fn f(n: Int) {\n}\nfn vet(n: Int) -> Int {\n  return 1 / n;\n}\n";
-    let cases: [(&[&str], &str); 12] = [
+    let cases: [(&[&str], &str); 16] = [
+        (&["t.vet", "--jobs"], "--jobs needs a number from 1"),
+        (&["t.vet", "--jobs", "0"], "--jobs needs a number from 1"),
+        (&["t.vet", "--jobs", "-1"], "--jobs needs a number from 1"),
+        (&["t.vet", "--jobs", "all"], "--jobs needs a number from 1"),
         (&["t.f", "--examples-only", "--replay", "r1_00000000"], "--examples-only runs no replay token"),
         (&[], "check needs one FILE or FILE.FUNCTION"),
         (&["t.vet", "t.vet"], "check needs one FILE or FILE.FUNCTION"),

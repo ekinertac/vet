@@ -34,10 +34,11 @@ use crate::types::check_types;
 use crate::verify::{verify, CheckOptions, Checked};
 use std::ffi::OsString;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 const USAGE: &str = "\
-usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [--json]
+usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [--json] [--jobs N]
        vet run FILE
        vet build FILE [-o OUT] [--emit-c]
        vet fmt [--check] FILE...
@@ -47,6 +48,8 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
   --replay TOKEN  run only the input of an earlier report; needs a function
   --examples-only run the examples, and no generated inputs
   --json          print each report as one line of JSON
+  --jobs N        check at most N functions at the same time (default: one for
+                  each core); the output is the same for every N
   run             build the program, run `main` and return its exit code;
                   a program that stops on a bug exits 101
   build           build a native program with Clang
@@ -132,7 +135,7 @@ fn usage(message: String) -> i32 {
 }
 
 fn check_command(args: &[String]) -> i32 {
-    let (mut json, mut examples_only, mut seed, mut replay) = (false, false, 0, None);
+    let (mut json, mut examples_only, mut seed, mut replay, mut jobs) = (false, false, 0, None, None);
     let mut targets = vec![];
     let mut args = args.iter();
     while let Some(a) = args.next() {
@@ -142,6 +145,10 @@ fn check_command(args: &[String]) -> i32 {
             "--seed" => match args.next().and_then(|n| n.parse().ok()) {
                 Some(n) => seed = n,
                 None => return usage("--seed needs a number from 0 to 18446744073709551615".to_string()),
+            },
+            "--jobs" => match args.next().and_then(|n| n.parse::<NonZeroUsize>().ok()) {
+                Some(n) => jobs = Some(n),
+                None => return usage("--jobs needs a number from 1".to_string()),
             },
             "--replay" => match args.next() {
                 Some(token) => replay = Some(token.clone()),
@@ -160,9 +167,11 @@ fn check_command(args: &[String]) -> i32 {
     };
     let Some(bytes) = read(&file) else { return 2 };
     let is_replay = replay.is_some();
+    // Without a known number of cores, one at a time always works.
+    let jobs = jobs.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZeroUsize::get);
     let (src, checked) = match Source::from_bytes(&file, bytes) {
         Ok(src) => {
-            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| verify(&p, &CheckOptions { file, seed, only, replay, examples_only }));
+            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| verify(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }));
             (src, checked)
         }
         Err(report) => (Source::new(&file, ""), Err(vec![report])),
