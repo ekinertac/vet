@@ -56,7 +56,7 @@ fn give(take a: Text, n: Int) -> Int {
   return len(a) + n;
 }
 fn same(take t: Text) -> Text {
-  return take t;
+  return t;
 }
 fn make() -> Text {
   return to_text(12);
@@ -121,10 +121,28 @@ fn each_giving_position_needs_a_word() {
         ok(&program("make()"));
         ok(&program("\"a\""));
     }
-    let program = |word: &str| format!("fn f() -> Text {{\n  let t = make();\n  return {word};\n}}\n");
-    one(&program("t"), "C016", 3, NOT_COPIED, TAKE_OR_COPY);
-    ok(&program("take t"));
-    ok(&program("copy(t)"));
+}
+
+/// Row F4. Nothing can use the variable after a `return`, so the word would say nothing.
+#[test]
+fn return_needs_no_take() {
+    let program = |before: &str, value: &str| format!("fn f(take t: Text, ok: Bool) -> Text {{\n  {before}\n  return {value};\n}}\n");
+    ok(&program("", "t"));
+    ok(&program("", "copy(t)"));
+    ok(&program("let u = take t;", "u"));
+    ok(&program("for c in t {\n    return t;\n  }", "\"\""));
+    ok(&program("if ok {\n    return t;\n  }", "t"));
+    one(&program("", "take t"), "C021", 3, "`return` gives `t` away, so it needs no `take`", "remove `take`");
+    one(&program("let u = take t;", "t"), "C017", 3, "`t` was taken on line 2", "write `copy(t)` on line 2");
+    // Only the whole value of the `return`.
+    one(&program("", "match ok { true => t, false => \"\" }"), "C016", 3, NOT_COPIED, TAKE_OR_COPY);
+    ok(&program("", "match ok { true => take t, false => \"\" }"));
+    // The caller has the variable back after an `edit`, so it cannot leave.
+    one("fn f(edit t: Text) -> Text {\n  return t;\n}\n", "C016", 2, NOT_COPIED, "write `copy(t)`");
+    // In both engines the names that look into the value are never read again.
+    ok(&typed("  return 1;\n}\nfn g(take s: State) -> State {\n  match s {\n    State.Named { name } => {\n      if len(name) > 3 {\n        return s;\n      }\n    }\n    _ => {\n    }\n  }\n  match take s {\n    State.Both { name } => {\n      return State.Named { name: take name };\n    }\n    _ => {\n    }\n  }\n  return State.Empty;"));
+    ok(&typed("  return 1;\n}\nfn g(take s: State) -> Text {\n  match take s {\n    State.Named { name } => {\n      return name;\n    }\n    _ => {\n    }\n  }\n  return \"\";"));
+    one(&typed("  return 1;\n}\nfn g(take s: State) -> Text {\n  match s {\n    State.Named { name } => {\n      return name;\n    }\n    _ => {\n    }\n  }\n  return \"\";"), "C016", 7, &is_owned("name"), "write `copy(name)`");
 }
 
 /// `take` cannot work there, so the fix names only `copy`.
@@ -133,7 +151,7 @@ fn borrowed_values_can_only_be_copied() {
     one("fn f(read t: Text) -> Text {\n  return t;\n}\n", "C016", 2, NOT_COPIED, "write `copy(t)`");
     one("fn f(take t: Text) -> Int\n  requires eat(t) > 0\n{\n  return eat(take t);\n}\n", "C016", 2, NOT_COPIED, "write `copy(t)`");
     one("fn f() -> Text\n  ensures eat(result) > 0\n{\n  return \"a\";\n}\n", "C016", 2, "`result` is owned, so it is not copied here", "write `copy(result)`");
-    ok("fn f(take t: Text) -> Text\n  requires eat(copy(t)) > 0\n  ensures eat(copy(result)) > 0\n{\n  return take t;\n}\n");
+    ok("fn f(take t: Text) -> Text\n  requires eat(copy(t)) > 0\n  ensures eat(copy(result)) > 0\n{\n  return t;\n}\n");
 }
 
 #[test]
@@ -632,7 +650,7 @@ fn match_with_an_owned_name_keeps_its_value() {
 #[test]
 fn a_change_inside_a_match_gets_a_fix_that_works() {
     let program = |on: &str, named: &str, rest: &str| {
-        typed(&format!("  match {on} {{\n    State.Named {{ name }} => {{\n      {named}\n    }}\n    _ => {{\n      {rest}\n    }}\n  }}\n  return eat_state(take s);\n}}\nfn next(take s: State, n: Int) -> State {{\n  return take s;"))
+        typed(&format!("  match {on} {{\n    State.Named {{ name }} => {{\n      {named}\n    }}\n    _ => {{\n      {rest}\n    }}\n  }}\n  return eat_state(take s);\n}}\nfn next(take s: State, n: Int) -> State {{\n  return s;"))
     };
     let message = "`s` cannot change while the `match` on line 2 reads it";
     let (take, copy) = ("write `match take s` or `match copy(s)`", "write `match copy(s)`, or `match take s` if nothing uses `s` after it");
@@ -699,18 +717,18 @@ fn match_with_plain_names_does_not() {
 /// Nothing reads `name` after the value has left.
 #[test]
 fn a_whole_value_can_leave_its_match() {
-    ok(&format!("fn f(take s: State) -> State {{\n  match s {{\n    State.Named {{ name }} => {{\n      if len(name) > 3 {{\n        return take s;\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return State.Empty;\n}}\n{TYPES}"));
+    ok(&format!("fn f(take s: State) -> State {{\n  match s {{\n    State.Named {{ name }} => {{\n      if len(name) > 3 {{\n        return s;\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return State.Empty;\n}}\n{TYPES}"));
     let message = "`s` cannot change while the `match` on line 2 reads it";
     one(&case("s", "Named { name }", "return eat_state(take s);"), "C018", 4, message, "write `eat_state(copy(s))`");
 }
 
-/// Without step 9 of task A2, `return` and `fail` both need the word.
 #[test]
 fn fail_follows_return() {
     let program = |word: &str| format!("fn f(take problem: Bad) -> Int\n  errors Bad\n{{\n  fail {word};\n}}\n{TYPES}");
-    one(&program("problem"), "C016", 4, &is_owned("problem"), "write `take problem` to give it away, or `copy(problem)`");
-    ok(&program("take problem"));
+    one(&program("take problem"), "C021", 4, "`fail` gives `problem` away, so it needs no `take`", "remove `take`");
+    ok(&program("problem"));
     ok(&program("copy(problem)"));
+    one(&program("problem").replace("take problem", "read problem"), "C016", 4, &is_owned("problem"), "write `copy(problem)`");
     ok(&program("Bad.Named { name: make() }"));
 }
 
@@ -768,7 +786,7 @@ fn add(take t: Text) -> Text
   if len(t) > 9 {
     fail E.A;
   }
-  return take t;
+  return t;
 }
 fn next(n: Int) -> Int
   errors E
@@ -1086,7 +1104,7 @@ fn text_cannot_change_in_its_own_loop() {
     one(&program("t", "let x = eat(take t);\n    break;"), "C018", 3, message, "write `eat(copy(t))`");
     ok(&program("t", "let x = eat(copy(t));\n    break;"));
     // The whole variable can leave the function, because nothing reads it after that.
-    ok("fn f(take t: Text) -> Text {\n  for c in t {\n    return take t;\n  }\n  return \"\";\n}\n");
+    ok("fn f(take t: Text) -> Text {\n  for c in t {\n    return t;\n  }\n  return \"\";\n}\n");
     one("fn f(take t: Text) -> Int {\n  for c in t {\n    return eat(take t);\n  }\n  return 1;\n}\n", "C018", 3, message, "write `eat(copy(t))`");
     // Other values, the value after the loop, and a loop that has no variable.
     ok(&program("t", "var u = copy(t);\n    append(edit u, t);"));
@@ -1609,7 +1627,7 @@ fn show_names(read all: [Text; 2]) -> Int
 fn rename(take u: User, take t: Text) -> User {
   var now = take u;
   now.name = take t;
-  return take now;
+  return now;
 }
 fn unpack(take s: State) -> Text {
   return match take s {
@@ -1621,7 +1639,7 @@ fn unpack(take s: State) -> Text {
 fn owner(take s: State, read other: User) -> User {
   match take s {
     State.Full { user } => {
-      return take user;
+      return user;
     }
     _ => {
     }
@@ -1631,7 +1649,7 @@ fn owner(take s: State, read other: User) -> User {
 fn put(take b: Box, take s: State, n: Int) -> Box {
   var now = take b;
   now.states[place(n)] = take s;
-  return take now;
+  return now;
 }
 fn older(take u: User, n: Int) -> Int {
   return u.age + len(u.name) + n % 10;
@@ -1657,14 +1675,14 @@ fn risky_user(take u: User, n: Int) -> User
   if n % 4 == 1 {
     fail E.Named { name: copy(u.nick) };
   }
-  return take u;
+  return u;
 }
 fn risky_state(read s: State, take t: Text) -> State
   errors E
 {
   if s == State.Empty {
     let problem = E.Named { name: take t };
-    fail take problem;
+    fail problem;
   }
   return copy(s);
 }
@@ -1739,7 +1757,7 @@ fn sum_big(b: Big, n: Int) -> Int {
 fn renewed(edit t: Text) -> Text {
   let was = take t;
   t = to_text(len(was) + 100);
-  return take was;
+  return was;
 }
 fn grow(edit t: Text, read more: Text) -> Int
   effects Console
@@ -1796,7 +1814,7 @@ fn renewed_user(edit u: User) -> User {
   let was = copy(u);
   u.name = to_text(len(u.nick) + 200);
   u.age = (u.age + 1) % 100;
-  return take was;
+  return was;
 }
 fn age_up(edit u: User, read t: Text) -> Int
   effects Console
@@ -1813,17 +1831,17 @@ fn next_state(edit s: State) -> Text {
     State.Full { note } => copy(note),
   };
   s = make_state(len(was));
-  return take was;
+  return was;
 }
 fn swapped(edit s: State, take other: State) -> State {
   let was = take s;
   s = take other;
-  return take was;
+  return was;
 }
 fn renewed_names(edit all: [Text; 2]) -> [Text; 2] {
   let was = take all;
   all = make_names(len(was[0]) + 300);
-  return take was;
+  return was;
 }
 fn change_names(edit all: [Text; 2]) -> Int {
   all[1] = to_text(len(all[0]) + 400);
@@ -1834,7 +1852,7 @@ fn change_box(edit b: Box, n: Int) -> Text {
   bump(edit b.user.age);
   let was = next_state(edit b.states[place(n)]);
   b.user.name = copy(was);
-  return take was;
+  return was;
 }
 fn change_pack(edit p: Pack) -> Int {
   p.note = to_text(p.big.a);
@@ -1855,7 +1873,7 @@ fn make_mixed(n: Int) -> Text {
     _ => copy(\"€z\"),
   };
   append(edit t, to_text(n));
-  return take t;
+  return t;
 }
 fn border(read t: Text, n: Int) -> Int {
   var at = n % 8;
@@ -1886,7 +1904,7 @@ fn wrapped(read t: Text) -> Text {
     append(edit out, t);
   }
   append(edit out, \"]\");
-  return take out;
+  return out;
 }
 fn shorten(edit t: Text) -> Int {
   t = make_mixed(len(t));
@@ -1958,7 +1976,7 @@ fn or_else(take o: Option<Text>, take other: Text) -> Text {
 }
 fn first_of(take a: Option<Text>, read b: Option<Text>) -> Option<Text> {
   if a != Option.None {
-    return take a;
+    return a;
   }
   return copy(b);
 }
@@ -1972,7 +1990,7 @@ fn nested(take o: Option<Text>) -> Option<Text> {
 fn emptied(edit o: Option<Text>) -> Option<Text> {
   let was = copy(o);
   o = Option.None;
-  return take was;
+  return was;
 }
 fn count_up(edit o: Option<Int>) -> Int {
   match o {
@@ -1990,7 +2008,7 @@ fn retitled(edit c: Card, take t: Text) -> Option<Text> {
   let was = copy(c.title);
   c.title = Option.Some { value: take t };
   count_up(edit c.size);
-  return take was;
+  return was;
 }
 fn risky_maybe(take o: Option<Text>, n: Int) -> Option<Text>
   errors E
@@ -2019,7 +2037,7 @@ fn make_text(n: Int) -> Text {
   return to_text(n);
 }
 fn same(take t: Text) -> Text {
-  return take t;
+  return t;
 }
 fn again(read t: Text) -> Text {
   return copy(t);
@@ -2050,7 +2068,7 @@ fn mixed(read a: Text, take b: Text) -> Int
 }
 fn longer(take a: Text, read b: Text) -> Text {
   if len(a) >= len(b) && a != b {
-    return take a;
+    return a;
   }
   return copy(b);
 }
@@ -3468,6 +3486,10 @@ impl Writer {
             };
             self.ways = Ways::dead();
             self.kept.clear();
+            if self.one_in(3) {
+                self.names += 1;
+                return Some(format!("{ready}let x{n} = {error};\nfail x{n};\n", n = self.names));
+            }
             return Some(format!("{ready}fail {error};\n"));
         }
         if self.loops.is_empty() || self.one_in(3) {
@@ -3520,16 +3542,20 @@ impl Writer {
         format!("{out}return{value};\n")
     }
 
-    /// The value of a `return`. The plan has an open question: `return x;` without
-    /// `take`. The word is not marked as needed here, so an answer changes only this.
+    /// The value of a `return`. A whole variable needs no `take` there, and also no `copy`
+    /// if the function owns it, so that word is not marked as needed.
     fn returned(&mut self) -> String {
         // The whole variable can leave, also when a case looks into it.
         let whole = self.locked.iter().copied().find(|i| self.vars[*i].ty == self.ret && self.vars[*i].can_take && !self.ways.gone.contains(i) && !self.kept.contains(i));
         if let (Some(i), true) = (whole, self.one_in(2)) {
-            return format!("take {}", self.vars[i].name);
+            return self.vars[i].name.clone();
         }
         let value = self.give(self.ret, 2);
-        value.strip_prefix(NEEDED).unwrap_or(&value).to_string()
+        let word = value.strip_prefix(NEEDED).unwrap_or(&value);
+        match word.strip_prefix("take ") {
+            Some(name) if self.is_visible(name) && !self.mistake() => name.to_string(),
+            _ => word.to_string(),
+        }
     }
 
     // ------------------------------------------------------------ functions

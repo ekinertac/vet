@@ -1162,7 +1162,13 @@ const CHARACTERS: &str = "fn f(read t: Text, n: Int) -> Int requires len(t) > n 
 const PARTS: &str = "struct S { name: Text } fn g(edit out: Text, read s: S, take u: Text) -> Text { \
     let first = copy(s.name[0..1]); let next = copy(first); append(edit out, u[0..len(next)]); \
     if next == \"a\" { out = copy(u); } else { append(edit out, to_text(len(u) + 1)); } \
-    let b = byte_at(u, 0); let c = b; if c == '-' && next == \"-\" { return take u; } return take first; }";
+    let b = byte_at(u, 0); let c = b; if c == '-' && next == \"-\" { return u; } return first; }";
+
+const FIELDS: &str = "struct S { a: Text, b: Text } error E { Named { name: Text } } \
+    fn f(take s: S, take u: Text, edit n: Int) -> Text errors E { \
+    let problem = E.Named { name: take u }; if n > 2 { fail problem; } \
+    let whole = take s; if n == 1 { return copy(whole.a); } \
+    let out = copy(whole.b); return out; }";
 
 const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> } fn h(n: Int) -> Option<Int> { return Option.Some { value: n }; } \
     fn g(edit out: Option<Text>, read s: S, take u: Option<Text>, n: Int) -> Option<Text> { \
@@ -1179,7 +1185,7 @@ fn changed_tokens_never_stop_the_checker() {
     let is_name = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
     let mut rng = Rng::new(1);
     let mut checked = 0;
-    for program in [CHARACTERS, PARTS, OPTIONS] {
+    for program in [CHARACTERS, PARTS, OPTIONS, FIELDS] {
         ok(program);
         let tokens = vet::lexer::lex(&Source::new("t.vet", program)).tokens;
         let words: Vec<&str> = tokens.iter().map(|t| &program[t.span.start as usize..t.span.end as usize]).collect();

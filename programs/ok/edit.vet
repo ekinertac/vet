@@ -115,7 +115,7 @@ fn renamed(edit name: Text, flag: Bool) -> Text {
     name = "new";
   }
   append(edit name, "!");
-  return take before;
+  return before;
 }
 
 fn flip(edit on: Bool, edit x: Float) {

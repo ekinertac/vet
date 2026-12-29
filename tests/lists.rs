@@ -41,7 +41,7 @@ fn show(read t: Text) -> Int {
 }
 
 fn same(take t: Text) -> Text {
-  return take t;
+  return t;
 }
 
 fn both(take a: Text, take b: Text) -> Int {
@@ -71,7 +71,7 @@ fn prints(name: &str, functions: &str, body: &str) -> String {
 fn text_moves_and_copies() {
     let out = prints(
         "moves",
-        "fn swap_them(take a: Text, take b: Text) -> Text {\n  var x = take a;\n  var y = take b;\n  let z = take x;\n  x = take y;\n  y = take z;\n  print_two(x, y);\n  return take x;\n}\n\
+        "fn swap_them(take a: Text, take b: Text) -> Text {\n  var x = take a;\n  var y = take b;\n  let z = take x;\n  x = take y;\n  y = take z;\n  print_two(x, y);\n  return x;\n}\n\
          fn print_two(read a: Text, read b: Text)\n  effects Console\n{\n  print(a);\n  print(b);\n}\n"
             .replace("-> Text {\n  var x", "-> Text\n  effects Console\n{\n  var x")
             .as_str(),
@@ -88,7 +88,7 @@ fn text_moves_and_copies() {
 #[test]
 fn text_is_freed_on_every_way_out() {
     let ways = "fn ways(way: Int) -> Text\n  errors E\n{\n  let kept = to_text(way);\n  let given = to_text(way + 50);\n  var n = 0;\n  \
-        while n < 3 {\n    n = n + 1;\n    let inner = to_text(n * 1000);\n    if way == 1 {\n      return take inner;\n    }\n    \
+        while n < 3 {\n    n = n + 1;\n    let inner = to_text(n * 1000);\n    if way == 1 {\n      return inner;\n    }\n    \
         if way == 2 {\n      fail E.Stop { at: len(inner) };\n    }\n    if way == 3 {\n      let got = risky(n + 1)?;\n      n = n + len(got) - 3;\n    }\n    \
         if way == 4 {\n      let late = copy(inner);\n      n = n + show(late);\n      break;\n    }\n    if way == 5 {\n      let late = copy(inner);\n      \
         if show(late) == 4 {\n        continue;\n      }\n    }\n    n = n + eat(take inner) - 4;\n  }\n  \
@@ -115,8 +115,8 @@ fn a_value_from_a_round_ends_with_it() {
 #[test]
 fn text_is_freed_with_ensures() {
     let checked = "pub fn checked(take t: Text, way: Int) -> Text\n  errors E\n  ensures len(result) == len(to_text(way)) || result == copy(result)\n{\n  \
-        let other = to_text(way);\n  if way == 1 {\n    return take t;\n  }\n  if way == 2 {\n    return risky(way)?;\n  }\n  if way == 3 {\n    return risky(way)?;\n  }\n  \
-        return take other;\n}\n\
+        let other = to_text(way);\n  if way == 1 {\n    return t;\n  }\n  if way == 2 {\n    return risky(way)?;\n  }\n  if way == 3 {\n    return risky(way)?;\n  }\n  \
+        return other;\n}\n\
         pub fn quiet(take t: Text, way: Int)\n  ensures way < 5\n{\n  if way == 1 {\n    return;\n  }\n  let gone = take t;\n}\n";
     let out = prints(
         "ensures",
@@ -190,7 +190,7 @@ fn values_from_cases() {
     let out = prints(
         "cases",
         "fn pick(take a: Text, take b: Text, n: Int) -> Text {\n  return match n {\n    0 => take a,\n    1 => take b,\n    2 => same(take a),\n    3 => copy(b),\n    _ => \"none\",\n  };\n}\n\
-         fn or_else(take other: Text, n: Int) -> Text {\n  let t = risky(n) catch {\n    E.Stop { at } => take other,\n  };\n  return take t;\n}\n\
+         fn or_else(take other: Text, n: Int) -> Text {\n  let t = risky(n) catch {\n    E.Stop { at } => take other,\n  };\n  return t;\n}\n\
          fn give_and_try(take t: Text, n: Int) -> Int\n  errors E\n{\n  let k = both(take t, risky(n)?);\n  return k;\n}\n",
         "  for n in 0..5 {\n    print(pick(to_text(10), to_text(20), n));\n    print(or_else(to_text(30), n));\n    \
          print(give_and_try(to_text(n), n) catch {\n      E.Stop { at } => at,\n    });\n  }",
@@ -363,7 +363,7 @@ fn typed(name: &str, functions: &str, body: &str) -> String {
 fn text_in_structs_enums_arrays_and_errors() {
     let out = typed(
         "parts-struct",
-        "fn older(take u: User) -> User {\n  return User { age: u.age + 1, name: copy(u.name) };\n}\nfn name_of(read u: User) -> Text {\n  return copy(u.name);\n}\nfn pass(take u: User) -> User {\n  return take u;\n}\n",
+        "fn older(take u: User) -> User {\n  return User { age: u.age + 1, name: copy(u.name) };\n}\nfn name_of(read u: User) -> Text {\n  return copy(u.name);\n}\nfn pass(take u: User) -> User {\n  return u;\n}\n",
         "  let a = make_user(5);\n  var b = copy(a);\n  print(b.name);\n  print(a == b);\n  b = older(take b);\n  print(a == b);\n  print(b.age);\n  \
          print(name_of(b));\n  print(name_of(make_user(6)));\n  print(make_user(7).name);\n  print(make_user(8).age);\n  let age = make_user(9).age;\n  print(age);\n  \
          b = pass(pass(take b));\n  print(b.name);\n  b.name = \"literal\";\n  print(b.name);\n  b.name = same(copy(b.name));\n  b.age = b.age * 2;\n  print(b.age);\n  \
@@ -401,8 +401,8 @@ fn owned_errors() {
         fn some(n: Int) -> Text {\n  return failing(n) catch {\n    Bad.Named { name } => take name,\n    Bad.Both { second } => take second,\n    Bad.Sized { size } => to_text(size),\n    Other.Deep { load } => copy(load.users[1].name),\n    Other.Plain => \"plain\",\n  };\n}\n\
         fn few(n: Int) -> Text {\n  return failing(n) catch {\n    Bad.Both { first, second } => longer(first, second),\n    _ => \"other\",\n  };\n}\n\
         fn none(n: Int) -> Text {\n  return failing(n) catch { _ => to_text(n) };\n}\n\
-        fn again(n: Int) -> Text\n  errors Bad\n{\n  let t = failing(n) catch {\n    Bad.Named { name } => rethrow(take name)?,\n    _ => \"rest\",\n  };\n  return take t;\n}\n\
-        fn rethrow(take name: Text) -> Text\n  errors Bad\n{\n  let problem = Bad.Named { name: take name };\n  fail take problem;\n}\n";
+        fn again(n: Int) -> Text\n  errors Bad\n{\n  let t = failing(n) catch {\n    Bad.Named { name } => rethrow(take name)?,\n    _ => \"rest\",\n  };\n  return t;\n}\n\
+        fn rethrow(take name: Text) -> Text\n  errors Bad\n{\n  let problem = Bad.Named { name: take name };\n  fail problem;\n}\n";
     let out = typed(
         "parts-errors",
         functions,
@@ -454,11 +454,11 @@ fn half_built_struct_is_freed() {
 /// kind of made value, and each number of names.
 #[test]
 fn match_on_a_taken_value_owns() {
-    let functions = "fn all(take s: State) -> Text {\n  match take s {\n    State.Named { name } => {\n      return take name;\n    }\n    State.Both { first, second } => {\n      if len(first) > 2 {\n        return take first;\n      }\n      return longer(first, second);\n    }\n    State.Sized { size } => {\n      return to_text(size);\n    }\n    State.Empty => {\n    }\n  }\n  return \"end\";\n}\n\
+    let functions = "fn all(take s: State) -> Text {\n  match take s {\n    State.Named { name } => {\n      return name;\n    }\n    State.Both { first, second } => {\n      if len(first) > 2 {\n        return first;\n      }\n      return longer(first, second);\n    }\n    State.Sized { size } => {\n      return to_text(size);\n    }\n    State.Empty => {\n    }\n  }\n  return \"end\";\n}\n\
         fn one_name(n: Int) -> Int {\n  var sum = 0;\n  match make_state(n) {\n    State.Both { second } => {\n      sum = eat(take second);\n    }\n    State.Named { name } => {\n      sum = len(name);\n    }\n    _ => {\n      sum = 50;\n    }\n  }\n  return sum;\n}\n\
         fn no_name(n: Int) -> Int {\n  match make_state(n) {\n    State.Both { size } => {\n      return size;\n    }\n    _ => {\n      return 60;\n    }\n  }\n}\n\
         fn as_value(take s: State) -> Text {\n  return match take s {\n    State.Both { first } => take first,\n    State.Named { name } => copy(name),\n    _ => \"none\",\n  };\n}\n\
-        fn next(take s: State) -> State {\n  var now = take s;\n  match take now {\n    State.Named { name } => {\n      now = State.Both { first: take name, size: 1, second: to_text(9) };\n    }\n    State.Both { second } => {\n      now = State.Named { name: take second };\n    }\n    _ => {\n      now = State.Empty;\n    }\n  }\n  return take now;\n}\n\
+        fn next(take s: State) -> State {\n  var now = take s;\n  match take now {\n    State.Named { name } => {\n      now = State.Both { first: take name, size: 1, second: to_text(9) };\n    }\n    State.Both { second } => {\n      now = State.Named { name: take second };\n    }\n    _ => {\n      now = State.Empty;\n    }\n  }\n  return now;\n}\n\
         fn in_loop(n: Int) -> Int\n  errors E\n{\n  var sum = 0;\n  for i in 0..n {\n    match make_state(i) {\n      State.Named { name } => {\n        sum = sum + len(name);\n        continue;\n      }\n      State.Both { first, second } => {\n        if i == 4 {\n          break;\n        }\n        if n == 9 {\n          fail E.Stop { at: eat(take first) };\n        }\n        if n == 8 {\n          return len(second);\n        }\n        sum = sum + len(risky(n - 5)?);\n      }\n      _ => {\n      }\n    }\n  }\n  return sum;\n}\n";
     let mut body = "  for n in 0..4 {\n    print(all(make_state(n)));\n    print(one_name(n));\n    print(no_name(n));\n    print(as_value(make_state(n)));\n    print(state_text(next(make_state(n))));\n  }\n".to_string();
     for n in [3, 4, 5, 6, 8, 9] {
@@ -475,7 +475,7 @@ fn match_on_a_taken_value_owns() {
 fn match_on_a_place_keeps_the_value() {
     let functions = "fn leaves(take l: Load, way: Int) -> Int\n  errors E\n{\n  for i in 0..3 {\n    match l.state {\n      State.Both { first, size } => {\n        if way == 1 {\n          return len(first) + size;\n        }\n        if way == 2 {\n          fail E.Stop { at: len(first) };\n        }\n        if way == 3 {\n          break;\n        }\n        if way == 4 {\n          continue;\n        }\n        l_note(risky(way)?);\n      }\n      _ => {\n        return 90;\n      }\n    }\n  }\n  return len(state_text(l.state));\n}\n\
         fn l_note(read t: Text) {\n}\nfn three(take s: State) -> Int {\n  return 3;\n}\n\
-        fn whole(take s: State) -> State {\n  match s {\n    State.Both { first } => {\n      if len(first) == 2 {\n        return take s;\n      }\n    }\n    _ => {\n    }\n  }\n  return State.Empty;\n}\n";
+        fn whole(take s: State) -> State {\n  match s {\n    State.Both { first } => {\n      if len(first) == 2 {\n        return s;\n      }\n    }\n    _ => {\n    }\n  }\n  return State.Empty;\n}\n";
     let mut body = "  let l = make_load(3);\n".to_string();
     for way in 0..6 {
         body.push_str(&format!("  print(leaves(copy(l), {way}) catch {{ E.Stop {{ at }} => 0 - at }});\n"));
@@ -492,7 +492,7 @@ fn match_on_a_place_keeps_the_value() {
 fn assignment_to_an_element_frees_the_old_one() {
     let out = typed(
         "elements",
-        "fn turn(take a: [Text; 3], n: Int) -> [Text; 3]\n  errors E\n{\n  var b = take a;\n  let first = copy(b[0]);\n  for i in 0..2 {\n    b[i] = copy(b[i + 1]);\n  }\n  b[2] = take first;\n  b[n] = risky(n + 1)?;\n  return take b;\n}\n",
+        "fn turn(take a: [Text; 3], n: Int) -> [Text; 3]\n  errors E\n{\n  var b = take a;\n  let first = copy(b[0]);\n  for i in 0..2 {\n    b[i] = copy(b[i + 1]);\n  }\n  b[2] = take first;\n  b[n] = risky(n + 1)?;\n  return b;\n}\n",
         "  var a = [to_text(1), to_text(2), to_text(3)];\n  a = turn(take a, 0) catch { _ => [\"\", \"\", \"\"] };\n  print(a[0]);\n  print(a[1]);\n  print(a[2]);\n  \
          a = turn(take a, 2) catch { E.Stop { at } => [to_text(at), \"\", \"\"] };\n  print(a[0]);\n  a[0] = same(copy(a[0]));\n  a[0] = \"x\";\n  a[0] = \"y\";\n  a[0] = to_text(5);\n  print(a[0]);\n  \
          var l = make_load(3);\n  l.users[1].name = copy(l.users[0].name);\n  l.users[0] = copy(l.users[1]);\n  l.users = [make_user(8), copy(l.users[0])];\n  l.state = State.Named { name: state_text(l.state) };\n  \
@@ -534,7 +534,7 @@ fn contracts_with_parts() {
     let functions = "pub fn named(read s: State, take u: User) -> User\n  requires match s { State.Named { name } => name != u.name, _ => true }\n  requires len(state_text(s)) > 0 && make_user(u.age).name == u.name\n  \
         requires u.age > 0 && match make_state(u.age) { State.Both { first, second } => len(first) < len(second), _ => true }\n  \
         requires match make_load(u.age).state { State.Both { first } => len(first) > 1, _ => true }\n  ensures result.name == to_text(result.age) && len(result.name) > 0\n  \
-        ensures match s { State.Both { second } => second == state_text(s), _ => s == copy(s) }\n{\n  return take u;\n}\n";
+        ensures match s { State.Both { second } => second == state_text(s), _ => s == copy(s) }\n{\n  return u;\n}\n";
     let out = typed("contracts", functions, "  for n in 1..4 {\n    print(named(make_state(n), make_user(n)).name);\n  }");
     assert_eq!(out, "1\n2\n3\n");
     let bugs = [
@@ -692,7 +692,7 @@ fn shorten(edit s: Pair) -> Text {
   let size = to_text(len(s.out));
   s.out = to_text(7);
   s.n = s.n + 1;
-  return take size;
+  return size;
 }
 fn change(edit xs: [Int; 100]) -> Int {
   xs[0] = xs[0] + 1000;
@@ -766,7 +766,7 @@ fn edit_is_kept_after_an_error() {
 fn new_value_from_the_old_one() {
     let out = edits(
         "edit-renew",
-        "fn longer_one(edit t: Text) -> Text {\n  append(edit t, \"-\");\n  let made = copy(t);\n  t = to_text(0);\n  return take made;\n}\nfn renew(edit t: Text) {\n  t = same(take t);\n  t = longer_one(edit t);\n  t = same(longer_one(edit t));\n}\nfn turn(edit xs: [Int; 3]) -> [Int; 3] {\n  let was = xs;\n  xs = [0, 0, 0];\n  return [was[2], was[1], was[0]];\n}\nfn turn_in(edit xs: [Int; 3]) {\n  xs = turn(edit xs);\n}\n",
+        "fn longer_one(edit t: Text) -> Text {\n  append(edit t, \"-\");\n  let made = copy(t);\n  t = to_text(0);\n  return made;\n}\nfn renew(edit t: Text) {\n  t = same(take t);\n  t = longer_one(edit t);\n  t = same(longer_one(edit t));\n}\nfn turn(edit xs: [Int; 3]) -> [Int; 3] {\n  let was = xs;\n  xs = [0, 0, 0];\n  return [was[2], was[1], was[0]];\n}\nfn turn_in(edit xs: [Int; 3]) {\n  xs = turn(edit xs);\n}\n",
         "  var t = to_text(5);\n  t = same(take t);\n  t = longer_one(edit t);\n  renew(edit t);\n  print(t);\n  var xs = [1, 2, 3];\n  xs = turn(edit xs);\n  print(xs[0]);\n  turn_in(edit xs);\n  print(xs[0]);\n  \
          var s = make_pair(30);\n  s.out = longer_one(edit s.out);\n  print(s.out);\n  s.out = shorten(edit s);\n  print(s.out);\n  print(s.n);\n  s.n = grow(edit s.out) * 10 + s.n;\n  print(s.n);\n  s = Pair { out: shorten(edit s), n: s.n, sizes: turn(edit s.sizes) };\n  print(s.out);\n  print(s.n);\n  print(s.sizes[0]);",
     );
@@ -1076,7 +1076,7 @@ fn loops_over_a_text() {
         "fn upper(read t: Text) -> Int {\n  var n = 0;\n  for c in t {\n    if c < 'A' || c > 'Z' {\n      continue;\n    }\n    n = n + 1;\n    if n == 3 {\n      break;\n    }\n  }\n  return n;\n}\n\
          fn find(read t: Text, wanted: Int) -> Int {\n  var at = 0;\n  for c in t {\n    if c == wanted {\n      return at;\n    }\n    at = at + 1;\n  }\n  return -1;\n}\n\
          fn pairs(read a: Text, read b: Text) -> Int {\n  var same_ones = 0;\n  for x in a {\n    for y in b {\n      if x != y {\n        continue;\n      }\n      same_ones = same_ones + 1;\n      if x == '.' {\n        break;\n      }\n    }\n  }\n  return same_ones;\n}\n\
-         fn give(take t: Text) -> Text {\n  for c in t {\n    if c == '2' {\n      return take t;\n    }\n  }\n  return to_text(0);\n}\n",
+         fn give(take t: Text) -> Text {\n  for c in t {\n    if c == '2' {\n      return t;\n    }\n  }\n  return to_text(0);\n}\n",
         "  print(upper(\"aBcDeFGH\"));\n  print(find(mixed(), '€'));\n  print(find(mixed(), 'x'));\n  print(pairs(\"a.b.\", \"..ab\"));\n  print(give(make_text(123)));\n  print(give(make_text(13)));\n  \
          var other = make_text(1);\n  for c in make_text(987) {\n    let kept = take other;\n    other = make_text(c);\n    append(edit other, kept[0..1]);\n  }\n  print(other);\n  \
          var t = make_text(45);\n  for c in copy(t) {\n    append(edit t, to_text(c));\n  }\n  print(t);\n  for c in (take t)[0..2] {\n    t = make_text(c);\n    print(t);\n  }",
@@ -1225,7 +1225,7 @@ fn wrap(n: Int) -> Option<Text> {
 }
 
 fn pass(take o: Option<Text>) -> Option<Text> {
-  return take o;
+  return o;
 }
 
 fn or_empty(take o: Option<Text>) -> Text {
@@ -1294,7 +1294,7 @@ fn option_in_a_struct_and_as_a_result() {
         fn person(n: Int) -> Person {\n  return Person { name: to_text(n), title: wrap(n - 5), age: Option.Some { value: n } };\n}\n\
         fn entry(n: Int) -> Entry {\n  return match n > 0 {\n    true => Entry.Used { by: Option.Some { value: person(n) } },\n    false => Entry.Used { by: Option.None },\n  };\n}\n\
         fn shown(read p: Person) -> Text {\n  var out = copy(p.name);\n  match p.title {\n    Option.Some { value } => {\n      append(edit out, value);\n    }\n    Option.None => {\n      append(edit out, \"-\");\n    }\n  }\n  \
-        match p.age {\n    Option.Some { value } => {\n      append(edit out, to_text(value));\n    }\n    Option.None => {\n    }\n  }\n  return take out;\n}\n");
+        match p.age {\n    Option.Some { value } => {\n      append(edit out, to_text(value));\n    }\n    Option.None => {\n    }\n  }\n  return out;\n}\n");
     let out = prints(
         "option-struct",
         &functions,

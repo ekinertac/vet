@@ -807,17 +807,14 @@ impl Owner<'_> {
             }
             TStmtKind::Return { value, frees } => {
                 if let Some(v) = value {
-                    // `return x;` without `take` (question Q of the plan) would be one
-                    // condition here: a whole variable with `Hold::Own` becomes a `Take`.
-                    // `Fail` follows the same rule.
-                    self.give_out(*v);
+                    self.give_out(*v, "return");
                 }
                 self.way_out("this `return`", Some(self.stmt_at), None);
                 *frees = self.alive(0);
                 self.state = State::dead();
             }
             TStmtKind::Fail { value, frees } => {
-                self.give_out(*value);
+                self.give_out(*value, "fail");
                 self.way_out("this `fail`", Some(self.stmt_at), None);
                 *frees = self.alive(0);
                 self.state = State::dead();
@@ -858,13 +855,36 @@ impl Owner<'_> {
         self.report("C016", format!("`{text}` is owned, so it is not copied here"), at, fix);
     }
 
-    /// The value of a `return` or `fail`. A name of a pattern can look into a whole
+    /// The value of a `return` or `fail`, whose name is `word`. A whole variable of the
+    /// function goes out without a word, because nothing can use it later. It becomes a
+    /// `Take`, so the engines know only that form. A name of a pattern can look into a
     /// variable that leaves here, because nothing reads the name after that.
-    fn give_out(&mut self, id: ExprId) {
-        match self.p.exprs[id as usize] {
-            TExpr { kind: TExprKind::Take(x), span, .. } => self.take(x, span, true),
+    fn give_out(&mut self, id: ExprId, word: &str) {
+        let TExpr { kind, ty, span } = self.p.exprs[id as usize].clone();
+        match kind {
+            TExprKind::Take(x) => {
+                if let Some(l) = self.can_leave(x) {
+                    let name = self.name(l);
+                    self.report("C021", format!("`{word}` gives `{name}` away, so it needs no `take`"), span, "remove `take`".to_string());
+                }
+                self.take(x, span, true);
+            }
+            TExprKind::Local(_) if self.can_leave(id).is_some() => {
+                self.p.exprs.push(TExpr { kind, ty, span });
+                let x = self.p.exprs.len() as ExprId - 1;
+                self.p.exprs[id as usize].kind = TExprKind::Take(x);
+                self.take(x, span, true);
+            }
             _ => self.give(id),
         }
+    }
+
+    /// The variable, if the expression is a whole one with an owned value of the function.
+    /// The caller has an `edit` parameter back after the call, so that one cannot leave.
+    fn can_leave(&self, id: ExprId) -> Option<LocalId> {
+        let TExprKind::Local(l) = self.p.exprs[id as usize].kind else { return None };
+        let local = self.local(l);
+        (local.hold == Hold::Own && self.p.is_owned(local.ty)).then_some(l)
     }
 
     /// The text of a path that begins with `take l`, but with `l` there.

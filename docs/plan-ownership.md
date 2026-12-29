@@ -14,14 +14,7 @@ An agent gets its own task and everything above "Stage A". The rules there have 
 
 **Two stages.** Stage A (tasks A1 to A10) holds what the port of the lexer and the formatter needs. `List` and `Option` are built-in generic types there. Stage B (tasks B1 to B9) holds the rest: planted bugs, tuned inputs, user-defined generics, `[T]`, `swap`, `list [x; n]`, `old`, speed and the reference. The port can start after A10. A rule or a part of a rule with the mark **(B)** belongs to stage B, and an agent of stage A does not build it.
 
-**Marked additions.** The user has not yet decided about question 2 and question 7. Four additions in stage A depend on the answer. Each one is the last step of its task and has the mark **(Q)**. The table shows what happens without it. Do not start a (Q) step before the controller says yes.
-
-| Addition | Step | Without it |
-| --- | --- | --- |
-| `return x;` without `take` | A2, step 9 | `return take x;` is the only form, and `return x;` is C016. The appendix changes in one line |
-| `take` of one field | A4, step 6 | `take` works on whole variables only, C021 on a field. The path in `OwnPath` stays empty. The two lists of a struct can then leave it only as copies |
-| `push(edit text, c)` with R010 | A5, step 7 | `append(edit text, "\n")` for each escape, and `append` of a part for all other characters |
-| `match` on a text | A6, step 5 | A function with one `if word == ".."` for each word. The appendix gets 8 more lines |
+**Additions.** On 2026-12-29 the user approved questions 1, 2 and 7, so `return x;`, `take` of one field, `push(edit text, c)` and `match` on a text are part of stage A.
 
 ## Global Constraints
 
@@ -118,7 +111,7 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 
 - A path on a made value *looks* in every position. In a position that gives, an owned one is C016 with the fix "write `copy(load_user().name)`". A `let` for the whole value does not help, because its part needs the copy too. For a part of `take x` the fix copies it from `x`: `copy(x.name)`. A plain one is copied out: `let age = load_user().age;` is fine.
 - `take x` in a position that looks is C021: "`len` only looks at `x`, so `take` would throw it away", with the fix "remove `take`". The message names the function, the operator or `for`. Only what a `match` looks at accepts it (O6).
-- `return x;` needs no `take` when `x` is a whole variable that the function owns **(Q)**. `return take x;` is then C021 with the fix "remove `take`". A field still needs it: `return take state.out;`. `fail problem;` with an owned error follows the same rule as `return x;`.
+- `return x;` needs no `take` when `x` is a whole variable that the function owns. `return take x;` is C021 with the fix "remove `take`". A field still needs it: `return take state.out;`, and also a case of a `match` that is returned. An `edit` parameter does not belong to the function, so `return x;` is C016 there. `fail problem;` with an owned error follows the same rule as `return x;`.
 - An array with owned elements is owned as a whole. `names[0]` is then an owned place, and `let first = names[0];` is C016 with only `copy` as a fix. `names[0] = "x";` frees the old element. Nothing can be taken out of an array.
 - `[x; N]` and `list [x; n]` (B) with an owned `x`, also a made one, are C003: "an owned value cannot be repeated". The fix for an array is "write each element", and for a list a loop with `push`.
 - A made value that nobody keeps lives until the end of its statement (S3).
@@ -150,7 +143,7 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 1. **Arguments of one call.** An `edit` argument, or an argument that looks at an owned place, overlaps an `edit` or a `take` in any other argument, at any depth and in any order. The type does not matter for the `edit`: `f(edit n, bump(edit n))` is an error too. An `edit` argument also cannot overlap an argument that looks at an owned place.
 2. **Operands.** One side of an operator looks at an owned place, and the other side contains an `edit` or a `take` that overlaps it: `rows[0] == cut(edit rows)`.
 3. **Inside a path.** An index or an end of a part contains an `edit` or a `take` that overlaps the base: `xs[grow(edit xs)]`, `xs[0..grow(edit xs)]`. The same for the value of an assignment whose target has an index: `xs[i] = pop_one(edit xs);`, `rows[0].name = eat(take rows);`. A target with only fields is fine, because it is found after the value: `s.a = g(edit s);`.
-4. **Inside a `for` or a `match`** that looks at a place: an `edit`, a `take` or an assignment that overlaps the place. For a `match` only if the case has a name for an owned field, because plain fields are already copied. A `return` of exactly the whole variable, as in `return xs;` inside `for x in xs`, is fine, because nothing reads `x` after it. Without the (Q) form the same is true for `return take xs;`.
+4. **Inside a `for` or a `match`** that looks at a place: an `edit`, a `take` or an assignment that overlaps the place. For a `match` only if the case has a name for an owned field, because plain fields are already copied. A `return` of exactly the whole variable, as in `return xs;` inside `for x in xs`, is fine, because nothing reads `x` after it.
 
 Plain values are calculated when their turn comes, so these are fine: `push(edit xs, xs[0])`, `insert(edit xs, len(xs) - 1, 5)`, `f(edit n, n)` and `next(edit s) + next(edit s)`.
 
@@ -244,7 +237,7 @@ These mistakes come up often, so each has its own `fix`:
 | `for p in players { p.score = 0; }` | C009, the loop of O7 |
 | a `take` parameter is changed | C009, "write `var new_out = take out;`" |
 | another parameter is changed | C009, "declare `edit board: [Int; 4]` to change it for the caller, or copy it first: `var new_board = board;`" |
-| `return take x;` | C021, "remove `take`" **(Q)** |
+| `return take x;` | C021, "remove `take`" |
 | `s.out = add(take s.out)?;` with `edit s` | C017, "pass `edit s.out`, so that it keeps a value after an error" |
 | `f(take s.out, next()?);` with `edit s` | C017, "calculate `next()?` in a `let` before the `take`" |
 | a whole array for `List<T>` | C003, "write `board[0..len(board)]`" |
@@ -295,8 +288,7 @@ T2 belongs to stage A, for `List` and `Option`. All other rules are **(B)**.
 
 Each program of the review and each program that I found was tested against the rules above. The table is also a list of tests: the task in the last column writes them, with the name of the row in the test. "Same" means that both engines give the described result, the counter shows 0, and the sanitizers are silent.
 
-`eat` takes its argument and gives an `Int`. `cut`, `grow` and `bump` change their `edit` argument and give an `Int` or a `Text`. `make_..` makes an owned value. `rows` and `players` are lists of structs. While `take` of one field waits for its answer (Q), the rows F5 and N10 use a whole `edit t: Text` instead of `s.out`, and H7b and N4 wait. While `return x;` waits, each row writes `return take x;`, and F4 waits.
-
+`eat` takes its argument and gives an `Int`. `cut`, `grow` and `bump` change their `edit` argument and give an `Int` or a `Text`. `make_..` makes an owned value. `rows` and `players` are lists of structs.
 | Row | Program | Result | Rule | Task |
 | --- | --- | --- | --- | --- |
 | H1a | `f(edit xs, eat(take xs));` | C018 | O8.1 | A5 |
@@ -338,7 +330,7 @@ Each program of the review and each program that I found was tested against the 
 | F1 | `transfer(edit a[i], edit a[j], 5);` | C018 with its own fix | O8.1 | A5 |
 | F2 | `for p in players { p.score = 0; }` | C009 with the loop over the indexes | O7 | A9 |
 | F3 | `fn f(take out: Text) { append(edit out, "x"); }` | C009, "write `var new_out = take out;`" | O5 | A5 |
-| F4 | `return take x;` | C021, "remove `take`" **(Q)** | O2 | A2 |
+| F4 | `return take x;` | C021, "remove `take`" | O2 | A2 |
 | F5 | `s.out = add(take s.out)?;` with `edit s` | C017, "pass `edit s.out`". With a local `s` it is Same | O4 | A5 |
 | F6 | `count(board)` for `read items: List<Int>` | C003, "write `board[0..len(board)]`" | O9 | A9 |
 | F7 | `ensures len(xs) == 0 \|\| result == old(xs[0])` with an empty `xs` | R003 with the extra line | O11 | B7 |
@@ -350,7 +342,7 @@ Each program of the review and each program that I found was tested against the 
 | N5 | `while eat(take t) > 0 { if stop { break; } t = make_text(); }` | Same: `t` is gone at both exits, so nothing frees it | O4 | A2 |
 | N6 | `while eat(take t) > 0 { t = make_text(); if stop { break; } }` | Same: `t` is gone at the normal end, so the `break` frees it | O4 | A2 |
 | N7 | `requires len(to_text(n)) < 5` | Same: the text of the contract is freed, also in the check of the caller | S3 | A2 |
-| N8 | `for x in xs { if x == key { return xs; } }` | Same: no overlap at a way out **(Q)** | O8.4 | A9 |
+| N8 | `for x in xs { if x == key { return xs; } }` | Same: no overlap at a way out | O8.4 | A9 |
 | N9 | `for x in xs { return pair(x, take xs); }` | C018: `x` looks into `xs` | O8.4 | A9 |
 | N10 | `f(take s.out, next()?)` with `edit s` | C017 at the `?`, "calculate `next()?` in a `let` before the `take`" | O4 | A5 |
 | N11 | `next(edit s) / next(edit s)` with 0 at the second call | R002, and the report lists both operands | I6 | A5 |
@@ -420,7 +412,7 @@ This task accepts `Text` as a variable, a parameter with `read` or `take`, a res
 - [ ] **Step 6:** Implement `own.rs`. It walks the statements with a list of gone paths. A branch gives one list for each way, and the join is their union. A loop needs one walk: compare the list at each way back with the list at the start. Write the frees of each `break` and the `exit_frees` after the walk, when the join of all exits is known.
 - [ ] **Step 7:** Implement values, interpreter and C output. Give `inputs.rs` a simple generator so that `vet check` runs: 0 to 8 characters from `a`, `b`, space and `é`. The zero is `""`. Shrinking tries `""` and then removes the last character. In a token, a text is 00 if empty, else a varint with the number of bytes and then the bytes. `decode` refuses more than 10,000 bytes and bad UTF-8. `literal` and `draw` in `tests/native.rs` learn `Text`.
 - [ ] **Step 8:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
-- [ ] **Step 9 (Q):** `return x;` for a whole variable that the function owns. Until this step, `return take x;` is right and `return x;` is C016. The step is one condition in `own.rs`. Test `return_needs_no_take` and row F4. Change the programs of this task. Commit.
+- [x] **Step 9:** `return x;` for a whole variable that the function owns. The step is one condition in `own.rs`: the pass writes the `Take` into the tree, so both engines are unchanged. Test `return_needs_no_take` and row F4. Change the programs of this task. Commit.
 
 ### Task A3: Random programs with texts
 
@@ -444,7 +436,7 @@ What later tasks add to the generator: A4 structs with two owned fields and one 
 
 - [ ] **Step 1:** Write failing compile error tests: `text_in_a_field_is_not_copied`, `element_of_an_array_can_only_be_copied`, `repeated_text_is_c003`, `match_on_a_place_looks` (C021 for `take name`), `match_with_an_owned_name_keeps_its_value` (C018 for an assignment and a `take` in the case, with the fixes of the table), `match_with_plain_names_does_not`, `struct_contains_itself` (C013), and the compile errors of the rows H1f, H3a, H3d, H6b (array) and H7a.
 - [ ] **Step 2:** Write failing tests for both engines: `text_in_structs_enums_arrays_and_errors`, `half_built_struct_is_freed` (`Pair { a: make(), b: fails()? }`), `match_on_a_taken_value_owns`, `assignment_to_an_element_frees_the_old_one`, and the rows H3c and N3.
-- [ ] **Step 3:** Run them. Expected: fail. Implement. Whole fields that are still there become separate paths in a `Free`. If step 9 of A2 is done, `fail problem;` with an owned error needs no `take` either; else it is `fail take problem;`. Test `fail_follows_return`.
+- [ ] **Step 3:** Run them. Expected: fail. Implement. Whole fields that are still there become separate paths in a `Free`. `fail problem;` with an owned error needs no `take` either. Test `fail_follows_return`.
 - [ ] **Step 4:** Extend the random programs with `fields`. Run 500 accepted programs in the test and 20,000 by hand.
 - [ ] **Step 5:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 - [ ] **Step 6 (Q):** `take` of one field path. Tests `one_field_can_be_taken`, `a_whole_struct_needs_all_fields`, and the rows H7b and N4. Until this step, `take s.a` is C021 with the fix "write `copy(s.a)`". Add the form to the random programs. Commit.
@@ -643,7 +635,7 @@ First numbers for the sieve, measured for this plan with changed C code (user ti
 
 - [ ] **Step 1:** Rewrite for an agent that has never seen Vet, with at most 3,300 words. A section "Owned values" of about 350 words with the table of O2 in short form, `edit`, overlap and parts; "Lists and text" with the table of built-in functions, about 250 words; "Generics" of about 120 words; `old`; all code rows.
 - [ ] **Step 2:** Make room, in this order, until the text fits: the `sorted` function of the first sample, the sample `take_two`, the notes on missing references, on copying an array to change it, and on `print` as the only place for a text (this one is false now, so it goes in any case), the lines about `Int` literals and `Float` text, the first line of "Limits".
-- [ ] **Step 3:** Add one `wrong C016`, one `wrong C018` and one `wrong R007` block. Say clearly what differs from Rust: no `&`, no returned reference, `read` has no word in the call, `take` has one, two elements always overlap, `'a'` is an `Int`, `return x` needs no word (Q), there is no `unwrap`. Keep the warning of A6 about counting bytes in a `for` over a text, and the two `Option` forms of A7.
+- [ ] **Step 3:** Add one `wrong C016`, one `wrong C018` and one `wrong R007` block. Say clearly what differs from Rust: no `&`, no returned reference, `read` has no word in the call, `take` has one, two elements always overlap, `'a'` is an `Int`, `return x` needs no word, there is no `unwrap`. Keep the warning of A6 about counting bytes in a `for` over a text, and the two `Option` forms of A7.
 - [ ] **Step 4:** Add a second complete sample of at most 45 lines: a word counter with a struct in a list, `Option`, a part and `old`. Run `cargo test --test reference`. Expected: pass, with all samples checked by the real compiler.
 - [ ] **Step 5:** Change "fewer than 2,500 words" in the README. Commit.
 
@@ -651,10 +643,10 @@ First numbers for the sieve, measured for this plan with changed C code (user ti
 
 ## Questions for the controller
 
-The plan is written as if each recommendation is accepted. The decisions of the controller are already in 3 to 6. The user decides about 1, 2 and 7. Stage A needs only 2 and the marked parts of 7.
+The plan is written as if each recommendation is accepted. The decisions of the controller are already in 3 to 6. The user approved 1, 2 and 7 on 2026-12-29. Stage B still builds its parts later.
 
 1. **`edit` and a part (B6).** The spec lets a part go to an `edit` parameter. But a function with `edit prices: List<Int>` can call `push`, and a part cannot grow. The signature must tell the caller, so I recommend a parameter type for "elements can change, length cannot": `edit items: [Int]`. `read` keeps `List<Int>` and accepts parts. A part of a text can never be edited. The other way is a bug at runtime when a part grows.
-2. **`return x;` without `take` (A2).** The spec asks for `take` or `copy` everywhere else. At a `return` of a local variable, nothing can use it later, and in the paper test most functions with a list end with this line. I recommend `return out;`. If you refuse, step 9 of A2 is not done.
+2. **`return x;` without `take` (A2).** The spec asks for `take` or `copy` everywhere else. At a `return` of a local variable, nothing can use it later, and in the paper test most functions with a list end with this line. I recommend `return out;`.
 3. **Sieve within 10 percent (B8).** Checking a part once is not enough: it gives about 1.2. I recommend the check of the counter before the loop, which gave about 0.75 in a trial. It only helps loops that count over elements.
 4. **New reserved names (A1).** `list` and nine built-in names cannot be names of the user any more, and `old` cannot be a function or a parameter. Four programs, the reference and one planted pair change. I recommend this, because a function that hides `push` would give one word two meanings.
 5. **Size of the reference (B9).** It has 2,498 words now. Ownership, the new functions, generics and 10 codes do not fit, also after cuts. I recommend a limit of 3,300 words. An agent then reads about 1,100 tokens more, and one avoided attempt saves more than that.

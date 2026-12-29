@@ -481,7 +481,7 @@ fn a_fix_for_an_overlap_keeps_when_a_part_runs() {
 #[test]
 fn a_fix_for_plus_on_texts_works() {
     let plus = "error C003: `+` works on `Int` and `Float`, not on `Text`";
-    let program = |body: &str| format!("fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abxab\"\n{{\n  var s = copy(a);\n  {body}\n  return take s;\n}}\n");
+    let program = |body: &str| format!("fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abxab\"\n{{\n  var s = copy(a);\n  {body}\n  return s;\n}}\n");
     for (i, (body, fix, fixed)) in [
         ("append(edit s, \"x\");\n  s = s + s;", "write `var joined = copy(s); append(edit joined, s);` and use `joined`", ""),
         (
@@ -519,7 +519,7 @@ fn a_fix_for_plus_on_texts_works() {
         let fixed = check(&format!("plus-part-fixed-{i}"), &program(fixed).replace("(read a: Text) -> Text\n", "(read a: Text) -> Text\n  requires len(a) == 2 && byte_at(a, 1) / 64 == 1 && byte_at(a, 0) / 64 < 2\n"));
         assert_has(&fixed, 0, &["no problems"]);
     }
-    let twice = "fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abab\"\n{\n  var s = copy(a);\n  var joined = copy(s);\n  append(edit joined, s);\n  s = take joined;\n  return take s;\n}\n";
+    let twice = "fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abab\"\n{\n  var s = copy(a);\n  var joined = copy(s);\n  append(edit joined, s);\n  s = take joined;\n  return s;\n}\n";
     assert_has(&check("plus-twice", twice), 0, &["no problems"]);
 }
 
@@ -567,10 +567,10 @@ fn a_fix_for_a_part_of_a_text_works() {
             "fn f(read t: Text) -> Int {\n  return len(t[0..0]);\n}\n".to_string(),
         ),
         (
-            "fn f(take t: Text) -> Text {\n  if len(t) > 0 {\n    return copy((take t)[0..90]);\n  }\n  return take t;\n}\n",
+            "fn f(take t: Text) -> Text {\n  if len(t) > 0 {\n    return copy((take t)[0..90]);\n  }\n  return t;\n}\n",
             "R003",
             "add `requires 90 <= len(t)` to `f`, or check it before this access".to_string(),
-            "fn f(take t: Text) -> Text {\n  if 900 <= len(t) {\n    return copy((take t)[0..0]);\n  }\n  return take t;\n}\n".to_string(),
+            "fn f(take t: Text) -> Text {\n  if 900 <= len(t) {\n    return copy((take t)[0..0]);\n  }\n  return t;\n}\n".to_string(),
         ),
         (
             "fn f(read t: Text, a: Int, b: Int) -> Int {\n  return len(t[a..b]);\n}\n",
@@ -806,7 +806,7 @@ fn a_fix_for_a_character_keeps_the_meaning() {
         let r = check(&format!("char-plus-{i}"), &format!("fn f(read t: Text, n: Int) -> Text {{\n  for c in t {{\n    return {expression};\n  }}\n  return \"\";\n}}\n"));
         assert_has(&r, 1, &["error C003: `+` needs the same type", &format!("  fix       {fix}\n")]);
     }
-    let right = format!("fn f(read t: Text, n: Int) -> Text\n  {joined}\n{{\n  var at = 0;\n  for c in t {{\n    var next = at + 1;\n    while next < len(t) && byte_at(t, next) / 64 == 2 {{\n      next = next + 1;\n    }}\n    var joined = \"-\";\n    append(edit joined, t[at..next]);\n    return take joined;\n  }}\n  return \"\";\n}}\n");
+    let right = format!("fn f(read t: Text, n: Int) -> Text\n  {joined}\n{{\n  var at = 0;\n  for c in t {{\n    var next = at + 1;\n    while next < len(t) && byte_at(t, next) / 64 == 2 {{\n      next = next + 1;\n    }}\n    var joined = \"-\";\n    append(edit joined, t[at..next]);\n    return joined;\n  }}\n  return \"\";\n}}\n");
     assert_has(&check("char-plus-right", &right), 0, &["no problems"]);
 }
 

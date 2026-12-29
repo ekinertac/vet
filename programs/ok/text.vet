@@ -30,7 +30,7 @@ fn checked(take name: Text) -> Text
   if len(name) > 6 {
     fail NameError.TooLong { size: len(name) };
   }
-  return take name;
+  return name;
 }
 
 fn first_good(take a: Text, take b: Text) -> Text
@@ -40,7 +40,7 @@ fn first_good(take a: Text, take b: Text) -> Text
     NameError.Empty => checked(take b)?,
     NameError.TooLong { size } => to_text(size),
   };
-  return take good;
+  return good;
 }
 
 // The number of digits, counted with texts.
@@ -62,7 +62,7 @@ fn choose(take a: Text, take b: Text, first: Bool) -> Text {
   if first {
     chosen = take a;
   }
-  return take chosen;
+  return chosen;
 }
 
 fn label(n: Int) -> Text {

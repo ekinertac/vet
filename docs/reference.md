@@ -134,9 +134,9 @@ fn is_short(read name: Text) -> Bool {
 
 fn longer(take a: Text, take b: Text) -> Text {
   if len(a) >= len(b) {
-    return take a;
+    return a;
   }
-  return take b;
+  return b;
 }
 
 pub fn main()
@@ -151,7 +151,7 @@ pub fn main()
 ```
 
 - An owned parameter needs `read`, `take` or `edit` (next section). `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
-- To give a variable away, write `take name`, also in `let`, `=`, `return` and `fail`. To keep it, write `copy(name)`. Without a word it is C016.
+- To give a variable away, write `take name`, also in `let` and `=`. To keep it, write `copy(name)`. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value. In a loop, give it a new value before the next round.
 - A `read` parameter cannot be given away. Return `copy(name)`.
 - `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop over a text.

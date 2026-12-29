@@ -126,7 +126,7 @@ fn reversed(read t: Text) -> Text
     out = take head;
     at = next;
   }
-  return take out;
+  return out;
 }
 
 fn plain(read t: Text) -> Text
@@ -149,7 +149,7 @@ fn plain(read t: Text) -> Text
     }
     at = next;
   }
-  return take out;
+  return out;
 }
 
 pub fn main()
