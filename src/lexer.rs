@@ -257,7 +257,7 @@ fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> 
             if is_part(first_part(rest)) {
                 return Some("remove the `&`: a part is not copied. To keep it, write `copy(..)`".to_string());
             }
-            Some("remove the `&`: Vet has no references, and a function gets a copy".to_string())
+            Some("remove the `&`: Vet has no references, and a call never copies a text or a list".to_string())
         }
         '|' if is_operator => Some("for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits".to_string()),
         _ => None,

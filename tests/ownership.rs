@@ -1539,7 +1539,7 @@ fn methods_and_references_get_a_vet_form() {
         ("if t.is_empty() { }", "write `len(t) == 0`", "if len(t) == 0 { }"),
         ("let x = t.find('a');", "", ""),
         ("let x = show(&t[0..1]);", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let x = show(t[0..1]);"),
-        ("let x = show(&t);", "remove the `&`: Vet has no references, and a function gets a copy", ""),
+        ("let x = show(&t);", "remove the `&`: Vet has no references, and a call never copies a text or a list", ""),
         ("let x = show(t[1..]);", "write `t[1..len(t)]`", "let x = show(t[1..len(t)]);"),
         ("let x = show(t[..1]);", "write `t[0..1]`", "let x = show(t[0..1]);"),
     ] {
@@ -1608,6 +1608,9 @@ fn look(read u: User, n: Int) -> Int {
 fn count(read xs: List<Int>) -> Int {
   return len(xs);
 }
+fn rows(read all: List<List<Int>>) -> Int {
+  return len(all);
+}
 fn count_users(read us: List<User>) -> Int {
   return len(us);
 }
@@ -1642,6 +1645,49 @@ fn a_change_moves_the_list() {
     ] {
         one(&lists(&format!("  {wrong}")), "C018", 2, message, fix);
         ok(&lists(&format!("  {right}")));
+    }
+}
+
+/// The inner result in a `let` runs before the whole statement. So an earlier part that reads
+/// what the inner `edit` changes needs a `let` before it, or it would see the new value.
+/// `tests/check.rs` runs such fixes (`a_fix_for_an_overlap_keeps_the_order`).
+#[test]
+fn an_earlier_read_is_stored_too() {
+    let both = |first: &str| format!("store {first} and the inner result in a `let` each, in this order");
+    for (wrong, fix, right) in [
+        ("xs[0] = xs[1] + grow(edit xs);", both("`xs[1]`"), "let a = xs[1]; let k = grow(edit xs); xs[0] = a + k;"),
+        ("xs[0] = xs[1] * 2 + count(xs) + grow(edit xs);", both("`xs[1] * 2 + count(xs)`"), "let a = xs[1] * 2 + count(xs); let k = grow(edit xs); xs[0] = a + k;"),
+        ("let k = xs[1] + xs[grow(edit xs)];", both("`xs[1]`"), "let a = xs[1]; let i = grow(edit xs); let k = a + xs[i];"),
+        ("xs[xs[0]] = grow(edit xs);", both("`xs[0]`"), "let i = xs[0]; let k = grow(edit xs); xs[i] = k;"),
+        ("set(edit xs[0], xs[1] + grow(edit xs));", both("`xs[1]`"), "let a = xs[1]; let k = grow(edit xs); set(edit xs[0], a + k);"),
+        ("set(edit xs[xs[1]], grow(edit xs));", both("`xs[1]`"), "let i = xs[1]; let k = grow(edit xs); set(edit xs[i], k);"),
+        ("xs[0] = count(copy(xs)) + pop_one(edit xs)?;", both("`count(copy(xs))`"), "let a = count(copy(xs)); let k = pop_one(edit xs)?; xs[0] = a + k;"),
+        // Another variable that both change or read, and three values.
+        ("xs[0] = len(b.sizes) + trade_first(edit xs, edit b.sizes);", both("`len(b.sizes)`"), "let a = len(b.sizes); let k = trade_first(edit xs, edit b.sizes); xs[0] = a + k;"),
+        ("xs[n] = list [xs[0], n, grow(edit xs)][1];", both("`xs[0]`"), "let a = xs[0]; let k = grow(edit xs); xs[n] = list [a, n, k][1];"),
+        // What reads another variable, or is a constant, can stay.
+        ("xs[0] = n * 2 + len(b.sizes) + grow(edit xs);", LET_FIRST.to_string(), "let k = grow(edit xs); xs[0] = n * 2 + len(b.sizes) + k;"),
+        ("xs[0] = grow(edit xs) + xs[1];", LET_FIRST.to_string(), "let k = grow(edit xs); xs[0] = k + xs[1];"),
+        // An earlier change, before the copy of a look.
+        ("let k = grow(edit xs) + sum(xs, grow(edit xs));", "store `grow(edit xs)` and `copy(xs)` in a `let` each, in this order".to_string(), "let a = grow(edit xs); let ys = copy(xs); let k = a + sum(ys, grow(edit xs));"),
+        // The part runs only sometimes, and the earlier one always.
+        (
+            "xs[0] = xs[1] + match n { 1 => grow(edit xs), _ => 0 };",
+            "store `xs[1]` in a `let` first, then the inner result in a `let` inside an `if`, so that it runs only when it runs now".to_string(),
+            "let a = xs[1]; var k = 0; if n == 1 { let j = grow(edit xs); k = j; } xs[0] = a + k;",
+        ),
+        (
+            "while xs[1] + match n { 1 => xs[grow(edit xs)], _ => 0 } < 5 { }",
+            "use `while true {`, store `xs[1]` in a `let` at the start of the body, then the inner result in a `let` inside an `if`, so that it runs only when it runs now, and `break` when the condition is false".to_string(),
+            "while true { let a = xs[1]; var k = 0; if n == 1 { let i = grow(edit xs); k = xs[i]; } if a + k >= 5 { break; } }",
+        ),
+        // The part before `&&` is the condition of that `if`.
+        ("let is_two = xs[1] == 1 && xs[grow(edit xs)] == 2;", "store the inner result in a `let` inside an `if`, so that it runs only when it runs now".to_string(), "var is_two = false; if xs[1] == 1 { let i = grow(edit xs); is_two = xs[i] == 2; }"),
+    ] {
+        let tools = "fn trade_first(edit a: List<Int>, edit b: List<Int>) -> Int {\n  push(edit a, len(b));\n  push(edit b, 1);\n  return 1;\n}\nfn sum(read xs: List<Int>, n: Int) -> Int {\n  return len(xs) + n;\n}\n";
+        let r = check(&(lists(&format!("  {wrong}")) + tools));
+        assert_eq!(r.iter().map(|r| (r.code, r.fix.as_deref())).collect::<Vec<_>>(), [("C018", Some(fix.as_str()))], "{wrong}: {r:#?}");
+        ok(&(lists(&format!("  {right}")) + tools));
     }
 }
 
@@ -1771,7 +1817,30 @@ fn lists_from_other_languages() {
         ("for x in xs { }", "C001", "loop over `0..len(xs)` and use the index", each),
         ("let k = xs.get(n);", "C001", "write `xs[n]`, after a check that `n` is less than `len(xs)`", "if n >= 0 && n < len(xs) { let k = xs[n]; }"),
         ("let v = xs.clone();", "C001", "write `copy(xs)`", "let v = copy(xs); let k = len(v);"),
-        ("let k = count(&xs);", "C001", "remove the `&`: Vet has no references, and a function gets a copy", "let k = count(xs);"),
+        ("let k = count(&xs);", "C001", "remove the `&`: Vet has no references, and a call never copies a text or a list", "let k = count(xs);"),
+        ("append(edit xs, 2);", "C003", "write `push(edit xs, 2)`", "push(edit xs, 2);"),
+        ("append(xs, n + 1);", "C003", "write `push(edit xs, n + 1)`", "push(edit xs, n + 1);"),
+        ("append(edit b.sizes, xs[0]);", "C003", "write `push(edit b.sizes, xs[0])`", "push(edit b.sizes, xs[0]);"),
+        ("append(edit xs, b.sizes);", "C003", "write `for i in 0..len(b.sizes) { push(edit xs, b.sizes[i]); }`", "for i in 0..len(b.sizes) { push(edit xs, b.sizes[i]); }"),
+        ("append(edit xs, xs);", "C003", "write `for i in 0..len(xs) { push(edit xs, xs[i]); }`", "for i in 0..len(xs) { push(edit xs, xs[i]); }"),
+        ("append(edit xs, list [3, 4]);", "C003", "write `let items = list [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = list [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
+        ("append(edit xs, [3, 4]);", "C003", "write `let items = [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
+        ("append(edit ss, make());", "C003", "write `push(edit ss, make())`", "push(edit ss, make());"),
+        ("append(edit ss, ss[0]);", "C003", "write `push(edit ss, copy(ss[0]))`", "push(edit ss, copy(ss[0]));"),
+        ("let t = make(); append(edit ss, t);", "C003", "write `push(edit ss, copy(t))`", "let t = make(); push(edit ss, copy(t));"),
+        ("let t = make(); append(edit ss, take t);", "C003", "write `push(edit ss, take t)`", "let t = make(); push(edit ss, take t);"),
+        ("let more = list [make()]; append(edit ss, more);", "C003", "write `for i in 0..len(more) { push(edit ss, copy(more[i])); }`", "let more = list [make()]; for i in 0..len(more) { push(edit ss, copy(more[i])); }"),
+        ("let more = list [make()]; append(edit ss, take more);", "C003", "write `for i in 0..len(more) { push(edit ss, copy(more[i])); }`", "let more = list [make()]; for i in 0..len(more) { push(edit ss, copy(more[i])); }"),
+        ("var fs = list [1.5]; append(edit fs, 2);", "C003", "write `push(edit fs, 2)`", "var fs = list [1.5]; push(edit fs, 2.0);"),
+        ("let v = List [1, n];", "C001", "write `list [1, n]`", "let v = list [1, n]; let k = len(v);"),
+        ("var v = List [];", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = List<Int> {};", "C001", "write `list<Int> []`", "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = Vec<Int> {};", "C001", "write `list<Int> []`", "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = List {};", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("let k = rows(list [[1], [2]]);", "C003", "write `list [list [1], list [2]]`", "let k = rows(list [list [1], list [2]]);"),
+        ("let k = rows(list [[1], [2, 3], xs]);", "C003", "write `list [list [1], list [2, 3], xs]`", "let k = rows(list [list [1], list [2, 3], copy(xs)]);"),
+        ("let k = rows([[1], [2]]);", "C003", "write `list [list [1], list [2]]`", "let k = rows(list [list [1], list [2]]);"),
+        ("let k = rows(list [[], [2]]);", "C001", empty, "let k = rows(list [list<Int> [], list [2]]);"),
         ("push(xs, 4);", "C021", "write `edit xs`", "push(edit xs, 4);"),
         ("push(take xs, 4);", "C021", "write `edit xs`", "push(edit xs, 4);"),
         ("push(edit xs);", "C003", "write `push(edit items, value)`, or `push(edit text, c)`", "push(edit xs, 1);"),
@@ -1793,7 +1862,7 @@ fn lists_from_other_languages() {
         ("read v: [Int]", "C001", "write `List<Int>`, or `[Int; 3]` with the right length", "read v: List<Int>"),
         ("v: List<Int>", "C021", "write `read v: ..` to look, `edit` to change it, or `take` to own it", "read v: List<Int>"),
         // Then the report is the one of the row above.
-        ("v: &List<Int>", "C001", "remove the `&`: Vet has no references, and a function gets a copy", "read v: List<Int>"),
+        ("v: &List<Int>", "C001", "remove the `&`: Vet has no references, and a call never copies a text or a list", "read v: List<Int>"),
     ] {
         let program = |param: &str| format!("fn f({param}) -> Int {{\n  return len(v);\n}}\n");
         assert_eq!(first(&program(wrong)), (code, fix.to_string()), "{wrong}");

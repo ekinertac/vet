@@ -368,20 +368,20 @@ fn single_and_double_characters_have_a_fix() {
         ("if x[0] & true { }", and, "if x[0] && true { }"),
         ("if a | b { }", or, "if a || b { }"),
         ("match n { 1 | 2 => { } _ => { } }", or, "match n { 1 => { } 2 => { } _ => { } }"),
-        ("g(&a);", "remove the `&`: Vet has no references, and a function gets a copy", "g(a);"),
+        ("g(&a);", "remove the `&`: Vet has no references, and a call never copies a text or a list", "g(a);"),
         // A change that the caller sees is `edit`.
         ("g(&mut a);", "write `edit a`", "g(edit a);"),
         ("g(1, &mut a.b[i + 1], 2);", "write `edit a.b[i + 1]`", "g(1, edit a.b[i + 1], 2);"),
         ("g(h(&mut a[k(1, 2)]));", "write `edit a[k(1, 2)]`", "g(h(edit a[k(1, 2)]));"),
         ("let c = &mut a;", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "let c = a;"),
         ("g(P { x: &mut a });", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "g(P { x: a });"),
-        ("let c = &a;", "remove the `&`: Vet has no references, and a function gets a copy", "let c = a;"),
+        ("let c = &a;", "remove the `&`: Vet has no references, and a call never copies a text or a list", "let c = a;"),
     ] {
         let r = messages(&format!("fn f() {{ {wrong} }}"));
         assert_eq!((r.len(), r[0].1.as_deref()), (1, Some(fix)), "{wrong}: {r:?}");
         ok(&format!("fn f() {{ {right} }}"));
     }
-    assert_eq!(messages("fn f(a: &[Int; 3]) { }")[0].1.as_deref(), Some("remove the `&`: Vet has no references, and a function gets a copy"));
+    assert_eq!(messages("fn f(a: &[Int; 3]) { }")[0].1.as_deref(), Some("remove the `&`: Vet has no references, and a call never copies a text or a list"));
     for (wrong, fix) in [
         ("fn f(n: &mut Int) { }", "write `edit n: Int`"),
         ("fn f(a: Int, board: &mut [Int; 3], b: Int) { }", "write `edit board: [Int; 3]`"),

@@ -261,7 +261,7 @@ fn one_char(text: &str) -> Option<char> {
 }
 
 /// Whether the expression is a name, then fields and elements of it.
-fn place_name(ast: &Ast, id: typed::ExprId) -> bool {
+pub(crate) fn place_name(ast: &Ast, id: typed::ExprId) -> bool {
     match &ast.exprs[id as usize].kind {
         ExprKind::Name(_) => true,
         ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => place_name(ast, *base),
@@ -1812,6 +1812,9 @@ impl<'a> Checker<'a> {
             return is_same.then(|| format!("write `[{}]`", items.join(", ")));
         }
         let elem = self.p.list_elem(want)?;
+        if self.p.list_elem(elem).is_some() && matches!(kind, ExprKind::Array(_)) {
+            return self.lists_in_lists(id, want).map(|text| format!("write `{text}`"));
+        }
         let Some(Ty::Array { elem: inside, len }) = self.p.types.get(got as usize) else { return None };
         if *inside != elem {
             return None;
@@ -1826,6 +1829,15 @@ impl<'a> Checker<'a> {
             _ => format!("{source}[i]"),
         };
         Some(format!("write `var items = list<{}> [];` and `for i in 0..{len} {{ push(edit items, {element}); }}` before it, and use `items`", self.p.type_name(elem)))
+    }
+
+    /// The literal `id` of an array or a list with `list` before each `[` that must be a list
+    /// in the type `want`. `None` for any other expression.
+    fn lists_in_lists(&self, id: typed::ExprId, want: TyId) -> Option<String> {
+        let elem = self.p.list_elem(want)?;
+        let (ExprKind::Array(items) | ExprKind::List { elem: None, items }) = &self.ast.exprs[id as usize].kind else { return None };
+        let items: Vec<String> = items.iter().map(|i| self.lists_in_lists(*i, elem).unwrap_or_else(|| self.source(*i))).collect();
+        Some(format!("list [{}]", items.join(", ")))
     }
 
     /// How to put the value `id` into an `Option`. `is_operand` is for a place where a
@@ -1974,6 +1986,14 @@ impl<'a> Checker<'a> {
                     },
                     elem => elem,
                 };
+                // One report for all elements, because arrays of two lengths would give one
+                // about their lengths.
+                let is_array = |i: &typed::ExprId| matches!(ast.exprs[*i as usize].kind, ExprKind::Array(_));
+                if let (Some(list), None, true) = (self.want_of_elements(want).filter(|w| self.p.list_elem(*w).is_some()), written, items.iter().any(is_array)) {
+                    let fix = self.lists_in_lists(id, want.expect("the elements want a list")).map(|text| format!("write `{text}`"));
+                    self.report("C003", format!("each element must be a `{}`, not an array", self.p.type_name(list)), at, fix);
+                    return self.hole(UNKNOWN, at, inside);
+                }
                 for (item, e) in items.iter().zip(&inside) {
                     self.expect_kept(*item, *e, self.value_ty(*e), elem);
                 }

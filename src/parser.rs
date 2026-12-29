@@ -1701,6 +1701,15 @@ impl<'a> Parser<'a> {
         if name == "vec" && self.at(&T::Bang) && matches!(self.peek_at(1), Some(T::LBracket | T::LParen)) {
             return Err(self.vec_macro(span.start)?);
         }
+        // No value can have the name `List`.
+        if name == "List" && (self.at(&T::LBracket) || self.at(&T::LBrace) && self.peek_at(1) == Some(&T::RBrace) && !self.no_struct) {
+            let close = if self.eat(&T::LBracket) { T::RBracket } else { T::RBrace };
+            self.pos += usize::from(close == T::RBrace);
+            let items = self.delimited(&close, |p| p.list_item())?;
+            let items: Vec<&str> = items.iter().map(|i| self.expr_text(*i)).collect();
+            let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
+            return Err(c001("`List` is a type, not a value".to_string(), span, Some(fix)));
+        }
         if self.at(&T::Lt) {
             if let Some(end) = self.type_args_end(0, 1) {
                 let types = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
@@ -1716,6 +1725,10 @@ impl<'a> Parser<'a> {
                         let fix = format!("write `list{} {items}`", self.text(types));
                         let ty = Span { start: span.start, end: types.end };
                         return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(fix)));
+                    }
+                    Some(T::LBrace) if matches!(&name[..], "List" | "Vec") && self.peek_at(end + 1) == Some(&T::RBrace) && !self.no_struct => {
+                        let ty = Span { start: span.start, end: types.end };
+                        return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(format!("write `list{} []`", self.text(types)))));
                     }
                     Some(T::Colon) if self.is_double(end, &T::Colon) => {
                         self.pos += end;

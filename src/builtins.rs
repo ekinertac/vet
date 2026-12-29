@@ -16,7 +16,7 @@
 use crate::ast::ExprKind;
 use crate::lexer::Span;
 use crate::typed::{self, *};
-use crate::types::{plural, Checker, Part};
+use crate::types::{place_name, plural, Checker, Part};
 
 /// All reserved names, also of functions that this version does not have yet. So a
 /// program needs no other names when they come.
@@ -144,7 +144,11 @@ impl Checker<'_> {
     }
 
     fn append_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
-        let text = self.wanted(args[0], TEXT);
+        let (text, to) = self.value(args[0], Some(TEXT));
+        if self.p.list_elem(to).is_some() {
+            return self.append_to_list(args, text, to, at);
+        }
+        self.expect(args[0], to, TEXT);
         let (more, ty) = self.value(args[1], Some(TEXT));
         if ty == INT && self.is_character_in_a_loop(args[1]) {
             let fix = format!("write `push({}, {})`", self.source(args[0]), self.source(args[1]));
@@ -153,6 +157,33 @@ impl Checker<'_> {
             self.expect(args[1], ty, TEXT);
         }
         self.change_call(Builtin::Append, UNIT, args, vec![text, more], at)
+    }
+
+    /// The report for `append(edit xs, x)` on a list of the type `ty`. `list` is its first
+    /// argument, checked.
+    fn append_to_list(&mut self, args: &[typed::ExprId], list: typed::ExprId, ty: TyId, at: Span) -> typed::ExprId {
+        let elem = self.p.list_elem(ty).expect("a list");
+        let is_list = matches!(self.ast.exprs[args[1] as usize].kind, ExprKind::List { .. });
+        let (more, got) = self.value(args[1], Some(if is_list { ty } else { elem }));
+        let to = self.source(args[0]);
+        let to = if to.starts_with("edit ") { to } else { format!("edit {to}") };
+        let is_owned = self.p.is_owned(elem);
+        let kept = |x: String, is_place: bool| if is_owned && is_place { format!("copy({x})") } else { x };
+        let is_many = self.p.list_elem(got) == Some(elem) || matches!(self.p.types.get(got as usize), Some(Ty::Array { elem: x, .. }) if *x == elem);
+        let fix = if is_many {
+            // The loop only looks at the elements, so `take` has nothing to do there.
+            let source = match self.ast.exprs[args[1] as usize].kind {
+                ExprKind::Take(x) => x,
+                _ => args[1],
+            };
+            let is_place = place_name(self.ast, source);
+            let (start, items) = if is_place { (String::new(), self.source(source)) } else { (format!("`let items = {};` and ", self.source(source)), "items".to_string()) };
+            format!("write {start}`for i in 0..len({items}) {{ push({to}, {}); }}`", kept(format!("{items}[i]"), true))
+        } else {
+            format!("write `push({to}, {})`", kept(self.source(args[1]), place_name(self.ast, args[1])))
+        };
+        self.report("C003", format!("`append` takes two texts, not `{}`", self.p.type_name(ty)), self.span(args[0]), Some(fix));
+        self.hole(UNKNOWN, at, vec![list, more])
     }
 
     /// The functions that change the length of a list. `push` also works on a text.
