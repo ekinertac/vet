@@ -1676,3 +1676,442 @@ fn no_memory_is_r008() {
     let want = "error R008: the program needs more memory than it can get\n  at        t.main, line 6: copy(t)\n";
     assert!(text(&out.stderr).starts_with(want), "{}", text(&out.stderr));
 }
+
+// ---------------------------------------------------------------- lists
+
+/// Functions for the programs with lists. A `Row` has 40 bytes, so it is passed as a
+/// pointer, and `eats` frees the memory that such a pointer can show. `noise` uses freed
+/// memory again, so a late read also finds other values without the sanitizers.
+const LISTS: &str = "\
+struct Row {
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+}
+struct Named {
+  name: Text,
+  row: Row,
+  rows: List<Row>,
+}
+enum Item {
+  Empty,
+  Sized { size: Int },
+  Wide { it: Row },
+  Words { all: List<Text> },
+}
+struct Pair {
+  a: Int,
+  b: Int,
+}
+struct Wide {
+  row: Row,
+  b: Int,
+}
+fn row(n: Int) -> Row {
+  return Row { a: n, b: n + 1, c: n + 2, d: n + 3, e: n + 4 };
+}
+fn sum(r: Row) -> Int {
+  return r.a + r.b * 10 + r.c * 100 + r.d * 1000 + r.e * 10000;
+}
+fn ints(n: Int) -> List<Int> {
+  var out = list<Int> [];
+  for i in 0..n {
+    push(edit out, i + 1);
+  }
+  return out;
+}
+fn rows(n: Int) -> List<Row> {
+  var out = list<Row> [];
+  for i in 0..n {
+    push(edit out, row(i + 1));
+  }
+  return out;
+}
+fn words(n: Int) -> List<Text> {
+  var out = list<Text> [];
+  for i in 0..n {
+    push(edit out, to_text(i + 1));
+  }
+  return out;
+}
+fn named(n: Int) -> Named {
+  return Named { name: to_text(n), row: row(n), rows: rows(n) };
+}
+fn show_ints(read xs: List<Int>)
+  effects Console
+{
+  var out = \"\";
+  for i in 0..len(xs) {
+    append(edit out, to_text(xs[i]));
+    append(edit out, \" \");
+  }
+  print(out);
+}
+fn show_words(read xs: List<Text>)
+  effects Console
+{
+  var out = \"\";
+  for i in 0..len(xs) {
+    append(edit out, xs[i]);
+    append(edit out, \" \");
+  }
+  print(out);
+}
+fn show_rows(read xs: List<Row>)
+  effects Console
+{
+  var out = \"\";
+  for i in 0..len(xs) {
+    append(edit out, to_text(sum(xs[i])));
+    append(edit out, \" \");
+  }
+  print(out);
+}
+fn noise(n: Int) -> Int {
+  let a = list [n, n, n, n];
+  let b = list [row(n), row(n), row(n), row(n)];
+  return len(a) + len(b) - 8;
+}
+fn eats(take xs: List<Int>) -> Int {
+  let gone = take xs;
+  return len(gone) * 0 + 1;
+}
+fn eats_rows(take xs: List<Row>) -> Int {
+  xs_end(take xs);
+  return noise(77) + 1;
+}
+fn xs_end(take xs: List<Row>) {
+}
+fn ints_end(take xs: List<Int>) -> Int {
+  xs_gone(take xs);
+  return noise(77) + 1;
+}
+fn xs_gone(take xs: List<Int>) {
+}
+fn row_and(r: Row, n: Int) -> Int {
+  return sum(r) + n;
+}
+fn row_with(r: Row, take xs: List<Row>) -> Int {
+  let k = eats_rows(take xs);
+  return sum(r) + k;
+}
+fn cut_ints(edit xs: List<Int>) -> Int {
+  xs = ints(1);
+  return noise(66);
+}
+fn cut_rows(edit xs: List<Row>) -> Int {
+  xs = list<Row> [];
+  return noise(66);
+}
+";
+
+/// `prints` with the functions above.
+fn list_prints(name: &str, functions: &str, body: &str) -> String {
+    prints(name, &format!("{LISTS}{functions}"), body)
+}
+
+/// Each function on an empty list, on one element and on five.
+#[test]
+fn list_built_ins() {
+    let mut body = String::new();
+    let mut want = String::new();
+    for (n, line, shown) in [
+        (0, "push(edit xs, 9);", "9 "),
+        (1, "push(edit xs, 9);", "1 9 "),
+        (5, "push(edit xs, 9);", "1 2 3 4 5 9 "),
+        (0, "print(match pop(edit xs) { Option.Some { value } => value, Option.None => -1 });", "-1\n"),
+        (1, "print(match pop(edit xs) { Option.Some { value } => value, Option.None => -1 });", "1\n"),
+        (5, "print(match pop(edit xs) { Option.Some { value } => value, Option.None => -1 });", "5\n1 2 3 4 "),
+        (0, "insert(edit xs, 0, 9);", "9 "),
+        (1, "insert(edit xs, 0, 9);", "9 1 "),
+        (1, "insert(edit xs, 1, 9);", "1 9 "),
+        (5, "insert(edit xs, 0, 9);", "9 1 2 3 4 5 "),
+        (5, "insert(edit xs, 3, 9);", "1 2 3 9 4 5 "),
+        (5, "insert(edit xs, 5, 9);", "1 2 3 4 5 9 "),
+        (1, "print(remove(edit xs, 0));", "1\n"),
+        (5, "print(remove(edit xs, 0));", "1\n2 3 4 5 "),
+        (5, "print(remove(edit xs, 2));", "3\n1 2 4 5 "),
+        (5, "print(remove(edit xs, 4));", "5\n1 2 3 4 "),
+        (0, "print(len(xs));", "0\n"),
+        (1, "print(len(xs));", "1\n1 "),
+        (5, "print(len(xs));", "5\n1 2 3 4 5 "),
+        (0, "let ys = copy(xs); push(edit xs, 3); show_ints(ys); show_ints(xs);", "\n3 \n3 "),
+        (1, "let ys = copy(xs); push(edit xs, 3); show_ints(ys); show_ints(xs);", "1 \n1 3 \n1 3 "),
+        (5, "let ys = copy(xs); xs[4] = 3; show_ints(ys); show_ints(xs);", "1 2 3 4 5 \n1 2 3 4 3 \n1 2 3 4 3 "),
+    ] {
+        body.push_str(&format!("  if true {{\n    var xs = ints({n});\n    {line}\n    show_ints(xs);\n  }}\n"));
+        want.push_str(&format!("{shown}\n"));
+    }
+    assert_eq!(list_prints("list-built-ins", "", &body), want);
+}
+
+#[test]
+fn list_index_and_assignment() {
+    let out = list_prints(
+        "list-index",
+        "fn set(edit xs: List<Int>, i: Int, n: Int) {\n  xs[i] = n;\n  xs[i] = xs[i] + xs[0];\n}\nfn last(read xs: List<Row>) -> Row {\n  return xs[len(xs) - 1];\n}\n",
+        "  var xs = list [10, 20, 30];\n  set(edit xs, 1, 5);\n  show_ints(xs);\n  xs[2] = xs[xs[0] - 10];\n  show_ints(xs);\n  \
+         var rs = rows(3);\n  rs[0] = rs[2];\n  rs[1].c = 7;\n  rs[2] = row(rs[1].c);\n  show_rows(rs);\n  print(sum(last(rs)));\n  \
+         var grid = list [ints(2), list<Int> [], list [4, 5, 6, 7]];\n  grid[2][1] = grid[0][1] * 100;\n  push(edit grid[1], len(grid[2]));\n  \
+         print(remove(edit grid[2], 0));\n  show_ints(grid[2]);\n  show_ints(grid[1]);\n  insert(edit grid, 1, ints(1));\n  print(len(grid));\n  show_ints(grid[2]);\n  \
+         var p = list [named(1), named(2)];\n  p[1].rows[1].e = 0;\n  p[0].name = copy(p[1].name);\n  append(edit p[0].name, \"!\");\n  print(p[0].name);\n  show_rows(p[1].rows);\n  \
+         var a = [ints(1), ints(2)];\n  a[1][0] = 8;\n  show_ints(a[1]);\n  xs = ints(2);\n  show_ints(xs);",
+    );
+    assert_eq!(out, "10 15 30 \n10 15 10 \n76543 65732 120987 \n120987\n4\n200 6 7 \n4 \n4\n4 \n2!\n54321 5432 \n8 2 \n1 2 \n");
+}
+
+/// A bad index in a read, an assignment, `edit`, `insert` and `remove`.
+#[test]
+fn bad_list_index() {
+    let cases: Vec<String> = [
+        "  let xs = ints(4);\n  let i = 4;\n  print(xs[i]);",
+        "  var xs = ints(3);\n  let i = 0 - 1;\n  xs[i] = 5;",
+        "  var xs = ints(5);\n  let i = 6;\n  insert(edit xs, i, 5);",
+        "  var xs = ints(4);\n  print(remove(edit xs, 4));",
+        "  let xs = ints(0);\n  print(xs[0]);",
+        "  let xs = ints(2);\n  print(xs[len(xs)]);",
+        "  var xs = ints(2);\n  insert(edit xs, -1, 0);",
+        "  var xs = ints(0);\n  let k = remove(edit xs, 0);",
+        "  var p = list [named(1)];\n  p[0].rows[1].a = 5;",
+        "  print(rows(2)[1 + 1].a);",
+        // Row H1i: the index comes before the other argument.
+        "  var xs = ints(3);\n  at_and(edit xs[5], 1 / (len(xs) - 3));",
+        // The value of an assignment comes after the index too.
+        "  var xs = ints(3);\n  xs[5] = 1 / (len(xs) - 3);",
+        // `insert` and `remove` read the list last: here it has only one element then.
+        "  var xs = ints(3);\n  insert(edit xs, 3, cut_ints(edit xs));",
+        "  var xs = ints(3);\n  insert(edit xs, 9, 1 / (len(xs) - 3));",
+        "  let xs = ints(3);\n  print(xs[9223372036854775807]);",
+    ]
+    .map(|body| format!("{body}\n  print(0);"))
+    .to_vec();
+    let all = bugs("list-range", &format!("{LISTS}fn at_and(edit a: Int, n: Int) {{\n}}\n"), &cases);
+    let line = |i: usize| all[i].lines().next().unwrap_or("").to_string();
+    let index = |i: &str, len: u32| format!("error R003: index {i} is outside a list of length {len}");
+    for (i, want) in [
+        index("4", 4),
+        index("-1", 3),
+        "error R003: place 6 is outside the places 0 to 5 for `insert`".to_string(),
+        index("4", 4),
+        index("0", 0),
+        index("2", 2),
+        "error R003: place -1 is outside the places 0 to 2 for `insert`".to_string(),
+        index("0", 0),
+        index("1", 1),
+        index("2", 2),
+        index("5", 3),
+        index("5", 3),
+        "error R003: place 3 is outside the places 0 to 1 for `insert`".to_string(),
+        "error R002: division by zero: 1 / (len(xs) - 3)".to_string(),
+        index("9223372036854775807", 3),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(&line(i), want, "{}", cases[i]);
+    }
+    assert!(all[0].ends_with(": xs[i]\n  value     i = 4\n  value     len(xs) = 4\n  blame     case_0\n"), "{}", all[0]);
+    assert!(all[1].ends_with(": xs[i]\n  value     i = -1\n  value     len(xs) = 3\n  blame     case_1\n"), "{}", all[1]);
+    assert!(all[2].ends_with(": insert(edit xs, i, 5)\n  value     i = 6\n  value     len(xs) = 5\n  blame     case_2\n"), "{}", all[2]);
+    assert!(all[3].ends_with(": remove(edit xs, 4)\n  value     len(xs) = 4\n  blame     case_3\n"), "{}", all[3]);
+    assert!(all[5].ends_with(": xs[len(xs)]\n  value     len(xs) = 2\n  blame     case_5\n"), "{}", all[5]);
+    assert!(all[8].ends_with(": p[0].rows[1]\n  value     len(p[0].rows) = 1\n  blame     case_8\n"), "{}", all[8]);
+    assert!(all[9].contains("  value     1 + 1 = 2\n  value     len(rows(2)) = 2\n"), "{}", all[9]);
+}
+
+/// Every way in which an owned element can end: a new value for it, `remove`, a result that
+/// nobody uses, and the end of the list around it.
+#[test]
+fn list_of_text_is_freed() {
+    let out = list_prints(
+        "list-freed",
+        "fn last(take xs: List<Text>) -> Text {\n  return match pop(edit_all(take xs)) {\n    Option.Some { value } => take value,\n    Option.None => \"none\",\n  };\n}\n"
+            .replace("return match pop(edit_all(take xs))", "var ys = take xs;\n  return match pop(edit ys)")
+            .as_str(),
+        "  var xs = words(5);\n  xs[1] = to_text(20);\n  xs[1] = same(copy(xs[1]));\n  pop(edit xs);\n  remove(edit xs, 0);\n  show_words(xs);\n  let a = remove(edit xs, 1);\n  print(a);\n  \
+         print(last(take xs));\n  print(last(words(0)));\n  var all = list [words(2), words(3), list<Text> []];\n  all[0] = words(1);\n  push(edit all[2], to_text(7));\n  let two = remove(edit all, 1);\n  \
+         show_words(two);\n  show_words(all[1]);\n  remove(edit all, 0);\n  pop(edit all);\n  pop(edit all);\n  print(len(all));\n  \
+         var people = list [named(3), named(4)];\n  people[0] = named(5);\n  people[1].rows = rows(1);\n  people[1].name = to_text(44);\n  print(people[1].name);\n  \
+         for i in 0..3 {\n    let round = words(i);\n    if len(round) == 1 {\n      continue;\n    }\n    if len(round) == 2 {\n      break;\n    }\n  }\n  \
+         words(3);\n  copy(people);\n  let same_words = words(2) == words(2);\n  print(same_words);\n  print(words(3)[2]);\n  print(len(words(4)));",
+    );
+    assert_eq!(out, "20 3 4 \n3\n4\nnone\n1 2 3 \n7 \n0\n44\ntrue\n3\n4\n");
+}
+
+/// A literal is freed as far as it is ready when an error leaves it.
+#[test]
+fn an_error_inside_a_list_literal() {
+    let out = list_prints(
+        "list-literal-error",
+        "fn some(n: Int) -> List<Text>\n  errors E\n{\n  return list [to_text(n), risky(n)?, copy(\"x\"), risky(n + 1)?];\n}\n\
+         fn deep(n: Int) -> List<Named>\n  errors E\n{\n  return list [named(1), Named { name: risky(n)?, row: row(1), rows: list [row(1), row(len(risky(n + 1)?))] }];\n}\n",
+        "  for n in 0..5 {\n    let xs = some(n) catch {\n      E.Stop { at } => list [to_text(at * 1000)],\n    };\n    show_words(xs);\n    let ys = deep(n) catch {\n      _ => list<Named> [],\n    };\n    print(len(ys));\n  }",
+    );
+    assert_eq!(out, "0 0 x 100 \n2\n1 100 x 200 \n2\n3000 \n0\n3000 \n0\n4000 \n0\n");
+}
+
+#[test]
+fn list_equality() {
+    let out = list_prints(
+        "list-equality",
+        "",
+        "  let xs = ints(3);\n  print(xs == ints(3));\n  print(xs == ints(2));\n  print(xs != list [1, 2, 4]);\n  print(list<Int> [] == ints(0));\n  print(words(3) == words(3));\n  \
+         print(words(3) == list [to_text(1), to_text(2), to_text(4)]);\n  print(list [1.0, 0.0] == list [1.0, -0.0]);\n  print(list [0.0 / 0.0] == list [0.0 / 0.0]);\n  \
+         print(list [ints(1), ints(2)] == list [ints(1), ints(2)]);\n  print(named(2) == named(2));\n  var a = named(2);\n  a.rows[1].d = 0;\n  print(a == named(2));\n  \
+         print(copy(a) == a);\n  print((Item.Words { all: words(2) }) == (Item.Words { all: words(2) }));\n  print([ints(1), ints(2)] == [ints(1), ints(1)]);",
+    );
+    assert_eq!(out, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\n");
+}
+
+/// The line of `created` in the report of `main`.
+fn created_in(body: &str) -> String {
+    let src = Source::new("t.vet", &main_with(&format!("{body}\n  print(0);")));
+    let p = program(&src);
+    let Outcome::Bug(r) = call(&p, index_of(&p, "main"), vec![], &Limits { steps: 10_000, depth: 10 }, &mut String::new()) else { panic!("a bug") };
+    let Some(Created::At { span, .. }) = r.created else { panic!("{:?}", r.created) };
+    src.text[span.start as usize..span.end as usize].to_string()
+}
+
+/// With a literal index, the question is why the list is so short.
+#[test]
+fn list_origin() {
+    for (body, made) in [
+        ("  var xs = list [1, 2];\n  remove(edit xs, 0);\n  let k = remove(edit xs, 0);\n  print(xs[0]);", "remove(edit xs, 0)"),
+        ("  let xs = list [1, 2];\n  print(xs[2]);", "list [1, 2]"),
+        ("  var xs = list [1, 2];\n  xs[0] = 5;\n  xs[2] = 1;", "list [1, 2]"),
+        ("  var xs = list<Int> [];\n  push(edit xs, 7);\n  xs[1] = 1;", "push(edit xs, 7)"),
+        ("  var xs = list [7];\n  pop(edit xs);\n  pop(edit xs);\n  remove(edit xs, 0);", "pop(edit xs)"),
+        ("  var xs = list [7];\n  insert(edit xs, 1, 8);\n  insert(edit xs, 5, 8);", "insert(edit xs, 1, 8)"),
+        ("  let xs = list [7];\n  let ys = copy(xs);\n  print(ys[1]);", "list [7]"),
+        ("  let xs = list [7];\n  let i = 2 + 2;\n  print(xs[i]);", "2 + 2"),
+        ("  var xs = list [7];\n  let i = 2 + 2;\n  insert(edit xs, i, 0);", "2 + 2"),
+        // An element keeps its own origin.
+        ("  var xs = list [7, 3 - 3];\n  insert(edit xs, 0, 1);\n  print(1 / xs[2]);", "3 - 3"),
+    ] {
+        assert_eq!(created_in(body), made, "{body}");
+    }
+    // The last of two equal calls.
+    let body = "  var xs = list [1, 2];\n  remove(edit xs, 0);\n  let k = remove(edit xs, 0);\n  print(xs[0]);";
+    let src = Source::new("t.vet", &main_with(body));
+    let p = program(&src);
+    let Outcome::Bug(r) = call(&p, 0, vec![], &Limits { steps: 1000, depth: 10 }, &mut String::new()) else { panic!("a bug") };
+    let Some(Created::At { span, .. }) = r.created else { panic!("{:?}", r.created) };
+    assert_eq!(src.line_col(span.start).0, 6);
+}
+
+/// Every length from 0 to 70, with elements of 1, 8 and 40 bytes. No element may change
+/// when the list moves.
+#[test]
+fn lists_grow_from_each_size() {
+    let out = list_prints(
+        "list-growth",
+        "",
+        "  var bad = 0;\n  for n in 0..71 {\n    var bs = list<Bool> [];\n    var xs = list<Int> [];\n    var rs = list<Row> [];\n    \
+         for i in 0..n {\n      push(edit bs, i % 3 == 0);\n      insert(edit xs, i / 2, i);\n      push(edit rs, row(i));\n    }\n    \
+         let more = copy(rs);\n    push(edit rs, row(n));\n    if len(bs) != n || len(xs) != n || len(rs) != n + 1 || len(more) != n {\n      bad = bad + 1;\n    }\n    \
+         for i in 0..n {\n      if bs[i] != (i % 3 == 0) || rs[i] != row(i) || more[i] != row(i) {\n        bad = bad + 1;\n      }\n    }\n    \
+         var all = 0;\n    while len(xs) > 0 {\n      all = all + remove(edit xs, len(xs) / 2);\n    }\n    if all != n * (n - 1) / 2 {\n      bad = bad + 1;\n    }\n  }\n  print(bad);",
+    );
+    assert_eq!(out, "0\n");
+}
+
+/// The operations of a list that need memory. Only a native program can get R008.
+#[test]
+fn too_much_memory_is_r008() {
+    let dir = folder("list-r008");
+    for (body, at) in [
+        ("  var xs = list<Int> [];\n  while true {\n    push(edit xs, 1);\n  }", "push(edit xs, 1)"),
+        ("  var xs = list<Int> [];\n  while true {\n    insert(edit xs, 0, 1);\n  }", "insert(edit xs, 0, 1)"),
+        ("  var xs = list<[Int; 100000]> [];\n  print(len(xs));\n  xs = list [[0; 100000], [0; 100000]];", "list [[0; 100000], [0; 100000]]"),
+    ] {
+        std::fs::write(dir.join("t.vet"), main_with(&format!("  print(0);\n{body}"))).expect("writable");
+        let _core = Core::take();
+        let out = vet_command(&dir, &["run", "t.vet"]).env("VET_CFLAGS", format!("{} -DVET_LIMIT=1000000", flags())).output().expect("vet runs");
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{err}");
+        assert!(err.starts_with("error R008: the program needs more memory than it can get\n") && err.contains(&format!(": {at}\n")), "{err}");
+    }
+}
+
+/// A value from a list is read before a later part of the expression changes, moves or
+/// frees the list. The rows of the plan have their names, and the others are the same
+/// hole at other places.
+#[test]
+fn values_from_a_list_are_read_in_time() {
+    let mut body = String::new();
+    let mut want = String::new();
+    let first = 12345 + 41976; // `sum(row(1))`
+    assert_eq!(first, 54321);
+    for (name, lines, shown) in [
+        ("H1e", "var xs = rows(4); push(edit xs, xs[0]); show_rows(xs);", "54321 65432 76543 87654 54321 "),
+        ("H1e with insert", "var xs = rows(4); insert(edit xs, 1, xs[3]); show_rows(xs);", "54321 87654 65432 76543 87654 "),
+        ("a number, and a length", "var xs = ints(4); push(edit xs, xs[3]); insert(edit xs, len(xs) - 1, len(xs)); show_ints(xs);", "1 2 3 4 5 4 "),
+        ("H2b", "let xs = ints(3); print(xs[0] + ints_end(take xs));", "2"),
+        ("H2b with a length", "let xs = ints(3); print(len(xs) + ints_end(take xs));", "4"),
+        ("H2c", "let xs = rows(3); print(row_with(xs[0], take xs));", "54322"),
+        ("H2c nested", "let xs = rows(3); print(row_and(xs[0], eats_rows(take xs)));", "54322"),
+        ("a comparison", "let xs = rows(3); print(xs[0] == rows_first(take xs));", "false"),
+        ("a comparison, edit", "var xs = rows(3); print(xs[0] == row(cut_rows(edit xs) + 1));", "true"),
+        ("nested edit", "var xs = rows(3); print(row_and(xs[0], cut_rows(edit xs)));", "54321"),
+        ("H3b", "let r = rows(2)[0]; print(sum(r));", "54321"),
+        ("H3b in a call", "print(sum(rows(2)[0]));", "54321"),
+        ("H4b", "if list [noise(1) == 0, false][0] { print(noise(5)); }", "0"),
+        ("H4b while", "var n = 0; while list [n < 3, false][0] { n = n + 1; } print(n);", "3"),
+        ("H5b", "let xs = ints(3); let p = Pair { a: xs[0], b: ints_end(take xs) }; print(p.a + p.b * 10);", "11"),
+        ("H5b list", "let xs = ints(3); show_ints(list [xs[0], ints_end(take xs)]);", "1 1 "),
+        ("H5b wide", "let xs = rows(3); let p = Wide { row: xs[0], b: eats_rows(take xs) }; print(sum(p.row) + p.b);", "54322"),
+        ("H5b wide list", "let xs = rows(3); show_rows(list [xs[0], row(eats_rows(take xs)), row(3)]);", "54321 54321 76543 "),
+        ("an array", "let xs = rows(3); let a = [xs[0], row(eats_rows(take xs))]; print(sum(a[0]));", "54321"),
+        ("a range", "let xs = ints(3); for i in xs[0]..ints_end(take xs) + 2 { print(i); }", "1\n2"),
+        ("N12", "let xs = list [Item.Sized { size: 4 }]; match xs[0] { Item.Sized { size } => { print(size + items_end(copy(xs))); } _ => { } }", "5"),
+        ("N12 plain", "let xs = list [Option.Some { value: row(1) }]; print(match xs[0] { Option.Some { value } => sum(value) + options_end(take xs), Option.None => 0 });", "54322"),
+        ("a case of a made list", "print(match list [Option.Some { value: row(1) }][0] { Option.Some { value } => sum(value) + noise(1), Option.None => 0 });", "54321"),
+        ("a field of an element", "let xs = list [named(1), named(2)]; let r = xs[1].row; print(sum(r) + len(xs[1].name));", "65433"),
+        ("through a struct", "let s = named(3); print(row_with(s.rows[0], take s.rows)); print(s.name);", "54322\n3"),
+        ("taken whole", "let xs = rows(2); print(sum((take xs)[0]) + noise(3));", "54321"),
+        ("own new value", "var xs = rows(2); xs = list [xs[1], xs[0]]; show_rows(xs);", "65432 54321 "),
+        ("an element from the list", "var xs = rows(2); xs[0] = xs[1]; xs[1] = xs[1]; show_rows(xs);", "65432 65432 "),
+        ("nested changes", "var xs = ints(3); push(edit xs, remove(edit xs, 0)); push(edit xs, noise(cut_ints(edit xs)) + 7); show_ints(xs);", "1 7 "),
+        ("nested pop", "var xs = words(3); push(edit xs, match pop(edit xs) { Option.Some { value } => take value, Option.None => \"\" }); push(edit xs, remove(edit xs, 0)); show_words(xs);", "2 3 1 "),
+        ("copy of an element", "var xs = words(4); push(edit xs, copy(xs[0])); xs[1] = copy(xs[4]); show_words(xs);", "1 1 3 4 1 "),
+        ("in a field", "var s = named(4); push(edit s.rows, s.rows[0]); push(edit s.rows, remove(edit s.rows, 1)); show_rows(s.rows);", "54321 76543 87654 54321 65432 "),
+    ] {
+        body.push_str(&format!("  // {name}\n  if true {{\n    {lines}\n  }}\n"));
+        want.push_str(&format!("{shown}\n"));
+    }
+    let functions = "fn rows_first(take xs: List<Row>) -> Row {\n  xs_end(take xs);\n  return row(noise(9) + 2);\n}\nfn items_end(take xs: List<Item>) -> Int {\n  return noise(5) + 1;\n}\nfn options_end(take xs: List<Option<Row>>) -> Int {\n  options_gone(take xs);\n  return noise(5) + 1;\n}\nfn options_gone(take xs: List<Option<Row>>) {\n}\n";
+    assert_eq!(list_prints("list-in-time", functions, &body), want);
+}
+
+/// Row H4a and its variants: the result is ready before the list ends. In the functions
+/// with `errors` and `ensures`, the result has another place in C.
+#[test]
+fn results_from_a_list_that_ends() {
+    let functions = "fn first(n: Int) -> Int {\n  let xs = ints(n);\n  return xs[0];\n}\nfn size(n: Int) -> Int {\n  let xs = ints(n);\n  return len(xs);\n}\n\
+        fn first_row(n: Int) -> Row {\n  let xs = rows(n);\n  return xs[0];\n}\nfn taken_row(take xs: List<Row>) -> Row {\n  return xs[len(xs) - 1];\n}\n\
+        fn made_row(n: Int) -> Row {\n  return rows(n)[0];\n}\nfn made_pair(n: Int) -> Pair {\n  return list [Pair { a: n, b: n + 1 }, Pair { a: 0, b: 0 }][0];\n}\n\
+        fn failing_row(n: Int) -> Row\n  errors E\n{\n  let xs = rows(n);\n  if n > 3 {\n    fail E.Stop { at: xs[3].a };\n  }\n  return xs[0];\n}\n\
+        pub fn checked_row(n: Int) -> Row\n  requires n > 0\n  ensures result.a == rows(1)[0].a\n{\n  let xs = rows(n);\n  return xs[0];\n}\n\
+        fn from_case(n: Int) -> Row {\n  let s = list [Item.Wide { it: row(n) }];\n  match s[0] {\n    Item.Wide { it } => {\n      let k = noise(1);\n      return it;\n    }\n    _ => {\n    }\n  }\n  return row(0);\n}\n";
+    let out = list_prints(
+        "list-results",
+        functions,
+        "  print(first(3));\n  print(size(3));\n  print(sum(first_row(2)));\n  print(sum(taken_row(rows(2))));\n  print(sum(made_row(2)));\n  print(made_pair(4).b);\n  \
+         print(sum(failing_row(2) catch {\n    _ => row(0),\n  }));\n  print(sum(failing_row(5) catch {\n    E.Stop { at } => row(at),\n  }));\n  print(sum(checked_row(2)));\n  print(sum(from_case(1)));",
+    );
+    assert_eq!(out, "1\n3\n54321\n65432\n54321\n5\n54321\n87654\n54321\n54321\n");
+}
+
+/// A contract can show a list, and so can the report of the caller.
+#[test]
+fn a_report_shows_a_list() {
+    let code = |body: &str| format!("{LISTS}pub fn need(read xs: List<Int>, read s: Named, n: Int) -> Int\n  requires len(xs) > n && s.rows == s.rows\n  ensures result != xs[0]\n{{\n  return n;\n}}\npub fn look(read i: Item) -> Int\n  requires match i {{\n    Item.Words {{ all }} => len(all) > 1,\n    _ => true,\n  }}\n{{\n  return 1;\n}}\n{}", main_with(body));
+    let err = report("list-report", &code("  print(need(ints(9), named(0), 9));"));
+    assert!(err.contains("  value     xs = list [1, 2, 3, 4, 5, 6, 7, 8, ... 1 more]\n  value     n = 9\n  value     s.rows = list []\n"), "{err}");
+    let err = report("list-report-ensures", &code("  print(need(ints(2), named(1), 1));"));
+    assert!(err.starts_with("error R013") && err.contains("  value     xs = list [1, 2]\n"), "{err}");
+    let err = report("list-report-names", &code("  print(look(Item.Words { all: words(1) }));"));
+    assert!(err.contains("  value     i = Item.Words { all: list [\"1\"] }\n  value     all = list [\"1\"]\n"), "{err}");
+}
