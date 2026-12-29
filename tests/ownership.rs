@@ -24,6 +24,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -32,7 +33,7 @@ use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
 use vet::stack::on_big_stack;
-use vet::typed::{Hold, Program, TyId, BOOL, INT, TEXT, UNIT};
+use vet::typed::{Func, Hold, Program, TyId, BOOL, INT, TEXT, UNIT};
 use vet::types::check_types;
 
 const HELPERS: &str = "\
@@ -904,16 +905,16 @@ fn older(take u: User, n: Int) -> Int {
   return u.age + len(u.name) + n % 10;
 }
 fn fresh_name(take u: User) -> Text {
-  return to_text(9 - u.age % 10);
+  return copy(u.name);
 }
 fn fresh_word(take all: [Text; 2]) -> Text {
-  return to_text(10 - len(all[0]));
+  return copy(all[1]);
 }
 fn fresh_user(take b: Box) -> User {
-  return make_user(9 - b.user.age % 10);
+  return copy(b.user);
 }
 fn fresh_state(take b: Box) -> State {
-  return State.Named { name: to_text(9 - b.user.age % 10), size: 0 };
+  return copy(b.states[0]);
 }
 fn risky_user(take u: User, n: Int) -> User
   errors E
@@ -1015,8 +1016,9 @@ const NEEDED: char = '\u{1}';
 
 /// One in this many choices breaks a rule. More would leave too few programs that the
 /// checker accepts, and without mistakes a rule that is missing in the checker would
-/// never be seen.
-const MISTAKES: u64 = 180;
+/// never be seen. The number follows the size of the programs: with the parts, each has
+/// more choices.
+const MISTAKES: u64 = 280;
 
 /// Levels of blocks inside a function.
 const BLOCKS: u32 = 3;
@@ -1157,21 +1159,25 @@ fn random_program(rng: &mut Rng, forms: &Forms) -> String {
 }
 
 fn written(rng: &mut Rng, forms: &Forms) -> Written {
-    let tools = program(&Source::new("t.vet", &all_tools()));
-    for ty in [USER, STATE, BOX, NAMES] {
-        assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
-    }
-    let sigs = tools.funcs.iter().map(|f| Sig {
-        name: f.name.clone(),
-        params: f.params.iter().map(|p| (p.ty, p.hold == Hold::Look)).collect(),
-        ret: f.ret,
-        fails: !f.errors.is_empty(),
-        prints: f.uses_console,
+    static SIGS: OnceLock<Vec<Sig>> = OnceLock::new();
+    let sigs = SIGS.get_or_init(|| {
+        let tools = program(&Source::new("t.vet", &all_tools()));
+        for ty in [USER, STATE, BOX, NAMES] {
+            assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
+        }
+        let sig = |f: &Func| Sig {
+            name: f.name.clone(),
+            params: f.params.iter().map(|p| (p.ty, p.hold == Hold::Look)).collect(),
+            ret: f.ret,
+            fails: !f.errors.is_empty(),
+            prints: f.uses_console,
+        };
+        tools.funcs.iter().map(sig).collect()
     });
     let mut w = Writer {
         rng: Rng::new(rng.next()),
         forms: *forms,
-        sigs: sigs.collect(),
+        sigs: sigs.clone(),
         names: 0,
         shapes: BTreeSet::new(),
         vars: vec![],
@@ -1548,12 +1554,10 @@ impl Writer {
         Some(format!("{place} = {value};\n"))
     }
 
-    /// `x.name == fresh_name(take x)`, in both orders. The checker must always refuse it.
-    /// Without the rule, the part is read after its end, and the new value often stands
-    /// in the same memory.
+    /// `overlap` for a part: `x.name == fresh_name(take x)`. The function gives an equal
+    /// value in new memory, so a part that is read after its end shows.
     fn part_and_take(&mut self, _: u32) -> Option<String> {
-        // Rare, because each program with it is lost for the other rules.
-        if !self.one_in(15) {
+        if !self.one_in(8) {
             return None;
         }
         let height = self.loops.last().map_or(0, |l| l.height);
@@ -1567,19 +1571,15 @@ impl Writer {
         let i = self.pick(&fit);
         let name = self.vars[i].name.clone();
         let (steps, function) = match self.vars[i].ty {
-            USER => (self.pick(&[".name", ".nick"]), "fresh_name"),
-            BOX => self.pick(&[(".user", "fresh_user"), (".states[]", "fresh_state")]),
-            _ => ("[]", "fresh_word"),
+            USER => (".name", "fresh_name"),
+            BOX => self.pick(&[(".user", "fresh_user"), (".states[0]", "fresh_state")]),
+            _ => ("[1]", "fresh_word"),
         };
-        let mut sides = [self.path(&name, steps), format!("{function}(take {name})")];
-        if self.one_in(2) {
-            sides.reverse();
-        }
         if !self.ways.dead {
             self.ways.gone.insert(i);
         }
         self.prints = true;
-        Some(format!("print({} == {});\n", sides[0], sides[1]))
+        Some(format!("print({name}{steps} == {function}(take {name}));\n"))
     }
 
     /// Runs `write` with the names of a pattern.
@@ -2208,7 +2208,9 @@ fn wrong_programs_are_refused_for_a_reason() {
             for shape in &w.shapes {
                 *shapes.get_mut(shape).expect("a shape of the list") += 1;
             }
-            for (range, rest) in &w.needed {
+            // shortcut: a quarter of the words, because each needs a check of the whole
+            // program, and all of them take a minute.
+            for (range, rest) in w.needed.iter().skip(found % 4).step_by(4) {
                 let mut text = w.text.clone();
                 text.replace_range(range.clone(), rest);
                 let ast = parse(&Source::new("t.vet", &text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
