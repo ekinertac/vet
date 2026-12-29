@@ -2,7 +2,8 @@
 // call of one of them.
 //
 // Called by: `types.rs`, which asks whether a name is reserved and hands over each
-// call of a built-in function. `own.rs` uses `builtin_name` in its messages.
+// call of a built-in function. `own.rs` uses `builtin_name` in its messages,
+// and `parser.rs` reads `FUNC_NAMES` for its fixes.
 // Depends on: `Checker` of `types.rs`, `typed.rs` (the result).
 //
 // Constraints:

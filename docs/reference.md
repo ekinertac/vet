@@ -98,7 +98,7 @@ total
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
 - Only a `var` and an `edit` parameter can change. Copy another parameter, loop counter or pattern name first: `var rest = amount;`.
 - A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
-- A pattern binds a field under its own name, or a new one if that is used: `Kind.Bulk { percent_off: p }`. After the colon stands only a name.
+- A pattern binds a field under its own name or a new one: `Kind.Bulk { percent_off: p }`. After the colon stands only a name.
 - `print` takes one value and always adds a newline. The function and all its callers need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
 - `Int` is the only integer type, also for indexes.
