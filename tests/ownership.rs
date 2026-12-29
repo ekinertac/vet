@@ -719,7 +719,7 @@ const NAMES: TyId = 10;
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (3, 1, Writer::match_state), (1, 0, Writer::part_and_take)],
+    statements: &[(6, 0, Writer::assign_part), (3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (1, 0, Writer::change_and_read)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -906,6 +906,9 @@ fn older(take u: User, n: Int) -> Int {
 }
 fn fresh_name(take u: User) -> Text {
   return copy(u.name);
+}
+fn eat_names(take all: [Text; 2]) -> Int {
+  return place(len(all[0]));
 }
 fn fresh_word(take all: [Text; 2]) -> Text {
   return copy(all[1]);
@@ -1575,11 +1578,31 @@ impl Writer {
             BOX => self.pick(&[(".user", "fresh_user"), (".states[0]", "fresh_state")]),
             _ => ("[1]", "fresh_word"),
         };
+        let takes_in_index = self.vars[i].ty == NAMES && self.one_in(2);
         if !self.ways.dead {
             self.ways.gone.insert(i);
         }
         self.prints = true;
+        if takes_in_index {
+            return Some(format!("print({name}[eat_names(take {name})]);\n"));
+        }
         Some(format!("print({name}{steps} == {function}(take {name}));\n"))
+    }
+
+    /// Changes a variable while a name of a case looks into it, and then reads the name.
+    /// The checker must always refuse it.
+    fn change_and_read(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(4) {
+            return None;
+        }
+        let i = *self.locked.last()?;
+        let name = self.vars.iter().position(|v| ["name", "user", "note"].contains(&v.name.as_str()) && !v.can_take)?;
+        if !self.vars[i].can_change {
+            return None;
+        }
+        self.prints = true;
+        let show = owned_type(self.vars[name].ty).2;
+        Some(format!("{}{show}({});\n", self.renew(i), self.vars[name].name))
     }
 
     /// Runs `write` with the names of a pattern.
