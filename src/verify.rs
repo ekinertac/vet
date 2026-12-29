@@ -36,8 +36,8 @@ use crate::ast::BinOp;
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
-use crate::lexer::{line_of, Span};
-use crate::own::changes;
+use crate::lexer::{line_of, one_line, Span};
+use crate::own::{changes, has_path};
 use crate::parallel;
 use crate::report::{target, Report, Severity};
 use crate::rules::{children, parts, uses_local};
@@ -715,13 +715,23 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
             let mut used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
             used.sort_by_key(|a| gets_whole(p, *a));
-            // Before the call, the argument `take x` or `edit x` is still `x`.
+            let store = to_store(p, &used);
+            // Before the call, the argument `take x` or `edit x` is still `x`. An index that
+            // goes into a `let` gets a name, because its text would change a variable again.
             let given = |a: ExprId| match &p.exprs[a as usize].kind {
                 TExprKind::Take(x) => text(*x),
-                TExprKind::Edit { place, .. } => source_text(p, place.span),
+                TExprKind::Edit { place, .. } => {
+                    let (mut out, mut from) = (String::new(), place.span.start);
+                    for i in children(p, a).into_iter().filter(|i| store.contains(i)) {
+                        let at = p.exprs[i as usize].span;
+                        out += &p.text[from as usize..at.start as usize];
+                        out += "index";
+                        from = at.end;
+                    }
+                    one_line(&(out + &p.text[from as usize..place.span.end as usize]))
+                }
                 _ => text(a),
             };
-            let store = to_store(p, &used);
             let names: Vec<String> = callee.params.iter().zip(args)
                 .filter(|(l, a)| used.contains(a) && !store.contains(a) && given(**a) != l.name)
                 .map(|(l, a)| format!("`{}` is `{}`", l.name, given(*a)))
@@ -779,6 +789,11 @@ fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
     // A clause of a contract has no statement, and nothing in it can change a variable.
     let _ = (0..p.stmts.len() as StmtId).any(|s| runs_before(p, &parts(p, s).0, false, *last, &mut all));
     all.push(*last);
+    // The indexes of an argument `edit xs[i]` run in its turn, and each can go into a `let`.
+    let all: Vec<ExprId> = all.into_iter().flat_map(|e| {
+        let inside = if matches!(p.exprs[e as usize].kind, TExprKind::Edit { .. }) { children(p, e) } else { vec![] };
+        inside.into_iter().chain([e])
+    }).collect();
     // An argument `take x` or `edit x` stays where it is: the check of `x` comes before it.
     let is_moved = |e: ExprId| matches!(p.exprs[e as usize].kind, TExprKind::Take(_) | TExprKind::Edit { .. });
     let changes_in = |by: ExprId, e: ExprId| changes(p, by, false).iter().any(|c| uses_local(p, e, c.place.local));
@@ -815,7 +830,7 @@ fn is_seen(p: &Program, e: ExprId) -> bool {
 /// Whether this is an argument `edit x` or `edit x.name`, without an index that runs in its
 /// turn.
 fn gets_whole(p: &Program, e: ExprId) -> bool {
-    matches!(&p.exprs[e as usize].kind, TExprKind::Edit { place, init: None } if place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_))))
+    matches!(&p.exprs[e as usize].kind, TExprKind::Edit { place, init: None } if has_path(place))
 }
 
 /// Finds `id` in these expressions, at any depth, and adds what surely runs before it. With

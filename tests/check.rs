@@ -320,6 +320,45 @@ fn a_fix_puts_an_earlier_edit_first() {
     // The place of an assignment runs before the value.
     let r = check("earlier-edit-place", &format!("{tools}fn f(edit a: [Int; 4]) {{\n  var n = 0;\n  a[next(edit n) - 1] = a[n];\n}}\n"));
     assert_has(&r, 1, &["error R003", "  fix       store `next(edit n) - 1` in a `let` first, then check `n`\n"]);
+    // An index of an `edit` runs in its turn too. Each row has the value, its fix, and the
+    // body after a reader has followed the fix.
+    for (i, (value, code, fix, fixed)) in [
+        (
+            "below(edit a[next(edit n) - 1], n)",
+            "R012",
+            "store `next(edit n) - 1` in a `let` first, then check `n < m`, where `n` is `a[index]` and `m` is `n`",
+            "let index = next(edit n) - 1;\n  if a[index] < n {\n    return below(edit a[index], n);\n  }\n  return 0;",
+        ),
+        (
+            "below(edit a[n], zero(edit n))",
+            "R012",
+            "store `n` and `zero(edit n)` (`m`) in a `let` each, in this order, and check `n < m` before the call, where `n` is `a[index]`",
+            "let index = n;\n  let m = zero(edit n);\n  if a[index] < m {\n    return below(edit a[index], m);\n  }\n  return 0;",
+        ),
+        (
+            "small(edit a[zero(edit n) - 1], 7 / n)",
+            "R002",
+            "store `zero(edit n) - 1` in a `let` first, then check `n != 0`",
+            "let index = zero(edit n) - 1;\n  if n != 0 {\n    return small(edit a[index], 7 / n);\n  }\n  return 0;",
+        ),
+        // The rule does not use the nested call, and the last argument is not the last to run.
+        (
+            "middle(edit n, next(edit n), start % 4)",
+            "R012",
+            "store `next(edit n)` (`x`) in a `let` first, then check `n < m`, where `m` is `start % 4`",
+            "let x = next(edit n);\n  if n < start % 4 {\n    return middle(edit n, x, start % 4);\n  }\n  return 0;",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tools = format!("{tools}fn middle(edit n: Int, x: Int, m: Int) -> Int\n  requires n < m\n{{\n  return x;\n}}\n");
+        let program = |body: &str| format!("{tools}fn f(edit a: [Int; 4], start: Int) -> Int\n  example f(edit [1, 1, 1, 1], 1) >= 0\n{{\n  var n = start % 4;\n  if n < 0 {{\n    n = 0;\n  }}\n  {body}\n}}\n");
+        let r = check(&format!("edit-index-{i}"), &program(&format!("return {value};")));
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+        let r = check(&format!("edit-index-fixed-{i}"), &program(fixed));
+        assert_eq!(r.code, 0, "{}", r.out);
+    }
 }
 
 /// A part that does not run once in each case cannot go into a `let` before the statement.
