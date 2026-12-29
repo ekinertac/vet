@@ -842,8 +842,10 @@ impl Drop for Group {
 /// The signal goes only to the process that the caller started, as a time limit does
 /// it. The program is in a long loop then, and it must end too. As long as any
 /// process has the pipe open, stdout has no end, so its end shows that none is left.
-/// The loop ends alone after about a minute, in case the test itself is killed. Each
-/// round needs the number of the round before, so Clang cannot make it shorter.
+/// The loop ends alone after about five minutes, in case the test itself is killed. The
+/// limit is far below that, or the end of the loop would look like a killed program, and
+/// far above the milliseconds of a kill, because a busy computer once needed over 10 s.
+/// Each round needs the number of the round before, so Clang cannot make it shorter.
 #[test]
 fn a_killed_run_leaves_nothing() {
     use std::io::Read;
@@ -851,7 +853,7 @@ fn a_killed_run_leaves_nothing() {
     let dir = folder("killed");
     // More than the buffer of the program, so the first part arrives before the loop.
     let source = main_with(
-        "  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  var x = 1;\n  for i in 0..20000000000 {\n    x = (x * 48271 + 11) % 2147483647;\n  }\n  print(x);",
+        "  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  var x = 1;\n  for i in 0..100000000000 {\n    x = (x * 48271 + 11) % 2147483647;\n  }\n  print(x);",
     );
     std::fs::write(dir.join("t.vet"), source).expect("writable");
     for_all(&[("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)], |(name, number)| {
@@ -866,7 +868,7 @@ fn a_killed_run_leaves_nothing() {
         assert!(sent.success());
         let (send, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || send.send(out.read_to_end(&mut vec![]).is_ok()));
-        assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "{name}: the program still runs");
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(120)), Ok(true), "{name}: the program still runs");
         assert_eq!(run.0.wait().expect("it ended").signal(), Some(*number));
         let left: Vec<_> = std::fs::read_dir(&tmp).expect("readable").collect();
         assert!(left.is_empty(), "{name} left {left:?}");
