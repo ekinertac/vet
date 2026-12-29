@@ -819,6 +819,27 @@ fn a_case_can_own_the_value_of_a_variable() {
     }
 }
 
+/// The rules follow the new name of a field, and the reports and fixes write it.
+#[test]
+fn a_field_with_another_name_keeps_its_rules() {
+    let looks = "`x` looks into another value, so it cannot be given away";
+    let both = "Both { size: n1, name: x }";
+    one(&case("s", both, "let y = eat(take x);"), "C021", 4, looks, "write `copy(x)`, or `match take s` on line 2 if nothing uses `s` after it");
+    ok(&case("s", both, "let y = eat(copy(x)) + n1;"));
+    ok(&case("take s", both, "let y = eat(take x) + n1;"));
+    one(&case("s", both, "let y = x;"), "C016", 4, &is_owned("x"), "write `copy(x)`");
+    one(&case("take s", both, "let y = x;"), "C016", 4, &is_owned("x"), "write `take x` to give it away, or `copy(x)`");
+    ok(&case("take s", both, "let y = take x;"));
+    one(&case("take s", both, "let y = take x; let z = len(x);"), "C017", 4, "`x` was taken on line 4", "write `copy(x)` on line 4");
+    one(&case("s", both, "s = State.Empty; let y = len(x);"), "C018", 4, "`s` cannot change while the `match` on line 2 reads it", "write `match copy(s)`, or `match take s` if nothing uses `s` after it");
+    // Plain names look at nothing.
+    ok(&case("s", "Both { size: x }", "s = State.Sized { size: x };"));
+    // A case that owns a part of its value, and a `match` inside it.
+    let nested = |inner: &str| format!("fn f(take o: Option<Option<Text>>) -> Text {{\n  return match take o {{\n    Option.Some {{ value }} => match {inner}value {{ Option.Some {{ value: x }} => take x, _ => \"\" }},\n    _ => \"\",\n  }};\n}}\n");
+    ok(&nested("take "));
+    one(&nested(""), "C021", 3, looks, "write `copy(x)`, or `match take value` on line 3 if nothing uses `value` after it");
+}
+
 /// Plain fields are copied at the start of the case.
 #[test]
 fn match_with_plain_names_does_not() {
@@ -2395,7 +2416,9 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 39] = [
+const SHAPES: [&str; 41] = [
+    "a field with another name",
+    "a field with another name inside a case with its own name",
     "a nested `edit` of what the outer call edits",
     "a `match` on a text",
     "a `match` on a part of a text",
@@ -3481,11 +3504,20 @@ impl Writer {
         out
     }
 
+    /// The name for a field in a pattern: a new one if the own name is visible already, and
+    /// sometimes without a reason.
+    fn name_of_field(&mut self, field: &str) -> String {
+        let is_visible = self.is_visible(field);
+        if !is_visible && !self.one_in(4) {
+            return field.to_string();
+        }
+        self.shapes.insert(if is_visible { "a field with another name inside a case with its own name" } else { "a field with another name" });
+        self.names += 1;
+        format!("x{}", self.names)
+    }
+
     /// `match` on a state: what it is on, and its cases.
     fn on_state(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
-        if ["name", "size", "user", "note"].iter().any(|n| self.is_visible(n)) {
-            return None;
-        }
         let named: &[(&str, TyId)] = if self.one_in(3) { &[("size", INT), ("name", TEXT)] } else { &[("name", TEXT)] };
         let full: &[(&str, TyId)] = match self.rng.below(3) {
             0 => &[("user", USER)],
@@ -3495,12 +3527,8 @@ impl Writer {
         self.on_variants(STATE, &[("State.Named", named), ("State.Full", full), ("_", &[])], write)
     }
 
-    /// The same for an `Option`. Both have a field with the name `value`, so one `match`
-    /// cannot stand inside another.
+    /// The same for an `Option`.
     fn on_option(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
-        if self.is_visible("value") {
-            return None;
-        }
         let (ty, inside) = self.pick(&[(MAYBE, TEXT), (MAYBE, TEXT), (COUNT, INT)]);
         let last = self.pick(&["Option.None", "_"]);
         // Without the name, the start of the case frees the value.
@@ -3548,10 +3576,12 @@ impl Writer {
             if let (false, Some(i), Some(n)) = (owns, self.root(&on), names.iter().position(|n| n.1 != INT)) {
                 self.views.push((self.vars.len() + n, i));
             }
-            let body = if names.is_empty() { write(self) } else { self.with_names(names, owns, |w| write(w)) };
+            let bound: Vec<(&str, String, TyId)> = names.iter().map(|(field, ty)| (*field, self.name_of_field(field), *ty)).collect();
+            let locals: Vec<(&str, TyId)> = bound.iter().map(|(_, name, ty)| (name.as_str(), *ty)).collect();
+            let body = if names.is_empty() { write(self) } else { self.with_names(&locals, owns, |w| write(w)) };
             self.views.truncate(views);
             ways.push(self.ways.clone());
-            let names: Vec<&str> = names.iter().map(|n| n.0).collect();
+            let names: Vec<String> = bound.iter().map(|(field, name, _)| if field == name { name.clone() } else { format!("{field}: {name}") }).collect();
             cases.push((if names.is_empty() { variant.to_string() } else { format!("{variant} {{ {} }}", names.join(", ")) }, body));
         }
         self.locked.truncate(locked);
