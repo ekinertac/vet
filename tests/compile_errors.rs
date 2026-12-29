@@ -1,8 +1,10 @@
 // Tests for the type checker and the rules: each compile error code from C002
 // to C015 with its line, one report per mistake, the fixes, and the facts that
-// the typed tree must hold for the interpreter and the C emitter.
+// the typed tree must hold for the interpreter and the C emitter. Also programs
+// with changed tokens, which must never stop the checker.
 // Calls `vet::types::check_types`; depends on the parser and `vet::typed`.
 
+use vet::inputs::Rng;
 use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
@@ -580,6 +582,7 @@ fn text_types() {
     one(&body("  let a = to_text([n]);"), "C003", 2);
     one(&body("  if \"a\" {\n  }"), "C003", 2);
     one_fix("fn f(n: Int) -> Text {\n  return n;\n}\n", "C003", 2, "write `to_text(n)`");
+    one_fix(&body("  let a = n + 1 == \"5\";"), "C003", 2, "write `to_text(n + 1)`");
     one_fix("fn f(read t: Text) -> Int {\n  return t.len;\n}\n", "C003", 2, "write `len(t)`");
     one_fix("fn f(read t: String) {\n}\n", "C002", 1, "write `Text`");
     one_fix("fn f(read t: Text, take u: Text, n: Int) {\n}\nfn g() {\n  f(\"a\");\n}\n", "C003", 4, "the signature is `f(read t: Text, take u: Text, n: Int)`");
@@ -799,6 +802,63 @@ fn new_names_are_reserved() {
     ok("enum E { A { old: Int } }\nfn f(e: E) -> Int {\n  let old = 1;\n  return old;\n}\nfn g(e: E) -> Int {\n  return match e {\n    E.A { old } => old,\n  };\n}\n");
     // No advice to use a function that does not exist yet.
     assert_eq!(one(&body("  pusj(n);"), "C002", 2).fix, None);
+}
+
+/// The question whether a name is a byte must end, also when a `let` names itself.
+#[test]
+fn a_let_that_names_itself_is_unknown() {
+    one(&body("  let b = b;\n  if b == 'a' {\n  }"), "C002", 2);
+    one(&body("  let b = b;\n  match b {\n    'a' => { }\n    _ => { }\n  }"), "C002", 2);
+    one(&body("  let a = b;\n  let b = a;\n  if a == 'a' {\n  }"), "C002", 2);
+}
+
+const CHARACTERS: &str = "fn f(read t: Text, n: Int) -> Int requires len(t) > n && n >= 0 example f(\"ab\", 1) == 1 { \
+    let a = byte_at(t, n); let b = a; let c = b; var count = 0; \
+    if a == 'a' || b != 'b' { count = count + 1; } \
+    match b { 'a' => { return c; } _ => { } } \
+    for d in t { let e = d; if e == 'é' { count = count + c; } } \
+    return count; }";
+
+const PARTS: &str = "struct S { name: Text } fn g(edit out: Text, read s: S, take u: Text) -> Text { \
+    let first = copy(s.name[0..1]); let next = copy(first); append(edit out, u[0..len(next)]); \
+    if next == \"a\" { out = copy(u); } else { append(edit out, to_text(len(u) + 1)); } \
+    let b = byte_at(u, 0); let c = b; if c == '-' && next == \"-\" { return take u; } return take first; }";
+
+/// Programs with up to three tokens replaced, removed, doubled or exchanged, through the
+/// whole checker: no panic, no endless search, and each refusal has a report in the text.
+/// A stack overflow ends the whole test binary, without a report of this test.
+#[test]
+fn changed_tokens_never_stop_the_checker() {
+    let is_name = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
+    let mut rng = Rng::new(1);
+    let mut checked = 0;
+    for program in [CHARACTERS, PARTS] {
+        ok(program);
+        let tokens = vet::lexer::lex(&Source::new("t.vet", program)).tokens;
+        let words: Vec<&str> = tokens.iter().map(|t| &program[t.span.start as usize..t.span.end as usize]).collect();
+        for _ in 0..10_000 {
+            let mut words = words.clone();
+            for _ in 0..=rng.below(3) {
+                let (i, j) = (rng.below(words.len() as u64) as usize, rng.below(words.len() as u64) as usize);
+                match rng.below(20) {
+                    0 => drop(words.remove(i)),
+                    1 => words.insert(i, words[i]),
+                    2 => words.swap(i, j),
+                    3 => words[i] = words[j],
+                    // Often a name for a name, because the others seldom give a program that parses.
+                    _ if is_name(words[i]) && is_name(words[j]) => words[i] = words[j],
+                    _ => {}
+                }
+            }
+            let text = words.join(" ");
+            let Ok(ast) = parse(&Source::new("t.vet", &text)) else { continue };
+            checked += 1;
+            if let Err(r) = check_types(&ast) {
+                assert!(!r.is_empty() && r.iter().all(|r| r.at.start <= r.at.end && r.at.end as usize <= text.len()), "{text}: {r:?}");
+            }
+        }
+    }
+    assert!(checked > 2_000, "only {checked} programs reached the checker");
 }
 
 #[test]

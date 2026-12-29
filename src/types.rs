@@ -106,6 +106,9 @@ pub(crate) struct Checker<'a> {
     scope: Vec<LocalId>,
     /// Locals that already have a C009, or a C021 for their mode.
     c009: HashSet<LocalId>,
+    /// The text of the `byte_at` that a `let` keeps, only for reports. Each `let` finds its
+    /// text before its own name is known, so also `let b = b;` ends.
+    bytes: HashMap<LocalId, typed::ExprId>,
     loops: u32,
 }
 
@@ -129,6 +132,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         locals: vec![],
         scope: vec![],
         c009: HashSet::new(),
+        bytes: HashMap::new(),
         loops: 0,
     };
     c.declare_names();
@@ -776,6 +780,7 @@ impl<'a> Checker<'a> {
             self.locals.clear();
             self.scope.clear();
             self.c009.clear();
+            self.bytes.clear();
             self.loops = 0;
             for (n, p) in f.params.iter().enumerate() {
                 let Local { ty, hold, .. } = self.p.funcs[i].params[n];
@@ -905,12 +910,18 @@ impl<'a> Checker<'a> {
         let s = &ast.stmts[id as usize];
         let kind = match &s.kind {
             StmtKind::Let { is_var, name, init } => {
+                // A `var` can get another number later.
+                let byte = if *is_var { None } else { self.byte_of(*init) };
                 let (init, ty) = self.value(*init);
                 let fix = match self.lookup(&name.name) {
                     Some(l) if self.is_let(l) => format!("choose another name, or declare the first `{0}` with `var` and write `{0} = ..`", name.name),
                     _ => "choose another name".to_string(),
                 };
-                TStmtKind::Let { local: self.add_local(name, ty, *is_var, Hold::Own, &fix), init }
+                let local = self.add_local(name, ty, *is_var, Hold::Own, &fix);
+                if let Some(text) = byte {
+                    self.bytes.insert(local, text);
+                }
+                TStmtKind::Let { local, init }
             }
             StmtKind::Assign { target, value } => {
                 let mut inside = vec![];
@@ -1420,13 +1431,7 @@ impl<'a> Checker<'a> {
     fn byte_of(&self, id: typed::ExprId) -> Option<typed::ExprId> {
         match &self.ast.exprs[id as usize].kind {
             ExprKind::Call { callee, args } if callee.name == "byte_at" && args.len() == 2 => Some(args[0]),
-            ExprKind::Name(n) => {
-                let span = self.locals[self.lookup(n)? as usize].span;
-                self.ast.stmts.iter().find_map(|s| match &s.kind {
-                    StmtKind::Let { is_var: false, name, init } if name.span == span => self.byte_of(*init),
-                    _ => None,
-                })
-            }
+            ExprKind::Name(n) => self.bytes.get(&self.lookup(n)?).copied(),
             _ => None,
         }
     }
@@ -1510,7 +1515,7 @@ impl<'a> Checker<'a> {
             (FLOAT, INT, ExprKind::Float(f)) if f.fract() == 0.0 && *f < 9e15 => Some(format!("write `{f}`")),
             (FLOAT, INT, ExprKind::Float(f)) => Some(format!("write `to_int({})`", float_text(*f))),
             (FLOAT, INT, _) => Some(format!("write `to_int({})`", self.label(id))),
-            (INT | FLOAT | BOOL, TEXT, _) => Some(format!("write `to_text({})`", self.label(id))),
+            (INT | FLOAT | BOOL, TEXT, _) => Some(format!("write `to_text({})`", self.source(id))),
             _ => None,
         }
     }

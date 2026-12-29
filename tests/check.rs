@@ -743,6 +743,8 @@ fn a_fix_for_a_character_keeps_the_meaning() {
         ("t != 'é'", sides("!=", "Text", "Int"), "write `\"é\"`", "t != \"é\"", "example f(\"é\", 5) == false"),
         ("to_text(n) == '5'", sides("==", "Text", "Int"), "write `\"5\"`", "to_text(n) == \"5\"", "example f(\"a\", 5)\n  example f(\"a\", 53) == false"),
         ("n == \"5\"", sides("==", "Int", "Text"), "write `to_text(n)`", "to_text(n) == \"5\"", "example f(\"a\", 5)\n  example f(\"a\", 53) == false"),
+        ("5 == \"5\"", sides("==", "Int", "Text"), "write `to_text(5)`", "to_text(5) == \"5\"", "example f(\"a\", 5)"),
+        ("n % 10 == \"5\"", sides("==", "Int", "Text"), "write `to_text(n % 10)`", "to_text(n % 10) == \"5\"", "example f(\"a\", 15)\n  example f(\"a\", 53) == false"),
         ("\"-\" != n", sides("!=", "Text", "Int"), "write `to_text(n)`", "\"-\" != to_text(n)", "example f(\"a\", 45)"),
         // The text of a number never is a letter, so only a character can be meant.
         ("n == \"x\"", sides("==", "Int", "Text"), "write `'x'` if `n` is the number of a character", "n == 'x'", "example f(\"a\", 120)"),

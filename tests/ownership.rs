@@ -820,7 +820,7 @@ fn edit_is_repeated_in_the_call() {
 fn append_checks_its_arguments() {
     ok(&edits("  append(edit u.name, \"a\"); append(edit a[0], a[1] ); ").replace("a[1] )", "u.name)"));
     one(&edits("  append(edit n2, \"a\");"), "C003", 3, "expected `Text`, found `Int`", "");
-    one(&edits("  append(edit u.name, 5);"), "C003", 3, "expected `Text`, found `Int`", "write `to_text(..)`");
+    one(&edits("  append(edit u.name, 5);"), "C003", 3, "expected `Text`, found `Int`", "write `to_text(5)`");
     one(&edits("  append(edit u.name);"), "C003", 3, "`append` takes 2 arguments, found 1", "write `append(edit text, more)`");
     one(&edits("  let x = append(edit u.name, \"a\");"), "C003", 3, "this gives no value, because the function has no result type", "");
     one(&edits("  append(edit u.name, take u2);").replace("var n2", "var u2 = \"\"; var n2"), "C021", 3, "`append` only looks at `u2`, so `take` would throw it away", "remove `take`");
