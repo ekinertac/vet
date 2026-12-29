@@ -971,7 +971,6 @@ fn edit_overlaps_another_argument() {
         ("append(edit u.name, u.name);", "`edit u.name` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
         ("grow(edit u.name, u.name);", "`edit u.name` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
         ("trim(edit x, eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
-        ("trim(edit x, cut(edit x));", "`edit x` and `edit x` overlap in this call", LET_FIRST),
         // The function looks at `x` before the change, so the inner result cannot come first.
         ("let y = mix(x, cut(edit x));", "`edit x` and `x` overlap in this call", "store `copy(x)` in a `let` first"),
         ("let y = mix(u.name, change_user(edit u));", "`edit u` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
@@ -979,18 +978,81 @@ fn edit_overlaps_another_argument() {
         // For `edit` the type does not matter.
         ("two(edit n2, edit n2);", "`edit n2` and `edit n2` overlap in this call", "use two different variables"),
         ("pay(edit u, edit u, 5);", "`edit u` and `edit u` overlap in this call", "use two different variables"),
-        ("let y = plus(edit n2, bump(edit n2));", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
-        ("let y = plus_first(bump(edit n2), edit n2);", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
-        ("let y = all(edit xs, 1, bump(edit xs[0]));", "`edit xs[0]` and `edit xs` overlap in this call", LET_FIRST),
+        ("let y = plus(edit xs[0], bump(edit xs[1]));", "`edit xs[1]` and `edit xs[0]` overlap in this call", LET_FIRST),
+        ("let y = plus(edit xs[0], change(edit xs));", "`edit xs` and `edit xs[0]` overlap in this call", LET_FIRST),
+        ("trim(edit users[0].name, cut(edit users[1].name));", "`edit users[1].name` and `edit users[0].name` overlap in this call", LET_FIRST),
+        // The nested call is right, and the look is the mistake.
+        ("let y = three(edit x, x, cut(edit x));", "`edit x` and `x` overlap in this call", "store `copy(x)` in a `let` first"),
+        ("let y = three_last(cut(edit x), x, edit x);", "`edit x` and `x` overlap in this call", LET_FIRST),
+        ("trim(edit x, cut(edit x) + eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
+        ("trim(edit u.name, eat_user(take u));", "`take u` and `edit u.name` overlap in this call", "write `eat_user(copy(u))`"),
         // Two elements.
         ("pay(edit users[0], edit users[1], 5);", "`edit users[1]` and `edit users[0]` overlap in this call", "pass `edit users` and both indexes"),
         ("two(edit xs[n], edit xs[1]);", "`edit xs[1]` and `edit xs[n]` overlap in this call", "pass `edit xs` and both indexes"),
         ("two(edit l.sizes[0], edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l.sizes[0]` overlap in this call", "pass `edit l.sizes` and both indexes"),
         ("let y = load_and(edit l, edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l` overlap in this call", "pass `edit l` once"),
     ] {
-        let more = "fn mix_last(n: Int, read t: Text) -> Int {\n  return n + len(t);\n}\nfn change_user(edit u: User) -> Int {\n  u.age = 1;\n  return 1;\n}\nfn plus(edit a: Int, b: Int) -> Int {\n  a = b;\n  return b;\n}\nfn plus_first(b: Int, edit a: Int) -> Int {\n  a = b;\n  return b;\n}\nfn load_and(edit l: Load, edit n: Int) -> Int {\n  l.note = \"\";\n  n = 1;\n  return n;\n}\n";
-        one(&(edits(&format!("  var x = make();\n  {call}")) + more), "C018", 4, message, fix);
+        one(&(edits(&format!("  var x = make();\n  {call}")) + TWO_USES), "C018", 4, message, fix);
     }
+}
+
+/// Functions that get a value with `edit` and something else from the same value.
+const TWO_USES: &str = "\
+fn mix_last(n: Int, read t: Text) -> Int {
+  return n + len(t);
+}
+fn change_user(edit u: User) -> Int {
+  u.age = 1;
+  return 1;
+}
+fn plus(edit a: Int, b: Int) -> Int {
+  a = b;
+  return b;
+}
+fn plus_first(b: Int, edit a: Int) -> Int {
+  a = b;
+  return b;
+}
+fn load_and(edit l: Load, edit n: Int) -> Int {
+  l.note = \"\";
+  n = 1;
+  return n;
+}
+fn three(edit t: Text, read more: Text, n: Int) -> Int {
+  append(edit t, more);
+  return n;
+}
+fn three_last(n: Int, read more: Text, edit t: Text) -> Int {
+  append(edit t, more);
+  return n;
+}
+";
+
+/// Issue 49 and row H1c: a nested call that edits the same value is over before the outer
+/// call gets it.
+#[test]
+fn a_nested_call_can_edit_the_same_value() {
+    for call in [
+        "let y = plus(edit n2, bump(edit n2));",
+        "let y = plus(edit n2, bump(edit n2) + bump(edit n2));",
+        "let y = plus_first(bump(edit n2), edit n2);",
+        "let y = plus(edit n2, plus(edit n2, bump(edit n2)));",
+        "let y = all(edit xs, xs[0], bump(edit xs[0]));",
+        "let y = all(edit xs, change(edit xs), xs[1]);",
+        "trim(edit x, cut(edit x));",
+        "trim(edit x, len(x) + cut(edit x) + len(x));",
+        "push(edit x, 'a' + cut(edit x));",
+        "append(edit x, to_text(cut(edit x)));",
+        "append(edit u.name, to_text(change_user(edit u)));",
+        "pay(edit u, edit users[0], cut(edit u.name));",
+        "let y = three(edit x, copy(x), cut(edit x));",
+        "let y = plus(edit n2, match bump(edit n2) { 1 => 2, _ => bump(edit n2) });",
+        // The index of the other place is a nested call.
+        "two(edit n2, edit xs[bump(edit n2)]);",
+    ] {
+        ok(&(edits(&format!("  var x = make();\n  {call}")) + TWO_USES));
+    }
+    ok(&with_edits("fn f(edit t: Text, edit n: Int) {\n  trim(edit t, cut(edit t) + bump(edit n));\n  push(edit t, bump(edit n) + bump(edit n));\n}\n"));
 }
 
 #[test]
@@ -1612,11 +1674,11 @@ const CUTS: Group = Group {
         (2, 0, Writer::renew_from_cut),
         (1, 0, Writer::cut_and_change),
         (1, 0, Writer::cut_and_take),
-        (3, 1, Writer::match_text),
+        (1, 1, Writer::match_text),
     ],
     gives: &[
-        (TEXT, 2, 1, |w, depth| w.text_value(TEXT, depth)),
-        (INT, 2, 1, |w, depth| w.text_value(INT, depth)),
+        (TEXT, 1, 1, |w, depth| w.text_value(TEXT, depth)),
+        (INT, 1, 1, |w, depth| w.text_value(INT, depth)),
         (TEXT, 3, 0, |w, _| Some(format!("make_mixed({})", w.give(INT, 0)))),
         (INT, 1, 0, Writer::byte),
     ],
@@ -1975,6 +2037,10 @@ fn risky_number(n: Int) -> Int
   }
   return n % 100;
 }
+fn mix_in(edit n: Int, more: Int) -> Int {
+  n = (n * 3 + more) % 100;
+  return n;
+}
 fn risky_big(edit b: Big, n: Int) -> Int
   errors E
 {
@@ -2289,7 +2355,8 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 38] = [
+const SHAPES: [&str; 39] = [
+    "a nested `edit` of what the outer call edits",
     "a `match` on a text",
     "a `match` on a part of a text",
     "a `match` on a text that it takes",
@@ -2462,7 +2529,10 @@ struct Writer {
     looked: Vec<usize>,
     /// Variables that a call around this point has as `edit`. Nothing owned can look at
     /// them, but a plain part can still be read.
-    held: Vec<usize>,
+    /// Each with whether its place has no index: then a nested call can edit it too.
+    held: Vec<(usize, bool)>,
+    /// How many of these belong to calls around the one that is written now.
+    outer: usize,
     /// Variables that get a new value for a field: their `edit` is right, and `take` not.
     /// All `edit` parameters, while the values of a way out are written.
     kept: Vec<usize>,
@@ -2515,6 +2585,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         near: vec![],
         looked: vec![],
         held: vec![],
+        outer: 0,
         kept: vec![],
         target: None,
         waiting: 0,
@@ -2598,7 +2669,7 @@ impl Writer {
             fit.retain(|i| !self.looked.contains(i));
         }
         if !is_plain(ty) && !self.held.is_empty() && !self.one_in(40) {
-            fit.retain(|i| !self.held.contains(i));
+            fit.retain(|i| self.held.iter().all(|h| h.0 != *i));
         }
         // `x.name = same(take x.name);` is right, and with `take x` it is not.
         if to_take && !self.one_in(20) {
@@ -2693,7 +2764,8 @@ impl Writer {
     /// The variables that `edit` can stand before, each with the steps to a part of the
     /// type. Without `free`, also those that the rules forbid at this point.
     fn editable(&self, ty: TyId, free: bool) -> Vec<(usize, &'static str)> {
-        let is_free = |i: usize| !free || ![&self.looked, &self.held, &self.locked].iter().any(|l: &&Vec<usize>| l.contains(&i));
+        let is_held = |i: usize| self.held.iter().enumerate().any(|(n, h)| h.0 == i && !(h.1 && n < self.outer));
+        let is_free = |i: usize| !free || !self.looked.contains(&i) && !self.locked.contains(&i) && !is_held(i);
         let mut fit = vec![];
         for (i, v) in self.vars.iter().enumerate().filter(|(i, v)| v.can_change && is_free(*i)) {
             if v.ty == ty {
@@ -2724,13 +2796,24 @@ impl Writer {
         if !steps.is_empty() {
             self.shapes.insert("an `edit` of a part");
         }
-        self.held.push(i);
+        if self.held.iter().take(self.outer).any(|h| *h == (i, true)) {
+            self.shapes.insert("a nested `edit` of what the outer call edits");
+        }
+        self.held.push((i, !steps.contains('[')));
         format!("{NEEDED}edit {place}")
     }
 
     /// A call that gives this type, with its error handled. With `takes`, a `take` or
     /// `edit` of a variable stands somewhere in its arguments, if the writer finds one.
     fn call(&mut self, ty: TyId, depth: u32, takes: bool) -> Option<String> {
+        let outer = std::mem::replace(&mut self.outer, self.held.len());
+        let call = self.call_inside(ty, depth, takes);
+        self.outer = outer;
+        call
+    }
+
+    /// `call`, after it has marked where its own `edit` arguments begin.
+    fn call_inside(&mut self, ty: TyId, depth: u32, takes: bool) -> Option<String> {
         let is_change = |(ty, hold): &(TyId, Hold)| *hold == Hold::Edit || *hold == Hold::Own && !is_plain(*ty);
         let fit: Vec<usize> = (0..self.sigs.len())
             .filter(|i| self.sigs[*i].ret == ty && (!takes || self.sigs[*i].params.iter().any(is_change)))
@@ -3162,10 +3245,13 @@ impl Writer {
     /// Always breaks O8 with an `edit`: two arguments, two operands, or an index of the
     /// variable that changes. `change_and_read` has the form for a `match`.
     fn edit_and_look(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(18) {
+        if !self.one_in(14) {
             return None;
         }
-        let ty = if self.forms.options && self.one_in(4) { MAYBE } else { self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]) };
+        // A nested `edit` next to an outer place with an index. Only this form shows the
+        // loss of that part of the rule, so it needs its own share.
+        let has_index = self.one_in(4);
+        let ty = if has_index { NAMES } else if self.forms.options && self.one_in(4) { MAYBE } else { self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]) };
         let fit = self.editable(ty, true);
         let fit: Vec<_> = fit.into_iter().filter(|f| !f.1.contains('[')).collect();
         if fit.is_empty() {
@@ -3174,6 +3260,7 @@ impl Writer {
         let (i, steps) = self.pick(&fit);
         let x = format!("{}{steps}", self.vars[i].name);
         let text = match (ty, self.rng.below(6)) {
+            _ if has_index => format!("print(grow(edit {x}[0], renewed(edit {x}[1])));\n"),
             (TEXT, 0) => format!("print(grow(edit {x}, {x}));\n"),
             (TEXT, 1) => format!("print(cut({x}, edit {x}));\n"),
             (TEXT, 2) => format!("two(edit {x}, edit {x});\n"),
@@ -3447,7 +3534,7 @@ impl Writer {
         let (mut cases, mut ways) = (vec![], vec![]);
         // Most texts of these programs are short and have only digits.
         for (at, texts) in [["0", "1", "2"], ["3", "-", "ab"], ["", "4", "10"], ["_"; 3]].iter().enumerate() {
-            if at < 3 && self.one_in(3) {
+            if at < 3 && self.one_in(2) {
                 continue;
             }
             self.ways = before.clone();

@@ -915,6 +915,44 @@ fn bump_twice_in_one_expression() {
     assert_eq!(out, "7\n445\nfalse\n8\n12\n");
 }
 
+/// Issue 49 and row H1c: the outer call gets the value after all nested calls have changed
+/// it. A `?` keeps what they did, and the outer call does not run.
+#[test]
+fn nested_edits_of_the_same_value() {
+    let functions = "fn add(edit n: Int, m: Int) -> Int {\n  n = n * 10 + m;\n  return n;\n}\nfn add_last(m: Int, edit n: Int) -> Int {\n  n = n * 10 + m;\n  return n;\n}\n\
+        fn extend(edit t: Text, n: Int) {\n  append(edit t, to_text(n));\n}\nfn renewed(edit t: Text) -> Text {\n  let old = take t;\n  t = \"new\";\n  return old;\n}\n\
+        fn swap_in(edit t: Text, take new: Text) -> Text {\n  let old = take t;\n  t = take new;\n  return old;\n}\nfn huge(edit t: Text) -> Text {\n  while len(t) < 5000 {\n    append(edit t, \"0123456789\");\n  }\n  return \"end\";\n}\n\
+        fn whole(edit s: Pair, n: Int) {\n  s = make_pair(s.n * 100 + n);\n}\n\
+        fn twice(edit n: Int, edit t: Text) -> Int\n  errors E\n{\n  extend(edit t, grow(edit t));\n  return add(edit n, next(edit n)? + next(edit n)?);\n}\n\
+        fn hold(edit t: Text, take more: Text, n: Int) {\n  append(edit t, more);\n  extend(edit t, n);\n}\nfn next_length(edit t: Text) -> Int\n  errors E\n{\n  append(edit t, \"!\");\n  if len(t) > 4 {\n    fail E.Stop { at: len(t) };\n  }\n  return len(t);\n}\n\
+        fn holds(edit t: Text) -> Int\n  errors E\n{\n  hold(edit t, make_text(8), next_length(edit t)?);\n  hold(edit t, make_text(9), next_length(edit t)?);\n  return 0;\n}\n\
+        fn store(edit xs: [Int; 100], was: [Int; 100], n: Int) -> Int {\n  xs[0] = xs[0] + 1;\n  return was[0] * 10000 + n;\n}\nfn store_late(n: Int, was: [Int; 100], edit xs: [Int; 100]) -> Int {\n  xs[0] = xs[0] + 1;\n  return was[0] * 10000 + n;\n}\n";
+    let out = edits(
+        "H1c",
+        functions,
+        "  var n = 1;\n  print(add(edit n, bump(edit n)));\n  print(add(edit n, bump(edit n) - bump(edit n)));\n  print(add_last(bump(edit n), edit n));\n  print(add(edit n, n + bump(edit n) + n));\n  \
+         var t = make_text(5);\n  extend(edit t, grow(edit t));\n  print(t);\n  push(edit t, '0' + grow(edit t));\n  print(t);\n  append(edit t, renewed(edit t));\n  print(t);\n  \
+         print(swap_in(edit t, renewed(edit t)));\n  print(t);\n  append(edit t, huge(edit t));\n  print(len(t));\n  \
+         var s = make_pair(4);\n  append(edit s.out, shorten(edit s));\n  print(s.out);\n  whole(edit s, bump(edit s.n));\n  print(s.out);\n  whole(edit s, len(shorten(edit s)));\n  print(s.n);\n  \
+         var k = 5;\n  t = \"a\";\n  print(twice(edit k, edit t) catch {\n    E.Stop { at } => at,\n  });\n  print(t);\n  k = 1;\n  print(twice(edit k, edit t) catch {\n    E.Stop { at } => at * 100,\n  });\n  print(k);\n  \
+         t = make_text(6);\n  print(holds(edit t) catch {\n    E.Stop { at } => at,\n  });\n  print(t);\n  \
+         var board = [1; 100];\n  print(store(edit board, board, change(edit board)));\n  print(board[0]);\n  print(store_late(change(edit board), board, edit board));\n  print(board[0]);",
+    );
+    assert_eq!(out, "22\n239\n2640\n34332\n5xy3\n5xy3xy6\nnew5xy3xy6\nnew\nnew5xy3xy6\n5003\n71\n606\n60701\n37\naxy3\n-100\n-1\n5\n6!82!\n11001\n1002\n20022002\n2003\n");
+}
+
+/// A bug in the nested call stops the program before the outer one. A contract of the outer
+/// call sees the value after the nested one.
+#[test]
+fn bugs_around_a_nested_edit() {
+    let functions = "pub fn need(edit n: Int, m: Int)\n  effects Console\n  requires n > 1\n{\n  print(m);\n}\nfn down(edit n: Int) -> Int {\n  n = n - 1;\n  return 7 / n;\n}\n";
+    let program = |n: u32| format!("{functions}{}", main_with(&format!("  var n = {n};\n  need(edit n, down(edit n));\n  need(edit n, down(edit n));")));
+    let nested = report("nested-bug", &program(1));
+    assert!(nested.starts_with("error R002"), "{nested}");
+    let outer = report("nested-contract", &program(3));
+    assert!(outer.starts_with("error R012") && outer.contains("  value     n = 1\n"), "{outer}");
+}
+
 /// The only owned variable is the parameter, and only one way out of the loop has taken
 /// it. The other way frees it, because the code after the loop gives it a new value.
 #[test]

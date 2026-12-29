@@ -713,7 +713,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             // The rule uses the names of the called function. The caller may not
             // have them, or may use them for other values.
             let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
-            let used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
+            let mut used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
+            used.sort_by_key(|a| gets_whole(p, *a));
             // Before the call, the argument `take x` or `edit x` is still `x`.
             let given = |a: ExprId| match &p.exprs[a as usize].kind {
                 TExprKind::Take(x) => text(*x),
@@ -811,6 +812,12 @@ fn is_seen(p: &Program, e: ExprId) -> bool {
     is_it || children(p, e).into_iter().any(|c| is_seen(p, c))
 }
 
+/// Whether this is an argument `edit x` or `edit x.name`, without an index that runs in its
+/// turn.
+fn gets_whole(p: &Program, e: ExprId) -> bool {
+    matches!(&p.exprs[e as usize].kind, TExprKind::Edit { place, init: None } if place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_))))
+}
+
 /// Finds `id` in these expressions, at any depth, and adds what surely runs before it. With
 /// `is_choice`, the expressions after the first one are cases, and only one of them runs.
 fn runs_before(p: &Program, exprs: &[ExprId], is_choice: bool, id: ExprId, out: &mut Vec<ExprId>) -> bool {
@@ -818,7 +825,10 @@ fn runs_before(p: &Program, exprs: &[ExprId], is_choice: bool, id: ExprId, out: 
         let mark = out.len();
         out.extend(&exprs[..if is_choice { i.min(1) } else { i }]);
         let has_cases = matches!(p.exprs[*e as usize].kind, TExprKind::Match { .. } | TExprKind::Catch { .. });
-        if *e == id || runs_before(p, &children(p, *e), has_cases, id, out) {
+        let mut inside = children(p, *e);
+        // A call gets the variable of an `edit` after all other arguments (O8.1).
+        inside.sort_by_key(|c| gets_whole(p, *c));
+        if *e == id || runs_before(p, &inside, has_cases, id, out) {
             return true;
         }
         out.truncate(mark);

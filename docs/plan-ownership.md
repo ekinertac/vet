@@ -140,7 +140,9 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 
 **O8. Overlap (C018).** Compare two paths step by step from the variable. They are different only if a step is a field and the names differ. Two indexes always count as equal, so `a[0]` and `a[1]` overlap, while `xs[i].name` and `xs[j].size` do not. A path overlaps its own beginning: `s` and `s.a`. These are errors:
 
-1. **Arguments of one call.** An `edit` argument, or an argument that looks at an owned place, overlaps an `edit` or a `take` in any other argument, at any depth and in any order. The type does not matter for the `edit`: `f(edit n, bump(edit n))` is an error too. An `edit` argument also cannot overlap an argument that looks at an owned place.
+1. **Arguments of one call.** An `edit` argument, or an argument that looks at an owned place, overlaps an `edit` or a `take` in any other argument, at any depth and in any order. The type does not matter for the `edit`: `two(edit n, edit n)` is an error too. An `edit` argument also cannot overlap an argument that looks at an owned place.
+   - **Exception for nested calls (issue 49).** An `edit` argument whose place has only fields does not overlap an `edit` inside a nested call in another argument: `push(edit t, 'a' + cut(edit t))`, `f(edit n, bump(edit n))` and `f(edit s.a, change(edit s))` are right. Both engines find the outer place after all other arguments, and the nested call is over by then, so the outer call sees what it did. In C, the outer argument is only a pointer to the variable, and nothing of the value is read before the call. An index in the outer place is checked in its turn, and the nested call could make it wrong, so `f(edit a[0], change(edit a))` stays C018. A nested `take` stays C018 too, because it leaves no value for the outer call. An argument that only looks at the owned value overlaps the outer `edit` as before.
+   - **A way out in the nested call.** After an error that `?` passes on, the changes of the nested call stay, and the outer call does not run. A bug in the nested call stops the program before the outer call. A `requires` of the outer call sees the value after the nested one, so its fix says "store `bump(edit n)` in a `let` first, then check ..".
 2. **Operands.** One side of an operator looks at an owned place, and the other side contains an `edit` or a `take` that overlaps it: `rows[0] == cut(edit rows)`.
 3. **Inside a path.** An index or an end of a part contains an `edit` or a `take` that overlaps the base: `xs[grow(edit xs)]`, `xs[0..grow(edit xs)]`. The same for the value of an assignment whose target has an index: `xs[i] = pop_one(edit xs);`, `rows[0].name = eat(take rows);`. A target with only fields is fine, because it is found after the value: `s.a = g(edit s);`.
 4. **Inside a `for` or a `match`** that looks at a place: an `edit`, a `take` or an assignment that overlaps the place. For a `match` only if the case has a name for an owned field, because plain fields are already copied. A `return` of exactly the whole variable, as in `return xs;` inside `for x in xs`, is fine, because nothing reads `x` after it.
@@ -220,7 +222,7 @@ Fixes for C018. The first row that fits is used:
 | two elements | `transfer(edit a[i], edit a[j], 5);` | see the next table | A5 |
 | two equal places | `tr(edit n, edit n);` | "use two different variables" | A5 |
 | a look before an inner `edit` | `t == cut(edit t)`, `f(names, cut(edit names));` | "store `copy(t)` in a `let` first". The inner result in a `let` would change what the look sees | A5 |
-| another inner `edit` | `cut(edit t) == t`, `f(edit n, bump(edit n));`, `xs[change(edit xs)]` | "store the inner result in a `let` first" | A5 |
+| another inner `edit` | `cut(edit t) == t`, `f(edit a[0], change(edit a));`, `xs[change(edit xs)]` | "store the inner result in a `let` first" | A5 |
 | a direct `edit` and a look | `append(edit t, t);` | "store `copy(t)` in a `let` first" | A5 |
 | a change in a loop over a text | `for c in t { append(edit t, "x"); }` | "loop over `copy(t)`". A loop over `0..len(t)` would turn characters into bytes | A6 |
 | a change in a loop over a list or array | `for p in players { push(edit players, make()); }` | "loop over `0..len(players)` and use the index" | A9 |
@@ -293,7 +295,7 @@ Each program of the review and each program that I found was tested against the 
 | --- | --- | --- | --- | --- |
 | H1a | `f(edit xs, eat(take xs));` | C018 | O8.1 | A5 |
 | H1b | `rename(edit xs[0], cut(edit xs));` | C018 | O8.1 | A8 |
-| H1c | `f(edit n, bump(edit n));` and `f(bump(edit n), edit n);` | C018, also for a plain `n` | O8.1 | A5 |
+| H1c | `f(edit n, bump(edit n));` and `f(bump(edit n), edit n);` | Same: the outer call gets `n` after the nested one, also for an owned value | O8.1 | A5 |
 | H1d | `f(names, eat(take names));` | C018: the first argument looks. Fix "write `eat(copy(names))`" | O8.1 | A2 |
 | H1e | `push(edit xs, xs[0]);` with a plain struct of 40 bytes | Same: the element is copied before the list grows | O10, I2 | A8 |
 | H1f | `show(names[0], take names)` with `[Text; 3]`, and `f(s.name, eat(take s))` | C018 | O8.1 | A4 |
@@ -447,13 +449,14 @@ What later tasks add to the generator: A4 structs with two owned fields and one 
 
 **Interfaces, consumes:** `Hold`, `OwnPath`, `check_owned`, `changes` from A2, `overlaps` from A4. **Produces:** `TExprKind::Edit(Place)`, only as an argument, and `Builtin::Append`. In C: `vet_grow`, which gets the size of one element as an argument. A5 uses it with 1 byte for `append`, and A8 with the size of each element type. An `edit` with a made value (O12) is a hidden `var` of the example.
 
-- [ ] **Step 1:** Write failing compile error tests: each C018 text of O8, `edit_needs_a_var` (C009), `edit_is_repeated_in_the_call` (C021), `different_fields_do_not_overlap`, `elements_overlap_and_their_fields_do_not`, `plain_arguments_do_not_overlap` (`f(edit board, board[0], len(board))`), `edit_parameter_is_complete_at_each_way_out`, `contract_cannot_edit` (C012), and the compile errors of the rows H1a (with a text), H1c, H1g, F1, F3, F5 and N10.
+- [ ] **Step 1:** Write failing compile error tests: each C018 text of O8, `edit_needs_a_var` (C009), `edit_is_repeated_in_the_call` (C021), `different_fields_do_not_overlap`, `elements_overlap_and_their_fields_do_not`, `plain_arguments_do_not_overlap` (`f(edit board, board[0], len(board))`), `edit_parameter_is_complete_at_each_way_out`, `contract_cannot_edit` (C012), and the compile errors of the rows H1a (with a text), H1g, F1, F3, F5 and N10.
 - [ ] **Step 2:** Write failing tests for both engines: `edit_changes_a_plain_array_in_place`, `edit_of_a_field_and_an_element`, `edit_is_kept_after_an_error` (the function changes the text, fails, and the `catch` prints the change), `new_value_from_the_old_one` (`x = f(take x)`, `x = f(edit x)`, `s.a = g(edit s)`), `operands_are_read_from_left_to_right` (`n + bump(edit n)`, `f(n, bump(edit n))`, `f(board, change(edit board))` with an array of 100 numbers), `bump_twice_in_one_expression`, `example_with_edit`, `append_to_a_literal`, and the rows H5a, H5c, H6c, N1, N11 and N13.
 - [ ] **Step 3:** `compare_calls` in `tests/native.rs` puts each `edit` argument into a `var` and prints it after the call, also after a `catch`. The interpreter side gets the same program, so nothing else changes.
 - [ ] **Step 4:** Run them. Expected: fail. Implement. Correct the headers of `interp.rs` and `emit_c.rs`, and the comment in `Emitter::assign` about the half-built target. An `edit` parameter can change in the body, so `from_params` in `verify.rs` must answer false for it, and no `fix` may suggest a `requires` from its changed value.
 - [ ] **Step 5:** Write `edit_does_not_copy`: a loop calls a user function that does `append(edit s.out, "x")`, with a limit of 10 million steps. 40,000 rounds take less than 3 times as long in the interpreter as 20,000, and exactly 2 times the steps, plus or minus 100. The time is compared only in `cargo test --release`, the steps always.
 - [ ] **Step 6:** Extend the random programs with `edit`. Run 500 accepted programs in the test and 50,000 by hand. As in step 4 of A3, switch off the temporary of O10 once: the test must fail. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 - [x] **Step 7:** `push(edit text, c)` with R010. Tests `push_adds_a_character` (1 to 4 bytes) and `push_refuses_a_number_without_a_character` (55296, 1114112 and -1). Commit.
+- [x] **Step 8 (issue 49):** the exception of O8.1 for a nested call with `edit`. Tests `a_nested_call_can_edit_the_same_value`, `nested_edits_of_the_same_value` (row H1c, with texts, structs, `Int`, a large plain array and `?`) and `bugs_around_a_nested_edit`. Commit.
 
 ### Task A6: Parts of a text and characters
 

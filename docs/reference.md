@@ -1,6 +1,6 @@
 # Vet language reference
 
-Vet is a small, strict language that looks like Rust. A program is one file that ends in `.vet`. `vet check` finds compile errors, then runs each function with generated inputs to find bugs. If a feature is not in this text, Vet does not have it.
+Vet is a small, strict language that looks like Rust. A program is one `.vet` file. `vet check` finds compile errors, then runs each function with generated inputs to find bugs. If a feature is not in this text, Vet does not have it.
 
 ## A complete program
 
@@ -94,14 +94,14 @@ total
 
 - There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
-- Return a result with `return`: the last expression is not the result.
+- Return a result with `return`, not as the last expression.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
 - Only a `var` and an `edit` parameter can change. Copy another parameter, loop counter or pattern name first: `var rest = amount;`.
 - A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
 - A pattern binds a field under its own name: `Kind.Bulk { percent_off: p }` is an error, and nothing else with the name `percent_off` can be visible there.
 - `print` takes one value and always adds a newline. The function and all its callers need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
-- `Int` is the only integer type, also for an index.
+- `Int` is the only integer type, also for indexes.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
 - There is no `&`, `String` or lifetime, but `read`, `edit` and `take`: see Text.
 - Lists come in a later version. Some names are already reserved, so choose others for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
@@ -151,15 +151,15 @@ pub fn main()
 ```
 
 - An owned parameter needs `read`, `take` or `edit` (next section). `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
-- To give a variable away, write `take name`, also in `let` and `=`. To keep it, write `copy(name)`. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
-- After `take name`, the variable is gone (C017) until a `var` gets a new value. In a loop, give it a new value before the next round.
+- `let` and `=` also need `take name`, or `copy(name)` to keep the variable. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
+- After `take name`, the variable is gone (C017) until a `var` gets a new value, also in the next round of a loop.
 - A `read` parameter cannot be given away. Return `copy(name)`.
 - `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop over a text.
-- `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test whether `t` starts with `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
+- `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
 - After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
-- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`), and there is no `t[i]` for texts. Instead of `+`, use `append`.
+- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`). Instead of `t[i]` and `+`, use `byte_at` and `append`.
 
 ## Changing a value of the caller
 
@@ -193,7 +193,7 @@ pub fn main()
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
 - An `edit` parameter needs a value at each `return`, `fail` and `?`: after `take name`, assign a new one first (C017).
-- While a call edits or takes a value, no other argument can edit, take or look at it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values are copied first, so `add(edit n, n)` is right. The two sides of `==` follow the same rule. An index cannot edit its own array, and a `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the array and both indexes.
+- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `add(edit n, next(edit n))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own array, and a `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the array and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
 
 ## Expressions
@@ -214,7 +214,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 | `len(x)` | `Int`: the elements of an array, or the bytes of a text |
 | `byte_at(t, i)` | `Int`: the byte at position `i` of a text |
 | `copy(x)` | A new owned value with the same content |
-| `append(edit a, b)` | No result. Adds the text `b` to the end of the text `a`. |
+| `append(edit a, b)` | No result. Adds the text `b` to the end of `a`. |
 | `push(edit t, c)` | No result. Adds the character with the number `c`. |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as `print` shows it |
 | `sqrt(x)` | `Float` from `Float` |
@@ -225,8 +225,8 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 
 - `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over the elements of an array or count down. An `edit` in a `while` condition runs in each round.
 - `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
-- A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
-- A `match` covers all cases. On `Int` and texts it needs `_`. Put `_` last.
+- In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
+- A `match` covers all cases, on `Int` and texts with `_`. Put `_` last.
 
 Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only. `vet run` needs `fn main()` without parameters, result or errors.
 
@@ -257,7 +257,7 @@ An **error** is an expected failure. A call that can fail needs one of these, an
 - `?` passes the error to the caller. The function with the `?` declares the error too. Each call needs its own: `take_one(take_one(stock)?)?`.
 - `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, without `return` or `fail`. On a call without a result, each case is such a call too: `E.A => print("empty"),`.
 
-A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the run in `vet check`. A native program stops with exit code 101, but checks fewer contracts (see above).
+A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the run in `vet check`. A native program stops with exit code 101.
 
 ## How to pass `vet check`
 
@@ -288,9 +288,9 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 `at` is the place of the problem. `value` lines show the values there and the generated input. `created` is the place that made the bad value. `blame` is the function to correct, or `caller` when the function in `at` made a bad call. `fix` says what to change. `replay` runs the same input again.
 
-- An **error** must be corrected.
+- Correct each **error**.
 - A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
-- A **note** (N codes) means that something was not tested well.
+- A **note** (N codes): something was not tested well.
 
 ## Commands
 
@@ -332,7 +332,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C015 | Bad or missing `main` |
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
-| C018 | One expression looks at a value and takes or edits it, or a `match` case changes what it looks at |
+| C018 | A value is taken or edited while something else uses it |
 | C019 | The type of `Option.None` is not known |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |

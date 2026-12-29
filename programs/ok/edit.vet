@@ -54,6 +54,13 @@ fn next(edit q: Queue) -> Int
   return first;
 }
 
+// Both calls of `next` are over before `add` gets `q`.
+fn join_two(edit q: Queue)
+  errors QueueError
+{
+  add(edit q, next(edit q)? + next(edit q)?)?;
+}
+
 fn trade(edit a: Int, edit b: Int) {
   let kept = a;
   a = b;
@@ -181,4 +188,18 @@ pub fn main()
   flip(edit on, edit x);
   print(on);
   print(x);
+
+  // The second round takes the last number out, and then `next` fails.
+  q = new_queue();
+  while q.size < 2 {
+    add(edit q, 20 + q.size) catch {
+      _ => print("full"),
+    };
+  }
+  for round in 0..2 {
+    join_two(edit q) catch {
+      _ => print("empty"),
+    };
+    print(q.log);
+  }
 }

@@ -33,9 +33,10 @@
 //   change such a parameter, and the caller waits, so nobody sees the difference.
 // - An `edit` parameter is a pointer to the variable of the caller for each type, also for
 //   an Int. `place` writes the argument, and never a temporary, which would lose the
-//   change. All pointers are `restrict`: no two arguments of a call have the same value,
-//   because of C018 and the temporaries above. A mistake there shows only in optimized
-//   code, and no sanitizer finds it.
+//   change. Nothing reads the value before the call, because a nested call in another
+//   argument can change it first. All pointers are `restrict`: no two arguments of a call
+//   have the same value, because of C018 and the temporaries above. A mistake there shows
+//   only in optimized code, and no sanitizer finds it.
 //
 // Names in C:
 //   v_NAME        function, field or variant of the user

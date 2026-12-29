@@ -28,7 +28,10 @@
 // `edit`: the function can take an `edit` parameter like its own variable, but never
 // frees it, and must give it a value before each way out (`way_out`). The rules about
 // overlap count for an `edit` of a plain value too, because the C output passes a
-// `restrict` pointer. The same `changes` tells the C output what to read early.
+// `restrict` pointer. An `edit` in a nested call is over before the outer call gets its
+// value, so `overlap` allows it next to an `edit` of the same variable. Both engines rely on
+// that order: they find the outer place after all other arguments. The same `changes` tells
+// the C output what to read early.
 //
 // Constraints:
 // - A mistake here is a double free, a leak or a use of freed memory in a native
@@ -1096,7 +1099,9 @@ impl Owner<'_> {
 
     /// C018: an operand edits a place, or looks at an owned one, that another operand
     /// changes. `call` is the call around them. The order does not matter, because a call
-    /// gets all its arguments at the same time. Returns the variables of these places.
+    /// gets all its arguments at the same time. Only an `edit` in a nested call is over
+    /// before that, so it does not count for another `edit`. Returns the variables of these
+    /// places.
     fn overlap(&mut self, operands: &[(ExprId, Use)], call: Option<Span>) -> Vec<LocalId> {
         let mut found = vec![];
         for (i, (e, how)) in operands.iter().enumerate() {
@@ -1106,9 +1111,13 @@ impl Owner<'_> {
             }
             let others = operands.iter().enumerate().filter(|(j, (_, how))| *j != i && *how != Use::Wrong);
             let mut changes = others.flat_map(|(j, (o, how))| changes(self.p, *o, *how == Use::Keep).into_iter().map(move |c| (j, c)));
-            let Some((j, c)) = changes.find(|(_, c)| overlaps(&c.place, &place)) else { continue };
-            found.push(place.local);
             let is_edit = *how == Use::Edit;
+            // `push(edit t, 'a' + cut(edit t))` is right: the nested call is over before the
+            // outer one gets the value. An index would be checked before that call and used
+            // after it. A nested `take` would leave no value for the outer call.
+            let nests = is_edit && place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_)));
+            let Some((j, c)) = changes.find(|(_, c)| overlaps(&c.place, &place) && !(nests && c.is_edit && c.call.is_some())) else { continue };
+            found.push(place.local);
             self.overlapping(&c, &place, is_edit, !is_edit && i < j, if call.is_some() { "call" } else { "comparison" }, call);
         }
         found

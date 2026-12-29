@@ -1168,7 +1168,9 @@ const FIELDS: &str = "struct S { a: Text, b: Text } error E { Named { name: Text
     var whole = take s; for c in whole.b { push(edit whole.a, c); } push(edit whole.b, 'é' + n); if n == 1 { return take whole.a; } \
     let a = take whole.a; whole.a = take a; \
     match whole.a[0..1] { \"a\" => { whole.a = \"\"; } _ => { n = match take whole.a { \"b\" => 1, _ => 2 }; } } \
-    let out = take whole.b; return out; }";
+    add(edit n, add(edit n, n) + n); append(edit whole.b, cut(edit whole.b)); \
+    let out = take whole.b; return out; } \
+    fn add(edit n: Int, m: Int) -> Int { n = n + m; return n; } fn cut(edit t: Text) -> Text { let old = take t; t = \"\"; return old; }";
 
 const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> } fn h(n: Int) -> Option<Int> { return Option.Some { value: n }; } \
     fn g(edit out: Option<Text>, read s: S, take u: Option<Text>, n: Int) -> Option<Text> { \

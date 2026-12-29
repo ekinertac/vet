@@ -281,6 +281,7 @@ fn a_fix_knows_edit() {
 fn a_fix_puts_an_earlier_edit_first() {
     let tools = "fn next(edit n: Int) -> Int {\n  n = 9;\n  return 1;\n}\nfn zero(edit n: Int) -> Int {\n  n = 0;\n  return 1;\n}\nfn most(edit n: Int) -> Int {\n  n = 9223372036854775807;\n  return 1;\n}\n\
         fn less(n: Int, m: Int) -> Int\n  requires n < m\n{\n  return m;\n}\nfn three(a: Int, b: Int, c: Int) -> Int {\n  return a;\n}\n\
+        fn small(edit n: Int, m: Int) -> Int\n  requires n < 5\n{\n  return m;\n}\nfn small_last(m: Int, edit n: Int) -> Int\n  requires n < 5\n{\n  return m;\n}\nfn below(edit n: Int, m: Int) -> Int\n  requires n < m\n{\n  return m;\n}\n\
         fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\nfn loud(take t: Text) -> Int\n  effects Console\n{\n  print(t);\n  return 0;\n}\nfn eat(take t: Text) -> Int {\n  return 0;\n}\n";
     let huge = "100000000000000000000.0";
     let to_int = format!("three(zero(edit n), to_int({huge} + to_float(n)), 1)");
@@ -296,6 +297,11 @@ fn a_fix_puts_an_earlier_edit_first() {
         (&to_int, "R004", "store `zero(edit n)` in a `let` first, then check that `100000000000000000000.0 + to_float(n)` is a number inside the Int range before `to_int`"),
         ("next(edit n) + less(n, 5)", "R012", "store `next(edit n)` in a `let` first, then check `n < m`, where `m` is `5`"),
         ("next(edit m) + less(m, 5)", "R012", "store `next(edit m)` in a `let` first, then check `n < m`, where `n` is `m` and `m` is `5`"),
+        // Issue 49: the outer call gets `n` after the nested one has changed it.
+        ("small(edit n, next(edit n))", "R012", "store `next(edit n)` (`m`) in a `let` first, then check `n < 5`"),
+        ("small_last(next(edit n), edit n)", "R012", "store `next(edit n)` (`m`) in a `let` first, then check `n < 5`"),
+        ("below(edit n, next(edit n))", "R012", "store `next(edit n)` (`m`) in a `let`, and check `n < m` before the call"),
+        ("below(edit n, zero(edit m) - 1)", "R012", "store `zero(edit m) - 1` (`m`) in a `let`, and check `n < m` before the call"),
         // Issue 45: these come before the stored part, and it takes what they read, or
         // both print.
         ("len(t) + 7 / eat(take t)", "R002", "store `len(t)` and `eat(take t)` in a `let` each, in this order, and check the divisor before the division"),
