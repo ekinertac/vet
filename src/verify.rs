@@ -4,9 +4,13 @@
 //
 // Called by: `cli.rs`, and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
-// makes the first form of a report), `rules.rs` for `children`.
+// makes the first form of a report), `parallel.rs` (checks several functions at the
+// same time), `rules.rs` for `children`.
 //
 // Constraints:
+// - The number of threads never changes the result. The inputs of a function depend
+//   only on the seed and its name, and the results are joined in source order. So
+//   nothing here may share a state between functions that can change.
 // - A bug is a code and a source position. Many inputs and many callers can reach
 //   the same one, and it gets one report. See `Found::rank` for which one stays.
 // - A generated report depends only on the function and the arguments. So the
@@ -30,6 +34,7 @@ use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
 use crate::lexer::{line_of, Span};
+use crate::parallel;
 use crate::report::{target, Report, Severity};
 use crate::rules::children;
 use crate::typed::*;
@@ -78,6 +83,8 @@ pub struct CheckOptions {
     pub replay: Option<String>,
     /// Run no generated inputs. The second agent benchmark measures their effect.
     pub examples_only: bool,
+    /// The most functions to check at the same time. It never changes the result.
+    pub jobs: usize,
 }
 
 pub struct Checked {
@@ -111,16 +118,20 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     let funcs = only.map_or(0..p.funcs.len() as u32, |f| f..f + 1);
     let functions = funcs.len();
     let examples = funcs.clone().map(|f| p.funcs[f as usize].examples.len()).sum();
-    let mut found = vec![];
-    let mut inputs = 0;
-    for func in funcs {
+    let results = parallel::map(opts.jobs, functions, |i| {
+        let func = funcs.start + i as u32;
+        let mut found = vec![];
         c.examples(func, &mut found);
         if opts.examples_only {
-            continue;
+            return (found, 0);
         }
         let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
-        inputs += c.generated(func, Inputs::new(p, &literals, func, rng), &mut found);
-    }
+        let inputs = c.generated(func, Inputs::new(p, &literals, func, rng), &mut found);
+        (found, inputs)
+    });
+    let inputs = results.iter().map(|(_, inputs)| inputs).sum();
+    // In the order of the functions. `merge` keeps the first of two equal reports.
+    let found = results.into_iter().flat_map(|(found, _)| found).collect();
     Ok(Checked { reports: merge(found), functions, examples, inputs, gone: None })
 }
 

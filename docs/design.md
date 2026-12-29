@@ -174,6 +174,18 @@ Agreed on 2026-12-29. Agents run `vet check` after almost every change, so its t
 
 Measured before and after: 1, 2, 4 and all cores, with the same program. The aim for `vet check` is at least 3 times faster on 4 fast cores, and more with more cores. One function with a very slow input still limits the total time, so large functions may also split their inputs.
 
+Point 2 was measured on 2026-12-29 on an Apple M4 with 4 fast and 6 efficient cores and a load average between 3 and 4 from other work. Both programs have 1,000 numbered functions, with 16,000 lines in one and 15,600 in the other. They are not the program of the first measurement, so compare only inside this table. Medians of 11 and 3 runs:
+
+| `vet check` | No bugs | About 1,100 reports |
+| --- | --- | --- |
+| Before | 0.93 s | 5.09 s |
+| `--jobs 1` | 0.92 s | 5.09 s |
+| `--jobs 2` | 0.48 s | 2.62 s |
+| `--jobs 4` | 0.28 s, 3.3 times faster | 1.51 s, 3.4 times faster |
+| All 10 cores | 0.17 s, 5.4 times faster | 0.96 s, 5.3 times faster |
+
+The most memory was 18 MB with 10 jobs. Functions made to use as much as the limits allow, with arrays of 130,000 numbers and endless recursion, need about 70 MB for each job: 4.0 GB with 64 jobs. macOS shows more, because it also counts freed memory that it can take back. The inputs of one function are not split: the slowest function that we could write takes about 0.15 s. Its inputs come from one row of random numbers and share a work limit, so a split would change which inputs are tried.
+
 ## Packages (milestone 4)
 
 Agreed on 2026-12-29, after a look at pnpm, uv, Go, Cargo and Zig. These are rules, not a finished design.
