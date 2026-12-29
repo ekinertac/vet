@@ -5109,8 +5109,10 @@ fn random_batch(seed: u64) -> usize {
     let dir = folder(&format!("random-{seed}"));
     let exe = dir.join("t");
     // `-O3` takes most of the time. A wrong free shows without it, and a few batches are
-    // enough for the mistakes that show only in optimized code.
-    let speed = if seed % 10 == 0 { "" } else { "-O0" };
+    // enough for the mistakes that show only in optimized code. Clang uses the last `-O`,
+    // and this one comes after `VET_CFLAGS`, so it must not replace the level of the user.
+    let has_level = flags().split_whitespace().any(|f| f.starts_with("-O"));
+    let speed = if seed % 10 == 0 || has_level { "" } else { "-O0" };
     build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe, speed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let is_good = |got: &End, want: &str| got.0 == want && got.1.is_empty() && got.2 == Some(0);
     let want: String = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
@@ -5131,6 +5133,8 @@ fn random_batch(seed: u64) -> usize {
 /// and `VET_SEED` where they start. Long runs by hand use both, and the sanitizers:
 ///
 ///   VET_SEED=1000 VET_ROUNDS=200 VET_CFLAGS=".." cargo test --test ownership random_programs
+///
+/// With `-O3` in `VET_CFLAGS`, Clang optimizes each batch, and not only one in ten.
 #[test]
 fn random_programs_agree_and_free_everything() {
     let start = setting("VET_SEED", 0);
