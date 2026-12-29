@@ -1679,8 +1679,19 @@ impl<'a> Parser<'a> {
             [a, .., b] => self.text(Span { start: a.span.start, end: b.span.end }),
             [a] => self.text(a.span),
         };
+        // Other methods around it, such as `.enumerate().skip(1)`.
+        is_counted |= over.iter().any(|t| matches!(&t.kind, T::Ident(n) if n == "enumerate"));
+        let of_text = match over {
+            [rest @ .., Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] => Some((text(rest), n.as_str())),
+            _ => None,
+        };
         let items = text(over);
-        let fix = if !is_counted {
+        let fix = if let (true, Some((t, "chars"))) = (is_counted, of_text) {
+            // A text has no index for a character.
+            format!("write `for {x} in {t}`, and count `{i}` in a `var`")
+        } else if let (true, Some((t, "bytes"))) = (is_counted, of_text) {
+            format!("write `for {i} in 0..len({t})`, and use `byte_at({t}, {i})` for `{x}`")
+        } else if !is_counted {
             format!("a loop has one name: write `for item in {items}`, and read the parts from `item`")
         } else if over.is_empty() || over.iter().any(|t| t.kind == T::LParen) {
             // The index form would make the value of a call in each round.

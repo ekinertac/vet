@@ -1893,6 +1893,9 @@ fn loops_and_parts_from_other_languages() {
         ("for (i, x) in xs[1..3].iter().enumerate() { }", "C001", "write `for i in 0..len(xs[1..3])`, and use `xs[1 + i]` for `x`", "for i in 0..len(xs[1..3]) { let x = xs[1 + i]; }"),
         ("for i, x in enumerate(xs) { set(edit n2, i + x); }", "C001", "write `for i in 0..len(xs)`, and use `xs[i]` for `x`", "for i in 0..len(xs) { set(edit n2, i + xs[i]); }"),
         ("for (i, x) in make_all().iter().enumerate() { }", "C001", "store the list in a `let` first. Then write `for i in 0..len(..)`, and use an index for `x`", "let all = list [1]; for i in 0..len(all) { let x = all[i]; }"),
+        ("for (i, x) in xs.iter().enumerate().skip(1) { }", "C001", "store the list in a `let` first. Then write `for i in 0..len(..)`, and use an index for `x`", "for i in 1..len(xs) { let x = xs[i]; }"),
+        ("for (i, c) in us[0].name.chars().enumerate() { }", "C001", "write `for c in us[0].name`, and count `i` in a `var`", "var i = 0; for c in us[0].name { i = i + 1; }"),
+        ("for (i, c) in us[0].name.bytes().enumerate() { }", "C001", "write `for i in 0..len(us[0].name)`, and use `byte_at(us[0].name, i)` for `c`", "for i in 0..len(us[0].name) { let c = byte_at(us[0].name, i); }"),
         ("for (a, b) in pairs { }", "C001", "a loop has one name: write `for item in pairs`, and read the parts from `item`", "for item in us { let k = item.age; }"),
         ("for i in 0..xs.len() { }", "C001", "write `len(xs)`", "for i in 0..len(xs) { }"),
         ("let k = count(&xs[1..3]);", "C001", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let k = count(xs[1..3]);"),
@@ -4630,7 +4633,7 @@ impl Writer {
         // What the body does with the list before the next element is read.
         let inside = |on: &str, change: &str| format!("for z in {on} {{\n{change}{show}(z);\n}}\n");
         let part = format!("{x}[0..2]");
-        let text = match self.rng.below(16) {
+        let text = match self.rng.below(19) {
             0 => inside(&x, &format!("push(edit {x}, {make}(5));\n")),
             1 => inside(&x, &format!("{x} = make_{list}(5);\n")),
             2 => inside(&x, &format!("print(reset_{list}(edit {x}));\n")),
@@ -4639,13 +4642,14 @@ impl Writer {
             5 => inside(&x, &format!("pop(edit {x});\npush(edit {x}, {make}(6));\n")),
             6 => inside(&part, &format!("{x} = make_{list}(5);\n")),
             7 => inside(&part, &format!("push(edit {x}, {make}(5));\n")),
-            8 => inside(&x, &format!("z = {make}(5);\n")),
+            8 | 17 => inside(&x, &format!("z = {make}(5);\n")),
             9 if ty != BIGS => inside(&x, &format!("let {new} = z;\n{show}({new});\n")),
             10 => format!("let {new} = {part};\n"),
             11 => format!("{x} = {part};\n"),
             12 => format!("print(pair_{list}({part}, edit {x}));\n"),
             13 => format!("show_{list}({x}[0..reset_{list}(edit {x}) + 2]);\n"),
             14 => format!("push(edit {part}, {make}(5));\n"),
+            15 | 16 if ty != BIGS => format!("for z in {x} {{\nlet {new} = take z;\n{show}({new});\n}}\n"),
             _ if ty == PACKS && !self.is_visible("name") => inside(&x, &format!("match z.mood {{\nState.Named {{ name }} => {{\n{x} = make_packs(5);\nprint(name);\n}}\n_ => {{\n}}\n}}\n")),
             _ => format!("for z in {x}[reset_{list}(edit {x})..2] {{\n{show}(z);\n}}\n"),
         };
@@ -4665,12 +4669,11 @@ impl Writer {
             BIGS => ("bigs", "show_big"),
             _ => ("packs", "show_pack"),
         };
-        let text = match self.rng.below(6) {
+        let text = match self.rng.below(5) {
             0 => format!("for z in {x} {{\nprint(eat_{list}(take {x}));\n{show}(z);\nbreak;\n}}\n"),
             1 => format!("for z in {x}[0..2] {{\nprint(eat_{list}(take {x}));\n{show}(z);\nbreak;\n}}\n"),
             2 => format!("for z in take {x} {{\n{show}(z);\n}}\n"),
             3 => format!("print(show_{list}_and({x}[0..2], eat_{list}(take {x})));\n"),
-            4 if ty != BIGS => format!("for z in {x} {{\nlet y = take z;\n{show}(y);\n}}\n"),
             _ => format!("show_{list}({x}[0..eat_{list}(take {x})]);\n"),
         };
         self.broken.push(text.clone());
