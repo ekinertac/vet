@@ -3178,7 +3178,6 @@ struct Writer {
     ret: TyId,
     can_fail: bool,
     fails: bool,
-    prints: bool,
     // The statement that is written now.
     /// Variables that it uses already. They are chosen often.
     near: Vec<usize>,
@@ -3238,7 +3237,6 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         ret: UNIT,
         can_fail: false,
         fails: false,
-        prints: false,
         near: vec![],
         looked: vec![],
         held: vec![],
@@ -3490,7 +3488,6 @@ impl Writer {
         // The functions of the program come last and are rarer: they do much more work.
         let chosen = self.pick(&fit).min(self.pick(&fit));
         let sig = self.sigs[chosen].clone();
-        self.prints |= sig.prints;
         let (looked, held) = (self.looked.len(), self.held.len());
         let waiting = self.waiting;
         let has_type = std::mem::replace(&mut self.has_type, true);
@@ -3785,7 +3782,6 @@ impl Writer {
         let (i, ty, steps) = self.pick(&fit);
         self.ways.take(i, steps);
         self.names += 1;
-        self.prints = true;
         let (x, taken) = (&self.vars[i].name, format!("x{}", self.names));
         let (show, show_all) = (owned_type(ty).2, owned_type(self.vars[i].ty).2);
         // The new texts of `both` use the memory that ends with the block.
@@ -3824,7 +3820,6 @@ impl Writer {
         };
         let takes_in_index = self.vars[i].ty == NAMES && self.one_in(2);
         self.ways.take(i, "");
-        self.prints = true;
         if takes_in_index {
             return Some(format!("print({name}[eat_names(take {name})]);\n"));
         }
@@ -3838,7 +3833,6 @@ impl Writer {
         if !self.vars[i].can_change {
             return None;
         }
-        self.prints = true;
         let show = owned_type(self.vars[name].ty).2;
         let variable = &self.vars[i];
         let change = match variable.ty {
@@ -3903,7 +3897,6 @@ impl Writer {
             (_, 4) => format!("{x} = Big {{ a: {x}.e, b: bump_big(edit {x}), c: 1, d: {x}.a, e: 2 }};\n"),
             _ => format!("{x} = turned(edit {x});\nprint({x}.a);\n"),
         };
-        self.prints |= text.contains("print(");
         Some(text)
     }
 
@@ -3941,7 +3934,6 @@ impl Writer {
             (_, 3 | 4) => format!("{x}[0] = renewed(edit {x}[1]);\n"),
             _ => format!("print({x} == renewed_names(edit {x}));\n"),
         };
-        self.prints |= text.contains("print(");
         self.broken.push(text.clone());
         Some(text)
     }
@@ -4002,7 +3994,6 @@ impl Writer {
             // Longer than each block that the list had before.
             _ => format!("for k in 0..9 {{\npush(edit {x}, {make}(k));\n}}\nwhile len({x}) > 3 {{\npop(edit {x});\n}}\n"),
         };
-        self.prints |= text.contains(show);
         Some(text)
     }
 
@@ -4017,7 +4008,6 @@ impl Writer {
             (format!("{}{steps}", self.vars[i].name), ty, "take")
         };
         self.shapes.insert("an element that is read before its list ends");
-        self.prints = true;
         let ends = |list: &str| format!("{}_{list}({word} {x})", if word == "take" { "eat" } else { "reset" });
         let big = if word == "take" { format!("last_big(take {x})") } else { format!("pull_big(edit {x})") };
         Some(match ty {
@@ -4109,7 +4099,6 @@ impl Writer {
                 (_, _) => format!("print(change_pack(edit {x}[reset_packs(edit {x})]));\n"),
             }
         };
-        self.prints |= text.contains("print(") || text.contains("show_");
         self.broken.push(text.clone());
         Some(text)
     }
@@ -4197,7 +4186,6 @@ impl Writer {
                 format!("let x{} = {part};\n", self.names)
             }
         };
-        self.prints |= text.contains("print(");
         self.broken.push(text.clone());
         Some(text)
     }
@@ -4208,7 +4196,6 @@ impl Writer {
             return None;
         }
         let i = self.text_to_take()?;
-        self.prints = true;
         let x = &self.vars[i].name;
         let part = format!("{x}[0..border({x}, 5)]");
         let text = match self.rng.below(5) {
@@ -4458,11 +4445,9 @@ impl Writer {
             1 => format!("{x} = Option.Some {{ value: match take {x} {{ Option.Some {{ value }} => take value, Option.None => \"none\", }} }};\n"),
             2 => format!("{x} = nested(first_of(take {x}, make_maybe({number})));\n"),
             3 => {
-                self.prints = true;
                 format!("match take {x} {{\nOption.Some {{ value }} => {{\n{x} = make_maybe({number});\nprint(value);\n}}\n_ => {{\n{x} = Option.None;\n}}\n}}\n")
             }
             _ => {
-                self.prints = true;
                 format!("match take {x} {{\nOption.Some {{ value }} => {{\n{x} = Option.Some {{ value: take value }};\n}}\nOption.None => {{\n{x} = make_maybe({number});\n}}\n}}\nshow_maybe({x});\n")
             }
         })
@@ -4526,7 +4511,6 @@ impl Writer {
     }
 
     fn print(&mut self, _: u32) -> Option<String> {
-        self.prints = true;
         let ty = self.pick(&[TEXT, TEXT, INT]);
         let value = if ty == INT { self.give(INT, 2) } else { self.look(ty, 2) };
         Some(format!("print({value});\n"))
@@ -4581,7 +4565,6 @@ impl Writer {
             return None;
         }
         let i = self.text_to_take()?;
-        self.prints = true;
         let name = &self.vars[i].name;
         Some(format!("if {name} == fresh(take {name}) {{\nprint(1);\n}}\n"))
     }
@@ -4788,7 +4771,6 @@ impl Writer {
             let parts = PARTS.iter().filter(|p| p.0 == self.vars[i].ty && !p.2.contains('[')).map(|p| (p.1, p.2));
             let shown: Vec<_> = if self.ways.has(i, "") { vec![(self.vars[i].ty, "")] } else { parts.filter(|p| self.ways.has(i, p.1)).collect() };
             for (ty, steps) in shown {
-                self.prints = true;
                 let show = if ty == INT { "print" } else { owned_type(ty).2 };
                 out.push_str(&format!("{show}({}{steps});\n", self.vars[i].name));
             }
@@ -4825,7 +4807,7 @@ impl Writer {
         self.ways = Ways::default();
         self.ret = if self.one_in(4) { UNIT } else { self.any_type() };
         self.can_fail = !self.one_in(3);
-        (self.fails, self.prints) = (false, false);
+        self.fails = false;
         let mut params = vec!["n: Int".to_string()];
         self.vars.push(Var { name: "n".to_string(), ty: INT, can_take: false, can_change: false, is_edit: false });
         let mut types = vec![(INT, Hold::Own)];
@@ -4861,9 +4843,12 @@ impl Writer {
             INT => " -> Int".to_string(),
             ty => format!(" -> {}", owned_type(ty).0),
         };
-        let effects = if self.prints { "  effects Console\n" } else { "" };
+        // Read from the finished text, because a form can be written and then not used.
+        let mut words = body.split('(').filter_map(|part| part.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next());
+        let prints = words.any(|w| w == "print" || self.sigs.iter().any(|s| s.prints && s.name == w));
+        let effects = if prints { "  effects Console\n" } else { "" };
         let errors = if self.fails { "  errors E\n" } else { "" };
-        self.sigs.push(Sig { name: name.clone(), params: types, ret: self.ret, fails: self.fails, prints: self.prints });
+        self.sigs.push(Sig { name: name.clone(), params: types, ret: self.ret, fails: self.fails, prints });
         format!("{public}fn {name}({}){ret}\n{effects}{errors}{clauses}{{\n{body}}}\n", params.join(", "))
     }
 
