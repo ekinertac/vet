@@ -1962,9 +1962,10 @@ fn list_equality() {
         "  let xs = ints(3);\n  print(xs == ints(3));\n  print(xs == ints(2));\n  print(xs != list [1, 2, 4]);\n  print(list<Int> [] == ints(0));\n  print(words(3) == words(3));\n  \
          print(words(3) == list [to_text(1), to_text(2), to_text(4)]);\n  print(list [1.0, 0.0] == list [1.0, -0.0]);\n  print(list [0.0 / 0.0] == list [0.0 / 0.0]);\n  \
          print(list [ints(1), ints(2)] == list [ints(1), ints(2)]);\n  print(named(2) == named(2));\n  var a = named(2);\n  a.rows[1].d = 0;\n  print(a == named(2));\n  \
-         print(copy(a) == a);\n  print((Item.Words { all: words(2) }) == (Item.Words { all: words(2) }));\n  print([ints(1), ints(2)] == [ints(1), ints(1)]);",
+         print(copy(a) == a);\n  print((Item.Words { all: words(2) }) == (Item.Words { all: words(2) }));\n  print([ints(1), ints(2)] == [ints(1), ints(1)]);\n  \
+         print(list<Int> [] == list [1]);\n  print(ints(1) == ints(2));\n  print(ints(2) == ints(1));\n  print(list [words(1)] == list [words(2)]);",
     );
-    assert_eq!(out, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\n");
+    assert_eq!(out, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\n");
 }
 
 /// The line of `created` in the report of `main`.
@@ -2119,6 +2120,18 @@ fn lists_inside_other_values() {
         fn drop_all(take xs: List<Text>) -> Int {\n  var all = take xs;\n  let n = len(all);\n  while len(all) > 0 {\n    pop(edit all);\n  }\n  return n;\n}\n\
         fn change(edit s: Named) {\n  push(edit s.rows, remove(edit s.rows, 0));\n  let was = take s.name;\n  s.name = copy(was);\n  append(edit s.name, was);\n}\n";
     assert_eq!(list_prints("list-inside", functions, &body), want);
+}
+
+/// The index of `insert` has the value from before the change by the element.
+#[test]
+fn the_index_of_insert_is_read_in_time() {
+    let next = "fn next(edit n: Int) -> Int {\n  n = n + 1;\n  return n * 10;\n}\n";
+    let out = list_prints(
+        "list-insert-index",
+        next,
+        "  var xs = ints(3);\n  var i = 0;\n  insert(edit xs, i, next(edit i));\n  show_ints(xs);\n  insert(edit xs, i + 1, next(edit i));\n  show_ints(xs);\n  print(i);",
+    );
+    assert_eq!(out, "10 1 2 3 \n10 1 20 2 3 \n2\n");
 }
 
 /// Lists in contracts and examples, which a native program checks too.

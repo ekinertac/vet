@@ -966,6 +966,9 @@ fn type_that_contains_itself_through_option() {
     // The other limits of a type count too, also for a type that only a value has.
     one("struct S {\n  a: Option<[Int; 131072]>,\n}\n", "C013", 2);
     one("fn f(a: Option<[Int; 131072]>) {\n}\n", "C013", 1);
+    // The size of a list does not depend on its elements, but each of them has a limit too.
+    one("fn f(read a: List<Option<[Int; 131072]>>) {\n}\n", "C013", 1);
+    one("fn f(read a: List<[List<Option<[Int; 131072]>>; 2]>) {\n}\n", "C013", 1);
     one("fn f(a: [Int; 131072]) {\n  let b = Option.Some { value: a };\n}\n", "C013", 2);
     ok("fn f(a: [Int; 131071]) {\n  let b = Option.Some { value: a };\n}\n");
     let deep: String = (1..250).map(|i| format!("  let a{i} = Option.Some {{ value: a{} }};\n", i - 1)).collect();
