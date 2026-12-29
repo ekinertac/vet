@@ -290,8 +290,18 @@ impl<'a> Inputs<'a> {
         // elements almost never meet.
         match self.rng.below(8) {
             0 => {
+                let start = self.made;
                 let one = self.value(elem, range);
-                return vec![one; len as usize];
+                if !self.p.holds_list(elem) {
+                    return vec![one; len as usize];
+                }
+                // Copies of copies have no limit, so they count like new values.
+                let all = u64::from(self.made - start) * u64::from(len) + u64::from(start);
+                if all <= u64::from(MOST_VALUES) {
+                    self.made = all as u32;
+                    return vec![one; len as usize];
+                }
+                return std::iter::once(one).chain((1..len).map(|_| self.value(elem, range))).collect();
             }
             1 | 2 if matches!(elem, INT | FLOAT) => {
                 let mut items: Vec<Value> = (0..len).map(|_| self.value(elem, range)).collect();
@@ -1109,6 +1119,20 @@ mod tests {
         for _ in 0..50 {
             let args = inputs.args(0, Range::Small, false);
             assert!(args[0].full_size() < 100_000);
+            assert!(decode(&p, 0, &encode(&p, 0, &args)).is_ok());
+        }
+    }
+
+    /// An array can repeat its first element, and the copies count too: five levels of them
+    /// would have 10 billion lists.
+    #[test]
+    fn repeated_lists_stay_small() {
+        let p = program(&format!("read a: {}Int{}", "[List<".repeat(5), ">; 100]".repeat(5)));
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(5));
+        for _ in 0..200 {
+            let args = inputs.args(0, Range::Small, false);
+            assert!(args[0].full_size() < 100_000, "{}", args[0].full_size());
             assert!(decode(&p, 0, &encode(&p, 0, &args)).is_ok());
         }
     }

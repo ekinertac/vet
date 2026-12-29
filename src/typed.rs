@@ -478,6 +478,19 @@ impl Program {
         }
     }
 
+    /// Whether a value of this type can have a list inside. Only a list lets a type contain
+    /// itself, so this ends.
+    pub fn holds_list(&self, ty: TyId) -> bool {
+        let any = |fields: &[FieldDef]| fields.iter().any(|f| self.holds_list(f.ty));
+        match self.types[ty as usize] {
+            Ty::List { .. } => true,
+            Ty::Array { elem, .. } => self.holds_list(elem),
+            Ty::Struct(s) => any(&self.structs[s as usize].fields),
+            Ty::Enum(e) | Ty::Error(e) => self.enums[e as usize].variants.iter().any(|v| any(&v.fields)),
+            _ => false,
+        }
+    }
+
     /// A field of a type that is a struct.
     pub fn field(&self, ty: TyId, field: u32) -> &FieldDef {
         let Ty::Struct(s) = self.types[ty as usize] else { unreachable!("only a struct has fields") };
