@@ -103,8 +103,8 @@ total
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
 - `Int` is the only integer type, also for indexes.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
-- There is no `&`, `String` or lifetime, but `read`, `edit` and `take`: see Text.
-- Lists come in a later version. Some names are already reserved, so choose others for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
+- There is no `&`, `String`, `Vec` or lifetime, but `read`, `edit` and `take`: see Text.
+- Choose other names than these for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
 
@@ -115,17 +115,18 @@ total
 | `Bool` | `true`, `false` |
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
+| `List<T>` | Elements of one type, any number: `list [1, 2]`. Empty: `list<Int> []`. |
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
 - All values are copied on assignment, in calls and on return, except owned ones: see Text. An `edit` parameter is not copied.
-- One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
+- One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Keep the values in a list and store an index.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
-- `Option.None` gets its type from its parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None`.
+- `Option.None` and `list []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
 
 ## Text
 
-A `Text` is **owned**, and so is each array, struct, enum or error type with a text inside. An owned value has one owner and is never copied silently. The compiler frees it.
+A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently. The compiler frees it.
 
 ```vet
 fn is_short(read name: Text) -> Bool {
@@ -157,7 +158,7 @@ pub fn main()
 - `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop over a text.
 - `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
-- After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken.
+- After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
 - Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`). Instead of `t[i]` and `+`, use `byte_at` and `append`.
 
@@ -193,7 +194,7 @@ pub fn main()
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
 - An `edit` parameter needs a value at each `return`, `fail` and `?`: after `take name`, assign a new one first (C017).
-- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `add(edit n, next(edit n))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own array, and a `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the array and both indexes.
+- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
 
 ## Expressions
@@ -211,11 +212,14 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 | Function | Result |
 | --- | --- |
 | `print(x)` | Prints one `Int`, `Float`, `Bool` or text. A `Float` shows a point or an exponent: `1.0`, `1e17`. |
-| `len(x)` | `Int`: the elements of an array, or the bytes of a text |
+| `len(x)` | `Int`: the elements of an array or list, or the bytes of a text |
 | `byte_at(t, i)` | `Int`: the byte at position `i` of a text |
 | `copy(x)` | A new owned value with the same content |
 | `append(edit a, b)` | No result. Adds the text `b` to the end of `a`. |
-| `push(edit t, c)` | No result. Adds the character with the number `c`. |
+| `push(edit x, y)` | No result. Adds the element `y` to the end of a list, or the character with the number `y` to a text. |
+| `pop(edit xs)` | `Option<T>`: takes the last element out of a list |
+| `insert(edit xs, i, y)` | No result. `y` becomes element `i`, from 0 to `len(xs)`. |
+| `remove(edit xs, i)` | `T`: takes element `i` out. The next ones move. |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as `print` shows it |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
@@ -223,7 +227,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over the elements of an array or count down. An `edit` in a `while` condition runs in each round.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over the elements of an array or list, or count down. An `edit` in a `while` condition runs in each round.
 - `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
 - A `match` covers all cases, on `Int` and texts with `_`. Put `_` last.
@@ -306,7 +310,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 ## Limits
 
-- No lists, no input, no files, no modules.
+- No input, no files, no modules.
 - `vet check` tries about 250 inputs per function, so it misses rare cases. It does not find bugs that need `nan`, `inf` or a huge `Float`.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls.
@@ -333,7 +337,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
 | C018 | A value is taken or edited while something else uses it |
-| C019 | The type of `Option.None` is not known |
+| C019 | The type of `Option.None` or `list []` is not known |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |

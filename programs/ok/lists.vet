@@ -1,0 +1,166 @@
+// Lists that grow, and that own what they hold: a queue of jobs, a small stack machine
+// and a tree whose nodes name each other with an index.
+
+error MachineError {
+  Empty,
+  UnknownStep { step: Int },
+}
+
+enum Step {
+  Number { value: Int },
+  Add,
+  Swap,
+}
+
+struct Job {
+  name: Text,
+  steps: List<Step>,
+}
+
+struct Node {
+  label: Text,
+  children: List<Int>,
+}
+
+struct Tree {
+  nodes: List<Node>,
+}
+
+fn pop_one(edit stack: List<Int>) -> Int
+  errors MachineError
+{
+  match pop(edit stack) {
+    Option.Some { value } => {
+      return value;
+    }
+    Option.None => {
+      fail MachineError.Empty;
+    }
+  }
+}
+
+// The two calls of `pop_one` are over before `push` gets the stack.
+fn run_step(edit stack: List<Int>, step: Step)
+  errors MachineError
+{
+  match step {
+    Step.Number { value } => {
+      push(edit stack, value);
+    }
+    Step.Add => {
+      push(edit stack, pop_one(edit stack)? % 1000 + pop_one(edit stack)? % 1000);
+    }
+    Step.Swap => {
+      if len(stack) < 2 {
+        fail MachineError.UnknownStep { step: len(stack) };
+      }
+      insert(edit stack, len(stack) - 2, pop_one(edit stack)?);
+    }
+  }
+}
+
+fn run_job(read job: Job) -> Int
+  errors MachineError
+{
+  var stack = list<Int> [];
+  for i in 0..len(job.steps) {
+    run_step(edit stack, job.steps[i])?;
+  }
+  return pop_one(edit stack)?;
+}
+
+fn is_tree(read tree: Tree) -> Bool {
+  return len(tree.nodes) > 0;
+}
+
+// Gives the index of the new node.
+pub fn add_node(edit tree: Tree, parent: Int, take label: Text) -> Int
+  requires parent >= 0 && parent < len(tree.nodes)
+  ensures result == len(tree.nodes) - 1 && is_tree(tree)
+{
+  push(edit tree.nodes, Node { label: take label, children: list [] });
+  let new = len(tree.nodes) - 1;
+  push(edit tree.nodes[parent].children, new);
+  return new;
+}
+
+// The nodes that wait are in a list, so no recursion is needed. A parent comes before its
+// children.
+fn walk(read tree: Tree) -> List<Text> {
+  var out = list<Text> [];
+  if len(tree.nodes) == 0 {
+    return out;
+  }
+  var waiting = list [0];
+  while len(waiting) > 0 && len(out) < 100 {
+    let at = remove(edit waiting, 0);
+    if at < 0 || at >= len(tree.nodes) {
+      continue;
+    }
+    push(edit out, copy(tree.nodes[at].label));
+    for i in 0..len(tree.nodes[at].children) {
+      push(edit waiting, tree.nodes[at].children[i]);
+    }
+  }
+  return out;
+}
+
+fn joined(read words: List<Text>) -> Text {
+  var out = "";
+  for i in 0..len(words) {
+    if i > 0 {
+      append(edit out, " ");
+    }
+    append(edit out, words[i]);
+  }
+  return out;
+}
+
+// `take` makes this list the only owner, so its first element can move out.
+fn first_or(take words: List<Text>, take other: Text) -> Text {
+  var all = take words;
+  if len(all) == 0 {
+    return other;
+  }
+  return remove(edit all, 0);
+}
+
+fn main()
+  effects Console
+{
+  var jobs = list [
+    Job {
+      name: "sum",
+      steps: list [Step.Number { value: 20 }, Step.Number { value: 22 }, Step.Add],
+    },
+    Job { name: "empty", steps: list [] },
+    Job {
+      name: "swap",
+      steps: list [Step.Number { value: 1 }, Step.Number { value: 2 }, Step.Swap],
+    },
+  ];
+  push(edit jobs, copy(jobs[0]));
+  push(edit jobs[3].steps, Step.Swap);
+  jobs[3].name = "bad";
+  while len(jobs) > 0 {
+    let job = remove(edit jobs, 0);
+    print(job.name);
+    print(
+      run_job(job) catch {
+        MachineError.Empty => -1,
+        MachineError.UnknownStep { step } => -100 - step,
+      },
+    );
+  }
+
+  var tree = Tree { nodes: list [Node { label: "root", children: list [] }] };
+  let left = add_node(edit tree, 0, "left");
+  add_node(edit tree, 0, "right");
+  let leaf = add_node(edit tree, left, "leaf");
+  tree.nodes[leaf].label = to_text(leaf);
+  let words = walk(tree);
+  print(joined(words));
+  print(words == list ["root", "left", "right", "3"]);
+  print(first_or(take words, "none"));
+  print(first_or(list [], "none"));
+}
