@@ -552,7 +552,7 @@ fn draw(mode: Mode, count: Int, gap: Int) -> Int
 fn seeds_without_an_error(text: &str) -> Vec<u64> {
     let p = program(text);
     let found = |seed: &u64| {
-        let opts = CheckOptions { file: "t.vet".to_string(), seed: *seed, only: None, replay: None };
+        let opts = CheckOptions { file: "t.vet".to_string(), seed: *seed, only: None, replay: None, examples_only: false };
         verify(&p, &opts).expect("the options are right").reports.iter().any(|r| r.severity == Severity::Error)
     };
     let found = &found;
@@ -1042,10 +1042,26 @@ fn an_argument_that_is_not_utf8_is_wrong_usage() {
     }
 }
 
+/// The second agent benchmark compares this mode with the normal one, so nothing may
+/// run except the examples: also not `main`, which has no parameters to generate.
+#[test]
+fn examples_only_runs_no_generated_inputs() {
+    let text = "fn f(n: Int) -> Int\n  example f(5) == 2\n{\n  return 10 / n;\n}\nfn main() {\n  let x = f(0);\n}\n";
+    let only = |name: &str, text: &str, target: &str| check_with(name, text, &[target, "--examples-only"]);
+    assert_has(&check("examples-all", text), 1, &["error R002"]);
+    assert_has(&only("examples-only", text,"t.vet"), 0, &["checked 2 functions with 1 example and no generated inputs: no problems\n"]);
+    assert_has(&only("examples-main", text,"t.main"), 0, &["checked 1 function with 0 examples and no generated inputs: no problems\n"]);
+    let r = only("examples-wrong", &text.replace("== 2", "== 3"), "t.vet");
+    assert_has(&r, 1, &["error R014"]);
+    assert_eq!(count(&r, "error"), 1, "{}", r.out);
+    assert_has(&only("examples-compile", &text.replace("10 / n", "true"), "t.vet"), 1, &["error C003"]);
+}
+
 #[test]
 fn wrong_usage_is_exit_2() {
     let text = "fn f(n: Int) {\n}\nfn vet(n: Int) -> Int {\n  return 1 / n;\n}\n";
-    let cases: [(&[&str], &str); 11] = [
+    let cases: [(&[&str], &str); 12] = [
+        (&["t.f", "--examples-only", "--replay", "r1_00000000"], "--examples-only runs no replay token"),
         (&[], "check needs one FILE or FILE.FUNCTION"),
         (&["t.vet", "t.vet"], "check needs one FILE or FILE.FUNCTION"),
         (&["t"], "`t` is not a .vet file"),

@@ -37,7 +37,7 @@ use std::io::Write;
 use std::path::Path;
 
 const USAGE: &str = "\
-usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--json]
+usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [--json]
        vet run FILE
        vet build FILE [-o OUT] [--emit-c]
        vet fmt [--check] FILE...
@@ -45,6 +45,7 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--json]
                   `vet check report.build` checks only `build` in report.vet
   --seed N        generate other inputs (default 0)
   --replay TOKEN  run only the input of an earlier report; needs a function
+  --examples-only run the examples, and no generated inputs
   --json          print each report as one line of JSON
   run             build the program, run `main` and return its exit code;
                   a program that stops on a bug exits 101
@@ -131,12 +132,13 @@ fn usage(message: String) -> i32 {
 }
 
 fn check_command(args: &[String]) -> i32 {
-    let (mut json, mut seed, mut replay) = (false, 0, None);
+    let (mut json, mut examples_only, mut seed, mut replay) = (false, false, 0, None);
     let mut targets = vec![];
     let mut args = args.iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
+            "--examples-only" => examples_only = true,
             "--seed" => match args.next().and_then(|n| n.parse().ok()) {
                 Some(n) => seed = n,
                 None => return usage("--seed needs a number from 0 to 18446744073709551615".to_string()),
@@ -149,6 +151,9 @@ fn check_command(args: &[String]) -> i32 {
             _ => targets.push(a.as_str()),
         }
     }
+    if examples_only && replay.is_some() {
+        return usage("--examples-only runs no replay token".to_string());
+    }
     let [target] = targets[..] else { return usage("check needs one FILE or FILE.FUNCTION".to_string()) };
     let Some((file, only)) = split_target(target) else {
         return usage(format!("`{target}` is not a .vet file or a function in one"));
@@ -157,7 +162,7 @@ fn check_command(args: &[String]) -> i32 {
     let is_replay = replay.is_some();
     let (src, checked) = match Source::from_bytes(&file, bytes) {
         Ok(src) => {
-            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| verify(&p, &CheckOptions { file, seed, only, replay }));
+            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| verify(&p, &CheckOptions { file, seed, only, replay, examples_only }));
             (src, checked)
         }
         Err(report) => (Source::new(&file, ""), Err(vec![report])),
@@ -167,7 +172,7 @@ fn check_command(args: &[String]) -> i32 {
             print_reports(&checked.reports, &src, json);
             // A replay that finds the bug prints its report and nothing else.
             if checked.gone.is_some() || !is_replay {
-                print_end(&checked, json);
+                print_end(&checked, examples_only, json);
             }
             exit_code(&checked.reports)
         }
@@ -198,7 +203,7 @@ fn print_reports(reports: &[Report], src: &Source, json: bool) {
 }
 
 /// The last line when there is no error: what was checked, or how a replay ended.
-fn print_end(checked: &Checked, json: bool) {
+fn print_end(checked: &Checked, examples_only: bool, json: bool) {
     if let Some(gone) = &checked.gone {
         // Not a report, so it does not belong into the JSON lines.
         if json { eprintln!("{gone}") } else { print(&format!("{gone}\n")) }
@@ -210,7 +215,11 @@ fn print_end(checked: &Checked, json: bool) {
     let plural = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let space = if checked.reports.is_empty() { "" } else { "\n" };
     let found = if checked.reports.is_empty() { "no problems" } else { "no errors" };
-    print(&format!("{space}checked {} with {}: {found}\n", plural(checked.functions as u64, "function"), plural(checked.inputs, "input")));
+    let with = match examples_only {
+        true => format!("{} and no generated inputs", plural(checked.examples as u64, "example")),
+        false => plural(checked.inputs, "input"),
+    };
+    print(&format!("{space}checked {} with {with}: {found}\n", plural(checked.functions as u64, "function")));
 }
 
 /// The bytes of a file, or `None` after a message.

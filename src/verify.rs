@@ -76,12 +76,15 @@ pub struct CheckOptions {
     pub only: Option<String>,
     /// Run only this input. Needs `only`.
     pub replay: Option<String>,
+    /// Run no generated inputs. The second agent benchmark measures their effect.
+    pub examples_only: bool,
 }
 
 pub struct Checked {
     /// In source order, with at most one for each code and position.
     pub reports: Vec<Report>,
     pub functions: usize,
+    pub examples: usize,
     /// Generated inputs that satisfied `requires` and ran.
     pub inputs: u64,
     /// For a replay without a bug: how the run ended.
@@ -107,14 +110,18 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     let literals = Literals::new(p);
     let funcs = only.map_or(0..p.funcs.len() as u32, |f| f..f + 1);
     let functions = funcs.len();
+    let examples = funcs.clone().map(|f| p.funcs[f as usize].examples.len()).sum();
     let mut found = vec![];
     let mut inputs = 0;
     for func in funcs {
         c.examples(func, &mut found);
+        if opts.examples_only {
+            continue;
+        }
         let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
         inputs += c.generated(func, Inputs::new(p, &literals, func, rng), &mut found);
     }
-    Ok(Checked { reports: merge(found), functions, inputs, gone: None })
+    Ok(Checked { reports: merge(found), functions, examples, inputs, gone: None })
 }
 
 /// A report and the run that made it.
@@ -427,7 +434,7 @@ impl Checker<'_> {
         let name = &self.func(func).name;
         let values: Vec<String> = self.named(func, &args).iter().map(|(n, v)| format!("{n} = {v}")).collect();
         let with = if values.is_empty() { String::new() } else { format!(" with {}", values.join(", ")) };
-        let mut checked = Checked { reports: vec![], functions: 1, inputs: 1, gone: None };
+        let mut checked = Checked { reports: vec![], functions: 1, examples: 0, inputs: 1, gone: None };
         match run.outcome {
             Outcome::Bug(report) => checked.reports.push(self.complete(func, &args, report, run.depth)),
             Outcome::NotFinished => {
