@@ -1,5 +1,6 @@
 // Native programs: builds C text with Clang, and runs a program once from a
-// temporary folder.
+// temporary folder. `vet run` becomes the program (`exec`), so a signal or a time
+// limit ends the program too.
 //
 // Called by: `cli.rs` for `vet build` and `vet run`, and tests.
 // Depends on: the `clang` command in `PATH`. The C text comes from `emit_c.rs`.
@@ -13,7 +14,7 @@
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 
 const FLAGS: [&str; 9] = [
     "-std=c11",
@@ -64,7 +65,8 @@ pub fn build_with(c: &str, out: &Path, flags: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A folder that is removed when the value goes away.
+/// A folder that is removed when the value goes away. After a successful `exec` that
+/// never happens, and the program removes the folder itself: see `remove_itself`.
 struct TempFolder(PathBuf);
 
 impl TempFolder {
@@ -93,40 +95,36 @@ impl Drop for TempFolder {
     }
 }
 
-/// Builds the C text, runs the program with the input and output of this process,
-/// and returns its exit code.
-pub fn run(c: &str) -> Result<i32, String> {
-    let folder = TempFolder::new().map_err(|e| format!("cannot make a temporary folder: {e}"))?;
+/// Builds the C text and replaces this process with the program, so nothing can end
+/// the one and leave the other running. Returns only a message, when that failed.
+#[cfg(unix)]
+pub fn run(c: &str) -> String {
+    let folder = match TempFolder::new() {
+        Ok(folder) => folder,
+        Err(e) => return format!("cannot make a temporary folder: {e}"),
+    };
     let program = folder.0.join("program");
-    build(c, &program)?;
-    let mut child = Command::new(&program).spawn().map_err(|e| format!("cannot start the program: {e}"))?;
-    ignore_interrupt();
-    let end = child.wait().map_err(|e| format!("cannot wait for the program: {e}"))?;
-    Ok(exit_code(end))
+    if let Err(message) = build(&format!("{c}{}", remove_itself(&folder.0, &program)), &program) {
+        return message;
+    }
+    let error = std::os::unix::process::CommandExt::exec(&mut Command::new(&program));
+    format!("cannot start the program: {error}")
 }
 
-/// Ctrl-C goes to this process and to the program. The program ends, and this
-/// process must live a moment longer to remove the folder. Called after the start of
-/// the program, which would inherit it.
-fn ignore_interrupt() {
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn signal(number: i32, handler: usize) -> usize;
-        }
-        const SIGINT: i32 = 2;
-        const SIG_IGN: usize = 1;
-        // SAFETY: `signal` is in the C library that `std` links, and `SIG_IGN` runs no
-        // code of ours.
-        unsafe { signal(SIGINT, SIG_IGN) };
-    }
+/// The C runtime needs POSIX, so there is no program to run elsewhere.
+#[cfg(not(unix))]
+pub fn run(_: &str) -> String {
+    "`vet run` needs macOS or Linux".to_string()
 }
 
-/// As a shell does it: 128 plus the number of the signal that ended the program.
-fn exit_code(end: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&end) {
-        return 128 + signal;
-    }
-    end.code().unwrap_or(1)
+/// C code that removes the program and its folder before `main`. The system keeps a
+/// running program after its file has lost its name. The paths are in the code, and
+/// not in a variable of the environment, so a program from `vet build` never removes
+/// anything. Only a kill during the build or the start leaves the folder behind.
+#[cfg(unix)]
+fn remove_itself(folder: &Path, program: &Path) -> String {
+    // Every byte as a number, because a path can hold quotes or a line end. Always
+    // three digits, so a digit that follows is not part of the number.
+    let text = |path: &Path| std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).iter().map(|b| format!("\\{b:03o}")).collect::<String>();
+    format!("\n__attribute__((constructor)) static void vet_remove_itself(void) {{\n  unlink(\"{}\");\n  rmdir(\"{}\");\n}}\n", text(program), text(folder))
 }
