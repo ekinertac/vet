@@ -117,10 +117,10 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 | argument of an `edit` parameter | **changes**: `edit` and a place that can change |
 
 - A path on a made value *looks* in every position. In a position that gives, an owned one is C016 with the fix "store it in a `let` first". A plain one is copied out: `let age = load_user().age;` is fine.
-- `take x` in a position that looks is C021 with the fix "remove `take`", because the value would die there. Only what a `match` looks at accepts it (O6).
-- `return x;` needs no `take` when `x` is a whole variable that the function owns **(Q)**. `return take x;` is then C021 with the fix "remove `take`". A field still needs it: `return take state.out;`.
+- `take x` in a position that looks is C021: "`len` only looks at `x`, so `take` would throw it away", with the fix "remove `take`". The message names the function, the operator or `for`. Only what a `match` looks at accepts it (O6).
+- `return x;` needs no `take` when `x` is a whole variable that the function owns **(Q)**. `return take x;` is then C021 with the fix "remove `take`". A field still needs it: `return take state.out;`. `fail problem;` with an owned error follows the same rule as `return x;`.
 - An array with owned elements is owned as a whole. `names[0]` is then an owned place, and `let first = names[0];` is C016 with only `copy` as a fix. `names[0] = "x";` frees the old element. Nothing can be taken out of an array.
-- `[x; N]` and `list [x; n]` (B) with an owned `x`, also a made one, are C003: "an owned value cannot be repeated". The fix is a loop with `push`.
+- `[x; N]` and `list [x; n]` (B) with an owned `x`, also a made one, are C003: "an owned value cannot be repeated". The fix for an array is "write each element", and for a list a loop with `push`.
 - A made value that nobody keeps lives until the end of its statement (S3).
 
 **O3. `take`** works on a variable, or on a field path `s.a.b` of a variable **(Q)**, that the function owns or has as `edit`. It does not work on an element, a `read` parameter, or a name that looks into another value (O6, O7): C021, with the fix `copy(..)`, `remove(edit xs, i)`, "store it in a `let` first" for a made value, or "declare the parameter with `take`". After `take s.a`, the whole `s` and `s.a` cannot be used, and the other fields can.
@@ -132,6 +132,7 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 
 - A loop body can take an outside variable only if each way back to the start of the loop gives it a value again. Otherwise C017 names the line of the `take`: "an earlier round of this loop takes it".
 - A loop has several exits: its normal end and each `break`. The normal end has the state *after* the condition, so a `take` in the condition of a `while` counts there. Each exit frees what is gone on another exit. So the normal end needs its own list of frees (S2), and `break` jumps behind it.
+- `while true` has no normal end, so only its `break`s are exits. Without a `break`, the code after it is never reached. This is the same test as in `ends` of `rules.rs`: the condition is the literal `true`. In general, a way that never arrives at a join does not count there: after `return`, `fail`, `break`, `continue` or an endless loop.
 - At each way out of a function (`return`, `fail`, `?`, the end), every `edit` parameter must be complete, else C017 at that way out. This includes a `?` in a later argument: `f(take s.out, next(edit it)?)` is C017 if `s` is an `edit` parameter.
 
 **O5. Assignment.** The indexes of the target are calculated first, then the value is made, then what is left of the old value is freed, then the new one is stored.
@@ -140,7 +141,7 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 - A value is built outside its target if the type is owned, if the value reads, edits or takes the variable of the target, or if the target is an `edit` parameter or a path of one and the value contains a `?`. The last case is new: today `board = [1, next()?, 3];` is built in place, because nobody can see `board` after the error. With `edit board`, the caller can. So an assignment that fails changes nothing.
 - A `take` parameter cannot change, as all parameters except `edit`. C009 has the fix "write `var new_out = take out;`" there, and this costs nothing. `edit` needs a `var`, an `edit` parameter, or a path of one, else C009 with today's text.
 
-**O6. `match` on an owned enum.** If it looks at a place or at a path on a made value, the names in a pattern look into it: a plain field is copied at the start of the case, and an owned field is like a `read` parameter. If it looks at a made value, for example `match take token` or `match pop(edit xs)`, the case owns the fields. Then fields without a name are freed at the start of the case, and `_` frees the whole value there. `catch` always owns the fields of the error. To change a payload, take the value apart and store a new one. There is no `match edit`.
+**O6. `match` on an owned enum.** If it looks at a place or at a path on a made value, the names in a pattern look into it: a plain field is copied at the start of the case, and an owned field is like a `read` parameter. If it looks at a made value, for example `match take token` or `match pop(edit xs)`, the case owns the fields. Then fields without a name are freed at the start of the case, and `_` frees the whole value there. A case with a text pattern also frees the whole text at its start, after the comparison: it has no names, so nothing else would free it. `catch` always owns the fields of the error. To change a payload, take the value apart and store a new one. There is no `match edit`.
 
 **O7. `for x in items`** goes over a list, a part or a text, and directly over an array (B). `x` is a copy of a plain element, looks at an owned element, and is a character number for a text. It never changes: `p.score = 0;` in `for p in players` is C009 with the fix "loop over `0..len(players)` and change `players[i].score`". `for w in take words` is C021 with the fix "remove `take`". An `Int` range works as today.
 
@@ -194,7 +195,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 | `remove(edit items, i)` | `T`: takes the element out. A bad `i` is R003 | A8 |
 | `swap(edit items, i, j)` (B) | List, array or `[T]`. A bad index is R003. `i == j` is allowed | B6 |
 
-- `==` and `!=` work on all types. `<` and its relatives work on `Int` and `Float`, and on `Text` (B), where texts compare byte by byte.
+- `==` and `!=` work on all types, with the limit of T3 for a `T` (B). `<` and its relatives work on `Int` and `Float`, and on `Text` (B), where texts compare byte by byte.
 - `match` also works on a `Text` or a part, with text literals and `_` last **(Q)**.
 - `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003 with the fix `append(edit a, b)`.
 - `Option` is `enum Option<T> { None, Some { value: T } }`. `None` is first, so it is the simplest value for shrinking. `Option` has no functions of its own. `Option<Int>` is plain, and `Option<Text>` is owned.
@@ -209,7 +210,7 @@ New rows, with the message and the `fix`. Names in the texts are examples.
 | --- | --- | --- | --- | --- |
 | C016 | A2 | Owned value would be copied silently | "`prices` is owned, so it is not copied here" | "write `take prices` to give it away, or `copy(prices)`". Only `copy` when `take` cannot work |
 | C017 | A2 | Value may be gone | "`prices` was taken on line 8", "`prices` may be gone: an earlier round of this loop takes it on line 8", "`state.code` has no value at this `return`" | "write `copy(prices)` on line 8, or give `prices` a new value first" |
-| C018 | A2 | Value used in two ways at the same time | "`edit prices` and `prices[0].name` overlap in this call", "`prices` cannot change while the `for` on line 4 reads it" | a loop: "loop over `0..len(prices)` and use the index"; an inner call that has the `edit` or `take`: "store the inner result in a `let` first"; else, as in `append(edit t, t)`: "store `copy(t)` in a `let` first" |
+| C018 | A2 | Value used in two ways at the same time | "`edit prices` and `prices[0].name` overlap in this call", "`prices` cannot change while the `for` on line 4 reads it" | "store the inner result in a `let` first" for an inner `edit`. The table "Fixes for C018" below has the other cases |
 | C019 | A7 | Type cannot be inferred | "the element type of this list is not known", "the type of `Option.None` is not known here" | "write `list<Int> []` with the right type", "write `Option<Int>.None` with the right type" |
 | C020 | B5 | Type has no `Equal` or `Order` | "`<` on `T` needs `Order`", "`largest` needs `Order` for `T`, but `Kind` has none" | "add `where T: Order` to the signature of `largest`"; none for the second |
 | C021 | A1 | `read`, `edit` or `take` is missing or wrong | "the owned parameter `prices` needs a mode", "`add` changes `prices`", "`n` is plain, so it is copied", "`prices` belongs to the caller", "`items` has a fixed length here" (B) | "write `read prices: ..` to look, `edit` to change it, or `take` to own it", "write `edit prices`", "remove `take`", "write `copy(prices)`, or declare the parameter with `take`", "declare `edit items: List<Int>`" (B). A1 has only the form for `take f()` |
@@ -217,6 +218,19 @@ New rows, with the message and the `fix`. Names in the texts are examples.
 | R008 | A2 | No memory | "the program needs more memory than it can get" | none, native only |
 | R009 | B6 | Length below 0 | "a list cannot have the length -1" | "check `n >= 0` before this list" |
 | R010 | A5 **(Q)** | Number is not a character | "55296 is not the number of a character" | "check `c` before `push`" |
+
+Fixes for C018. The first row that fits is used:
+
+| Case | Example | Fix | Task |
+| --- | --- | --- | --- |
+| a `take`, also inside a `for` or a `match` | `f(names, eat(take names));` | "write `eat(copy(names))`". A `let` before the call would only lead to C017 | A2 |
+| two elements | `transfer(edit a[i], edit a[j], 5);` | see the next table | A5 |
+| an inner `edit` | `f(names, cut(edit names));` | "store the inner result in a `let` first" | A5 |
+| a direct `edit` and a look | `append(edit t, t);` | "store `copy(t)` in a `let` first" | A5 |
+| a change in a loop over a text | `for c in t { append(edit t, "x"); }` | "loop over `copy(t)`". A loop over `0..len(t)` would turn characters into bytes | A6 |
+| a change in a loop over a list or array | `for p in players { push(edit players, make()); }` | "loop over `0..len(players)` and use the index" | A9 |
+| an assignment to what a `match` looks at | `match msg { Msg.Named { name } => { msg = make(name); } .. }` | "write `match take msg` or `match copy(msg)`". Only `copy` if `msg` cannot be taken (O3) | A4 |
+| an `edit` of what a `match` looks at | the same with `change(edit msg);` | "write `match copy(msg)`", because after `take` there is nothing to edit | A5 |
 
 These mistakes come up often, so each has its own `fix`:
 
@@ -227,6 +241,7 @@ These mistakes come up often, so each has its own `fix`:
 | a `take` parameter is changed | C009, "write `var new_out = take out;`" |
 | `return take x;` | C021, "remove `take`" **(Q)** |
 | `s.out = add(take s.out)?;` with `edit s` | C017, "pass `edit s.out`, so that it keeps a value after an error" |
+| `f(take s.out, next()?);` with `edit s` | C017, "calculate `next()?` in a `let` before the `take`" |
 | a whole array for `List<T>` | C003, "write `board[0..len(board)]`" |
 | R003 inside `old` (B) | the extra line of O11 |
 
@@ -240,7 +255,7 @@ T2 belongs to stage A, for `List` and `Option`. All other rules are **(B)**.
 
 - **T1. Where they are.** Functions, structs and enums have type parameters. Every type parameter must be used in a parameter type (function) or in a field (struct, enum), else C019 at its declaration. So the arguments always decide, and a call never writes types.
 - **T2. Inference (A)** goes one way. An expression is checked with the type that its position wants, if that is known: parameter, field, result, assigned variable, the other elements, and the left side of `==`. This gives `list []` and `Option.None` their type in most places. A `let` wants nothing, so `var best = Option<Int>.None;` is needed there. (B) For a call, arguments are checked from left to right. Each one either matches the parameter type and fixes a `T`, or is checked with what is already fixed. A second, different type for the same `T` is C003.
-- **T3. Abilities.** Without `where`, a function can store, give, copy and drop a `T`. `where T: Equal` allows `==`. `where T: Order` allows `==` and `<`. Every type has `Equal`. `Int`, `Float` and `Text` have `Order`. `print` and `to_text` never accept a `T`. One name has one ability.
+- **T3. Abilities.** Without `where`, a function can store, give, copy and drop a `T`. `where T: Equal` allows `==`. `where T: Order` allows `==` and `<`. `==` on a type that holds a `T`, such as `List<T>`, `Option<T>` or `Pair<T, Int>`, needs `Equal` or `Order` for this `T` too, else C020. Every type has `Equal`. `Int`, `Float` and `Text` have `Order`. `print` and `to_text` never accept a `T`. One name has one ability.
 - **T4. Two rounds.** Round 1 checks everything with `T` as an unknown owned type (`Ty::Param`), and all reports come from it. If the program has generic functions and no reports, round 2 runs the same checker again with real types and builds the program that runs. In round 2, `T` can be plain, so inside a copy of a generic function `read`, `take` and `copy` on a plain value are accepted (no C021) and mean a plain copy. Any other report than C013 is then a mistake of the compiler. A program without generic functions has only round 1, so its cost does not change.
 - **T5. Copies.** One `Func` for each function and list of types, found with a work list. More than 10,000 copies, or a type with more than 200 levels, is C013 at the call that asks for it: "this call needs endless many types". The text of a type name stops after 200 characters with `..`, because names can double at each level.
 - **T6. Where copies live.** `Program::funcs` holds the declared functions first, in source order, and a generic one stands there with `Int` for each type parameter. All other copies follow after them. `Program::declared` is the count of the first part. `function_at`, `Literals::own`, `verify` and `vet check FILE.FUNCTION` use only the first part. An `example` of a generic function lives only in the declared copy, so it runs once. It can call other copies. Reports use the plain name without types.
@@ -282,7 +297,7 @@ Each program of the review and each program that I found was tested against the 
 | H1a | `f(edit xs, eat(take xs));` | C018 | O8.1 | A5 |
 | H1b | `rename(edit xs[0], cut(edit xs));` | C018 | O8.1 | A8 |
 | H1c | `f(edit n, bump(edit n));` and `f(bump(edit n), edit n);` | C018, also for a plain `n` | O8.1 | A5 |
-| H1d | `f(names, eat(take names));` | C018: the first argument looks | O8.1 | A2 |
+| H1d | `f(names, eat(take names));` | C018: the first argument looks. Fix "write `eat(copy(names))`" | O8.1 | A2 |
 | H1e | `push(edit xs, xs[0]);` with a plain struct of 40 bytes | Same: the element is copied before the list grows | O10, I2 | A8 |
 | H1f | `show(names[0], take names)` with `[Text; 3]`, and `f(s.name, eat(take s))` | C018 | O8.1 | A4 |
 | H1g | `append(edit t, t);` | C018, "store `copy(t)` in a `let` first" | O8.1 | A5 |
@@ -332,10 +347,13 @@ Each program of the review and each program that I found was tested against the 
 | N7 | `requires len(to_text(n)) < 5` | Same: the text of the contract is freed, also in the check of the caller | S3 | A2 |
 | N8 | `for x in xs { if x == key { return xs; } }` | Same: no overlap at a way out **(Q)** | O8.4 | A9 |
 | N9 | `for x in xs { return pair(x, take xs); }` | C018: `x` looks into `xs` | O8.4 | A9 |
-| N10 | `f(take s.out, next()?)` with `edit s` | C017 at the `?` | O4 | A5 |
+| N10 | `f(take s.out, next()?)` with `edit s` | C017 at the `?`, "calculate `next()?` in a `let` before the `take`" | O4 | A5 |
 | N11 | `next(edit s) / next(edit s)` with 0 at the second call | R002, and the report lists both operands | I6 | A5 |
 | N12 | `match xs[0] { Item.Sized { size } => print(size + eat(take xs)), .. }` | Same: `size` was copied at the start of the case | O6, O8.4 | A8 |
 | N13 | `len(t) + grow(edit t)` | Same: the old length is used | O10 | A5 |
+| P1 | `match make_text() { "a" => { print(1); } _ => { print(2); } }` | Same: the text is freed once in each case **(Q)** | O6 | A6 |
+| P2 | `eat(take line); while true { line = next(); if len(line) == 0 { break; } eat(take line); } print(line);` | Same: only the `break` leaves the loop, and `line` has a value there | O4 | A2 |
+| P3 | `a == b` with two `List<T>` and no `where` | C020 | T3 | B5 |
 
 **Found in this test and not in the review:** N1 is a real difference between the engines, because `emit_c.rs` builds an array in its target and says that no code can see it half built. An `edit` parameter breaks this. N13 is another one: `len(t)` looks finished, but it is a path in C. N2 and N3 are the same kind of hole in S3: a name that looks into freed memory, and a value that a `match` takes apart and the statement frees again.
 
@@ -389,9 +407,9 @@ All other changes are in existing files. `own.rs` runs after `rules.rs`, for eac
 
 This task accepts `Text` as a variable, a parameter with `read` or `take`, a result, and a value of `match`, `catch`, `==` and `print`. A `Text` in a field, a payload, an array or an error is `not_yet`.
 
-- [ ] **Step 1:** Add the rows of C016, C017, C018 and R008 to the reference together with the code that reports them.
-- [ ] **Step 2:** Write one failing test in `tests/ownership.rs` for each C016, C017, C018 and C021 text that this task can reach, with the exact line and fix. Also: `each_giving_position_needs_a_word` (a table with the positions of O2 that this task has; A4 and A8 add rows), `taken_in_one_branch_is_gone_after_it`, `taken_in_the_right_side_of_and`, `take_in_a_loop_needs_a_new_value`, `take_then_break_is_fine` (`while true { use(take x); break; }`), `take_then_continue_is_c017`, `take_where_a_look_is_enough` (`len(take x)` is C021), `contract_cannot_take` (C012), `plain_values_need_no_word`, and the compile error of the row H1d.
-- [ ] **Step 3:** Write failing tests in `tests/lists.rs` that run in both engines with `VET_COUNT`: `text_moves_and_copies`, `text_is_freed_on_every_way_out` (one function with `return`, `fail`, `?`, `break`, `continue` and the end, called for each way), `temporaries_in_conditions`, `unused_results_are_freed`, `text_equality`, `values_of_a_text_in_a_report` (escapes, 61 characters, a character of 4 bytes at the limit), and the rows H2a, H8, H10a, H10b, N5, N6 and N7. Move `assert_same` and its helpers from `tests/native.rs` to `tests/common/mod.rs` for this.
+- [ ] **Step 1:** Move the built-in functions of today from `types.rs` to `builtins.rs`, without any other change. Run `cargo test`. Expected: pass. Commit this alone, so that a reader of the next commit sees only new code. Add the rows of C016, C017, C018 and R008 to the reference later, together with the code that reports them.
+- [ ] **Step 2:** Write one failing test in `tests/ownership.rs` for each C016, C017, C018 and C021 text that this task can reach, with the exact line and fix. Also: `each_giving_position_needs_a_word` (a table with the positions of O2 that this task has; A4 and A8 add rows), `taken_in_one_branch_is_gone_after_it`, `taken_in_the_right_side_of_and`, `take_in_a_loop_needs_a_new_value`, `take_then_break_is_fine` (`while true { use(take x); break; }`), `take_then_continue_is_c017`, `take_where_a_look_is_enough` (`len(take x)`, `x == take y` and a `read` parameter are C021, each with its message), `code_after_an_endless_loop_is_not_reached`, `contract_cannot_take` (C012), `plain_values_need_no_word`, and the compile error of the row H1d.
+- [ ] **Step 3:** Write failing tests in `tests/lists.rs` that run in both engines with `VET_COUNT`: `text_moves_and_copies`, `text_is_freed_on_every_way_out` (one function with `return`, `fail`, `?`, `break`, `continue` and the end, called for each way), `temporaries_in_conditions`, `unused_results_are_freed`, `text_equality`, `values_of_a_text_in_a_report` (escapes, 61 characters, a character of 4 bytes at the limit), and the rows H2a, H8, H10a, H10b, N5, N6, N7 and P2. Move `assert_same` and its helpers from `tests/native.rs` to `tests/common/mod.rs` for this.
 - [ ] **Step 4:** Write the test of the counter itself: a C program with one `vet_alloc` and no `vet_free` exits with 102.
 - [ ] **Step 5:** Run them. Expected: fail.
 - [ ] **Step 6:** Implement `own.rs`. It walks the statements with a list of gone paths. A branch gives one list for each way, and the join is their union. A loop needs one walk: compare the list at each way back with the list at the start. Write the frees of each `break` and the `exit_frees` after the walk, when the join of all exits is known.
@@ -419,18 +437,18 @@ What later tasks add to the generator: A4 structs with two owned fields and one 
 
 **Interfaces, produces:** `fn overlaps(a: &Place, b: &Place) -> bool` in `own.rs`. Fields and indexes are steps of `Place`. Names from a pattern get `Hold::Look` or `Hold::Own` (O6).
 
-- [ ] **Step 1:** Write failing compile error tests: `text_in_a_field_is_not_copied`, `element_of_an_array_can_only_be_copied`, `repeated_text_is_c003`, `match_on_a_place_looks` (C021 for `take name`), `match_with_an_owned_name_keeps_its_value` (C018 for an assignment and a `take` in the case), `match_with_plain_names_does_not`, `struct_contains_itself` (C013), and the compile errors of the rows H1f, H3a, H3d, H6b (array) and H7a.
+- [ ] **Step 1:** Write failing compile error tests: `text_in_a_field_is_not_copied`, `element_of_an_array_can_only_be_copied`, `repeated_text_is_c003`, `match_on_a_place_looks` (C021 for `take name`), `match_with_an_owned_name_keeps_its_value` (C018 for an assignment and a `take` in the case, with the fixes of the table), `match_with_plain_names_does_not`, `struct_contains_itself` (C013), and the compile errors of the rows H1f, H3a, H3d, H6b (array) and H7a.
 - [ ] **Step 2:** Write failing tests for both engines: `text_in_structs_enums_arrays_and_errors`, `half_built_struct_is_freed` (`Pair { a: make(), b: fails()? }`), `match_on_a_taken_value_owns`, `assignment_to_an_element_frees_the_old_one`, and the rows H3c and N3.
-- [ ] **Step 3:** Run them. Expected: fail. Implement. Whole fields that are still there become separate paths in a `Free`.
+- [ ] **Step 3:** Run them. Expected: fail. Implement. Whole fields that are still there become separate paths in a `Free`. If step 9 of A2 is done, `fail problem;` with an owned error needs no `take` either; else it is `fail take problem;`. Test `fail_follows_return`.
 - [ ] **Step 4:** Extend the random programs with `fields`. Run 500 accepted programs in the test and 20,000 by hand.
 - [ ] **Step 5:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 - [ ] **Step 6 (Q):** `take` of one field path. Tests `one_field_can_be_taken`, `a_whole_struct_needs_all_fields`, and the rows H7b and N4. Until this step, `take s.a` is C021 with the fix "write `copy(s.a)`". Add the form to the random programs. Commit.
 
 ### Task A5: `edit` and overlap
 
-**Rules:** O3 and O4 for `edit`, O5, O8 (1 to 4) for `edit`, O10, O12, I2. **Files:** Modify `src/types.rs`, `src/own.rs`, `src/interp.rs`, `src/emit_c.rs`, `src/builtins.rs`, `src/verify.rs`. Test: `tests/ownership.rs`, `tests/lists.rs`, `tests/native.rs`. Create `programs/ok/edit.vet`.
+**Rules:** O3 and O4 for `edit`, O5, O8 (1 to 4) for `edit`, O10, O12, I2, S4 for bytes. **Files:** Modify `src/types.rs`, `src/own.rs`, `src/interp.rs`, `src/emit_c.rs`, `src/emit_own.rs`, `src/builtins.rs`, `src/verify.rs`, `runtime/vet_rt.h`. Test: `tests/ownership.rs`, `tests/lists.rs`, `tests/native.rs`. Create `programs/ok/edit.vet`.
 
-**Interfaces, consumes:** `Hold`, `OwnPath`, `check_owned`, `changes` from A2, `overlaps` from A4. **Produces:** `TExprKind::Edit(Place)`, only as an argument, and `Builtin::Append`. An `edit` with a made value (O12) is a hidden `var` of the example.
+**Interfaces, consumes:** `Hold`, `OwnPath`, `check_owned`, `changes` from A2, `overlaps` from A4. **Produces:** `TExprKind::Edit(Place)`, only as an argument, and `Builtin::Append`. In C: `vet_grow`, which gets the size of one element as an argument. A5 uses it with 1 byte for `append`, and A8 with the size of each element type. An `edit` with a made value (O12) is a hidden `var` of the example.
 
 - [ ] **Step 1:** Write failing compile error tests: each C018 text of O8, `edit_needs_a_var` (C009), `edit_is_repeated_in_the_call` (C021), `different_fields_do_not_overlap`, `elements_overlap_and_their_fields_do_not`, `plain_arguments_do_not_overlap` (`f(edit board, board[0], len(board))`), `edit_parameter_is_complete_at_each_way_out`, `contract_cannot_edit` (C012), and the compile errors of the rows H1a (with a text), H1c, H1g, F1, F3, F5 and N10.
 - [ ] **Step 2:** Write failing tests for both engines: `edit_changes_a_plain_array_in_place`, `edit_of_a_field_and_an_element`, `edit_is_kept_after_an_error` (the function changes the text, fails, and the `catch` prints the change), `new_value_from_the_old_one` (`x = f(take x)`, `x = f(edit x)`, `s.a = g(edit s)`), `operands_are_read_from_left_to_right` (`n + bump(edit n)`, `f(n, bump(edit n))`, `f(board, change(edit board))` with an array of 100 numbers), `bump_twice_in_one_expression`, `example_with_edit`, `append_to_a_literal`, and the rows H5a, H5c, H6c, N1, N11 and N13.
@@ -452,7 +470,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 - [ ] **Step 2:** Write failing compile error tests: `a_part_is_not_stored` (C016), `text_cannot_change_in_its_own_loop` (C018 for `append`, `take` and an assignment), `text_has_no_index` (C003 with `byte_at`), `text_part_cannot_be_edited` (C021), `end_of_a_part_changes_the_text` (C018), and the row H1h.
 - [ ] **Step 3:** Run them. Expected: fail. Implement. In the interpreter, a loop over a text keeps its byte position in the task, so a round costs 1 step.
 - [ ] **Step 4:** Extend the random programs with `parts`. Write into the reference that `for c in text` gives characters: a program that counts bytes in such a loop is wrong for text outside ASCII and must use `len` and `byte_at`. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
-- [ ] **Step 5 (Q):** `match` on a text or a part: `TPatternKind::Text(String)`, a chain of comparisons of length and bytes in C. Tests `match_on_a_part_of_a_text`, `text_match_needs_a_default` (C004). Until this step, a text pattern is `not_yet`; without it, the fix says "compare with `==`". Commit.
+- [ ] **Step 5 (Q):** `match` on a text or a part: `TPatternKind::Text(String)`, a chain of comparisons of length and bytes in C. Tests `match_on_a_part_of_a_text`, `text_match_needs_a_default` (C004), and the row P1, also with `match take t`. Until this step, a text pattern is `not_yet`; without it, the fix says "compare with `==`". Commit.
 
 ### Task A7: Wanted types and `Option`
 
@@ -467,13 +485,13 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 - [ ] **Step 2:** Write failing tests for both engines: `option_of_int_is_plain`, `option_of_text_is_owned`, `option_in_a_struct_and_as_a_result`, `option_of_an_option`, `option_is_generated_and_shrinks_to_none`, `types_with_similar_names_are_safe_in_c`.
 - [ ] **Step 3:** Write failing compile error tests: the C019 texts for `Option.None`, `none_gets_its_type_from_its_position` (result, field, argument, assigned `var`, right side of `==`), `option_needs_one_type` (C003 for `Option` and `Option<Int, Int>`), `type_that_contains_itself_through_option` (C013).
 - [ ] **Step 4:** Run them. Expected: fail. Implement. Measure `vet check --examples-only` for a generated program with 1,000 plain functions before and after: at most 5 percent slower.
-- [ ] **Step 5:** Extend the random programs with `options`. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
+- [ ] **Step 5:** Extend the random programs with `options`. The reference shows how an owned value goes into and out of an `Option`: `Option.Some { value } => take value` in a `match` on a made value, and `return Option.Some { value: take best };`. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 
 ### Task A8: Lists
 
 **Rules:** the list rows of the built-in table without (B), O1, O13, O8 and O10 for indexes, R003, C019 for lists. **Files:** Modify the stages after the parser, `src/emit_own.rs`, `runtime/vet_rt.h`. Create `programs/ok/lists.vet`. Test: `tests/lists.rs`, `tests/ownership.rs`.
 
-**Interfaces, consumes:** wanted types and `enum_copy` from A7 (`pop` gives an `Option<T>`), `free_value` and `copy_value` from A2. **Produces:** `Ty::List { elem: TyId }`, `TExprKind::List(Vec<ExprId>)`, `Builtin::{Push, Pop, Insert, Remove}`, `Value::List(Items, Origin)`. An index step works on arrays and lists. In C: `L5` for the list and `V5` for the view of element type 5, `vet_grow`.
+**Interfaces, consumes:** wanted types and `enum_copy` from A7 (`pop` gives an `Option<T>`), `free_value` and `copy_value` from A2. **Produces:** `Ty::List { elem: TyId }`, `TExprKind::List(Vec<ExprId>)`, `Builtin::{Push, Pop, Insert, Remove}`, `Value::List(Items, Origin)`. An index step works on arrays and lists. In C: `L5` for the list and `V5` for the view of element type 5. `vet_grow` comes from A5.
 
 - [ ] **Step 1:** Write failing tests for both engines: `list_built_ins` (a table: each function on an empty list, one element and five, with the result), `list_index_and_assignment`, `bad_list_index` (R003 for read, assignment, `insert`, `remove`, with the values), `list_of_text_is_freed` (assignment to an element, `remove`, `pop` that nobody uses, list in a list), `list_equality`, `list_origin` (an empty list and a literal index: `created` names the `remove` that made it empty), `lists_grow_from_each_size` (push 0 to 70 elements of 1, 8 and 40 bytes), `too_much_memory_is_r008` (native only; a test build with `-DVET_LIMIT=1000000` makes `vet_grow` refuse more), and the rows H1e, H1i, H2b, H2c, H3b (plain), H4a, H4b, H5b and N12.
 - [ ] **Step 2:** Write failing compile error tests: `empty_list_needs_a_type` (C019, and fine as an argument, field and result), `owned_element_is_not_copied` (C016), `struct_contains_itself_through_a_list` (C013), and the rows H1b, H2d, H3b (owned), H6a and H6b.
@@ -559,7 +577,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 **Interfaces, produces:** `type_params` in `FnDecl`, `Ty::Param(u32)` in round 1, `Program::declared: u32`, `Func::type_args: Vec<TyId>`.
 
 - [ ] **Step 1:** Write failing tests for both engines: `exchange_values` (`fn exchange<T>(edit a: T, edit b: T)`), `generic_function_with_int_text_and_struct`, `generic_calls_generic`, `generic_function_over_a_list`, `names_with_many_copies_are_safe_in_c`, `plain_and_owned_t_run_the_same` (each row of the table with `take` or `edit` that also makes sense for a `T`, with `Int` and `Text`).
-- [ ] **Step 2:** Write failing compile error tests: `t_is_owned_in_the_body` (`let a = x;` is C016 also when all calls use `Int`), `one_type_for_one_name` (C003), `main_has_no_type_parameters` (C015), `endless_types_are_c013` (`fn f<T>(take x: T) { f(Pair { a: take x, b: 1 }); }` and one with two calls), `print_of_t_is_c003`. A generic function that is never called still gets its reports.
+- [ ] **Step 2:** Write failing compile error tests: `t_is_owned_in_the_body` (`let a = x;` and `push(edit out, left[i])` are C016 also when all calls use `Int`, with the message "`left[i]` has the type `T`, which can be an owned type, so it is not copied here"), `one_type_for_one_name` (C003), `main_has_no_type_parameters` (C015), `endless_types_are_c013` (`fn f<T>(take x: T) { f(Pair { a: take x, b: 1 }); }` and one with two calls), `print_of_t_is_c003`. A generic function that is never called still gets its reports.
 - [ ] **Step 3:** Write failing tests in `tests/check.rs`: `a_bug_in_a_generic_function_is_reported_once` (called with three types, one report, the plain name, the line "checked with `T = Int`"), `the_last_line_names_int`, `example_of_a_generic_function_runs_once`, `replay_of_a_generic_function`. `same_output_as_before` of A7 stays green.
 - [ ] **Step 4:** Run them. Expected: fail. Implement in this order: round 1, round 2 with the work list, the C names. Measure the 1,000 plain functions of A7 again: at most 5 percent slower than before this task.
 - [ ] **Step 5:** Add one generic function with `read`, `edit` and `take` of a `T` to the random programs, called with `Int` and `Text`. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
@@ -570,7 +588,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 
 **Interfaces, produces:** `Clause::Where { bounds: Vec<(Ident, Ident)>, span }`, `vet_less_text` in C.
 
-- [ ] **Step 1:** Write failing tests: `where_comes_first` (C014), `where_is_canonical`, each C020 text, `one_ability_for_one_name`, `equal_and_order_with_text`, `text_order` (`"a" < "ab"`, `"" < "a"`, `"z" < "é"`), `largest_of_a_list` with `Int`, `Float` and `Text`.
+- [ ] **Step 1:** Write failing tests: `where_comes_first` (C014), `where_is_canonical`, each C020 text, the row P3 (for `List<T>`, `Option<T>` and a struct with a `T`), `one_ability_for_one_name`, `equal_and_order_with_text`, `text_order` (`"a" < "ab"`, `"" < "a"`, `"z" < "é"`), `largest_of_a_list` with `Int`, `Float` and `Text`.
 - [ ] **Step 2:** Run them. Expected: fail. Implement. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 
 ### Task B6: `[T]`, `swap`, `list [x; n]` and loops over an array
@@ -617,7 +635,7 @@ First numbers for the sieve, measured for this plan with changed C code (user ti
 
 - [ ] **Step 1:** Rewrite for an agent that has never seen Vet, with at most 3,300 words. A section "Owned values" of about 350 words with the table of O2 in short form, `edit`, overlap and parts; "Lists and text" with the table of built-in functions, about 250 words; "Generics" of about 120 words; `old`; all code rows.
 - [ ] **Step 2:** Make room, in this order, until the text fits: the `sorted` function of the first sample, the sample `take_two`, the notes on missing references, on copying an array to change it, and on `print` as the only place for a text (this one is false now, so it goes in any case), the lines about `Int` literals and `Float` text, the first line of "Limits".
-- [ ] **Step 3:** Add one `wrong C016`, one `wrong C018` and one `wrong R007` block. Say clearly what differs from Rust: no `&`, no returned reference, `read` has no word in the call, `take` has one, two elements always overlap, `'a'` is an `Int`, `return x` needs no word (Q), there is no `unwrap`. Keep the warning of A6 about counting bytes in a `for` over a text.
+- [ ] **Step 3:** Add one `wrong C016`, one `wrong C018` and one `wrong R007` block. Say clearly what differs from Rust: no `&`, no returned reference, `read` has no word in the call, `take` has one, two elements always overlap, `'a'` is an `Int`, `return x` needs no word (Q), there is no `unwrap`. Keep the warning of A6 about counting bytes in a `for` over a text, and the two `Option` forms of A7.
 - [ ] **Step 4:** Add a second complete sample of at most 45 lines: a word counter with a struct in a list, `Option`, a part and `old`. Run `cargo test --test reference`. Expected: pass, with all samples checked by the real compiler.
 - [ ] **Step 5:** Change "fewer than 2,500 words" in the README. Commit.
 
