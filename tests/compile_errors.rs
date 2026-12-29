@@ -826,23 +826,13 @@ fn typed_tree_resolves_places_and_locals() {
     assert_eq!(&text[s.start as usize..s.end as usize], "p.y[n]");
 }
 
-/// Each form that the parser knows and no later stage: one report, and no panic.
+/// The name `swap` is reserved for a later version: one report, and no panic.
 #[test]
-fn new_forms_are_refused() {
-    for (text, line, what) in [
-        ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
-        ("fn f(read a: List<Int>) {\n  let b = copy(a[0..2]);\n}\n", 2, "parts of lists"),
-        ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
-        ("fn f(read a: List<Int>) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
-        ("fn f(edit a: List<Int>) {\n  swap(edit a, 0, 1);\n}\n", 2, "function `swap`"),
-        ("fn f(edit a: List<Int>, n: Int) {\n  swap(edit a, 0, 1);\n  let b = copy(a[0..n]);\n}\n", 2, "function `swap`"),
-    ] {
+fn a_reserved_function_is_refused() {
+    for text in ["fn f(edit a: List<Int>) {\n  swap(edit a, 0, 1);\n}\n", "fn f(edit a: List<Int>, n: Int) {\n  swap(edit a, 0, 1);\n  let b = copy(a[0..n]);\n}\n"] {
         let r = errs(text);
-        let found = r.iter().find(|r| r.message == format!("this version of Vet has no {what} yet")).unwrap_or_else(|| panic!("{r:#?}\n{text}"));
-        assert_eq!((found.code, Source::new("t.vet", text).line_col(found.at.start).0), ("C001", line), "{text}");
-        // One text holds more than one form.
-        let forms = if text.contains("n: Int)") { 2 } else { 1 };
-        assert_eq!(r.len(), forms, "{r:#?}\n{text}");
+        assert_eq!(r.len(), 1, "{r:#?}\n{text}");
+        assert_eq!((r[0].code, r[0].message.as_str(), Source::new("t.vet", text).line_col(r[0].at.start).0), ("C001", "this version of Vet has no function `swap` yet", 2), "{text}");
         // The whole command: exit code 1, and the later stages do not run.
         let file = std::env::temp_dir().join(format!("vet-new-forms-{}.vet", std::process::id()));
         std::fs::write(&file, text).expect("writable");
@@ -851,7 +841,7 @@ fn new_forms_are_refused() {
         }
         std::fs::remove_file(&file).expect("removable");
     }
-    // One report for each form, not for each use.
+    // One report for the function, not for each call.
     one("fn f(edit a: List<Int>) {\n  swap(edit a, 0, 1);\n  swap(edit a, 1, 2);\n}\n", "C001", 2);
 }
 
@@ -859,9 +849,11 @@ fn new_forms_are_refused() {
 #[test]
 fn refused_forms_keep_their_parts() {
     assert_eq!(codes("fn f() {\n  swap(\n    b, 1, 2);\n}\n"), [("C001", 2), ("C002", 3)]);
-    assert_eq!(codes("fn f(a: [Int; 2]) {\n  let b = a[0..\n    true];\n}\n"), [("C001", 2), ("C003", 3)]);
-    assert_eq!(codes("fn f(read a: List<Int>) {\n  let b = copy(a[0..\n    true]);\n}\n"), [("C001", 2), ("C003", 3)]);
-    assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C002", 3)]);
+    assert_eq!(codes("fn f(a: Int) {\n  let b = len(a[0..\n    true]);\n}\n"), [("C003", 2), ("C003", 3)]);
+    assert_eq!(codes("fn f() {\n  for x in [1] {\n    y = 1;\n  }\n}\n"), [("C003", 2), ("C002", 3)]);
+    // The name has the type of the elements, so the body can have mistakes of its own.
+    assert_eq!(codes("fn f() {\n  for x in [1] {\n    let y = x + 1;\n  }\n}\n"), [("C003", 2)]);
+    assert_eq!(codes("fn f() {\n  for x in [1] {\n    let y = x && true;\n  }\n}\n"), [("C003", 2), ("C003", 3)]);
     let program = "error E {\n  A,\n}\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int\n  errors E\n{\n  return take(g()?);\n}\nfn take(n: Int) -> Int {\n  return n;\n}\n";
     ok(program);
     one(&program.replace("take(g()?)", "swap(g()?)"), "C001", 12);

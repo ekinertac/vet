@@ -27,7 +27,8 @@
 //   and a loop that prints could fill the memory. Making, copying and comparing a
 //   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used. For a
 //   list, `copy` and `==` cost `Value::full_size`, and `insert` and `remove` the elements
-//   that they move, divided by `COPY_PER_STEP`.
+//   that they move, divided by `COPY_PER_STEP`. A part of a list shares its elements and
+//   costs 1, and a part of an array also `Value::size` of its elements, as a copy does.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied. It is
 //   read when its turn comes, from left to right. An expression can change a variable
 //   with `take` and `edit`, and such a change after it does not change what it gave
@@ -40,7 +41,9 @@
 //   build checks both. A name of a pattern has a part of the value or of a clone of it; to
 //   Rust both are the same. A clone shares its elements and bytes, so a later change of the
 //   looked-at value would copy them. That is why `Forget` clears such names at the end of
-//   the case. In a contract they stay until it holds, because a report shows them.
+//   the case. In a contract they stay until it holds, because a report shows them. The
+//   name of a loop over elements and its list go at the end of the loop (`end_elements`).
+//   A `return` or an error drops them with the frame.
 // - The length of a list is known only when an index is checked. Nothing changes the list
 //   between the check and the use: O6 and O8 refuse it.
 // - `print` writes one line: the value and `\n`.
@@ -207,6 +210,8 @@ enum Task<'a> {
     /// Start the round of a `for` over a text with the character at byte `at`. The text
     /// stays the last value until the loop ends.
     NextChar { stmt: StmtId, at: u32 },
+    /// The same for a `for` over a list, with element `at`.
+    NextElement { stmt: StmtId, at: u32 },
     Match(StmtId),
     Return(StmtId),
     Fail(StmtId),
@@ -550,6 +555,25 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Block(body));
                 Ok(())
             }
+            Task::NextElement { stmt, at } => {
+                let TStmtKind::ForEach { local, body, exit_frees, .. } = self.stmt(stmt) else { unreachable!("only a `for` over a list") };
+                let slot = self.slot(*local);
+                let Some(Value::List(items, _)) = self.values.last() else { unreachable!("the list of the loop is the last value") };
+                let Some(found) = items.as_slice().get(at as usize) else {
+                    self.end_elements(stmt);
+                    self.free(exit_frees);
+                    return Ok(());
+                };
+                // One for the round, and what `load` costs for the element.
+                let Some(left) = self.steps.checked_sub(1 + found.size() / COPY_PER_STEP) else {
+                    return Err(Box::new(Outcome::NotFinished));
+                };
+                self.slots[slot] = found.clone();
+                self.steps = left;
+                self.tasks.push(Task::NextElement { stmt, at: at + 1 });
+                self.tasks.push(Task::Block(body));
+                Ok(())
+            }
             Task::Match(s) => {
                 let TStmtKind::Match { scrutinee, arms } = self.stmt(s) else { unreachable!("only a `match`") };
                 let mut value = self.pop();
@@ -606,7 +630,8 @@ impl<'a> Machine<'a, '_> {
                 self.eval_all([*start, *end].into_iter());
             }
             TStmtKind::ForEach { items, .. } => {
-                self.tasks.push(Task::NextChar { stmt: id, at: 0 });
+                let is_text = self.expr(*items).ty == TEXT;
+                self.tasks.push(if is_text { Task::NextChar { stmt: id, at: 0 } } else { Task::NextElement { stmt: id, at: 0 } });
                 self.tasks.push(Task::Eval(*items));
             }
             TStmtKind::Match { scrutinee, .. } => {
@@ -632,18 +657,32 @@ impl<'a> Machine<'a, '_> {
                         debug_assert!(matches!(text, Value::Text(..)), "the text of the loop is the last value");
                         break;
                     }
+                    Some(Task::NextElement { stmt, .. }) => {
+                        self.end_elements(stmt);
+                        break;
+                    }
                     Some(Task::Forget(pat)) => self.forget(pat),
                     _ => {}
                 }
             },
             TStmtKind::Continue => {
-                while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. } | Task::NextChar { .. })) {
+                while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. } | Task::NextChar { .. } | Task::NextElement { .. })) {
                     if let Some(Task::Forget(pat)) = self.tasks.pop() {
                         self.forget(pat);
                     }
                 }
             }
         }
+    }
+
+    /// The end of a loop over elements: the list, which is the last value, and the last
+    /// element would else be shared, and the next change would copy them.
+    fn end_elements(&mut self, stmt: StmtId) {
+        let TStmtKind::ForEach { local, .. } = self.stmt(stmt) else { unreachable!("only a `for` over a list") };
+        let slot = self.slot(*local);
+        self.slots[slot] = Value::Unit;
+        let items = self.pop();
+        debug_assert!(matches!(items, Value::List(..)), "the list of the loop is the last value");
     }
 
     fn fits(&self, pat: &TPattern, ty: TyId, value: &Value) -> bool {
@@ -944,7 +983,12 @@ impl<'a> Machine<'a, '_> {
             }
             TExprKind::Part { base, from, to } => {
                 self.tasks.push(Task::Apply(id));
-                self.eval_all([*base, *from, *to].into_iter());
+                if self.is_array(*base) {
+                    self.eval_all([*from, *to].into_iter());
+                    self.eval_path(*base);
+                } else {
+                    self.eval_all([*base, *from, *to].into_iter());
+                }
             }
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => {
                 self.spend(fields.len() as u64 / COPY_PER_STEP)?;
@@ -1033,8 +1077,19 @@ impl<'a> Machine<'a, '_> {
             }
             TExprKind::Part { base, from, to } => {
                 let [end, start] = [self.pop(), self.pop()];
-                let Value::Text(text, made) = self.pop() else { unreachable!("only a text has parts") };
-                self.part_of_text(id, *base, &text, made, [(*from, start), (*to, end)])?
+                let ends = [(*from, start), (*to, end)];
+                if self.is_array(*base) {
+                    self.part_of_array(id, *base, ends)?
+                } else {
+                    match self.pop() {
+                        Value::Text(text, made) => self.part_of_text(id, *base, &text, made, ends)?,
+                        Value::List(items, made) => {
+                            let (from, to) = self.range(id, *base, ("a list", items.as_slice().len(), Some(made)), &ends)?;
+                            Value::List(items.part(from, to), made)
+                        }
+                        other => unreachable!("the checker allows no part of this: {other:?}"),
+                    }
+                }
             }
             TExprKind::Builtin { func: func @ (Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove), args } if self.p.list_elem(self.expr(args[0]).ty).is_some() => {
                 self.change_list(id, *func, args)?
@@ -1104,25 +1159,57 @@ impl<'a> Machine<'a, '_> {
     /// `base[from..to]`. The range is checked first, then both cuts. The part looks into
     /// `text` and keeps its origin.
     fn part_of_text(&self, id: ExprId, base: ExprId, text: &Chars, made: Origin, ends: [(ExprId, Value); 2]) -> Result<Value, Box<Outcome>> {
-        let (all, at) = (text.as_str(), self.expr(id).span);
+        let all = text.as_str();
+        let (from, to) = self.range(id, base, ("a text", all.len(), None), &ends)?;
+        for (n, end) in [from, to].into_iter().zip(ends) {
+            if !all.is_char_boundary(n) {
+                let (values, origin) = (self.operands(std::slice::from_ref(&end)).0, end.1.origin());
+                return Err(self.bug("R007", format!("byte {n} is inside a character, so the text cannot be cut there"), self.expr(id).span, values, origin));
+            }
+        }
+        Ok(Value::Text(text.part(from, to), made))
+    }
+
+    /// The ends of the part `id` of `base`, or R003. `of` has what `base` is and its length,
+    /// and for a list the place that gave it this length.
+    fn range(&self, id: ExprId, base: ExprId, of: (&str, usize, Option<Origin>), ends: &[(ExprId, Value); 2]) -> Result<(usize, usize), Box<Outcome>> {
+        let (what, len, list) = of;
         let [(from, start), (to, end)] = [&ends[0], &ends[1]].map(|(_, v)| match v {
             Value::Int(n, made) => (*n, *made),
             other => unreachable!("an end is an Int: {other:?}"),
         });
-        if from < 0 || from > to || to > all.len() as i64 {
-            let (mut values, _) = self.operands(&ends);
-            self.add_length(&mut values, self.expr(base).span, all.len());
-            // The end that is too large, or the start that is wrong or behind the end.
-            let wrong = if to > all.len() as i64 { end } else { start };
-            return Err(self.bug("R003", format!("part {from}..{to} is outside a text of length {}", all.len()), at, values, Some(wrong)));
+        if from >= 0 && from <= to && to <= len as i64 {
+            return Ok((from as usize, to as usize));
         }
-        for ((n, origin), end) in [(from, start), (to, end)].into_iter().zip(ends) {
-            if !all.is_char_boundary(n as usize) {
-                let (values, _) = self.operands(&[end]);
-                return Err(self.bug("R007", format!("byte {n} is inside a character, so the text cannot be cut there"), at, values, Some(origin)));
-            }
-        }
-        Ok(Value::Text(text.part(from as usize, to as usize), made))
+        let (mut values, _) = self.operands(ends);
+        self.add_length(&mut values, self.expr(base).span, len);
+        // The end that is too large, or the start that is wrong or behind the end. As for
+        // an index, a literal end shows itself, and the question is why the list is so short.
+        let wrong = if to > len as i64 { list.filter(|_| self.is_literal(ends[1].0)).unwrap_or(end) } else { start };
+        Err(self.bug("R003", format!("part {from}..{to} is outside {what} of length {len}"), self.expr(id).span, values, Some(wrong)))
+    }
+
+    fn is_array(&self, id: ExprId) -> bool {
+        matches!(self.p.types[self.expr(id).ty as usize], Ty::Array { .. })
+    }
+
+    /// A part of an array is a list with copies of its elements, because an array does not
+    /// share them. Native code only looks at the array. Both do the same: rule O8 lets nobody
+    /// change it while the part is in use. The indexes of the path to the array are on the
+    /// value stack, so only the elements of the part are copied.
+    fn part_of_array(&mut self, id: ExprId, base: ExprId, ends: [(ExprId, Value); 2]) -> Result<Value, Box<Outcome>> {
+        let (in_slot, indexes) = self.path(base);
+        let all = self.find(base, 0).parts();
+        let (from, to) = self.range(id, base, ("an array", all.len(), None), &ends)?;
+        let found = &all[from..to];
+        // As in `load`: the check comes before the copy.
+        let cost = found.iter().map(Value::size).sum::<u64>() / COPY_PER_STEP;
+        let Some(left) = self.steps.checked_sub(cost) else { return Err(Box::new(Outcome::NotFinished)) };
+        let part = Value::List(Items::new(found.to_vec()), self.origin(self.expr(id).span));
+        self.steps = left;
+        let first = self.values.len() - indexes;
+        self.values.truncate(if in_slot { first } else { first - 1 });
+        Ok(part)
     }
 
     fn byte_at(&self, id: ExprId, args: &[ExprId], text: &Chars, index: Value) -> Result<Value, Box<Outcome>> {

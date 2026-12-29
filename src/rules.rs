@@ -169,7 +169,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     }
 }
 
-/// Nothing can change a part of a text, so the place of an assignment or an `edit` has none.
+/// Nothing can change a part `x[a..b]`, so the place of an assignment or an `edit` has none.
 fn place_indexes(place: &Place) -> impl Iterator<Item = ExprId> + '_ {
     place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None })
 }

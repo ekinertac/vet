@@ -257,8 +257,8 @@ pub enum TStmtKind {
     While { cond: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     /// `start` and `end` are evaluated once. `end` is not included.
     For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
-    /// `items` is a text, which the loop looks at once, at its start. The local is an `Int`,
-    /// the number of each character in turn.
+    /// `items` is a text or a list, which the loop looks at once, at its start. The local is
+    /// the number of each character in turn, or each element. It owns nothing.
     ForEach { local: LocalId, items: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
     /// `frees` goes after the value is made, as in `Fail`.
@@ -386,7 +386,8 @@ pub enum TExprKind {
     Field { base: ExprId, field: u32 },
     /// `base` is an array or a list.
     Index { base: ExprId, index: ExprId },
-    /// `base[from..to]` of a text: the bytes from `from` to before `to`. The value looks
+    /// `base[from..to]`: the bytes of a text, or the elements of an array or a list, from
+    /// `from` to before `to`. The part of an array has the type `List<T>`. The value looks
     /// into the base and never owns anything, so it stands only where a value is looked at.
     Part { base: ExprId, from: ExprId, to: ExprId },
     Call { func: u32, args: Vec<ExprId> },

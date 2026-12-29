@@ -1,0 +1,66 @@
+// Parts of lists and arrays, and loops over elements: sales of a week, read without a copy.
+
+struct Shop {
+  name: Text,
+  sales: List<Int>,
+}
+
+fn total(read sales: List<Int>) -> Int
+  example total(list [1, 2, 3]) == 6
+{
+  var sum = 0;
+  for n in sales {
+    sum = sum + n;
+  }
+  return sum;
+}
+
+fn joined(read words: List<Text>) -> Text
+  example joined(list ["a", "b"]) == "a.b."
+{
+  var out = "";
+  for word in words {
+    append(edit out, word);
+    push(edit out, '.');
+  }
+  return out;
+}
+
+fn best_shop(read shops: List<Shop>) -> Text {
+  var best = "";
+  var most = -1;
+  for shop in shops {
+    let sold = total(shop.sales);
+    if sold > most {
+      most = sold;
+      best = copy(shop.name);
+    }
+  }
+  return best;
+}
+
+pub fn main()
+  effects Console
+{
+  let week = [4, 8, 15, 16, 23, 42, 7];
+  print(total(week[0..5]));
+  print(total(week[5..len(week)]));
+  var shops = list [
+    Shop { name: "North", sales: copy(week[0..3]) },
+    Shop { name: "South", sales: copy(week[3..6]) },
+  ];
+  print(best_shop(shops));
+  for i in 0..len(shops) {
+    push(edit shops[i].sales, 100 - i * 90);
+  }
+  print(best_shop(shops));
+  let words = list ["one", "two", "three", "four"];
+  print(joined(words));
+  print(joined(words[1..3]));
+  for word in words {
+    if len(word) > 3 {
+      print(word);
+      break;
+    }
+  }
+}

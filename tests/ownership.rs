@@ -1346,9 +1346,10 @@ fn loops_only_look_at_a_text() {
     ok(&body("  for c in t {\n  }\n  return len(t);"));
     one(&body("  for c in t {\n    c = 1;\n  }\n  return 1;"), "C009", 3, "`c` is set by a loop or a pattern, so it cannot change", "copy it first: `var new_c = c;`");
     one(&body("  let x = eat(take t);\n  for c in t {\n  }\n  return 1;"), "C017", 3, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
-    one(&body("  for i in n {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Int`", "write `0..n`");
-    one(&body("  for i in len(t) {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Int`", "write `0..len(t)`");
-    one(&body("  for i in ok {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Bool`", "");
+    let goes_over = "`for` goes over a list, a text or a range such as `0..10`, not over";
+    one(&body("  for i in n {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..n`");
+    one(&body("  for i in len(t) {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..len(t)`");
+    one(&body("  for i in ok {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Bool`"), "");
     // One mistake gives one report.
     one(&body("  for c in tt {\n    let x = c + 1;\n  }\n  return 1;"), "C002", 2, "unknown name `tt`", "");
     // The states of a loop are the ones of each loop.
@@ -1409,7 +1410,7 @@ fn text_has_no_index() {
     one(&body("  return byte_at(t, \"a\");"), "C003", 2, "expected `Int`, found `Text`", "write `'a'`");
     one(&body("  return byte_at(take t, 0);"), "C021", 2, "`byte_at` only looks at `t`, so `take` would throw it away", "remove `take`");
     one(&body("  return len(t[0..ok]);"), "C003", 2, "expected `Int`, found `Bool`", "");
-    one(&body("  return len(n[0..1]);"), "C003", 2, "only a text has parts, found `Int`", "");
+    one(&body("  return len(n[0..1]);"), "C003", 2, "only an array, a list or a text has parts, found `Int`", "");
 }
 
 #[test]
@@ -1772,8 +1773,6 @@ fn first(text: &str) -> (&'static str, String) {
 #[test]
 fn lists_from_other_languages() {
     let empty = "write `list<Int> []` with the right type for an empty list";
-    let loops = "loop over `0..len(xs)` and use `xs[i]`";
-    let each = "for i in 0..len(xs) { set(edit xs[i], i); }";
     let mut wrong_fixes = vec![];
     for (wrong, code, fix, right) in [
         ("var v = [];", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
@@ -1792,12 +1791,12 @@ fn lists_from_other_languages() {
         ("if xs == [1, 2] { }", "C003", "write `list [1, 2]`", "if xs == list [1, 2] { }"),
         ("if [1, 2] != xs { }", "C003", "write `list [1, 2]`", "if list [1, 2] != xs { }"),
         ("let a = [1, 2]; if a == list [1, 2] { }", "C003", "write `[1, 2]`", "let a = [1, 2]; if a == [1, 2] { }"),
-        ("let a = [1, 2]; if a == xs { }", "C003", "write `var items = list<Int> [];` and `for i in 0..2 { push(edit items, a[i]); }` before it, and use `items`", "let a = [1, 2]; var items = list<Int> []; for i in 0..2 { push(edit items, a[i]); } if items == xs { }"),
+        ("let a = [1, 2]; if a == xs { }", "C003", "write `a[0..len(a)]`", "let a = [1, 2]; if a[0..len(a)] == xs { }"),
         ("var a = [1, 2]; a = list [3, 4];", "C003", "write `[3, 4]`", "var a = [1, 2]; a = [3, 4];"),
         ("let k = count([1, 2]);", "C003", "write `list [1, 2]`", "let k = count(list [1, 2]);"),
-        ("let a = [1, 2]; let k = count(a);", "C003", "write `var items = list<Int> [];` and `for i in 0..2 { push(edit items, a[i]); }` before it, and use `items`", "let a = [1, 2]; var items = list<Int> []; for i in 0..2 { push(edit items, a[i]); } let k = count(items);"),
-        ("let a = [make(), make()]; ss = a;", "C003", "write `var items = list<Text> [];` and `for i in 0..2 { push(edit items, copy(a[i])); }` before it, and use `items`", "let a = [make(), make()]; var items = list<Text> []; for i in 0..2 { push(edit items, copy(a[i])); } ss = take items;"),
-        ("xs = [n; 4];", "C003", "write `var items = list<Int> [];` and `for i in 0..4 { push(edit items, n); }` before it, and use `items`", "var items = list<Int> []; for i in 0..4 { push(edit items, n); } xs = take items;"),
+        ("let a = [1, 2]; let k = count(a);", "C003", "write `a[0..len(a)]`", "let a = [1, 2]; let k = count(a[0..len(a)]);"),
+        ("let a = [make(), make()]; ss = a;", "C003", "write `copy(a[0..len(a)])`", "let a = [make(), make()]; ss = copy(a[0..len(a)]);"),
+        ("xs = [n; 4];","C003", "write `var items = list<Int> [];` and `for i in 0..4 { push(edit items, n); }` before it, and use `items`", "var items = list<Int> []; for i in 0..4 { push(edit items, n); } xs = take items;"),
         ("xs.push(4);", "C001", "write `push(edit xs, 4)`", "push(edit xs, 4);"),
         ("b.sizes.push(n + 1);", "C001", "write `push(edit b.sizes, n + 1)`", "push(edit b.sizes, n + 1);"),
         ("let k = xs.len();", "C001", "write `len(xs)`", "let k = len(xs);"),
@@ -1812,9 +1811,6 @@ fn lists_from_other_languages() {
         ("var fs = list [1.5]; remove(edit fs, 0.0);", "C003", "write `0`", "var fs = list [1.5]; remove(edit fs, 0);"),
         ("if xs.is_empty() { }", "C001", "write `len(xs) == 0`", "if len(xs) == 0 { }"),
         ("if !xs.is_empty() { }", "C001", "write `(len(xs) == 0)`", "if !(len(xs) == 0) { }"),
-        ("for x in xs.iter() { }", "C001", loops, each),
-        ("for x in xs.iter_mut() { }", "C001", loops, each),
-        ("for x in xs { }", "C001", "loop over `0..len(xs)` and use the index", each),
         ("let k = xs.get(n);", "C001", "write `xs[n]`, after a check that `n` is less than `len(xs)`", "if n >= 0 && n < len(xs) { let k = xs[n]; }"),
         ("let v = xs.clone();", "C001", "write `copy(xs)`", "let v = copy(xs); let k = len(v);"),
         ("let k = count(&xs);", "C001", "remove the `&`: Vet has no references, and a call never copies a text or a list", "let k = count(xs);"),
@@ -1826,7 +1822,7 @@ fn lists_from_other_languages() {
         ("append(edit xs, list [3, 4]);", "C003", "write `let items = list [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = list [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
         ("append(edit xs, [3, 4]);", "C003", "write `let items = [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
         ("for i in 0..2 { append(edit xs, b.sizes); }", "C003", "write `for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); }`", "for i in 0..2 { for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); } }"),
-        ("let items = [1, 2]; for i in 0..2 { xs = items; }", "C003", "write `var y = list<Int> [];` and `for x in 0..2 { push(edit y, items[x]); }` before it, and use `y`", "let items = [1, 2]; for i in 0..2 { var y = list<Int> []; for x in 0..2 { push(edit y, items[x]); } xs = take y; }"),
+        ("let items = n; for i in 0..2 { xs = [items; 2]; }", "C003", "write `var y = list<Int> [];` and `for x in 0..2 { push(edit y, items); }` before it, and use `y`", "let items = n; for i in 0..2 { var y = list<Int> []; for x in 0..2 { push(edit y, items); } xs = take y; }"),
         ("append(edit ss, make());", "C003", "write `push(edit ss, make())`", "push(edit ss, make());"),
         ("append(edit ss, ss[0]);", "C003", "write `push(edit ss, copy(ss[0]))`", "push(edit ss, copy(ss[0]));"),
         ("let t = make(); append(edit ss, t);", "C003", "write `push(edit ss, copy(t))`", "let t = make(); push(edit ss, copy(t));"),
@@ -1868,6 +1864,253 @@ fn lists_from_other_languages() {
     ] {
         let program = |param: &str| format!("fn f({param}) -> Int {{\n  return len(v);\n}}\n");
         assert_eq!(first(&program(wrong)), (code, fix.to_string()), "{wrong}");
+        ok(&program(right));
+    }
+}
+
+/// The forms of other languages for a loop over elements and for a part. As above, the last
+/// column follows the fix, and it compiles.
+#[test]
+fn loops_and_parts_from_other_languages() {
+    let mut wrong_fixes = vec![];
+    for (wrong, code, fix, right) in [
+        ("for x in &xs { set(edit n2, x); }", "C001", "remove the `&`: a loop only looks at its value", "for x in xs { set(edit n2, x); }"),
+        ("for x in &mut xs[a[0]..n] { set(edit x, 1); }", "C001", "loop over `a[0]..n` and change `xs[i]`", "for i in a[0]..n { set(edit xs[i], 1); }"),
+        ("for x in &mut make_all() { }", "C001", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "for x in list [1] { }"),
+        ("for x in &xs[1..3] { set(edit n2, x); }", "C001", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "for x in xs[1..3] { set(edit n2, x); }"),
+        ("for x in &mut xs { set(edit x, 1); }", "C001", "loop over `0..len(xs)` and change `xs[i]`", "for i in 0..len(xs) { set(edit xs[i], 1); }"),
+        ("for u in &mut b.rows { u.age = 1; }", "C001", "loop over `0..len(b.rows)` and change `b.rows[i]`", "for i in 0..len(b.rows) { b.rows[i].age = 1; }"),
+        ("for x in &mut xs[1..n] { set(edit x, 1); }", "C001", "loop over `1..n` and change `xs[i]`", "for i in 1..n { set(edit xs[i], 1); }"),
+        ("for x in xs.iter() { set(edit n2, x); }", "C001", "write `for x in xs`: a loop needs no iterator", "for x in xs { set(edit n2, x); }"),
+        ("for u in b.rows.iter() { set(edit n2, u.age); }", "C001", "write `for u in b.rows`: a loop needs no iterator", "for u in b.rows { set(edit n2, u.age); }"),
+        ("for x in xs[1..3].iter() { }", "C001", "write `for x in xs[1..3]`: a loop needs no iterator", "for x in xs[1..3] { }"),
+        ("for x in xs.into_iter() { }", "C001", "write `for x in xs`: a loop needs no iterator", "for x in xs { }"),
+        ("for x in xs.iter_mut() { set(edit x, 1); }", "C001", "loop over `0..len(xs)` and use `xs[i]`", "for i in 0..len(xs) { set(edit xs[i], 1); }"),
+        ("for x in xs.iter().rev() { }", "C001", "Vet has no iterators: loop with `for x in xs`, and do the rest in the loop", "for x in xs { }"),
+        ("let k = xs.iter().sum();", "C001", "Vet has no iterators: loop with `for item in xs`, and do the rest in the loop", "var k = 0; for item in xs { k = k + item; }"),
+        ("for (i, x) in xs.iter().enumerate() { set(edit n2, i + x); }", "C001", "write `for i in 0..len(xs)`, and use `xs[i]` for `x`", "for i in 0..len(xs) { set(edit n2, i + xs[i]); }"),
+        ("for (i, u) in b.rows.iter().enumerate() { set(edit n2, i + len(u.name)); }", "C001", "write `for i in 0..len(b.rows)`, and use `b.rows[i]` for `u`", "for i in 0..len(b.rows) { set(edit n2, i + len(b.rows[i].name)); }"),
+        ("for (i, x) in xs[1..3].iter().enumerate() { }", "C001", "write `for i in 0..len(xs[1..3])`, and use `xs[1 + i]` for `x`", "for i in 0..len(xs[1..3]) { let x = xs[1 + i]; }"),
+        ("for i, x in enumerate(xs) { set(edit n2, i + x); }", "C001", "write `for i in 0..len(xs)`, and use `xs[i]` for `x`", "for i in 0..len(xs) { set(edit n2, i + xs[i]); }"),
+        ("for (i, x) in make_all().iter().enumerate() { }", "C001", "store the list in a `let` first. Then write `for i in 0..len(..)`, and use an index for `x`", "let all = list [1]; for i in 0..len(all) { let x = all[i]; }"),
+        ("for (a, b) in pairs { }", "C001", "a loop has one name: write `for item in pairs`, and read the parts from `item`", "for item in us { let k = item.age; }"),
+        ("for i in 0..xs.len() { }", "C001", "write `len(xs)`", "for i in 0..len(xs) { }"),
+        ("let k = count(&xs[1..3]);", "C001", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let k = count(xs[1..3]);"),
+        ("let k = count(xs[1..]);", "C001", "write `xs[1..len(xs)]`", "let k = count(xs[1..len(xs)]);"),
+        ("let k = count(xs[..n]);", "C001", "write `xs[0..n]`", "let k = count(xs[0..n]);"),
+        ("let k = count(xs[..]);", "C001", "write `xs[0..len(xs)]`", "let k = count(xs[0..len(xs)]);"),
+        ("let k = count(xs[1..=2]);", "C001", "write `1..3`: the end is behind the last one", "let k = count(xs[1..3]);"),
+        ("let k = count(xs[..=n]);", "C001", "write `0..n + 1`: the end is behind the last one", "let k = count(xs[0..n + 1]);"),
+        ("let k = count(xs[1..=n - 1]);", "C001", "write `1..n - 1 + 1`: the end is behind the last one", "let k = count(xs[1..n - 1 + 1]);"),
+        ("for i in 1..=n { }", "C001", "write `1..n + 1`: the end is behind the last one", "for i in 1..n + 1 { }"),
+        ("for x in a { set(edit n2, x); }", "C003", "write `a[0..len(a)]`", "for x in a[0..len(a)] { set(edit n2, x); }"),
+        ("for t in ts { let l = len(t); }", "C003", "write `ts[0..len(ts)]`", "for t in ts[0..len(ts)] { let l = len(t); }"),
+        ("for t in take ts { let l = len(t); }", "C003", "write `ts[0..len(ts)]`", "for t in ts[0..len(ts)] { let l = len(t); }"),
+        ("for x in [1, 2, 3] { set(edit n2, x); }", "C003", "write `list [1, 2, 3]`", "for x in list [1, 2, 3] { set(edit n2, x); }"),
+        ("for x in [n; 3] { set(edit n2, x); }", "C003", "write `let items = [n; 3];` before it, and loop over `items[0..len(items)]`", "let items = [n; 3]; for x in items[0..len(items)] { set(edit n2, x); }"),
+        ("for x in fixed() { set(edit n2, x); }", "C003", "write `let items = fixed();` before it, and loop over `items[0..len(items)]`", "let items = fixed(); for x in items[0..len(items)] { set(edit n2, x); }"),
+        ("let items = n; for x in fixed() { set(edit n2, x); }", "C003", "write `let y = fixed();` before it, and loop over `y[0..len(y)]`", "let y = fixed(); for x in y[0..len(y)] { set(edit n2, x); }"),
+        ("for x in n { }", "C003", "write `0..n`", "for x in 0..n { }"),
+        ("for x in us[0] { }", "C003", "", ""),
+        ("for w in take ss { let l = len(w); }", "C021", "remove `take`", "for w in ss { let l = len(w); }"),
+        ("let part = xs[0..2];", "C016", "write `copy(xs[0..2])`", "let part = copy(xs[0..2]); let k = len(part);"),
+        ("let part = a[0..2];", "C016", "write `copy(a[0..2])`", "let part = copy(a[0..2]); let k = len(part);"),
+        ("let k = eat_list(xs[0..2]);", "C016", "write `copy(xs[0..2])`", "let k = eat_list(copy(xs[0..2]));"),
+        ("let k = eat_list(take xs[0..2]);", "C021", "write `copy(xs[0..2])`", "let k = eat_list(copy(xs[0..2]));"),
+        ("let k = xs[0..2][1];", "C001", "read from the whole value, or store `copy(xs[0..2])` in a `let` first", "let part = copy(xs[0..2]); let k = part[1];"),
+        ("xs[0..1] = list [4];", "C001", "a part only looks at a value: build the new value and assign it to the whole variable", "xs = list [4, xs[1]];"),
+        ("let k = us[0].age[0..1];", "C003", "", ""),
+    ] {
+        let program = |line: &str| lists(&format!("  var n2 = 0; var a = [1, 2, 3]; let ts = [make(), make()];\n  {line}")) + "fn fixed() -> [Int; 3] {\n  return [1, 2, 3];\n}\n";
+        let got = first(&program(wrong));
+        if got != (code, fix.to_string()) {
+            wrong_fixes.push(format!("{wrong}\n   got {got:?}\n  want {:?}", (code, fix)));
+        }
+        let r = first(&program(right));
+        if !r.0.is_empty() {
+            wrong_fixes.push(format!("the right form `{right}` gives {r:?}"));
+        }
+    }
+    assert!(wrong_fixes.is_empty(), "{}", wrong_fixes.join("\n"));
+}
+
+// ---------------------------------------------------------------- loops over elements, parts of lists
+
+const USE_INDEX: &str = "loop over `0..len(xs)` and use the index";
+
+/// O8.4: growth and an end of the list free what the loop reads, and an index loop does
+/// what is meant if the list only grows. If it can get shorter, a copy does.
+#[test]
+fn list_cannot_change_in_its_own_loop() {
+    let program = |on: &str, name: &str, inside: &str| lists(&format!("  var a = [1, 2, 3];\n  for {name} in {on} {{\n    {inside}\n  }}"));
+    let copy = |of: &str| format!("loop over `copy({of})`");
+    let index = |of: &str| format!("loop over `0..len({of})` and use the index");
+    // What the loop is over, the change, the place that changes, the fix, and the loop after it.
+    for (on, inside, changed, fix, right) in [
+        ("xs", "push(edit xs, x);", "xs", USE_INDEX.to_string(), "for i in 0..len(xs) { push(edit xs, xs[i]); }"),
+        ("xs", "xs[0] = x;", "xs[0]", USE_INDEX.to_string(), "for i in 0..len(xs) { xs[0] = xs[i]; }"),
+        ("xs", "set(edit xs[0], x);", "xs[0]", USE_INDEX.to_string(), "for i in 0..len(xs) { set(edit xs[0], xs[i]); }"),
+        ("xs", "push(edit b.sizes, grow(edit xs));", "xs", copy("xs"), "for x in copy(xs) { push(edit b.sizes, grow(edit xs)); }"),
+        ("xs", "pop(edit xs);", "xs", copy("xs"), "for x in copy(xs) { pop(edit xs); }"),
+        ("xs", "remove(edit xs, 0);", "xs", copy("xs"), "for x in copy(xs) { remove(edit xs, 0); }"),
+        ("xs", "insert(edit xs, 0, x);", "xs", copy("xs"), "for x in copy(xs) { insert(edit xs, 0, x); }"),
+        ("xs", "xs = list [x];", "xs", copy("xs"), "for x in copy(xs) { xs = list [x]; }"),
+        ("xs", "if grow(edit xs) > x { }", "xs", copy("xs"), "for x in copy(xs) { if grow(edit xs) > x { } }"),
+        ("xs", "while pop_one(edit xs)? > x { }", "xs", copy("xs"), "for x in copy(xs) { while pop_one(edit xs)? > x { } }"),
+        ("us", "rename(edit us[0].name, 1);", "us[0].name", index("us"), "for i in 0..len(us) { rename(edit us[0].name, 1); }"),
+        ("us", "us[0].age = x.age;", "us[0].age", index("us"), "for i in 0..len(us) { us[0].age = us[i].age; }"),
+        ("us", "push(edit us, make_user());", "us", index("us"), "for i in 0..len(us) { push(edit us, make_user()); }"),
+        ("us", "for t in ss { let k = cut(edit us); }", "us", copy("us"), "for x in copy(us) { for t in ss { let k = cut(edit us); } }"),
+        ("b.rows", "push(edit b.rows, copy(x));", "b.rows", index("b.rows"), "for i in 0..len(b.rows) { push(edit b.rows, copy(b.rows[i])); }"),
+        ("b.rows", "b = make_bag();", "b", copy("b.rows"), "for x in copy(b.rows) { b = make_bag(); }"),
+        ("us[0].name", "us = list<User> [];", "us", copy("us[0].name"), "for x in copy(us[0].name) { us = list<User> []; }"),
+        ("xs[0..n]", "push(edit xs, x);", "xs", "loop over `0..n` and use the index".to_string(), "for i in 0..n { push(edit xs, xs[i]); }"),
+        ("xs[0..n]", "pop(edit xs);", "xs", copy("xs[0..n]"), "for x in copy(xs[0..n]) { pop(edit xs); }"),
+        ("a[1..3]", "a[0] = x;", "a[0]", "loop over `1..3` and use the index".to_string(), "for i in 1..3 { a[0] = a[i]; }"),
+        ("a[1..3]", "a = [x, x, x];", "a", copy("a[1..3]"), "for x in copy(a[1..3]) { a = [x, x, x]; }"),
+    ] {
+        let what = if changed == on { "it".to_string() } else { format!("`{on}`") };
+        one(&program(on, "x", inside), "C018", 4, &format!("`{changed}` cannot change while the `for` on line 3 reads {what}"), &fix);
+        ok(&lists(&format!("  var a = [1, 2, 3];\n  {right}")));
+    }
+    let take = |inside: &str| program("us", "x", inside);
+    one(&take("let k = eat_users(take us);\n    break;"), "C018", 4, "`us` cannot change while the `for` on line 3 reads it", "write `eat_users(copy(us))`");
+    ok(&take("let k = eat_users(copy(us));\n    break;"));
+    // Row N9: the name and the list go into one call.
+    let pair = "fn pair(x: Int, take xs: List<Int>) -> Int {\n  return x + len(xs);\n}\n";
+    let n9 = |list: &str| format!("fn f(take xs: List<Int>) -> Int {{\n  for x in xs {{\n    return pair(x, {list});\n  }}\n  return 1;\n}}\n{pair}");
+    one(&n9("take xs"), "C018", 3, "`xs` cannot change while the `for` on line 2 reads it", "write `pair(x, copy(xs))`");
+    ok(&n9("copy(xs)"));
+    // Through a name of a loop or a pattern that looks into the list.
+    one(&lists("  var grid = list [list [1], list [2]];\n  for row in grid {\n    for x in row {\n      push(edit grid, list [x]);\n    }\n  }"), "C018", 5, "`grid` cannot change while the `for` on line 3 reads it", &index("grid"));
+    ok(&lists("  var grid = list [list [1], list [2]];\n  for j in 0..len(grid) {\n    for x in copy(grid[j]) {\n      push(edit grid, list [x]);\n    }\n  }"));
+}
+
+/// The loop protects only what it reads, and only as long as it runs.
+#[test]
+fn an_other_field_can_change_in_the_loop() {
+    ok(&lists("  for u in b.rows {\n    push(edit b.sizes, u.age); push(edit xs, len(u.name)); push(edit us, copy(u));\n  }\n  push(edit b.rows, make_user()); b = make_bag();"));
+    ok(&lists("  for u in copy(b.rows) {\n    b = make_bag();\n  }\n  for u in (take b.rows)[0..1] {\n    b.rows = list<User> [];\n  }"));
+    ok(&lists("  for x in xs {\n    if x == n {\n      return x;\n    }\n  }\n  xs = list<Int> []; let k = eat_list(take xs);"));
+    // The whole variable can leave the function, because nothing reads it after that.
+    ok("fn f(take xs: List<Int>, key: Int) -> List<Int> {\n  for x in xs {\n    if x == key {\n      return xs;\n    }\n  }\n  return xs;\n}\n");
+    ok(&typed("  for k in l.sizes[0..2] {\n    append(edit l.note, to_text(k)); l.state = State.Empty;\n  }\n  return 1;"));
+}
+
+/// The name of an element never changes, and an owned one only looks (O7).
+#[test]
+fn the_name_of_an_element_only_looks() {
+    let set = |name: &str| format!("`{name}` is set by a loop or a pattern, so it cannot change");
+    // Row F2. Each fix leads to a program that compiles and changes the list.
+    for (wrong, name, fix, right) in [
+        ("for p in us { p.age = 0; }", "p", "loop over `0..len(us)` and change `us[i].age`", "for i in 0..len(us) { us[i].age = 0; }"),
+        ("for x in xs { x = x + 1; }", "x", "loop over `0..len(xs)` and change `xs[i]`", "for i in 0..len(xs) { xs[i] = xs[i] + 1; }"),
+        ("for t in ss { append(edit t, \"!\"); }", "t", "loop over `0..len(ss)` and change `ss[i]`", "for i in 0..len(ss) { append(edit ss[i], \"!\"); }"),
+        ("for u in b.rows { rename(edit u.name, 1); }", "u", "loop over `0..len(b.rows)` and change `b.rows[i].name`", "for i in 0..len(b.rows) { rename(edit b.rows[i].name, 1); }"),
+        ("for x in xs[1..n] { x = 0; }", "x", "loop over `1..n` and change `xs[i]`", "for i in 1..n { xs[i] = 0; }"),
+        ("for x in a[0..3] { x = 0; }", "x", "loop over `0..3` and change `a[i]`", "for i in 0..3 { a[i] = 0; }"),
+        ("for i in 0..2 { for x in xs { x = i; } }", "x", "loop over `0..len(xs)` and change `xs[y]`", "for i in 0..2 { for y in 0..len(xs) { xs[y] = i; } }"),
+        ("let ls = list [1]; for x in ls { x = 0; }", "x", "write `var ls` on line 2, loop over `0..len(ls)` and change `ls[i]`", "var ls = list [1]; for i in 0..len(ls) { ls[i] = 0; }"),
+        // Nobody can change these, so a copy is what is left.
+        ("for u in list [make_user()] { u.age = 1; }", "u", "copy it first: `var new_u = copy(u);`", "for u in list [make_user()] { var new_u = copy(u); new_u.age = 1; }"),
+        ("for x in copy(xs) { x = 1; }", "x", "copy it first: `var new_x = x;`", "for x in copy(xs) { var new_x = x; new_x = 1; }"),
+        // In a list of lists, the first fix leads to the second report.
+        ("var g = list [list [1]]; for row in g { for x in row { x = 0; } }", "x", "loop over `0..len(row)` and change `row[i]`", "var g = list [list [1]]; for row in g { for i in 0..len(row) { let k = row[i]; } }"),
+        ("var g = list [list [1]]; for row in g { for i in 0..len(row) { row[i] = 0; } }", "row", "loop over `0..len(g)` and change `g[j][i]`", "var g = list [list [1]]; for j in 0..len(g) { for i in 0..len(g[j]) { g[j][i] = 0; } }"),
+    ] {
+        let program = |line: &str| lists(&format!("  var a = [1, 2, 3]; {line}"));
+        one(&program(wrong), "C009", 2, &set(name), fix);
+        ok(&program(right));
+    }
+    // A parameter: the caller must see the change.
+    let param = |mode: &str, body: &str| format!("fn f({mode} us: List<User>) -> Int {{\n  {body}\n  return 1;\n}}\n{TYPES}");
+    one(&param("read", "for u in us { u.age = 1; }"), "C009", 2, &set("u"), "declare `edit us: List<User>`, loop over `0..len(us)` and change `us[i].age`");
+    ok(&param("edit", "for i in 0..len(us) { us[i].age = 1; }"));
+    one(&param("take", "for u in us { u.age = 1; }"), "C009", 2, &set("u"), "copy it first: `var new_u = copy(u);`");
+    ok(&param("take", "for u in us { var new_u = copy(u); new_u.age = 1; }"));
+    // An owned element only looks, and a plain one is a copy.
+    one(&lists("  for u in us { let v = u; }"), "C016", 2, &is_owned("u"), "write `copy(u)`");
+    one(&lists("  for u in us { let v = u.name; }"), "C016", 2, &is_owned("u.name"), "write `copy(u.name)`");
+    one(&lists("  for u in us { let k = eat_user(take u); }"), "C021", 2, "`u` looks into another value, so it cannot be given away", "write `copy(u)`");
+    one(&lists("  for u in us { let k = eat(take u.name); }"), "C021", 2, "`u` looks into another value, so it cannot be given away", "write `copy(u.name)`");
+    one(&lists("  for x in xs { let k = take x; }"), "C021", 2, "`x` is plain, so it is copied", "remove `take`");
+    ok(&lists("  for u in us { let v = copy(u); let k = eat_user(copy(u)); let l = eat(copy(u.name)); let c = count_users(us); }\n  for x in xs { let k = x; set(edit b.sizes[0], x); }"));
+    // Only the name of a loop over a text is a character.
+    one(&lists("  for x in xs { let k = len(x); }"), "C003", 2, "`len` takes an array, a list or a text, not `Int`", "");
+    one(&lists("  for x in xs { let k = eat(x); }"), "C003", 2, "expected `Text`, found `Int`", "write `to_text(x)`");
+}
+
+/// O9: a part looks at its list, so nobody can change it, and only a copy can be kept.
+#[test]
+fn list_part_cannot_be_edited() {
+    let program = |line: &str| lists(&format!("  var a = [1, 2, 3];\n  {line}"));
+    for (wrong, part, what, right) in [
+        ("let k = grow(edit xs[0..2]);", "xs[0..2]", "a list", "var part = copy(xs[0..2]); let k = grow(edit part);"),
+        ("let k = grow(edit a[0..2]);", "a[0..2]", "an array", "var part = copy(a[0..2]); let k = grow(edit part);"),
+        ("push(edit b.sizes[0..n], 1);", "b.sizes[0..n]", "a list", "var part = copy(b.sizes[0..n]); push(edit part, 1);"),
+    ] {
+        one(&program(wrong), "C021", 3, &format!("`{part}` is a part of {what}, so it cannot change"), &format!("store `copy({part})` in a `var` first, and pass that with `edit`"));
+        ok(&program(right));
+    }
+    one(&program("push(xs[0..2], 1);"), "C021", 3, "`push` changes `xs[0..2]`", "store `copy(xs[0..2])` in a `var` first, and pass that with `edit`");
+    one(&program("let k = count(xs[0..true]);"), "C003", 3, "expected `Int`, found `Bool`", "");
+    one(&program("let k = count(n[0..1]);"), "C003", 3, "only an array, a list or a text has parts, found `Int`", "");
+}
+
+/// O8 for parts, also of plain arrays, because a part points to their elements.
+#[test]
+fn a_change_ends_a_part_of_a_list() {
+    let store = |part: &str| format!("store `copy({part})` in a `let` first");
+    let tools = "fn both(read xs: List<Int>, n: Int) -> Int {\n  return len(xs) + n;\n}\nfn reset(edit a: [Int; 3]) -> Int {\n  a = [0, 0, 0];\n  return 1;\n}\nfn add_all(edit xs: List<Int>, read more: List<Int>) {\n  for x in more {\n    push(edit xs, x);\n  }\n}\nfn reset_and(edit a: [Int; 3], read xs: List<Int>) -> Int {\n  a = [0, 0, 0];\n  return len(xs);\n}\n";
+    for (wrong, message, fix, right) in [
+        // The second form of row H6a.
+        ("let k = count(xs[0..grow(edit xs)]);", "`edit xs` and `xs` overlap in this part", LET_FIRST.to_string(), "let n1 = grow(edit xs); let k = count(xs[0..n1]);"),
+        ("let k = count(xs[grow(edit xs)..1]);", "`edit xs` and `xs` overlap in this part", LET_FIRST.to_string(), "let n1 = grow(edit xs); let k = count(xs[n1..1]);"),
+        ("let k = count(a[0..reset(edit a)]);", "`edit a` and `a` overlap in this part", LET_FIRST.to_string(), "let n1 = reset(edit a); let k = count(a[0..n1]);"),
+        ("for x in xs[0..grow(edit xs)] { }", "`edit xs` and `xs` overlap in this part", LET_FIRST.to_string(), "let n1 = grow(edit xs); for x in xs[0..n1] { }"),
+        ("for x in a[0..reset(edit a)] { }", "`edit a` and `a` overlap in this part", LET_FIRST.to_string(), "let n1 = reset(edit a); for x in a[0..n1] { }"),
+        ("let k = both(xs[0..2], grow(edit xs));", "`edit xs` and `xs[0..2]` overlap in this call", store("xs[0..2]"), "let part = copy(xs[0..2]); let k = both(part, grow(edit xs));"),
+        ("let k = both(a[0..2], reset(edit a));", "`edit a` and `a[0..2]` overlap in this call", store("a[0..2]"), "let part = copy(a[0..2]); let k = both(part, reset(edit a));"),
+        ("let k = both(xs[0..2], eat_list(take xs));", "`take xs` and `xs[0..2]` overlap in this call", "write `eat_list(copy(xs))`".to_string(), "let k = both(xs[0..2], eat_list(copy(xs)));"),
+        ("add_all(edit xs, xs[0..1]);", "`edit xs` and `xs[0..1]` overlap in this call", store("xs[0..1]"), "let part = copy(xs[0..1]); add_all(edit xs, part);"),
+        ("let k = reset_and(edit a, a[0..2]);", "`edit a` and `a[0..2]` overlap in this call", store("a[0..2]"), "let part = copy(a[0..2]); let k = reset_and(edit a, part);"),
+        ("if xs[0..1] == list [grow(edit xs)] { }", "`edit xs` and `xs[0..1]` overlap in this comparison", LET_FIRST.to_string(), "let n1 = grow(edit xs); if xs[0..1] == list [n1] { }"),
+    ] {
+        let program = |line: &str| lists(&format!("  var a = [1, 2, 3];\n  {line}")) + tools;
+        let r = check(&program(wrong));
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str())).collect::<Vec<_>>(), [("C018", message)], "{wrong}");
+        // The fix for a comparison can name either side.
+        if !wrong.starts_with("if ") {
+            assert_eq!(r[0].fix.as_deref(), Some(fix.as_str()), "{wrong}");
+        }
+        ok(&program(right));
+    }
+}
+
+/// C003, rows F2 and F6: an array is not a list, and its part is. Each fix keeps the
+/// position in mind: only a copy can be kept.
+#[test]
+fn array_in_a_loop() {
+    let program = |line: &str| lists(&format!("  let board = [1, 2, 3]; let ws = [make(), make()];\n  {line}")) + "fn fixed() -> [Int; 3] {\n  return [1, 2, 3];\n}\n";
+    one(&program("for x in board { }"), "C003", 3, "`for` goes over a list, a text or a range such as `0..10`, not over `[Int; 3]`", "write `board[0..len(board)]`");
+    let expected = "expected `List<Int>`, found `[Int; 3]`";
+    let stored = "write `let items = fixed();` before it, and `items[0..len(items)]` here";
+    for (wrong, message, fix, right) in [
+        ("let k = count(board);", expected, "write `board[0..len(board)]`", "let k = count(board[0..len(board)]);"),
+        ("let k = eat_list(board);", expected, "write `copy(board[0..len(board)])`", "let k = eat_list(copy(board[0..len(board)]));"),
+        ("xs = board;", expected, "write `copy(board[0..len(board)])`", "xs = copy(board[0..len(board)]);"),
+        ("ss = ws;", "expected `List<Text>`, found `[Text; 2]`", "write `copy(ws[0..len(ws)])`", "ss = copy(ws[0..len(ws)]);"),
+        ("if xs == board { }", "`==` compares two values of one type, found `List<Int>` and `[Int; 3]`", "write `board[0..len(board)]`", "if xs == board[0..len(board)] { }"),
+        ("if board == xs { }", "`==` compares two values of one type, found `[Int; 3]` and `List<Int>`", "write `board[0..len(board)]`", "if board[0..len(board)] == xs { }"),
+        ("let k = count(fixed());", expected, stored, "let items = fixed(); let k = count(items[0..len(items)]);"),
+        ("let k = count([1, 2, 3]);", expected, "write `list [1, 2, 3]`", "let k = count(list [1, 2, 3]);"),
+    ] {
+        let r = check(&program(wrong));
+        assert_eq!(r.len(), 1, "{wrong}: {r:#?}");
+        if !message.starts_with("`==`") {
+            assert_eq!(r[0].message, message, "{wrong}");
+        }
+        assert_eq!((r[0].code, r[0].fix.as_deref()), ("C003", Some(fix)), "{wrong}");
         ok(&program(right));
     }
 }
@@ -1917,8 +2160,6 @@ fn struct_contains_itself_through_a_list() {
 #[test]
 fn later_forms_of_lists_are_refused() {
     for (wrong, message) in [
-        ("for x in xs { }", "this version of Vet has no `for` over elements yet"),
-        ("let k = count(xs[0..1]);", "this version of Vet has no parts of lists yet"),
         ("let v = list [0; 5];", "this version of Vet cannot repeat a value in a list yet"),
         ("swap(edit xs, 0, 1);", "this version of Vet has no function `swap` yet"),
     ] {

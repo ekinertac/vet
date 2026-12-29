@@ -13,9 +13,9 @@
 // - The functions here recurse over types, which have at most 200 levels.
 // - A `Value` has at most 32 bytes, because the interpreter moves values all the time.
 // - A clone of a text or a list costs the same for each length, because it shares the
-//   bytes or the elements. So a `read` argument is a clone, and a part `t[a..b]` shares
-//   the bytes of `t` too. A change of a shared one copies it first, so nothing may keep a
-//   clone longer than it needs it, or a loop with `push` would copy the list each time.
+//   bytes or the elements. So a `read` argument is a clone, and a part `x[a..b]` of a text
+//   or a list shares them too. A change of a shared one copies it first, so nothing may keep
+//   a clone longer than it needs it, or a loop with `push` would copy the list each time.
 
 use std::sync::Arc;
 
@@ -78,23 +78,42 @@ impl Chars {
     }
 }
 
-/// The elements of a list, shared by all clones.
+/// The elements from `start` to `end` of a list, shared by all clones and parts. The value
+/// of a variable that owns its list always covers all of it.
 #[derive(Clone, Debug)]
 pub struct Items {
     all: Arc<Vec<Value>>,
+    start: u32,
+    /// `TO_THE_END`, or the place behind the last element of a part.
+    end: u32,
 }
+
+/// An owner covers all elements also after a change, so it does not store their number.
+const TO_THE_END: u32 = u32::MAX;
 
 impl Items {
     pub fn new(all: Vec<Value>) -> Items {
-        Items { all: Arc::new(all) }
+        Items { all: Arc::new(all), start: 0, end: TO_THE_END }
     }
 
     pub fn as_slice(&self) -> &[Value] {
-        &self.all
+        match self.end {
+            TO_THE_END => &self.all,
+            end => &self.all[self.start as usize..end as usize],
+        }
     }
 
-    /// The elements, to change them. Copies the `Vec` first if a clone still shares it.
+    /// The elements from `from` to `to`, shared as for a clone.
+    pub fn part(&self, from: usize, to: usize) -> Items {
+        debug_assert!(self.as_slice().get(from..to).is_some(), "the caller checks the ends");
+        let place = |n: usize| u32::try_from(self.start as usize + n).expect("the step limit keeps lists short");
+        Items { all: self.all.clone(), start: place(from), end: place(to) }
+    }
+
+    /// The elements, to change them. Copies the `Vec` first if a clone still shares it. Only
+    /// for the list of a variable, which covers all.
     pub fn change(&mut self) -> &mut Vec<Value> {
+        debug_assert!(self.end == TO_THE_END, "only an owner can change its elements");
         Arc::make_mut(&mut self.all)
     }
 

@@ -155,9 +155,9 @@ pub fn main()
 - `let` and `=` also need `take name`, or `copy(name)` to keep the variable. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value, also in the next round of a loop.
 - A `read` parameter cannot be given away. Return `copy(name)`.
-- `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop over a text.
-- `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
-- `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
+- `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop.
+- `t[from..to]` is a **part**: its bytes or elements `from` to `to - 1`, not copied. A part of an array is a list: `board[0..len(board)]`. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
+- `for x in items { .. }` goes over a list, a part, or the characters of a text. `items` cannot change in the loop (C018), and an owned `x` only looks. To change elements, use `for i in 0..len(items)`. A character has 1 to 4 bytes: for byte positions, use `byte_at(t, i)`.
 - After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
 - Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`). Instead of `t[i]` and `+`, use `byte_at` and `append`.
@@ -227,7 +227,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over the elements of an array or list, or count down. An `edit` in a `while` condition runs in each round.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down. An `edit` in a `while` condition runs in each round.
 - `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
 - A `match` covers all cases, on `Int` and texts with `_`. Put `_` last.

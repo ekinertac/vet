@@ -20,11 +20,14 @@
 // list and leave a whole list. A `Place` names a part, and
 // `overlaps` compares two. The names of a `match` own the parts of a made value, and look
 // into any other: then `readings` holds the place, which cannot change until the case
-// ends. The same is true for a `for` over a text until its last round.
+// ends. The same is true for a `for` over a text or a list until its last round. Its name
+// looks into an owned element, so it is freed by nobody, and it cannot be given away.
 //
-// A part `t[a..b]` is a view into a text that something else owns, and it makes no value.
-// So a position that keeps a value refuses it, and it ends with its statement. Until then
-// `overlap` and `taken_inside` treat it as a look at the whole text.
+// A part `x[a..b]` is a view into a text, a list or an array that something else owns, and
+// it makes no value. So a position that keeps a value refuses it, and it ends with its
+// statement. Until then `overlap` and `taken_inside` treat it as a look at the whole of `x`.
+// The part of a plain array is owned too, by its type `List<T>`, so the array counts as an
+// owned one here.
 //
 // `edit`: the function can take an `edit` parameter like its own variable, but never
 // frees it, and must give it a value before each way out (`way_out`). The rules about
@@ -39,7 +42,8 @@
 // - A mistake here is a double free, a leak or a use of freed memory in a native
 //   program. The interpreter sets a gone variable to `Unit` and stops when it reads
 //   one, and native tests count the blocks that are left.
-// - This file asks only `Program::is_owned`, never for `Text` by name.
+// - This file asks only `Program::is_owned`, never for `Text` by name. The fix for a change
+//   in a loop is the exception, because an index is no character.
 // - A way that never arrives (after `return`, `fail`, `break`, `continue` or an endless
 //   loop) is dead. It does not count where ways meet, and nothing is freed on it. The
 //   test for an endless loop is the one of `ends` in `rules.rs`.
@@ -756,8 +760,10 @@ impl Owner<'_> {
         let can_take = self.can_take(&r.place);
         let fix = match by {
             By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
-            // A loop over `0..len(t)` would turn characters into bytes.
-            _ if r.is_loop => format!("loop over `copy({read})`"),
+            _ if r.is_loop => match self.range_of_loop(&r.place).filter(|_| self.keeps_elements(place, &r.place, &by)) {
+                Some(range) => format!("loop over `{range}` and use the index"),
+                None => format!("loop over `copy({read})`"),
+            },
             By::Edit => format!("write `match copy({read})`"),
             By::Value(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
             _ if r.is_renewed => format!("write `match take {read}` or `match copy({read})`"),
@@ -765,6 +771,28 @@ impl Owner<'_> {
         };
         self.report("C018", message, at, fix);
         true
+    }
+
+    /// The indexes of the elements that a loop over this place reads. `None` for a text: there
+    /// they would turn characters into bytes.
+    fn range_of_loop(&self, read: &Place) -> Option<String> {
+        if read.steps.last().map_or(self.local(read.local).ty, |s| s.ty) == TEXT {
+            return None;
+        }
+        let Some(PlaceStep { kind: StepKind::Part(from, to), .. }) = read.steps.last() else {
+            return Some(format!("0..len({})", self.place_text(read)));
+        };
+        let [from, to] = [from, to].map(|e| self.source(self.p.exprs[*e as usize].span));
+        Some(format!("{from}..{to}"))
+    }
+
+    /// Whether each index that the loop reads stays right after the change: it changes only an
+    /// element, or it is a `push`. Everything else can make the list shorter or move its
+    /// elements, so an index loop would stop with R003 or do something else.
+    fn keeps_elements(&self, changed: &Place, read: &Place, by: &By) -> bool {
+        let list = read.steps.iter().filter(|s| !matches!(s.kind, StepKind::Part(..))).count();
+        let is_push = matches!(by, By::Edit) && self.calls.last().is_some_and(|call| self.source(*call).starts_with("push("));
+        changed.steps.len() > list || changed.steps.len() == list && is_push
     }
 
     /// Walks the indexes of a target or an `edit` from left to right. Returns whether

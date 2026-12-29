@@ -1,7 +1,8 @@
 // Tests for values that own memory: programs that move, copy, look at and free them
 // must do the same in both engines, and native programs must free everything once. The
-// first parts are about texts, and the last one is about `List<T>`, whose elements also
-// move when the list grows.
+// first parts are about texts, and the next one is about `List<T>`, whose elements also
+// move when the list grows. The last one is about parts `xs[a..b]` and loops over
+// elements, which look into memory of somebody else.
 //
 // Uses `tests/common`. Two tools find memory errors here: `VET_COUNT` makes a native
 // program that loses memory exit with 102, and `VET_CFLAGS` with the sanitizers finds
@@ -19,10 +20,11 @@
 mod common;
 
 use common::*;
-use vet::interp::{call, Limits, Outcome};
+use vet::interp::{call, call_counted, Limits, Outcome};
 use vet::lexer::Source;
 use vet::report::Created;
 use vet::stack::on_big_stack;
+use vet::value::{Chars, Items, Value, NOWHERE};
 
 /// Functions that most programs here use.
 const TOOLS: &str = "\
@@ -2211,4 +2213,304 @@ fn a_report_shows_a_list() {
     assert!(err.starts_with("error R013") && err.contains("  value     xs = list [1, 2]\n"), "{err}");
     let err = report("list-report-names", &code("  print(look(Item.Words { all: words(1) }));"));
     assert!(err.contains("  value     i = Item.Words { all: list [\"1\"] }\n  value     all = list [\"1\"]\n"), "{err}");
+}
+
+// ---------------------------------------------------------------- parts of lists, and loops over elements
+
+/// More functions for these programs. `total` and `join` loop over what they look at.
+const VIEWS: &str = "\
+struct Grid {
+  name: Text,
+  cells: [Int; 4],
+  rows: List<List<Int>>,
+}
+fn total(read xs: List<Int>) -> Int {
+  var all = 0;
+  for x in xs {
+    all = all + x;
+  }
+  return all;
+}
+fn join(read ts: List<Text>) -> Text {
+  var out = \"\";
+  for t in ts {
+    append(edit out, t);
+    append(edit out, \",\");
+  }
+  return out;
+}
+fn middle(read xs: List<Int>) -> Int {
+  return total(xs[1..len(xs) - 1]);
+}
+fn show_part(read xs: List<Int>, from: Int, to: Int)
+  effects Console
+{
+  show_ints(xs[from..to]);
+}
+fn numbers() -> [Int; 5] {
+  return [10, 20, 30, 40, 50];
+}
+fn texts() -> [Text; 3] {
+  return [to_text(7), to_text(8), to_text(9)];
+}
+fn up(edit n: Int) -> Int {
+  n = n + 1;
+  return n;
+}
+fn grid() -> Grid {
+  return Grid { name: to_text(5), cells: [1, 2, 3, 4], rows: list [ints(2), list<Int> [], ints(3)] };
+}
+fn same_ints(take xs: List<Int>) -> List<Int> {
+  return xs;
+}
+fn pulled(edit xs: List<Int>) -> List<Int> {
+  return list [remove(edit xs, 0)];
+}
+";
+
+fn views(name: &str, functions: &str, body: &str) -> String {
+    list_prints(name, &format!("{VIEWS}{functions}"), body)
+}
+
+#[test]
+fn part_of_a_list_and_an_array() {
+    let out = views(
+        "part-list",
+        "",
+        "  let xs = ints(5);\n  show_ints(xs[1..4]);\n  show_ints(xs[0..len(xs)]);\n  print(len(xs[2..5]));\n  let board = numbers();\n  show_ints(board[1..3]);\n  print(total(board[0..len(board)]));\n  \
+         print(xs[0..2] == list [1, 2]);\n  print(board[0..1] == xs[0..1]);\n  print(board[1..1] != xs[2..2]);\n  \
+         var ys = copy(xs[3..5]);\n  push(edit ys, 6);\n  show_ints(ys);\n  show_ints(xs);\n  var zs = copy(board[0..2]);\n  zs[0] = 0;\n  show_ints(zs);\n  print(board[0]);\n  \
+         let ws = words(4);\n  show_words(ws[1..3]);\n  var us = copy(ws[2..4]);\n  append(edit us[0], \"!\");\n  show_words(us);\n  show_words(ws);\n  let ts = texts();\n  print(join(ts[1..3]));\n  let kept = copy(ts[0..2]);\n  print(join(kept));\n  \
+         let rs = rows(3);\n  show_rows(rs[1..3]);\n  let g = grid();\n  print(total(g.cells[1..3]) + total(g.rows[2][1..3]));\n  print(len(g.rows[1..3]));\n  \
+         let bools = [true, false, true];\n  print(copy(bools[1..3]) == list [false, true]);",
+    );
+    assert_eq!(out, "2 3 4 \n1 2 3 4 5 \n3\n20 30 \n150\ntrue\nfalse\nfalse\n4 5 6 \n1 2 3 4 5 \n0 20 \n10\n2 3 \n3! 4 \n1 2 3 4 \n8,9,\n7,8,\n65432 76543 \n10\n2\ntrue\n");
+}
+
+/// A `read` parameter is a part itself, and counts from its own start.
+#[test]
+fn part_of_a_part() {
+    let out = views("part-part", "", "  let xs = ints(9);\n  print(middle(xs[2..8]));\n  show_part(xs[2..8], 1, 4);\n  show_part(numbers()[1..5], 2, 4);\n  show_part(xs[8..9], 1, 1);");
+    assert_eq!(out, "22\n4 5 6 \n40 50 \n\n");
+}
+
+#[test]
+fn empty_parts() {
+    let out = views(
+        "part-empty",
+        "",
+        "  let xs = ints(3);\n  let none = list<Int> [];\n  print(len(xs[0..0]) + len(xs[3..3]) + len(none[0..0]) + len(numbers()[5..5]));\n  print(total(none[0..0]));\n  for x in xs[1..1] {\n    print(x);\n  }\n  for x in none {\n    print(x);\n  }\n  \
+         var made = copy(none[0..0]);\n  push(edit made, 4);\n  var other = copy(xs[2..2]);\n  insert(edit other, 0, 5);\n  show_ints(made);\n  show_ints(other);\n  for t in words(0) {\n    print(t);\n  }",
+    );
+    assert_eq!(out, "0\n0\n4 \n5 \n");
+}
+
+/// The value that a part looks into lives until the statement has used the part.
+#[test]
+fn part_of_a_made_value() {
+    let out = views(
+        "part-made",
+        "",
+        "  print(total(ints(6)[2..4]) + noise(3));\n  print(total(numbers()[3..5]));\n  print(total([4, 5, 6][0..2]));\n  print(join(texts()[0..2]));\n  print(join(words(5)[3..5]));\n  print(total(grid().rows[2][0..2]) + total(grid().cells[2..4]));\n  \
+         var xs = ints(4);\n  print(total((take xs)[1..3]) + noise(4));\n  xs = ints(5);\n  xs = copy((take xs)[3..5]);\n  show_ints(xs);\n  var ts = texts();\n  ts = [copy((take ts)[1]), \"a\", \"b\"];\n  print(join(ts[0..2]));\n  print(join((take ts)[0..1]));\n  \
+         let g = grid();\n  print(total((take g.rows)[0][0..2]) + len(g.name));\n  if total(ints(3)[0..2]) == 3 && join(texts()[2..3]) == \"9,\" {\n    print(1);\n  }\n  var n = 0;\n  while len(words(5)[n..5]) > 3 {\n    n = n + 1;\n  }\n  print(n);",
+    );
+    assert_eq!(out, "7\n90\n9\n7,8,\n4,5,\n10\n5\n4 5 \n8,a,\n8,\n4\n1\n2\n");
+}
+
+#[test]
+fn part_of_a_list_out_of_range() {
+    let case = |make: &str, from: &str, to: &str| format!("  let xs = {make};\n  let a = {from};\n  let b = {to};\n  print(\"before\");\n  print(len(xs[a..b]));");
+    let max = "9223372036854775807";
+    let mut cases = vec![];
+    for make in ["ints(5)", "numbers()"] {
+        cases.extend([case(make, "0 - 1", "3"), case(make, "2", "6"), case(make, "3", "2"), case(make, "6", "7"), case(make, "0 - 9223372036854775807 - 1", max), case(make, max, max)]);
+    }
+    cases.extend(
+        [
+            "  let xs = ints(5);\n  print(total(xs[0..9]));",
+            "  let xs = ints(5);\n  show_part(xs[1..4], 0, 4);",
+            "  let xs = numbers();\n  print(total(xs[0..len(xs) + 1]));",
+            "  let xs = rows(2);\n  for x in xs[1..3] {\n    print(1);\n  }",
+            "  print(total(ints(3)[2..4]));",
+            "  let g = grid();\n  print(total(g.cells[3..5]));",
+            "  let xs = ints(0);\n  print(total(xs[0..1]));",
+        ]
+        .map(String::from),
+    );
+    let all = bugs("part-list-range", &format!("{LISTS}{VIEWS}"), &cases);
+    assert!(all.iter().all(|r| r.starts_with("error R003: part ")), "{all:#?}");
+    for (i, what) in [(0, "a list"), (6, "an array")] {
+        assert!(all[i].starts_with(&format!("error R003: part -1..3 is outside {what} of length 5\n")), "{}", all[i]);
+        assert!(all[i].ends_with(&format!(": xs[a..b]\n  value     a = -1\n  value     b = 3\n  value     len(xs) = 5\n  blame     case_{i}\n")), "{}", all[i]);
+    }
+    assert!(all[12].contains("part 0..9 is outside a list of length 5\n") && all[13].contains("part 0..4 is outside a list of length 3\n"), "{all:#?}");
+    assert!(all[14].contains("part 0..6 is outside an array of length 5\n") && all[17].contains("part 3..5 is outside an array of length 4\n"), "{all:#?}");
+    // The interpreter knows where a list got its length, if the ends are literals.
+    for (body, made) in [
+        ("  let xs = list [1, 2];\n  print(len(xs[0..3]));", "list [1, 2]"),
+        ("  let xs = list [1, 2];\n  let n = 1 + 2;\n  print(len(xs[0..n]));", "1 + 2"),
+        ("  let xs = [1, 2];\n  let n = 0 - 2;\n  print(len(xs[n..1]));", "0 - 2"),
+        ("  let xs = list [4, 3 - 3];\n  for x in xs[1..2] {\n    print(1 / x);\n  }", "3 - 3"),
+    ] {
+        assert_eq!(created_in(body), made, "{body}");
+    }
+}
+
+#[test]
+fn for_over_list_part_and_made_list() {
+    let out = views(
+        "for-list",
+        "",
+        "  let xs = ints(4);\n  for x in xs {\n    print(x);\n  }\n  for x in xs[1..3] {\n    print(x * 10);\n  }\n  for x in ints(2) {\n    print(x * 100);\n  }\n  for x in numbers()[3..5] {\n    print(x);\n  }\n  for x in ints(5)[4..5] {\n    print(x + 1);\n  }\n  \
+         for x in list [7, 8] {\n    print(x);\n  }\n  let board = [true, false];\n  for b in board[0..len(board)] {\n    print(b);\n  }\n  for f in list [1.5, 2.5] {\n    print(f);\n  }\n  for r in rows(2) {\n    print(sum(r));\n  }\n  \
+         for w in words(3)[1..3] {\n    print(w);\n    print(len(w));\n  }\n  for t in texts()[0..2] {\n    print(t);\n  }\n  for t in list [\"a\", \"b\"] {\n    print(t);\n  }\n  let g = grid();\n  for c in g.cells[2..4] {\n    print(c);\n  }\n  \
+         var ys = ints(2);\n  for y in copy(ys) {\n    push(edit ys, y);\n  }\n  show_ints(ys);\n  for y in same_ints(take ys) {\n    print(y);\n    break;\n  }",
+    );
+    assert_eq!(out, "1\n2\n3\n4\n20\n30\n100\n200\n40\n50\n6\n7\n8\ntrue\nfalse\n1.5\n2.5\n54321\n65432\n2\n1\n3\n1\n7\n8\na\nb\n3\n4\n1 2 1 2 \n1\n");
+}
+
+/// The name is a copy of a plain element, and only looks at an owned one.
+#[test]
+fn loop_over_elements_with_parts() {
+    let out = views(
+        "for-parts",
+        "fn show_item(read i: Item)\n  effects Console\n{\n  match i {\n    Item.Empty => {\n      print(\"empty\");\n    }\n    Item.Sized { size } => {\n      print(size);\n    }\n    Item.Wide { it } => {\n      print(it.e);\n    }\n    Item.Words { all } => {\n      show_words(all);\n    }\n  }\n}\n",
+        "  var them = list [named(1), named(2)];\n  for a in them {\n    print(a.name);\n    show_rows(a.rows);\n    print(a.row.b + len(a.rows));\n    let mine = copy(a);\n    print(mine == a);\n  }\n  \
+         let items = list [Item.Words { all: words(2) }, Item.Sized { size: 4 }, Item.Empty, Item.Wide { it: row(3) }];\n  for i in items {\n    show_item(i);\n    match i {\n      Item.Words { all } => {\n        for w in all {\n          print(w);\n        }\n      }\n      _ => {\n      }\n    }\n  }\n  \
+         var kept = list<Text> [];\n  for a in them {\n    push(edit kept, copy(a.name));\n  }\n  for r in them[1].rows {\n    print(r.a);\n  }\n  push(edit them, named(3));\n  show_words(kept);\n  let options = list [Option.Some { value: 3 }, Option.None];\n  for o in options {\n    print(match o { Option.Some { value } => value, Option.None => -1 });\n  }\n  \
+         let ts = list [Option.Some { value: to_text(6) }, Option.None];\n  for t in ts {\n    print(match t { Option.Some { value } => copy(value), Option.None => \"none\" });\n  }",
+    );
+    assert_eq!(out, "1\n54321 \n3\ntrue\n2\n54321 65432 \n5\ntrue\n1 2 \n1\n2\n4\nempty\n7\n1\n2\n1 2 \n3\n-1\n6\nnone\n");
+}
+
+#[test]
+fn loop_over_elements_that_are_lists() {
+    let out = views(
+        "for-nested",
+        "fn find(read lines: List<List<Int>>, wanted: Int) -> Int {\n  var at = 0;\n  for line in lines {\n    for x in line {\n      if x == wanted {\n        return at;\n      }\n      at = at + 1;\n    }\n  }\n  return -1;\n}\n",
+        "  let g = grid();\n  for line in g.rows {\n    print(len(line));\n    for x in line {\n      print(x);\n    }\n    for x in line[0..len(line) / 2] {\n      print(x + 100);\n    }\n  }\n  print(find(g.rows, 3));\n  print(find(g.rows, 9));\n  \
+         for line in list [ints(1), ints(2)] {\n    show_ints(line);\n    for y in copy(line) {\n      if y == 2 {\n        break;\n      }\n      print(y);\n    }\n  }\n  let deep = list [list [words(1), words(2)], list [words(3)]];\n  for a in deep {\n    for b in a {\n      for c in b {\n        print(c);\n        continue;\n      }\n    }\n  }",
+    );
+    assert_eq!(out, "2\n1\n2\n101\n0\n3\n1\n2\n3\n101\n4\n-1\n1 \n1\n1 2 \n1\n1\n1\n2\n1\n2\n3\n");
+}
+
+/// Row H10c: the loop owns the list that it goes over, and each way out frees it once.
+#[test]
+fn leaving_a_loop_over_a_made_list_frees_it() {
+    let loops = |items: &str, end: &str| {
+        format!(
+            "  var n = 0;\n  for x in {items} {{\n    let inner = words(2);\n    if way == 1 {{\n      break;\n    }}\n    if way == 2 {{\n      return n + len(inner);\n    }}\n    if way == 3 {{\n      continue;\n    }}\n    if way == 4 {{\n      n = n + len(risky(n + 1)?);\n    }}\n    \
+             if way == 5 {{\n      fail E.Stop {{ at: n + {end} }};\n    }}\n    for y in words(3)[1..3] {{\n      if way == 6 {{\n        return len(y) + {end};\n      }}\n      if way == 7 {{\n        break;\n      }}\n    }}\n    n = n + {end};\n  }}\n  return n;\n"
+        )
+    };
+    let functions = format!(
+        "fn plain(way: Int) -> Int\n  errors E\n{{\n{}}}\nfn owned(way: Int) -> Int\n  errors E\n{{\n{}}}\nfn part(way: Int) -> Int\n  errors E\n{{\n{}}}\nfn array(way: Int) -> Int\n  errors E\n{{\n{}}}\n\
+         fn field(way: Int) -> Int\n  errors E\n{{\n{}}}\nfn taken(way: Int) -> Int\n  errors E\n{{\n  var ws = words(3);\n{}}}\nfn first(n: Int) -> Int {{\n  for x in ints(n) {{\n    return x;\n  }}\n  return 0;\n}}\n\
+         fn first_word(n: Int) -> Text {{\n  for w in words(n) {{\n    return copy(w);\n  }}\n  return \"\";\n}}\nfn first_row(n: Int) -> Row {{\n  for r in rows(n) {{\n    return r;\n  }}\n  return row(0);\n}}\n\
+         fn failing(way: Int) -> List<Int>\n  errors E\n{{\n  let made = risky(way)?;\n  return ints(len(made));\n}}\nfn header(way: Int) -> Int\n  errors E\n{{\n  var n = 0;\n  let before = words(2);\n  for x in failing(way)? {{\n    n = n + x;\n  }}\n  for x in words(5)[0..len(risky(way + 1)?)] {{\n    n = n + len(x);\n  }}\n  return n + len(before);\n}}\n",
+        loops("ints(3)", "x"),
+        loops("words(3)", "len(x)"),
+        loops("words(5)[1..4]", "len(x)"),
+        loops("texts()[0..3]", "len(x)"),
+        loops("named(3).rows", "x.a"),
+        loops("(take ws)[0..3]", "len(x)"),
+    );
+    let mut body = String::new();
+    for f in ["plain", "owned", "part", "array", "field", "taken"] {
+        body.push_str(&format!("  for way in 0..8 {{\n    print({f}(way) catch {{\n      E.Stop {{ at }} => at + 1000,\n    }});\n  }}\n"));
+    }
+    body.push_str("  print(first(3));\n  print(first(0));\n  print(first_word(2));\n  print(sum(first_row(2)));\n  for way in -1..3 {\n    print(header(way) catch {\n      E.Stop { at } => at + 1000,\n    });\n  }");
+    // In the first round of way 4, `n` becomes 3 + 1, and then `risky(5)` fails.
+    let of = |sum: i64| format!("{sum}\n0\n2\n0\n1005\n1001\n2\n{sum}\n");
+    let want = [of(6), of(3), of(3), of(3), of(6), of(3)].concat() + "1\n0\n1\n54321\n13\n6\n11\n1003\n";
+    assert_eq!(views("for-made-list", &functions, &body), want);
+}
+
+/// Row N2: the result is ready before the list ends. Row N8: the whole list can leave its
+/// loop, because nothing reads it after that.
+#[test]
+fn a_value_leaves_its_loop() {
+    let out = views(
+        "for-return",
+        "fn score(n: Int) -> Int {\n  let players = rows(n);\n  for p in players {\n    return p.c;\n  }\n  return 0;\n}\nfn name(n: Int) -> Text {\n  let all = list [named(n), named(1)];\n  for a in all {\n    return copy(a.name);\n  }\n  return \"\";\n}\nfn row_of(n: Int) -> Row {\n  let all = list [named(n), named(1)];\n  for a in all {\n    return a.row;\n  }\n  return row(0);\n}\n\
+         fn has(take xs: List<Int>, key: Int) -> List<Int> {\n  for x in xs {\n    if x == key {\n      return xs;\n    }\n  }\n  return list [0];\n}\nfn has_word(take ws: List<Text>, read key: Text) -> List<Text> {\n  for w in ws {\n    if w == key {\n      return ws;\n    }\n  }\n  return list<Text> [];\n}\n\
+         fn rows_of(take g: Grid) -> List<List<Int>> {\n  for line in g.rows {\n    if len(line) == 2 {\n      return take g.rows;\n    }\n  }\n  return list<List<Int>> [];\n}\n",
+        "  print(score(3) + noise(5));\n  print(name(4));\n  print(sum(row_of(1)));\n  var xs = has(ints(3), 2);\n  push(edit xs, 9);\n  show_ints(xs);\n  show_ints(has(ints(3), 7));\n  var ws = has_word(words(3), \"2\");\n  append(edit ws[0], \"!\");\n  push(edit ws, to_text(5));\n  show_words(ws);\n  print(len(rows_of(grid())));",
+    );
+    assert_eq!(out, "3\n4\n54321\n1 2 3 9 \n0 \n1! 2 3 5 \n3\n");
+}
+
+/// The body can change what the loop does not read, and after the loop all is allowed.
+#[test]
+fn changes_next_to_a_loop() {
+    let out = views(
+        "for-changes",
+        "",
+        "  var g = grid();\n  for line in g.rows {\n    append(edit g.name, to_text(len(line)));\n    g.cells[0] = g.cells[0] + total(line);\n  }\n  print(g.name);\n  print(g.cells[0]);\n  for c in g.cells[1..4] {\n    push(edit g.rows, ints(c));\n    g.name = to_text(c);\n  }\n  print(len(g.rows));\n  \
+         push(edit g.rows, ints(1));\n  var xs = ints(3);\n  var ys = ints(0);\n  for x in xs {\n    insert(edit ys, 0, x);\n    let k = noise(x);\n  }\n  push(edit xs, 4);\n  xs[0] = 9;\n  show_ints(xs);\n  show_ints(ys);\n  \
+         var all = 0;\n  for x in xs[up(edit all)..len(xs)] {\n    all = all + x;\n  }\n  print(all);\n  for x in pulled(edit xs) {\n    push(edit xs, x);\n  }\n  show_ints(xs);\n  let ts = texts();\n  for t in ts[0..2] {\n    push(edit ys, len(t));\n  }\n  show_ints(ys);",
+    );
+    assert_eq!(out, "5203\n10\n6\n9 2 3 4 \n3 2 1 \n10\n2 3 4 9 \n3 2 1 1 1 \n");
+}
+
+/// The ends of a part are read from left to right, and the first one before the second
+/// one changes it (O10).
+#[test]
+fn ends_of_a_list_part_are_read_from_left_to_right() {
+    let out = views(
+        "part-list-order",
+        "",
+        "  let xs = ints(6);\n  let board = numbers();\n  var from = 1;\n  show_ints(xs[from..up(edit from)]);\n  show_ints(board[from..up(edit from) + 1]);\n  show_ints(xs[up(edit from) - 4..from]);\n  print(from);\n  var g = grid();\n  show_ints(g.rows[2][g.cells[0]..up(edit g.cells[0])]);\n  \
+         let grids = [ints(2), ints(5)];\n  var i = 0;\n  show_ints(grids[i][0..up(edit i)]);\n  show_ints(grids[i][up(edit i)..len(grids[1])]);\n  var ps = list [Pair { a: 1, b: 3 }];\n  for x in xs[ps[0].a..up(edit ps[0].b)] {\n    push(edit ps, Pair { a: x, b: 0 });\n  }\n  print(len(ps));",
+    );
+    assert_eq!(out, "2 \n30 40 \n1 2 3 4 \n4\n2 \n1 \n3 4 5 \n4\n");
+}
+
+/// Nobody copies the elements of a part or of a loop. `VET_LIMIT` refuses each block of
+/// more than 16 bytes, and none of these values is made with one.
+#[test]
+fn views_are_not_copied() {
+    let code = format!("{TOOLS}{VIEWS}{LISTS}{}", main_with("  let board = numbers();\n  print(total(board[0..5]));\n  print(total(board[1..4]));\n  var all = 0;\n  for x in board[0..len(board)] {\n    all = all + x;\n  }\n  print(all);\n  for x in numbers()[1..5] {\n    all = all + x;\n  }\n  print(all);"));
+    let dir = folder("view-limit");
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let _core = Core::take();
+    let out = vet_command(&dir, &["run", "t.vet"]).env("VET_CFLAGS", format!("{} -DVET_LIMIT=16", flags())).output().expect("vet runs");
+    assert_eq!((text(&out.stdout).as_str(), text(&out.stderr).as_str(), out.status.code()), ("150\n90\n150\n290\n", "", Some(0)));
+}
+
+/// A part is a view in the interpreter too, and the view is gone after the loop: else each
+/// later change would copy the list. The number of steps shows both.
+#[test]
+fn loops_cost_steps() {
+    let steps = |body: &str| {
+        let src = Source::new("t.vet", &format!("{LISTS}fn f(edit xs: List<Int>, read ws: List<Text>, board: [Int; 1000]) -> Int {{\n{body}\n  return 1;\n}}\nfn main() {{\n}}\n"));
+        on_big_stack(move || {
+            let p = program(&src);
+            let number = |n: i64| Value::Int(n, NOWHERE);
+            let list = |items: Vec<Value>| Value::List(Items::new(items), NOWHERE);
+            let word = Value::Text(Chars::new("ab".to_string()), NOWHERE);
+            let args = vec![list((0..100_000).map(number).collect()), list(vec![word; 1000]), Value::Array((0..1000).map(number).collect())];
+            call_counted(&p,index_of(&p, "f"), args, &Limits { steps: 10_000_000, depth: 10 }, &mut String::new()).steps
+        })
+        .expect("a thread")
+    };
+    // One step for each round, also for an empty body.
+    let all = steps("  for x in xs {\n  }");
+    assert!((100_000..100_020).contains(&all), "{all}");
+    // The start costs the same for each length, and a part of an array only its own elements.
+    assert!(steps("  for x in xs {\n    break;\n  }") < 20);
+    assert!(steps("  let k = len(xs[10..90000]);") < 20);
+    assert!(steps("  let k = len(board[10..20]);") < 20);
+    let part = steps("  let k = len(board[0..960]);");
+    assert!((60..80).contains(&part), "{part}");
+    // After each way out, `push` copies nothing.
+    for ways in ["for x in xs {\n    break;\n  }", "for x in xs[0..3] {\n    continue;\n  }", "for x in xs[0..3] {\n  }", "for x in xs {\n    if x == 2 {\n      break;\n    }\n  }", "let k = len(xs[0..3]);"] {
+        let n = steps(&format!("  {ways}\n  push(edit xs, 1);\n  xs[0] = 5;"));
+        assert!(n < 50, "{ways}: {n}");
+    }
+    // The name of an element that is a list or a text ends with its loop too.
+    let text = steps("  var all = list [copy(xs[0..50000])];\n  for one in all {\n    break;\n  }\n  push(edit all[0], 1);") as i64;
+    let without = steps("  var all = list [copy(xs[0..50000])];\n  push(edit all[0], 1);") as i64;
+    assert!((text - without).abs() < 10, "{text} and {without}");
 }

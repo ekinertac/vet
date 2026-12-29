@@ -623,9 +623,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 return Some(format!("write `{byte}`: a character of one byte needs no part"));
             }
             if p.makes_value(base) && whole == base && !is_constant(p, base) {
-                let then = match report.code {
-                    "R003" if p.exprs[base as usize].ty != TEXT => "check the length of that list",
-                    "R003" => "check the length of that text",
+                let then = match (report.code, &p.types[p.exprs[base as usize].ty as usize]) {
+                    ("R003", Ty::Text) => "check the length of that text",
+                    ("R003", Ty::Array { .. }) => "check the length of that array",
+                    ("R003", _) => "check the length of that list",
                     _ => "cut it only at the start of a character",
                 };
                 return Some(advise(&[base], &[], quoted(&[base]), String::new(), then.to_string()));
@@ -870,8 +871,9 @@ impl Place {
     }
 }
 
-/// The text of a part or a `byte_at` at this position, and its ends or its index. The same
-/// for the list of an index. The length of both is known only when the program runs.
+/// The value that a part, a `byte_at` or an index of a list at this position reads, and the
+/// ends or the index. The length of a text and a list is known only when the program runs.
+/// For an index of an array the caller knows it, so that is not here.
 fn access(p: &Program, at: Span) -> Option<(ExprId, Vec<ExprId>)> {
     p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
         TExprKind::Part { base, from, to } => Some((*base, vec![*from, *to])),

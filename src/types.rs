@@ -2,8 +2,7 @@
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015, C019,
 // C021 for a parameter with a wrong or missing mode, and C001 for the two
 // syntax rules that need context (`break` outside a loop, empty braces on a plain variant)
-// and for each form that the parser and the formatter already know, but no later stage
-// (`not_yet`).
+// and for the function `swap`, whose name is reserved for a later version.
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
@@ -153,6 +152,8 @@ pub(crate) struct Checker<'a> {
     /// The text of the `byte_at` that a `let` keeps, only for reports. Each `let` finds its
     /// text before its own name is known, so also `let b = b;` ends.
     bytes: HashMap<LocalId, typed::ExprId>,
+    /// What each name of a `for` over a value goes over, and its type. Only for reports.
+    over: HashMap<LocalId, (typed::ExprId, TyId)>,
     loops: u32,
 }
 
@@ -182,6 +183,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         scope: vec![],
         c009: HashSet::new(),
         bytes: HashMap::new(),
+        over: HashMap::new(),
         loops: 0,
     };
     c.declare_names();
@@ -283,19 +285,6 @@ impl<'a> Checker<'a> {
         let mut r = Report::error(code, message, at, fix);
         r.func = self.func_name.clone();
         self.reports.push(r);
-    }
-
-    /// C001 for a form that the parser knows and no later stage does. Once for each
-    /// `what`, because a program that uses lists uses them on many lines.
-    fn not_yet(&mut self, what: &str, at: Span) {
-        self.not_yet_but(what, at, None);
-    }
-
-    /// The same, for a form that something else can replace.
-    fn not_yet_but(&mut self, what: &str, at: Span, fix: Option<String>) {
-        if self.unknown.insert(format!("not yet {what}")) {
-            self.report("C001", format!("this version of Vet has no {what} yet"), at, fix);
-        }
     }
 
     /// C002, once for each `key`.
@@ -945,6 +934,7 @@ impl<'a> Checker<'a> {
             self.scope.clear();
             self.c009.clear();
             self.bytes.clear();
+            self.over.clear();
             self.loops = 0;
             for (n, p) in f.params.iter().enumerate() {
                 let Local { ty, hold, .. } = self.p.funcs[i].params[n];
@@ -1133,13 +1123,20 @@ impl<'a> Checker<'a> {
             }
             StmtKind::ForEach { var, items, body } => {
                 let (mut over, ty) = self.value(*items, None);
-                if ty != TEXT {
-                    self.no_loop_over(*items, ty, s.span);
+                let elem = self.p.list_elem(ty);
+                if ty != TEXT && elem.is_none() {
+                    self.no_loop_over(*items, ty);
                     // The rules still see the items and the body.
                     over = self.hole(UNKNOWN, s.span, vec![over]);
                 }
+                let inside = match self.p.types.get(ty as usize) {
+                    Some(Ty::Text) => INT,
+                    Some(Ty::Array { elem, .. }) => *elem,
+                    _ => elem.unwrap_or(UNKNOWN),
+                };
                 let mark = self.scope.len();
-                let local = self.add_local(var, if ty == TEXT { INT } else { UNKNOWN }, false, Hold::Look, "choose another name");
+                let local = self.add_local(var, inside, false, Hold::Look, "choose another name");
+                self.over.insert(local, (*items, ty));
                 let body = self.loop_body(body);
                 self.scope.truncate(mark);
                 TStmtKind::ForEach { local, items: over, body, exit_frees: vec![] }
@@ -1187,18 +1184,35 @@ impl<'a> Checker<'a> {
         self.p.stmts.len() as typed::StmtId - 1
     }
 
-    /// The report for `for x in items` on a value that is no text.
-    fn no_loop_over(&mut self, items: typed::ExprId, ty: TyId, at: Span) {
+    /// The report for `for x in items` on a value that is no text and no list.
+    fn no_loop_over(&mut self, items: typed::ExprId, ty: TyId) {
         if ty == UNKNOWN {
             return;
         }
-        if matches!(self.p.types[ty as usize], Ty::Array { .. } | Ty::List { .. }) {
-            let fix = format!("loop over `0..len({})` and use the index", self.source(items));
-            return self.not_yet_but("`for` over elements", at, Some(fix));
-        }
-        let message = format!("`for` goes over a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
-        let fix = (ty == INT).then(|| format!("write `0..{}`", self.source(items)));
+        let message = format!("`for` goes over a list, a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
+        let fix = match self.p.types[ty as usize] {
+            Ty::Int => Some(format!("write `0..{}`", self.source(items))),
+            Ty::Array { .. } => Some(match &self.ast.exprs[items as usize].kind {
+                ExprKind::Array(_) => format!("write `list {}`", self.source(items)),
+                _ => match self.all_of(items) {
+                    Some(all) => format!("write `{all}`"),
+                    None => {
+                        let name = self.new_name("items");
+                        format!("write `let {name} = {};` before it, and loop over `{name}[0..len({name})]`", self.source(items))
+                    }
+                },
+            }),
+            _ => None,
+        };
         self.report("C003", message, self.span(items), fix);
+    }
+
+    /// The part with all elements of an array, which is a list. `None` if the array has no
+    /// name, or if its text would call a function two times.
+    fn all_of(&self, array: typed::ExprId) -> Option<String> {
+        let array = if let ExprKind::Take(x) = self.ast.exprs[array as usize].kind { x } else { array };
+        let x = self.source(array);
+        (place_name(self.ast, array) && !x.contains('(')).then(|| format!("{x}[0..len({x})]"))
     }
 
     fn returned(&mut self, value: Option<typed::ExprId>, span: Span) -> Option<typed::ExprId> {
@@ -1246,10 +1260,15 @@ impl<'a> Checker<'a> {
                 let part = self.expr(id, None);
                 inside.push(part);
                 // With another type it has its report already.
-                if self.ty(part) == TEXT {
+                if let TExprKind::Part { base, .. } = self.p.exprs[part as usize].kind {
+                    let what = match self.p.types[self.ty(base) as usize] {
+                        Ty::Text => "a text",
+                        Ty::List { .. } => "a list",
+                        _ => "an array",
+                    };
                     let text = self.source(id);
                     let fix = format!("store `copy({text})` in a `var` first, and pass that with `edit`");
-                    self.report("C021", format!("`{text}` is a part of a text, so it cannot change"), e.span, Some(fix));
+                    self.report("C021", format!("`{text}` is a part of {what}, so it cannot change"), e.span, Some(fix));
                 }
                 return None;
             }
@@ -1337,6 +1356,10 @@ impl<'a> Checker<'a> {
         }
         let name = local.name.clone();
         let line = self.ast.line_of(local.span.start);
+        if let Some(fix) = self.change_of_element(l, at) {
+            return self.report("C009", format!("`{name}` is set by a loop or a pattern, so it cannot change"), at, Some(fix));
+        }
+        let local = &self.locals[l as usize];
         // Only a `let` can become a `var`; the others need a copy.
         let (message, fix) = if self.is_let(l) {
             (format!("`{name}` is declared with `let`, so it cannot change"), format!("write `var {name}` on line {line}"))
@@ -1358,6 +1381,41 @@ impl<'a> Checker<'a> {
             (format!("`{name}` is {what}, so it cannot change"), fix)
         };
         self.report("C009", message, at, Some(fix));
+    }
+
+    /// The fix for a change of `x` in `for x in xs`, where `at` is the name in the target:
+    /// the same change of `xs[i]`. `None` if nobody can change `xs`, so only a copy is left.
+    fn change_of_element(&self, l: LocalId, at: Span) -> Option<String> {
+        let (items, ty) = *self.over.get(&l)?;
+        if ty == TEXT || ty == UNKNOWN {
+            return None;
+        }
+        let (list, range) = match self.ast.exprs[items as usize].kind {
+            ExprKind::Part { base, from, to } => (base, format!("{}..{}", self.source(from), self.source(to))),
+            _ => (items, format!("0..len({})", self.source(items))),
+        };
+        let list_name = self.source(list);
+        if !place_name(self.ast, list) || list_name.contains('(') {
+            return None;
+        }
+        let root = self.lookup(list_name.split(['.', '[']).next()?)?;
+        let of = &self.locals[root as usize];
+        let first = if of.can_change() || self.over.contains_key(&root) {
+            // The name of an outer loop gets the same fix after this one.
+            String::new()
+        } else if self.is_let(root) {
+            format!("write `var {}` on line {}, ", of.name, self.ast.line_of(of.span.start))
+        } else if (root as usize) < self.p.funcs[self.func].params.len() && of.hold == Hold::Look && self.p.is_owned(of.ty) {
+            format!("declare `edit {}: {}`, ", of.name, self.p.type_name(of.ty))
+        } else {
+            return None;
+        };
+        // The rest of the target, such as `.score` in `x.score = 0`.
+        let is_path = |e: &&Expr| matches!(e.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) && e.span.start == at.start;
+        let end = self.ast.exprs.iter().filter(is_path).map(|e| e.span.end).max().unwrap_or(at.end);
+        let rest = self.source_of(Span { start: at.end, end });
+        let i = self.new_name("i");
+        Some(format!("{first}loop over `{range}` and change `{list_name}[{i}]{rest}`"))
     }
 
     // ------------------------------------------------------------ matches
@@ -1683,7 +1741,8 @@ impl<'a> Checker<'a> {
     /// `Option` says also how the value moves, so `own.rs` must not report that again.
     pub(crate) fn expect_kept(&mut self, id: typed::ExprId, e: typed::ExprId, got: TyId, want: TyId) {
         self.expect(id, got, want);
-        if self.inside_option(want) == Some(got) || self.inside_option(got) == Some(want) {
+        let is_array_for_list = self.between_array_and_list(id, got, want, false).is_some();
+        if is_array_for_list || self.inside_option(want) == Some(got) || self.inside_option(got) == Some(want) {
             self.p.exprs[e as usize].ty = UNKNOWN;
         }
     }
@@ -1697,9 +1756,7 @@ impl<'a> Checker<'a> {
     /// Whether this is the name of a loop over a text, so that it has only whole characters.
     pub(crate) fn is_character_in_a_loop(&self, id: typed::ExprId) -> bool {
         let ExprKind::Name(n) = &self.ast.exprs[id as usize].kind else { return false };
-        let Some(l) = self.lookup(n) else { return false };
-        let span = self.locals[l as usize].span;
-        self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span))
+        self.lookup(n).and_then(|l| self.over.get(&l)).is_some_and(|(_, ty)| *ty == TEXT)
     }
 
     /// The text of a `byte_at`. The Int is this call, or the name of a `let` with it.
@@ -1799,12 +1856,13 @@ impl<'a> Checker<'a> {
             _ if self.inside_option(want) == Some(got) => Some(self.wrapped(id, got, false)),
             _ if self.inside_option(got) == Some(want) => Some(self.unwrapped(id, want)),
             (_, BOOL, _) if self.inside_option(got).is_some() => Some(format!("write `{} != Option.None`", self.source(id))),
-            _ => self.between_array_and_list(id, got, want),
+            _ => self.between_array_and_list(id, got, want, false),
         }
     }
 
-    /// How to turn an array into a list, or a list literal into an array.
-    fn between_array_and_list(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
+    /// How to turn an array into a list, or a list literal into an array. `looks` is for a
+    /// position that only looks: there a part of the array is enough, and nothing is copied.
+    fn between_array_and_list(&self, id: typed::ExprId, got: TyId, want: TyId, looks: bool) -> Option<String> {
         let kind = &self.ast.exprs[id as usize].kind;
         if let (ExprKind::List { items, .. }, Some(Ty::Array { elem, len })) = (kind, self.p.types.get(want as usize)) {
             let items: Vec<String> = items.iter().map(|i| self.source(*i)).collect();
@@ -1820,18 +1878,23 @@ impl<'a> Checker<'a> {
             return None;
         }
         let source = self.source(id);
-        if matches!(kind, ExprKind::Array(_)) {
-            return Some(format!("write `list {source}`"));
-        }
-        let (i, items) = (self.new_name("i"), self.new_name("items"));
-        let element = match kind {
+        let part = |all: String| if looks { all } else { format!("copy({all})") };
+        Some(match kind {
+            ExprKind::Array(_) => format!("write `list {source}`"),
             // Each round makes the value again, so it must be one that does nothing.
-            ExprKind::Repeat { elem: x, .. } if !self.source(*x).contains('(') => self.source(*x),
-            _ if !place_name(self.ast, id) => return None,
-            _ if self.p.is_owned(elem) => format!("copy({source}[{i}])"),
-            _ => format!("{source}[{i}]"),
-        };
-        Some(format!("write `var {items} = list<{}> [];` and `for {i} in 0..{len} {{ push(edit {items}, {element}); }}` before it, and use `{items}`", self.p.type_name(elem)))
+            ExprKind::Repeat { elem: x, .. } if !self.source(*x).contains('(') => {
+                let (ty, x) = (self.p.type_name(elem), self.source(*x));
+                let (i, items) = (self.new_name("i"), self.new_name("items"));
+                format!("write `var {items} = list<{ty}> [];` and `for {i} in 0..{len} {{ push(edit {items}, {x}); }}` before it, and use `{items}`")
+            }
+            _ => match self.all_of(id) {
+                Some(all) => format!("write `{}`", part(all)),
+                None => {
+                    let name = self.new_name("items");
+                    format!("write `let {name} = {source};` before it, and `{}` here", part(format!("{name}[0..len({name})]")))
+                }
+            },
+        })
     }
 
     /// The literal `id` of an array or a list with `list` before each `[` that must be a list
@@ -2011,18 +2074,21 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Part { base, from, to } => {
                 let (b, ty) = self.value(*base, None);
-                if ty != UNKNOWN && matches!(self.p.types[ty as usize], Ty::Array { .. }) {
-                    self.not_yet("parts of arrays", at);
-                } else if self.p.list_elem(ty).is_some() {
-                    self.not_yet("parts of lists", at);
-                } else if !matches!(ty, TEXT | UNKNOWN) {
-                    self.report("C003", format!("only a text has parts, found `{}`", self.p.type_name(ty)), self.span(*base), None);
-                }
+                // A part of an array is a list too: its length is known only when it runs.
+                let part = match self.p.types.get(ty as usize) {
+                    Some(Ty::Text | Ty::List { .. }) => ty,
+                    Some(Ty::Array { elem: UNKNOWN, .. }) | None => UNKNOWN,
+                    Some(Ty::Array { elem, .. }) => self.list_of(*elem),
+                    Some(_) => {
+                        self.report("C003", format!("only an array, a list or a text has parts, found `{}`", self.p.type_name(ty)), self.span(*base), None);
+                        UNKNOWN
+                    }
+                };
                 let [from, to] = [from, to].map(|end| self.wanted(*end, INT));
-                if ty != TEXT {
+                if part == UNKNOWN {
                     return self.hole(UNKNOWN, at, vec![b, from, to]);
                 }
-                self.add(TExprKind::Part { base: b, from, to }, TEXT, at)
+                self.add(TExprKind::Part { base: b, from, to }, part, at)
             }
             // The parser puts it only before a `.`, and `Field` handles it there.
             ExprKind::TypedName { name, .. } => self.name(&name.name, at, want),
@@ -2553,7 +2619,7 @@ impl<'a> Checker<'a> {
                 (TEXT, INT) => self.as_character(op, rhs, lhs),
                 (INT, _) => self.convert(lhs, INT, rt),
                 (_, INT) => self.convert(rhs, INT, lt),
-                _ if equality => self.between_array_and_list(rhs, rt, lt).or_else(|| self.between_array_and_list(lhs, lt, rt)),
+                _ if equality => self.between_array_and_list(rhs, rt, lt, true).or_else(|| self.between_array_and_list(lhs, lt, rt, true)),
                 _ => None,
             };
             let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`", op.symbol(), self.p.type_name(lt), self.p.type_name(rt));
@@ -2583,7 +2649,10 @@ impl<'a> Checker<'a> {
             return self.builtin_call(b, name, args, at, want);
         }
         if FUNC_NAMES.contains(&name.as_str()) {
-            self.not_yet(&format!("function `{name}`"), callee.span);
+            // The name is reserved for a later version. Once, and not for each call.
+            if self.unknown.insert(format!("not yet {name}")) {
+                self.report("C001", format!("this version of Vet has no function `{name}` yet"), callee.span, None);
+            }
             let inside = self.values_of_mistake(args.iter().copied());
             return self.hole(UNKNOWN, at, inside);
         }
@@ -2636,7 +2705,11 @@ impl<'a> Checker<'a> {
             self.report("C003", message, at, Some(format!("the signature is `{name}({shape})`")));
         } else {
             for ((arg, (e, got)), p) in args.iter().zip(&values).zip(&params) {
-                self.expect_kept(*arg, *e, *got, p.ty);
+                let looks = p.hold == Hold::Look && *got != UNKNOWN;
+                match self.between_array_and_list(*arg, *got, p.ty, true).filter(|_| looks) {
+                    Some(fix) => self.expect_with(*arg, *got, p.ty, Some(fix)),
+                    None => self.expect_kept(*arg, *e, *got, p.ty),
+                }
             }
         }
         let problem = match self.part {

@@ -618,6 +618,29 @@ VET_STOP void vet_bug_insert(int64_t index, int64_t len, const vet_text_site *si
   vet_bug_end(site->end);
 }
 
+VET_STOP void vet_bug_items(int64_t from, int64_t to, int64_t len, bool is_list, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: part ", 17});
+  vet_err_int(from);
+  vet_err("..", 2);
+  vet_err_int(to);
+  if (is_list) vet_err(" is outside a list of length ", 29);
+  else vet_err(" is outside an array of length ", 31);
+  vet_err_int(len);
+  vet_err("\n", 1);
+  vet_err_str(site->at);
+  vet_err_line(site->from, from);
+  vet_err_line(site->to, to);
+  vet_err_line(site->len, len);
+  vet_bug_end(site->end);
+}
+
+// The start of the part `x[from..to]` of a list or an array with `len` elements, after a
+// check of both ends.
+VET_INLINE int64_t vet_items(int64_t from, int64_t to, int64_t len, bool is_list, const vet_text_site *site) {
+  if (VET_RARE(from < 0 || from > to || to > len)) vet_bug_items(from, to, len, is_list, site);
+  return from;
+}
+
 VET_INLINE int64_t vet_at(int64_t index, int64_t len, const vet_text_site *site) {
   if (VET_RARE((uint64_t)index >= (uint64_t)len)) vet_bug_at(index, len, site);
   return index;

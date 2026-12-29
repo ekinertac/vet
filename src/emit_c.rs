@@ -48,7 +48,8 @@
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
-//   i3            where the next character starts, in a loop over a text
+//   i3            where the next character starts, in a loop over a text, or the index of
+//                 the element, in a loop over a list
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned, `push7`, `insert7` and `remove7` for
@@ -609,6 +610,9 @@ impl<'a> Emitter<'a> {
     /// `base` is: until the end of the statement for a value that is made here, and else
     /// `own.rs` lets nobody change the variable before the last use (C018).
     pub(crate) fn part(&mut self, id: ExprId, base: ExprId, from: ExprId, to: ExprId) -> String {
+        if let Some(elem) = self.p.list_elem(self.p.exprs[id as usize].ty) {
+            return self.part_of_list(id, elem, base, from, to);
+        }
         // `x = copy((take x)[1..2])` gives `x` a new value before the old text ends.
         let is_taken = matches!(self.p.exprs[base as usize].kind, TExprKind::Take(_));
         let text = if is_taken { format!("vet_look({})", self.whole(base)) } else { self.look(base) };
@@ -616,6 +620,26 @@ impl<'a> Emitter<'a> {
         let end = self.value(to);
         let site = self.text_site(id, base, &[from, to]);
         self.view(&format!("vet_part({text}, {start}, {end}, {site})"))
+    }
+
+    /// The same for a list or an array. It points to their elements, so nothing is copied. The
+    /// elements of a list are in memory that only its owner frees or moves. The ones of an
+    /// array are in the variable, in the temporary of a made value, or in the list around it.
+    fn part_of_list(&mut self, id: ExprId, elem: TyId, base: ExprId, from: ExprId, to: ExprId) -> String {
+        let place = self.whole(base);
+        let (len, is_list) = match self.p.types[self.p.exprs[base as usize].ty as usize] {
+            Ty::Array { len, .. } => (len.to_string(), false),
+            _ => (format!("{place}.len"), true),
+        };
+        let start = self.value_before(from, &[to]);
+        let end = self.value(to);
+        let site = self.text_site(id, base, &[from, to]);
+        let first = self.temp(INT, &format!("vet_items({start}, {end}, {len}, {is_list}, {site})"));
+        let name = format!("t{}", self.number());
+        // The cast is for an array that came as a `const` pointer. Nobody writes to a look.
+        let item = self.type_name(elem);
+        self.line(&format!("V{elem} {name} = {{({item} *){place}.a + {first}, {end} - {first}}};"));
+        name
     }
 
     /// A new temporary with a look at a text.
@@ -943,6 +967,19 @@ impl<'a> Emitter<'a> {
                 // `end` can be a variable that the body changes, so the loop has a
                 // copy. The body cannot change `name`.
                 self.open(&format!("for (int64_t {name} = {start}, {last} = {end}; {name} < {last}; {name}++) {{"));
+                self.loop_body(body, exit_frees);
+                self.free_down_to(alive);
+            }
+            TStmtKind::ForEach { local, items, body, exit_frees } if p.exprs[*items as usize].ty != TEXT => {
+                // As for a text: one look for all rounds, because the body cannot change the
+                // list (C018). So no round needs a check of the index.
+                let looked = self.look(*items);
+                let elem = p.list_elem(p.exprs[*items as usize].ty).expect("a loop goes over a text or a list");
+                let (list, at) = (format!("t{}", self.number()), format!("i{}", self.number()));
+                self.line(&format!("V{elem} {list} = {looked};"));
+                let (name, item) = (self.local(*local), self.type_name(elem));
+                self.open(&format!("for (int64_t {at} = 0; {at} < {list}.len; {at}++) {{"));
+                self.line(&format!("{item} {name} = {list}.a[{at}];"));
                 self.loop_body(body, exit_frees);
                 self.free_down_to(alive);
             }

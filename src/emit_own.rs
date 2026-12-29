@@ -26,7 +26,8 @@
 // - A `Text` is a `vet_text`, and a look at one is a `vet_str`. A part of a text is only a
 //   look: it is in no list here, because it owns nothing.
 // - A list of type N is an `LN`, and a look at one is a `V` with the pointer and the length.
-//   Both have `a` and `len`, so the code for an index is the same.
+//   Both have `a` and `len`, so the code for an index is the same. A part of a list or an
+//   array is a `V` too, and so is what a loop over elements reads.
 // - All other owned types are arrays, structs and enums with one of these somewhere inside,
 //   laid out as the plain ones. A look is the place itself, which goes to a function as a
 //   pointer. `freeN` and `copyN` do the work for type N.

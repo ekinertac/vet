@@ -241,8 +241,64 @@ fn reference_fix(before: &[Token], rest: &str) -> String {
             _ => {}
         }
     }
-    "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`".to_string()
+    MUT_REFERENCE.to_string()
 }
+
+/// What a `for` goes over: the text up to the `{` of its body.
+fn loop_items(rest: &str) -> &str {
+    let mut end = rest.len();
+    for (i, c) in rest.char_indices() {
+        if c == '{' || c == '\n' {
+            end = i;
+            break;
+        }
+    }
+    rest[..end].trim()
+}
+
+/// The start of the last bracket in `xs[a..b]`. `None` if the text is no part.
+fn part_bracket(text: &str) -> Option<usize> {
+    let mut open = 0;
+    let mut last = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '(' => {
+                if open == 0 && c == '[' {
+                    last = Some(i);
+                }
+                open += 1;
+            }
+            ']' | ')' => open -= 1,
+            _ => {}
+        }
+    }
+    let start = last?;
+    if is_part(&text[start..]) { Some(start) } else { None }
+}
+
+/// What to write in place of `for x in &xs` and `for x in &mut xs`. `rest` is the text
+/// after the `&`.
+fn loop_reference_fix(rest: &str) -> String {
+    let Some(after) = rest.strip_prefix("mut ") else {
+        if is_part(loop_items(rest)) {
+            return PART_REFERENCE.to_string();
+        }
+        return "remove the `&`: a loop only looks at its value".to_string();
+    };
+    let items = loop_items(after);
+    // The index form would make the value of a call again in each round.
+    if items.is_empty() || items.contains('(') {
+        return MUT_REFERENCE.to_string();
+    }
+    if let Some(start) = part_bracket(items) {
+        let range = &items[start + 1..items.len() - 1];
+        return ["loop over `", range, "` and change `", &items[..start], "[i]`"].concat();
+    }
+    ["loop over `0..len(", items, ")` and change `", items, "[i]`"].concat()
+}
+
+const PART_REFERENCE: &str = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
+const MUT_REFERENCE: &str = "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
 
 /// What to write in place of `&` and `|`, which other languages have. `rest` is the
 /// text after the character.
@@ -251,11 +307,14 @@ fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> 
     match c {
         '&' if is_operator => Some("for two conditions write `&&`; Vet has no operators on bits".to_string()),
         '&' => {
+            if let Some(Token { kind: TokenKind::In, .. }) = before.last() {
+                return Some(loop_reference_fix(rest));
+            }
             if let Some(after) = rest.strip_prefix("mut ") {
                 return Some(reference_fix(before, after));
             }
             if is_part(first_part(rest)) {
-                return Some("remove the `&`: a part is not copied. To keep it, write `copy(..)`".to_string());
+                return Some(PART_REFERENCE.to_string());
             }
             Some("remove the `&`: Vet has no references, and a call never copies a text or a list".to_string())
         }

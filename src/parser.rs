@@ -1025,6 +1025,9 @@ impl<'a> Parser<'a> {
             }
             Some(T::For) => {
                 self.pos += 1;
+                if let Some(two) = self.loop_of_two() {
+                    return Err(two);
+                }
                 let var = self.ident()?;
                 self.expect(&T::In)?;
                 let from = self.header_expr()?;
@@ -1038,6 +1041,7 @@ impl<'a> Parser<'a> {
                 if !self.eat(&T::DotDot) {
                     return Err(self.expected("`..` or `{`"));
                 }
+                self.no_end_inside(Some(from))?;
                 let to = self.header_expr()?;
                 let body = self.block()?;
                 Ok(self.push_stmt(StmtKind::For { var, start: from, end: to, body }, start))
@@ -1594,6 +1598,7 @@ impl<'a> Parser<'a> {
             return Err(misplaced_edit(base_span, STORE_FOR_EDIT));
         }
         let e = if self.eat(&T::DotDot) {
+            self.no_end_inside(from)?;
             let to = if self.at(&T::RBracket) { None } else { Some(self.expr()?) };
             self.expect(&T::RBracket)?;
             let span = self.span_from(start);
@@ -1625,13 +1630,91 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 
+    /// Called after the `..` of a range or a part. Agents know `a..=b` from Rust.
+    fn no_end_inside(&mut self, from: Option<ExprId>) -> R<()> {
+        if !self.at(&T::Eq) {
+            return Ok(());
+        }
+        let at = self.here();
+        self.pos += 1;
+        let to = self.header_expr()?;
+        let end = match self.ast.exprs[to as usize].kind {
+            ExprKind::Int(n) if n < i64::MAX as u64 => (n + 1).to_string(),
+            _ => format!("{} + 1", self.expr_text(to)),
+        };
+        let from = from.map_or("0", |e| self.expr_text(e));
+        Err(c001("Vet has no `..=`".to_string(), at, Some(format!("write `{from}..{end}`: the end is behind the last one"))))
+    }
+
+    /// Called after `for`: the report for `for (i, x) in ..` and `for i, x in ..`, which
+    /// other languages have. `None` for everything else, also if the names are no plain ones.
+    fn loop_of_two(&self) -> Option<Box<Report>> {
+        let first = usize::from(self.at(&T::LParen));
+        let (Some(T::Ident(i)), Some(T::Comma), Some(T::Ident(x))) = (self.peek_at(first), self.peek_at(first + 1), self.peek_at(first + 2)) else { return None };
+        let items = first * 2 + 3;
+        if first == 1 && self.peek_at(4) != Some(&T::RParen) || self.peek_at(items) != Some(&T::In) {
+            return None;
+        }
+        let mut end = items + 1;
+        while !matches!(self.peek_at(end), None | Some(T::LBrace)) {
+            end += 1;
+        }
+        // The tokens of what the loop goes over.
+        let mut over = &self.toks[self.pos + items + 1..self.pos + end];
+        let mut is_counted = false;
+        while let [rest @ .., Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] = over {
+            if !matches!(n.as_str(), "iter" | "into_iter" | "iter_mut" | "enumerate") {
+                break;
+            }
+            is_counted |= n == "enumerate";
+            over = rest;
+        }
+        if let [Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, rest @ .., Token { kind: T::RParen, .. }] = over {
+            if n == "enumerate" {
+                (is_counted, over) = (true, rest);
+            }
+        }
+        let text = |tokens: &[Token]| match tokens {
+            [] => "",
+            [a, .., b] => self.text(Span { start: a.span.start, end: b.span.end }),
+            [a] => self.text(a.span),
+        };
+        let items = text(over);
+        let fix = if !is_counted {
+            format!("a loop has one name: write `for item in {items}`, and read the parts from `item`")
+        } else if over.is_empty() || over.iter().any(|t| t.kind == T::LParen) {
+            // The index form would make the value of a call in each round.
+            format!("store the list in a `let` first. Then write `for {i} in 0..len(..)`, and use an index for `{x}`")
+        } else {
+            // Of a part `xs[a..b]`, element `i` is `xs[a + i]`.
+            let element = match over.iter().rposition(|t| t.kind == T::DotDot).filter(|_| over.last().is_some_and(|t| t.kind == T::RBracket)) {
+                Some(dots) => {
+                    let mut open = 0;
+                    let bracket = over[..dots].iter().rposition(|t| {
+                        open += i32::from(t.kind == T::RBracket) - i32::from(t.kind == T::LBracket);
+                        open < 0
+                    })?;
+                    format!("{}[{} + {i}]", text(&over[..bracket]), text(&over[bracket + 1..dots]))
+                }
+                None => format!("{items}[{i}]"),
+            };
+            format!("write `for {i} in 0..len({items})`, and use `{element}` for `{x}`")
+        };
+        Some(c001("a `for` has one name".to_string(), self.here(), Some(fix)))
+    }
+
     /// Called at a `[` or a `.`: a part can only be passed on, not read further.
     fn nothing_after_part(&self, base: ExprId) -> R<()> {
         if !matches!(self.ast.exprs[base as usize].kind, ExprKind::Part { .. }) {
             return Ok(());
         }
         let part = self.expr_text(base);
-        let is_length = self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if matches!(n.as_str(), "len" | "length" | "size"));
+        let is_method = |names: &[&str]| self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if names.contains(&n.as_str()));
+        if is_method(&["iter", "into_iter", "iter_mut"]) && self.peek_at(2) == Some(&T::LParen) {
+            // `function_for` has a better fix.
+            return Ok(());
+        }
+        let is_length = is_method(&["len", "length", "size"]);
         let fix = if is_length { format!("write `len({part})`") } else { format!("read from the whole value, or store `copy({part})` in a `let` first") };
         Err(c001("nothing can be read from a part".to_string(), self.here(), Some(fix)))
     }
@@ -1820,7 +1903,22 @@ impl<'a> Parser<'a> {
             ("pop", []) => format!("write `pop(edit {x})`"),
             ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
             ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
-            ("iter" | "into_iter" | "iter_mut", []) => format!("loop over `0..len({x})` and use `{x}[i]`"),
+            ("iter" | "into_iter", []) => {
+                let start = self.ast.exprs[base as usize].span.start;
+                let first = self.toks[..self.pos].partition_point(|t| t.span.start < start);
+                let name = match &self.toks[..first] {
+                    [.., Token { kind: T::For, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::In, .. }] => Some(n.as_str()),
+                    _ => None,
+                };
+                match name {
+                    Some(n) if self.at(&T::LBrace) => format!("write `for {n} in {x}`: a loop needs no iterator"),
+                    _ => format!("Vet has no iterators: loop with `for {} in {x}`, and do the rest in the loop", name.unwrap_or("item")),
+                }
+            }
+            ("iter_mut", []) => match self.ast.exprs[base as usize].kind {
+                ExprKind::Part { base, from, to } => format!("loop over `{}..{}` and use `{}[i]`", self.expr_text(from), self.expr_text(to), self.expr_text(base)),
+                _ => format!("loop over `0..len({x})` and use `{x}[i]`"),
+            },
             ("get", [i]) => format!("write `{x}[{0}]`, after a check that `{0}` is less than `len({x})`", self.expr_text(*i)),
             _ => return None,
         })
