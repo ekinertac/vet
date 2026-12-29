@@ -8,7 +8,8 @@
 //
 // Constraints:
 // - Everything lives in the `Vec`s of `Program` and is named by index. Equal
-//   types have equal `TyId`s, so types are compared by number.
+//   types have equal `TyId`s, so types are compared by number. `Option<T>` is a normal
+//   enum here, one for each `T` that the program uses (`EnumDef::args`).
 // - A `Program` that `check_types` returns as `Ok` never contains a `Hole` node
 //   or the type `UNKNOWN`. They exist only while a program with errors is
 //   checked; then `check_types` returns the reports and not the program.

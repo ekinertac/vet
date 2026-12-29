@@ -30,6 +30,10 @@
 // - A bad character ends the tokens. The errors before it are reported too, but not
 //   an error that depends on what follows (`looked_past_end`). So a look at a token
 //   goes through `peek_at`.
+// - Forms of other languages for a value that can be missing (`if let`, `T?`,
+//   `Some(x) =>`) are refused here, because they are no Vet syntax. A call such as
+//   `Some(x)` or `o.unwrap()` parses or is C001 as any other call, and `types.rs`
+//   refuses the names that it can look up.
 // - Reports have no `func`: the parser does not know the function for a
 //   syntax error, and the lexer's C001 has none either.
 // - Layout of `dump`: one top-level form per item; a function has its clauses

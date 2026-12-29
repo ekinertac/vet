@@ -1,6 +1,6 @@
 // Tests for the type checker and the rules: each compile error code from C002
-// to C015 with its line, one report per mistake, the fixes, and the facts that
-// the typed tree must hold for the interpreter and the C emitter. Also programs
+// to C015 and C019 with its line, one report per mistake, the fixes, and the facts
+// that the typed tree must hold for the interpreter and the C emitter. Also programs
 // with changed tokens, which must never stop the checker.
 // Calls `vet::types::check_types`; depends on the parser and `vet::typed`.
 
