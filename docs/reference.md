@@ -153,7 +153,7 @@ pub fn main()
 - After `take name`, the variable is gone (C017) until a `var` gets a new value. In a loop, give it a new value before the next round.
 - A `read` parameter cannot be given away. Return `copy(name)`.
 - `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop over a text.
-- `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`.
+- `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test whether `t` starts with `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
 - A field or an element cannot be taken: write `copy(user.name)`. It can get a new value: `user.name = "Ada";`.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`.

@@ -1447,4 +1447,13 @@ mod tests {
     fn free_clears_the_variable() {
         assert!(!t_has_value("var n = 1;\nif n == 1 {\nlet t = to_text(1);\nn = len(t) - 1;\n}\nreturn 1 / n;"));
     }
+
+    /// A `break` can leave `t` without a value, so also the normal end of the loop frees it.
+    #[test]
+    fn the_end_of_a_loop_clears_the_variable() {
+        for head in ["for c in \"ab\"", "for c in 0..2", "var c = 0;\nwhile c < 2"] {
+            let next = if head.contains("while") { "c = c + 1;" } else { "" };
+            assert!(!t_has_value(&format!("let t = to_text(1);\nvar n = 0;\n{head} {{\nif c == 'x' {{\nlet u = take t;\nn = 7;\nbreak;\n}}\n{next}\n}}\nreturn 1 / n;")));
+        }
+    }
 }

@@ -1,6 +1,8 @@
-// The text of each fix that tells the reader to store a part of a statement in a `let`.
+// The text of each fix that tells the reader to store a part of a statement in a `let`, or
+// to write other code before the statement.
 //
-// Called by: `own.rs` (C018) and `verify.rs` (bugs behind an `edit` or a `take`).
+// Called by: `own.rs` (C018) and `verify.rs` (bugs behind an `edit` or a `take`, and a part
+// that cuts a character).
 // Depends on: `rules.rs` to walk over the tree, which must be complete: `own.rs` asks
 // only when it has walked all functions.
 //
@@ -65,10 +67,9 @@ fn skips(p: &Program, exprs: &[ExprId], at: Span) -> Option<usize> {
     Some(count)
 }
 
-/// `names` are the parts in their order, and `rest` begins with a comma or is empty.
-pub(crate) fn store(spot: Spot, names: &[String], rest: &str) -> String {
-    let is_many = names.len() > 1;
-    let (before, mut place, after) = match (spot.header, spot.skips > 0) {
+/// The text before, at and after the place of new code that must run as often as the part.
+fn around(spot: Spot) -> (&'static str, &'static str, &'static str) {
+    match (spot.header, spot.skips > 0) {
         (Header::Once, false) => ("", "", ""),
         (Header::Once, true) => ("", " inside an `if`", ""),
         (Header::While, is_skipped) => {
@@ -79,7 +80,21 @@ pub(crate) fn store(spot: Spot, names: &[String], rest: &str) -> String {
             let place = if is_skipped { " inside an `if` in that `else`" } else { " inside that `else`" };
             ("write `else { if .. }`, and ", place, "")
         }
-    };
+    }
+}
+
+/// `code` is what to write before the statement of the part, and `then` what to do after it.
+pub(crate) fn write(spot: Spot, code: &str, then: &str) -> String {
+    let (before, place, after) = around(spot);
+    let place = if before.is_empty() && place.is_empty() { " first" } else { place };
+    let only = if spot.skips > 0 { ", so that it runs only when the part runs now" } else { "" };
+    format!("{before}write `{code}`{place}{only}, and {then}{after}")
+}
+
+/// `names` are the parts in their order, and `rest` begins with a comma or is empty.
+pub(crate) fn store(spot: Spot, names: &[String], rest: &str) -> String {
+    let is_many = names.len() > 1;
+    let (before, mut place, after) = around(spot);
     if before.is_empty() && place.is_empty() && !is_many && !rest.starts_with(", and") {
         place = " first";
     }

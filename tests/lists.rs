@@ -1166,6 +1166,23 @@ fn source_text_keeps_slashes_in_a_literal() {
     }
 }
 
+/// The condition in the reference never cuts a character, for texts of each width.
+#[test]
+fn the_reference_tests_a_start_safely() {
+    let safe = "t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p";
+    let reference = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference.md")).expect("docs/reference.md exists");
+    assert!(reference.contains(&format!("`{safe}`")), "the reference has another condition");
+    let functions = |condition: &str| format!("fn starts(read t: Text, read p: Text) -> Bool {{\n  return {condition};\n}}\n");
+    let all = ["", "a", "é", "€", "😀", "aé", "ab", "é€", "€é", "aé€😀", "😀a", "ê", "₭"];
+    let pairs: Vec<(&str, &str)> = all.iter().flat_map(|t| all.iter().map(move |p| (*t, *p))).collect();
+    let body: Vec<String> = pairs.iter().map(|(t, p)| format!("  print(starts(\"{t}\", \"{p}\"));")).collect();
+    let want: String = pairs.iter().map(|(t, p)| format!("{}\n", t.starts_with(p))).collect();
+    assert_eq!(parts("part-start", &functions(safe), &body.join("\n")), want);
+    // The shorter one stops.
+    let short = functions("len(p) <= len(t) && t[0..len(p)] == p");
+    assert!(bugs("part-start-short", &short, &["  print(starts(\"é\", \"a\"));".to_string()])[0].starts_with("error R007: byte 1 "));
+}
+
 /// Contracts and examples can look at parts and characters.
 #[test]
 fn parts_in_contracts() {

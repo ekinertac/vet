@@ -587,20 +587,20 @@ fn a_fix_for_a_part_of_a_text_works() {
         (
             "fn f(read t: Text) -> Text {\n  if len(t) < 3 {\n    return \"\";\n  }\n  return copy(t[0..3]);\n}\n",
             "R007",
-            format!("move the end to the start of a character: write `var at = 3; {border}`, and cut at `at`"),
+            format!("move the end to the start of a character: write `var at = 3; {border}` first, and cut at `at`"),
             format!("fn f(read t: Text) -> Text {{\n  if len(t) < 3 {{\n    return \"\";\n  }}\n  var at = 3;\n  {border}\n  return copy(t[0..at]);\n}}\n"),
         ),
         (
             "fn f(read t: Text, n: Int) -> Text\n  requires n >= 0 && n < len(t)\n{\n  return copy(t[n..len(t)]);\n}\n",
             "R007",
-            format!("move the end to the start of a character: write `var at = n; {border}`, and cut at `at`"),
+            format!("move the end to the start of a character: write `var at = n; {border}` first, and cut at `at`"),
             format!("fn f(read t: Text, n: Int) -> Text\n  requires n >= 0 && n < len(t)\n{{\n  var at = n;\n  {border}\n  return copy(t[at..len(t)]);\n}}\n"),
         ),
         (
-            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || t[0..1] != \" \"\n{\n  return true;\n}\nfn main() {\n  let x = f(\"é\");\n}\n",
+            "fn f(read t: Text) -> Bool\n  requires len(t) < 2 || t[0..2] != \"ab\"\n{\n  return true;\n}\nfn main() {\n  let x = f(\"€\");\n}\n",
             "R007",
-            "a clause cannot search the start of a character, so check bytes with `byte_at`, or first check `!(1 < len(t) && byte_at(t, 1) / 64 == 2)`".to_string(),
-            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || !(1 < len(t) && byte_at(t, 1) / 64 == 2) && t[0..1] != \" \"\n{\n  return true;\n}\n".to_string(),
+            "a clause cannot search the start of a character, so check bytes with `byte_at`, or first check `!(2 < len(t) && byte_at(t, 2) / 64 == 2)`".to_string(),
+            "fn f(read t: Text) -> Bool\n  requires len(t) < 2 || !(2 < len(t) && byte_at(t, 2) / 64 == 2) && t[0..2] != \"ab\"\n{\n  return true;\n}\n".to_string(),
         ),
         (
             "fn f(read t: Text) -> Int\n  example f(\"é\"[0..1]) == 1\n{\n  return len(t);\n}\n",
@@ -624,6 +624,162 @@ fn a_fix_for_a_part_of_a_text_works() {
             assert_has(&check_with(&format!("text-fixed-{i}"), &format!("{fixed}{tools}"), &["t.f"]), 0, &["no problems"]);
         }
     }
+}
+
+/// The loop that moves a cut must run as often as the part. Each row has the function, its
+/// fix, and the function after it, whose examples have the right values.
+#[test]
+fn a_fix_for_a_cut_says_where_it_goes() {
+    let tools = "fn bump(edit n: Int) -> Int {\n  if n > 90 || n < 0 {\n    n = 0;\n  }\n  n = n + 1;\n  return n;\n}\n";
+    let to = |name: &str, end: &str| format!("var {name} = {end}; while {name} < len(t) && byte_at(t, {name}) / 64 == 2 {{ {name} = {name} + 1; }}");
+    for (i, (program, fix, fixed)) in [
+        (
+            "fn f(read t: Text) -> Int {\n  var i = 0;\n  while i + 2 <= len(t) && t[i..i + 2] != \"--\" {\n    i = i + 1;\n  }\n  return i;\n}\n",
+            format!("move the end to the start of a character: use `while true {{`, write `{}` inside an `if` in the body, so that it runs only when the part runs now, and cut at `at`, and `break` when the condition is false", to("at", "i")),
+            // The next report is about the end, with the name `at2`.
+            format!("fn f(read t: Text) -> Int\n  example f(\"éa--\") == 3\n  example f(\"--\") == 0\n  example f(\"€\") == 2\n{{\n  var i = 0;\n  while true {{\n    if i + 2 > len(t) {{\n      break;\n    }}\n    {}\n    {}\n    if t[at..at2] == \"--\" {{\n      break;\n    }}\n    i = i + 1;\n  }}\n  return i;\n}}\n", to("at", "i"), to("at2", "i + 2")),
+        ),
+        (
+            "fn f(read t: Text) -> Int {\n  var i = 2;\n  while t[0..match (len(t) < 2) { true => 0, false => 2 }] == \"ab\" && i < 4 {\n    i = i + 1;\n  }\n  return i;\n}\n",
+            format!("move the end to the start of a character: use `while true {{`, write `{}` at the start of the body, and cut at `at`, and `break` when the condition is false", to("at", "match (len(t) < 2) { true => 0, false => 2 }")),
+            format!("fn f(read t: Text) -> Int\n  example f(\"abc\") == 4\n  example f(\"aé\") == 2\n{{\n  var i = 2;\n  while true {{\n    {}\n    if t[0..at] != \"ab\" || i >= 4 {{\n      break;\n    }}\n    i = i + 1;\n  }}\n  return i;\n}}\n", to("at", "match (len(t) < 2) { true => 0, false => 2 }")),
+        ),
+        (
+            "fn f(read t: Text) -> Int {\n  if len(t) < 2 {\n    return 1;\n  } else if t[0..2] == \"ab\" {\n    return 2;\n  }\n  return 3;\n}\n",
+            format!("move the end to the start of a character: write `else {{ if .. }}`, and write `{}` inside that `else`, and cut at `at`", to("at", "2")),
+            format!("fn f(read t: Text) -> Int\n  example f(\"é\") == 3\n  example f(\"abc\") == 2\n  example f(\"a€\") == 3\n{{\n  if len(t) < 2 {{\n    return 1;\n  }} else {{\n    {}\n    if t[0..at] == \"ab\" {{\n      return 2;\n    }}\n  }}\n  return 3;\n}}\n", to("at", "2")),
+        ),
+        (
+            "fn f(read t: Text) -> Bool {\n  return len(t) >= 2 && t[0..2] == \"ab\";\n}\n",
+            format!("move the end to the start of a character: write `{}` inside an `if`, so that it runs only when the part runs now, and cut at `at`", to("at", "2")),
+            format!("fn f(read t: Text) -> Bool\n  example f(\"abc\")\n  example f(\"a€\") == false\n  example f(\"a\") == false\n{{\n  if len(t) >= 2 {{\n    {}\n    return t[0..at] == \"ab\";\n  }}\n  return false;\n}}\n", to("at", "2")),
+        ),
+        // `at` is the name of a parameter.
+        (
+            "fn f(read t: Text, at: Int) -> Text\n  requires at >= 0 && at <= len(t)\n{\n  return copy(t[0..at]);\n}\n",
+            format!("move the end to the start of a character: write `{}` first, and cut at `at2`", to("at2", "at")),
+            format!("fn f(read t: Text, at: Int) -> Text\n  requires at >= 0 && at <= len(t)\n  example f(\"a€b\", 2) == \"a€\"\n{{\n  {}\n  return copy(t[0..at2]);\n}}\n", to("at2", "at")),
+        ),
+        // An end that changes a variable runs once.
+        (
+            "fn f(read t: Text) -> Int\n  requires len(t) > 1\n{\n  var k = 0;\n  return len(t[0..bump(edit k)]);\n}\n",
+            "store `bump(edit k)` in a `let` first, then write `var at = ` and its name, and `while at < len(t) && byte_at(t, at) / 64 == 2 { at = at + 1; }`, and cut at `at`".to_string(),
+            format!("fn f(read t: Text) -> Int\n  requires len(t) > 1\n  example f(\"€\") == 3\n{{\n  var k = 0;\n  let end = bump(edit k);\n  {}\n  return len(t[0..at]);\n}}\n", to("at", "end")),
+        ),
+        // One byte that is compared with a character of one byte needs no part.
+        (
+            "fn f(read t: Text) -> Int {\n  var i = 0;\n  while i < len(t) && t[i..i + 1] != \" \" {\n    i = i + 1;\n  }\n  return i;\n}\n",
+            "write `byte_at(t, i) != ' '`: a character of one byte needs no part".to_string(),
+            "fn f(read t: Text) -> Int\n  example f(\"é b\") == 2\n  example f(\"€\") == 3\n{\n  var i = 0;\n  while i < len(t) && byte_at(t, i) != ' ' {\n    i = i + 1;\n  }\n  return i;\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Bool\n  requires len(t) > 0\n{\n  return \"\\n\" == t[0..1];\n}\n",
+            "write `byte_at(t, 0) == '\\n'`: a character of one byte needs no part".to_string(),
+            "fn f(read t: Text) -> Bool\n  requires len(t) > 0\n  example f(\"\\né\")\n  example f(\"é\") == false\n{\n  return byte_at(t, 0) == '\\n';\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || t[len(t) - 1..len(t)] != \" \"\n{\n  return true;\n}\nfn main() {\n  let x = f(\"é\");\n}\n",
+            "write `byte_at(t, len(t) - 1) != ' '`: a character of one byte needs no part".to_string(),
+            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || byte_at(t, len(t) - 1) != ' '\n  example f(\"é\")\n{\n  return true;\n}\n".to_string(),
+        ),
+        // Twice the same change is no part of one byte.
+        (
+            "fn f(read t: Text) -> Bool\n  requires len(t) > 4\n{\n  var k = 0;\n  return t[bump(edit k)..bump(edit k) + 1] == \"a\";\n}\n",
+            "store `bump(edit k)` and `bump(edit k) + 1` in a `let` each, in this order, then write `var at = ` and its name, and `while at < len(t) && byte_at(t, at) / 64 == 2 { at = at + 1; }`, and cut at `at`".to_string(),
+            String::new(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("cut-fix-{i}"), &format!("{program}{tools}"), &["t.f"]);
+        assert_has(&r, 1, &["error R007", &format!("  fix       {fix}\n")]);
+        if !fixed.is_empty() {
+            assert_has(&check_with(&format!("cut-fixed-{i}"), &format!("{fixed}{tools}"), &["t.f"]), 0, &["no problems"]);
+        }
+    }
+}
+
+/// A `requires` from a fix has only conditions that can be false.
+#[test]
+fn a_fix_leaves_out_what_is_always_true() {
+    for (i, (access, fix, fixed)) in [
+        ("len(t[i..i])", "add `requires i >= 0 && i <= len(t)` to `f`, or check it before this access", ""),
+        ("byte_at(t, len(t) - 1)", "check `len(t) - 1 >= 0` before this access", "fn f(read t: Text, i: Int) -> Int\n  example f(\"ab\", 1) == 'b'\n  example f(\"\", 1) == 0\n{\n  if len(t) - 1 >= 0 {\n    return byte_at(t, len(t) - 1);\n  }\n  return 0;\n}\n"),
+        ("byte_at(t, len(t))", "the last index is `len(t) - 1`", "fn f(read t: Text, i: Int) -> Int\n  requires len(t) > 0\n  example f(\"ab\", 1) == 'b'\n{\n  return byte_at(t, len(t) - 1);\n}\n"),
+        ("len(t[0..len(t) + 1])", "a part ends at `len(t)` or before it", "fn f(read t: Text, i: Int) -> Int\n  example f(\"é\", 0) == 2\n{\n  return len(t[0..len(t)]);\n}\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check(&format!("always-{i}"), &format!("fn f(read t: Text, i: Int) -> Int {{\n  return {access};\n}}\n"));
+        assert_has(&r, 1, &["error R003", &format!("  fix       {fix}\n")]);
+        if !fixed.is_empty() {
+            assert_has(&check(&format!("always-fixed-{i}"), fixed), 0, &["no problems"]);
+        }
+    }
+    let r = check("always-next", "fn f(read t: Text, i: Int) -> Int {\n  return len(t[i..i + 1]);\n}\n");
+    assert_has(&r, 1, &["error R003", "  fix       check `i >= 0 && i + 1 <= len(t)` before this access\n"]);
+}
+
+/// `byte_at` in a `requires` can be a new bug, so no fix puts it there.
+#[test]
+fn a_fix_puts_no_byte_into_requires() {
+    // With 98 instead of 97, the input "a" helps. So the fix would name a `requires`.
+    let r = check("byte-divisor", "fn f(read t: Text) -> Int {\n  if len(t) == 0 {\n    return 0;\n  }\n  return 1 / (byte_at(t, 0) - 98);\n}\n");
+    assert_has(&r, 1, &["error R002", "  fix       check `byte_at(t, 0) - 98 != 0` before the division\n"]);
+    let fixed = "fn f(read t: Text) -> Int\n  example f(\"c\") == 1\n  example f(\"b\") == 0\n{\n  if len(t) == 0 {\n    return 0;\n  }\n  if byte_at(t, 0) - 98 != 0 {\n    return 1 / (byte_at(t, 0) - 98);\n  }\n  return 0;\n}\n";
+    assert_has(&check("byte-divisor-fixed", fixed), 0, &["no problems"]);
+}
+
+/// Numbers, characters and texts that meet. A wrong fix here would compile and compare or
+/// add something else, so the examples have the values that the reader wanted.
+#[test]
+fn a_fix_for_a_character_keeps_the_meaning() {
+    let sides = |op: &str, l: &str, r: &str| format!("`{op}` needs the same type on both sides, found `{l}` and `{r}`");
+    let joined = "example f(\"xb\", 5) == \"-x\"";
+    for (i, (expression, message, fix, right, examples)) in [
+        ("t[0..1] == 'a'", sides("==", "Text", "Int"), "write `\"a\"`", "t[0..1] == \"a\"", "example f(\"ab\", 5)\n  example f(\"b\", 5) == false"),
+        ("t != 'é'", sides("!=", "Text", "Int"), "write `\"é\"`", "t != \"é\"", "example f(\"é\", 5) == false"),
+        ("to_text(n) == '5'", sides("==", "Text", "Int"), "write `\"5\"`", "to_text(n) == \"5\"", "example f(\"a\", 5)\n  example f(\"a\", 53) == false"),
+        ("n == \"5\"", sides("==", "Int", "Text"), "write `to_text(n)`", "to_text(n) == \"5\"", "example f(\"a\", 5)\n  example f(\"a\", 53) == false"),
+        ("\"-\" != n", sides("!=", "Text", "Int"), "write `to_text(n)`", "\"-\" != to_text(n)", "example f(\"a\", 45)"),
+        // The text of a number never is a letter, so only a character can be meant.
+        ("n == \"x\"", sides("==", "Int", "Text"), "write `'x'` if `n` is the number of a character", "n == 'x'", "example f(\"a\", 120)"),
+        ("byte_at(t, 0) == \"5\"", sides("==", "Int", "Text"), "write `'5'`", "byte_at(t, 0) == '5'", "example f(\"5\", 0)\n  example f(\"6\", 0) == false"),
+        ("t[0..1] < 'a'", sides("<", "Text", "Int"), "write `byte_at(t, 0)` for the byte there", "byte_at(t, 0) < 'a'", "example f(\"B\", 0)\n  example f(\"b\", 0) == false"),
+        ("byte_at(t, 0) == 'é'", "a byte is never the character `'é'`, which has 2 bytes".to_string(), "loop over whole characters with `for c in t`, and compare `c` with `'é'`", "", ""),
+        ("'€' != byte_at(t, n)", "a byte is never the character `'€'`, which has 3 bytes".to_string(), "loop over whole characters with `for c in t`, and compare `c` with `'€'`", "", ""),
+        ("match byte_at(t, 0) { 'a' => true, 'é' => true, _ => false }", "a byte is never the character `'é'`, which has 2 bytes".to_string(), "loop over whole characters with `for c in t`, and compare `c` with `'é'`", "", ""),
+        ("byte_at(t, 0) == \"é\"", sides("==", "Int", "Text"), "loop over whole characters with `for c in t`, and compare `c` with `'é'`", "", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = |clauses: &str, e: &str| format!("fn f(read t: Text, n: Int) -> Bool\n  requires len(t) > 0 && byte_at(t, 0) < 128 || t == \"é\"\n{clauses}{{\n  return {e};\n}}\n");
+        let r = check(&format!("char-{i}"), &program("", expression));
+        assert_has(&r, 1, &[&format!("error C003: {message}\n"), &format!("  fix       {fix}\n")]);
+        assert_eq!(count(&r, "error"), 1, "{}", r.out);
+        if !right.is_empty() {
+            assert_has(&check(&format!("char-right-{i}"), &program(&format!("  {examples}\n"), right).replace("|| t == \"é\"", if right.contains("\"é\"") { "|| t == \"é\"" } else { "" })), 0, &["no problems"]);
+        }
+    }
+    // A `let` with a byte keeps it, a `var` can get another number. The name `c` is not free.
+    let named = |word: &str| format!("fn f(read t: Text) -> Bool\n  requires len(t) > 0\n{{\n  {word} c = byte_at(t, 0);\n  return c == 'é';\n}}\n");
+    let r = check("char-let", &named("let"));
+    assert_has(&r, 1, &["error C003: a byte is never", "  fix       loop over whole characters with `for character in t`, and compare `character` with `'é'`\n"]);
+    assert_has(&check("char-var", &named("var")), 0, &["no problems"]);
+    // The fix with the loop.
+    let whole = "fn f(read t: Text) -> Bool\n  example f(\"aé\")\n  example f(\"a€\") == false\n{\n  for c in t {\n    if c == 'é' {\n      return true;\n    }\n  }\n  return false;\n}\n";
+    assert_has(&check("char-loop", whole), 0, &["no problems"]);
+    // `+` joins here, so it never becomes an addition of numbers.
+    let number = "`c` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`";
+    for (i, (expression, fix)) in [("\"-\" + c", number), ("c + \"-\"", number), ("\"-\" + 'b'", "write `\"b\"`"), ("'b' + \"-\"", "write `\"b\"`"), ("\"-\" + n", "write `to_text(n)`")].into_iter().enumerate() {
+        let r = check(&format!("char-plus-{i}"), &format!("fn f(read t: Text, n: Int) -> Text {{\n  for c in t {{\n    return {expression};\n  }}\n  return \"\";\n}}\n"));
+        assert_has(&r, 1, &["error C003: `+` needs the same type", &format!("  fix       {fix}\n")]);
+    }
+    let right = format!("fn f(read t: Text, n: Int) -> Text\n  {joined}\n{{\n  var at = 0;\n  for c in t {{\n    var next = at + 1;\n    while next < len(t) && byte_at(t, next) / 64 == 2 {{\n      next = next + 1;\n    }}\n    var joined = \"-\";\n    append(edit joined, t[at..next]);\n    return take joined;\n  }}\n  return \"\";\n}}\n");
+    assert_has(&check("char-plus-right", &right), 0, &["no problems"]);
 }
 
 /// Each function with an `edit` parameter gets inputs, and a broken `ensures` shows both

@@ -33,6 +33,7 @@
 
 use crate::advice;
 use crate::ast::BinOp;
+use crate::format::char_lit;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
 use crate::lexer::{line_of, Span};
@@ -590,6 +591,9 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             // Before the statement, `(take t)[0..n]` is still `t[0..n]`.
             let whole = if let TExprKind::Take(x) = p.exprs[base as usize].kind { x } else { base };
             let len = format!("len({})", text(whole));
+            if let (true, Some(byte)) = (report.code == "R007", as_byte(p, report.at)) {
+                return Some(format!("write `{byte}`: a character of one byte needs no part"));
+            }
             if p.makes_value(base) && whole == base && !is_constant(p, base) {
                 let then = if report.code == "R003" { "check the length of that text" } else { "cut it only at the start of a character" };
                 return Some(advise(&[base], &[], quoted(&[base]), String::new(), then.to_string()));
@@ -602,13 +606,16 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 let bad = *ends.iter().find(is_bad)?;
                 let end = text(bad);
                 let inside = |at: &str| format!("{at} < {len} && byte_at({}, {at}) / 64 == 2", text(whole));
+                let at = unused_name(p, func);
+                let search = format!("while {} {{ {at} = {at} + 1; }}", inside(&at));
                 let store = to_store(p, &[base, bad]);
                 if !store.is_empty() {
-                    let with = format!("move it to the start of a character: add 1 to it while it is less than `{len}` and its byte divided by 64 is 2");
-                    return Some(advise(&store, &[bad], quoted(&store), with, format!("move `{end}` to the start of a character")));
+                    let from = if store.contains(&bad) { format!("`var {at} = ` and its name, and `{search}`") } else { format!("`var {at} = {end}; {search}`") };
+                    // The checked end is stored too, but the loop needs a variable of its own.
+                    return Some(advise(&store, &[], quoted(&store), String::new(), format!("write {from}, and cut at `{at}`")));
                 }
                 return Some(match place {
-                    Place::Body => format!("move the end to the start of a character: write `var at = {end}; while {} {{ at = at + 1; }}`, and cut at `at`", inside("at")),
+                    Place::Body => format!("move the end to the start of a character: {}", advice::write(advice::spot(p, report.at), &format!("var {at} = {end}; {search}"), &format!("cut at `{at}`"))),
                     Place::Contract => format!("a clause cannot search the start of a character, so check bytes with `byte_at`, or first check `!({})`", inside(&end)),
                     Place::Example => "cut the text at the start of a character".to_string(),
                 });
@@ -616,8 +623,12 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let Some(limits) = limits else {
                 // `t[0..-1]` and `byte_at(t, -1)` count from the end in other languages.
                 let back = ends.iter().rev().map(|e| text(*e)).find(|e| e.starts_with('-'));
+                // A part can end at the length, and an index cannot be there.
+                let is_past = ends.last().is_some_and(|e| distance(&len, &text(*e)).is_some_and(|n| n > 0 || ends.len() == 1));
                 return Some(match back {
                     Some(n) => format!("write `{len} - {}` to count from the end", &n[1..]),
+                    None if is_past && ends.len() == 1 => format!("the last index is `{len} - 1`"),
+                    None if is_past => format!("a part ends at `{len}` or before it"),
                     None => "correct the ends: the start must not be after the end".to_string(),
                 });
             };
@@ -835,13 +846,53 @@ fn text_access(p: &Program, at: Span) -> Option<(ExprId, Vec<ExprId>)> {
     })
 }
 
+/// The comparison with a character that does the same as the comparison of this part:
+/// `byte_at(t, i) == 'a'` for `t[i..i + 1] == "a"`. Only for a character of one byte, and if
+/// the part has one byte and changes nothing, because `i` stands in it twice.
+fn as_byte(p: &Program, at: Span) -> Option<String> {
+    let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
+    p.exprs.iter().find_map(|e| {
+        let TExprKind::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs, .. } = e.kind else { return None };
+        let (part, other) = [(lhs, rhs), (rhs, lhs)].into_iter().find(|(part, _)| p.exprs[*part as usize].span == at)?;
+        let (TExprKind::Part { base, from, to }, TExprKind::Text(c)) = (&p.exprs[part as usize].kind, &p.exprs[other as usize].kind) else { return None };
+        let is_one = match (&p.exprs[*from as usize].kind, &p.exprs[*to as usize].kind) {
+            (TExprKind::Int(a), TExprKind::Int(b)) => a.checked_add(1) == Some(*b),
+            _ => distance(&text(*from), &text(*to)) == Some(1),
+        };
+        if !is_one || c.len() != 1 || !changes(p, part, false).is_empty() || is_seen(p, part) {
+            return None;
+        }
+        Some(format!("byte_at({}, {}) {} {}", text(*base), text(*from), op.symbol(), char_lit(c.as_bytes()[0] as u32)))
+    })
+}
+
+/// A name for a new variable of this function.
+fn unused_name(p: &Program, func: &Func) -> String {
+    let is_used = |name: &String| func.locals.iter().map(|l| &l.name).chain(p.funcs.iter().map(|f| &f.name)).any(|n| n == name);
+    let mut name = "at".to_string();
+    for n in 2.. {
+        if !is_used(&name) {
+            break;
+        }
+        name = format!("at{n}");
+    }
+    name
+}
+
+/// How much more the second expression is, if its text shows it: 1 for `i` and `i + 1`,
+/// and for `len(t) - 1` and `len(t)`.
+fn distance(low: &str, high: &str) -> Option<u64> {
+    let after = |short: &str, long: &str, sign: &str| long.strip_prefix(short)?.strip_prefix(sign)?.parse::<u64>().ok();
+    if low == high { Some(0) } else { after(low, high, " + ").or_else(|| after(high, low, " - ")) }
+}
+
 /// The condition for an access that `text_access` found, without what is always true.
-/// `None` if numbers in the source already break it.
+/// `None` if the source shows that nothing can satisfy it.
 fn text_limits(ends: &[String], len: &str) -> Option<String> {
     let number = |e: &String| e.parse::<i64>().ok();
     let mut limits = vec![];
     match number(&ends[0]) {
-        None => limits.push(format!("{} >= 0", ends[0])),
+        None if ends[0] != len => limits.push(format!("{} >= 0", ends[0])),
         Some(n) if n < 0 => return None,
         _ => {}
     }
@@ -850,13 +901,21 @@ fn text_limits(ends: &[String], len: &str) -> Option<String> {
             (Some(a), Some(b)) if a > b => return None,
             (Some(_), Some(_)) => {}
             (_, Some(b)) if b < 0 => return None,
+            _ if distance(from, to).is_some() => {}
+            _ if distance(to, from).is_some() => return None,
             _ => limits.push(format!("{from} <= {to}")),
         }
-        if to != len {
-            limits.push(format!("{to} <= {len}"));
+        match (distance(to, len), distance(len, to)) {
+            (Some(_), _) => {}
+            (_, Some(_)) => return None,
+            _ => limits.push(format!("{to} <= {len}")),
         }
     } else {
-        limits.push(format!("{} < {len}", ends[0]));
+        match (distance(&ends[0], len), distance(len, &ends[0])) {
+            (_, Some(_)) => return None,
+            (Some(_), _) => {}
+            _ => limits.push(format!("{} < {len}", ends[0])),
+        }
     }
     Some(limits.join(" && "))
 }

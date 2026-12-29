@@ -1114,8 +1114,12 @@ fn text_has_no_index() {
     one(&body("  if byte_at(t, n) == \"a\" {\n  }\n  return 1;"), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "write `'a'`");
     ok(&body("  if byte_at(t, n) == 'a' {\n  }\n  return 1;"));
     // A byte is never a character of two bytes.
-    one(&body("  if byte_at(t, n + 1) == \"é\" {\n  }\n  return 1;"), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "write `t[n + 1..n + 1 + 2] == \"é\"`");
-    ok(&body("  if t[n + 1..n + 1 + 2] == \"é\" {\n  }\n  return 1;"));
+    one(&body("  if byte_at(t, n + 1) == \"é\" {\n  }\n  return 1;"), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "loop over whole characters with `for c in t`, and compare `c` with `'é'`");
+    ok(&body("  for c in t {\n    if c == 'é' {\n    }\n  }\n  return 1;"));
+    // The fix has the index once, because an `edit` in it runs once.
+    let bump = |line: &str| with_edits(&body(&format!("  var k = 0;\n  {line}\n  return k;")));
+    one(&bump("let x = t[bump(edit k)];"), "C003", 3, elements, "write `byte_at(t, bump(edit k))`");
+    ok(&bump("let x = byte_at(t, bump(edit k));"));
     for (literal, fix) in [("\"a\"", "write `'a'`"), ("\"é\"", "write `'é'`"), ("\"'\"", "write `'\\''`"), ("\"\\n\"", "write `'\\n'`"), ("\"ab\"", "compare it with one character, such as `'a'`"), ("t[0..1]", "compare it with one character, such as `'a'`")] {
         let program = |other: &str| body(&format!("  for c in make() {{\n    if c == {other} {{\n    }}\n  }}\n  return 1;"));
         one(&program(literal), "C003", 3, "`==` needs the same type on both sides, found `Int` and `Text`", fix);
@@ -1123,7 +1127,11 @@ fn text_has_no_index() {
             ok(&program(right));
         }
     }
-    one(&body("  let x = 5 - \"0\";\n  return x;"), "C003", 2, "`-` needs the same type on both sides, found `Int` and `Text`", "write `'0'`");
+    let minus = "`-` needs the same type on both sides, found `Int` and `Text`";
+    one(&body("  let x = 5 - \"0\";\n  return x;"), "C003", 2, minus, "");
+    one(&body("  let x = n - \"0\";\n  return x;"), "C003", 2, minus, "write `'0'` if `n` is the number of a character");
+    one(&body("  let x = byte_at(t, 0) - \"0\";\n  return x;"), "C003", 2, minus, "write `'0'`");
+    ok(&body("  let x = byte_at(t, 0) - '0';\n  return x;"));
     // A text gets a character only through a part, because `to_text` gives its number.
     one(&body("  append(edit t, 'a');\n  return 1;"), "C003", 2, "expected `Text`, found `Int`", "write `\"a\"`");
     let number = "`c` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`";
@@ -1162,6 +1170,12 @@ fn end_of_a_part_changes_the_text() {
     one(&program("let x = len(t[0..eat(take t)]);"), "C018", 2, &inside("take t", "t"), "write `eat(copy(t))`");
     one(&program("for c in t[0..cut(edit t)] { }"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
     one(&program("let x = copy(t[0..cut(edit t)]);"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    // Where the part itself needs a copy, a mistake in its ends comes first.
+    one(&program("let x = t[0..cut(edit t)];"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    one(&program("var u = make(); let n1 = eat(take u); let x = t[0..len(u)];"), "C017", 2, "`u` was taken on line 2", "write `copy(u)` on line 2, or give `u` a new value first");
+    // A change in the end of a part of `take t` counts for the other arguments.
+    let r = check(&format!("{}fn both(take a: Text, read b: Text) -> Int {{\n  return len(b);\n}}\n", program("var u = make(); let x = both((take t)[0..cut(edit u)], u);")));
+    assert_eq!(r.iter().map(|r| (r.code, r.message.as_str())).collect::<Vec<_>>(), [("C016", "`(take t)[0..cut(edit u)]` is owned, so it is not copied here"), ("C018", "`edit u` and `u` overlap in this call")], "{r:#?}");
     // The variable is gone before the end reads it.
     one(&program("let x = len((take t)[0..len(t)]);"), "C017", 2, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
     // H1h: the fix copies only the part.
@@ -1303,7 +1317,7 @@ const NAMES: TyId = 12;
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (3, 0, Writer::change_and_read)],
+    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (2, 0, Writer::change_and_read)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -1892,7 +1906,7 @@ const NEEDED: char = '\u{1}';
 /// checker accepts, and without mistakes a rule that is missing in the checker would
 /// never be seen. The number follows the size of the programs: with the parts, each has
 /// more choices.
-const MISTAKES: u64 = 280;
+const MISTAKES: u64 = 400;
 
 /// Levels of blocks inside a function.
 const BLOCKS: u32 = 3;
@@ -2159,10 +2173,10 @@ impl Writer {
             .filter(|i| mistake || !self.ways.gone.contains(i))
             .collect();
         // The rule about overlap needs its own mistakes, or the test would miss its loss.
-        if to_take && !self.one_in(6) {
+        if to_take && !self.one_in(10) {
             fit.retain(|i| !self.looked.contains(i));
         }
-        if !is_plain(ty) && !self.held.is_empty() && !self.one_in(20) {
+        if !is_plain(ty) && !self.held.is_empty() && !self.one_in(40) {
             fit.retain(|i| !self.held.contains(i));
         }
         if to_take && !self.one_in(20) {
@@ -2656,7 +2670,7 @@ impl Writer {
     /// Always breaks O8 with an `edit`: two arguments, two operands, or an index of the
     /// variable that changes. `change_and_read` has the form for a `match`.
     fn edit_and_look(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(12) {
+        if !self.one_in(18) {
             return None;
         }
         let ty = self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]);
@@ -2739,7 +2753,7 @@ impl Writer {
     /// Always breaks O7, O8 or O9: a character of a loop changes, the text of a part
     /// changes while the part is in use, or nobody owns what a variable keeps.
     fn cut_and_change(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(5) {
+        if !self.one_in(8) {
             return None;
         }
         let fit: Vec<_> = self.editable(TEXT, true).into_iter().filter(|f| !f.1.contains('[')).collect();
@@ -2776,7 +2790,7 @@ impl Writer {
 
     /// The same with a `take`, which only a whole variable can have.
     fn cut_and_take(&mut self, _: u32) -> Option<String> {
-        if !self.one_in(8) {
+        if !self.one_in(12) {
             return None;
         }
         let i = self.text_to_take()?;
@@ -3193,7 +3207,7 @@ impl Writer {
         let mut out = String::new();
         for i in 0..self.vars.len() {
             if self.vars[i].is_edit {
-                if self.ways.gone.contains(&i) && !self.one_in(20) {
+                if self.ways.gone.contains(&i) && !self.one_in(40) {
                     out.push_str(&self.renew(i));
                 }
                 self.kept.push(i);
@@ -3355,8 +3369,9 @@ impl Writer {
 
 // ---------------------------------------------------------------- random programs: the tests
 
-/// Programs in one native program. A build costs much more than a run.
-const BATCH: usize = 50;
+/// Programs in one native program. A build costs much more than a run, but Clang needs one
+/// core for each, so a few large ones would leave cores without work.
+const BATCH: usize = 10;
 
 /// A batch needs far less than a second, also with the sanitizers.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -3464,7 +3479,7 @@ fn random_batch(seed: u64) -> usize {
     let exe = dir.join("t");
     // `-O3` takes most of the time. A wrong free shows without it, and a few batches are
     // enough for the mistakes that show only in optimized code.
-    let speed = if seed % 5 == 0 { "" } else { "-O0" };
+    let speed = if seed % 10 == 0 { "" } else { "-O0" };
     build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe, speed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let is_good = |got: &End, want: &str| got.0 == want && got.1.is_empty() && got.2 == Some(0);
     let want: String = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
@@ -3481,14 +3496,14 @@ fn random_batch(seed: u64) -> usize {
 }
 
 /// The checker must refuse each program that breaks a rule, and what it accepts must
-/// neither lose nor reuse memory. `VET_ROUNDS` sets how many batches of 50 programs run,
+/// neither lose nor reuse memory. `VET_ROUNDS` sets how many batches of 10 programs run,
 /// and `VET_SEED` where they start. Long runs by hand use both, and the sanitizers:
 ///
-///   VET_SEED=1000 VET_ROUNDS=40 VET_CFLAGS=".." cargo test --test ownership random_programs
+///   VET_SEED=1000 VET_ROUNDS=200 VET_CFLAGS=".." cargo test --test ownership random_programs
 #[test]
 fn random_programs_agree_and_free_everything() {
     let start = setting("VET_SEED", 0);
-    let seeds: Vec<u64> = (start..start + setting("VET_ROUNDS", 10)).collect();
+    let seeds: Vec<u64> = (start..start + setting("VET_ROUNDS", 50)).collect();
     let written = AtomicUsize::new(0);
     for_all(&seeds, |seed| {
         let _core = Core::take();

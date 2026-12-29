@@ -28,7 +28,7 @@ use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
-use crate::own::check_owned;
+use crate::own::{changes, check_owned};
 use crate::report::Report;
 use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
@@ -965,6 +965,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Match { scrutinee, arms } => {
                 let (value, ty) = self.scrutinee(*scrutinee);
+                self.byte_and_cases(*scrutinee, arms.iter().map(|a| &a.pat));
                 let hold = self.hold_of_names(value);
                 let mut seen = Seen::default();
                 let mut out = vec![];
@@ -1405,36 +1406,90 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether the Int is a character or a byte: a literal, the name of a loop over a text,
-    /// or a call of `byte_at`. Only used for reports, so a search is fast enough.
+    /// or a byte. Only used for reports, so a search is fast enough.
     fn is_character(&self, id: typed::ExprId) -> bool {
+        let is_loop = |span| self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span));
         match &self.ast.exprs[id as usize].kind {
             ExprKind::Char(_) => true,
-            ExprKind::Call { callee, .. } => callee.name == "byte_at",
-            ExprKind::Name(n) => self.lookup(n).is_some_and(|l| {
-                let span = self.locals[l as usize].span;
-                self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span))
-            }),
-            _ => false,
+            ExprKind::Name(n) if self.lookup(n).is_some_and(|l| is_loop(self.locals[l as usize].span)) => true,
+            _ => self.byte_of(id).is_some(),
         }
+    }
+
+    /// The text of a `byte_at`. The Int is this call, or the name of a `let` with it.
+    fn byte_of(&self, id: typed::ExprId) -> Option<typed::ExprId> {
+        match &self.ast.exprs[id as usize].kind {
+            ExprKind::Call { callee, args } if callee.name == "byte_at" && args.len() == 2 => Some(args[0]),
+            ExprKind::Name(n) => {
+                let span = self.locals[self.lookup(n)? as usize].span;
+                self.ast.stmts.iter().find_map(|s| match &s.kind {
+                    StmtKind::Let { is_var: false, name, init } if name.span == span => self.byte_of(*init),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The fix for a comparison of one byte of `text` with a character of more bytes. A part
+    /// would stop with R007 or R003 at another character, so only a loop does what is meant.
+    fn whole_characters(&self, text: typed::ExprId, character: &str) -> String {
+        let name = if self.is_local("c") || self.taken("c").is_some() { "character" } else { "c" };
+        format!("loop over whole characters with `for {name} in {}`, and compare `{name}` with `{character}`", self.source(text))
     }
 
     /// The fix for an operator between the Int `number` and the text `text`. Agents write
     /// `c == "a"`, as in languages where a character is a short text.
     fn as_character(&self, op: BinOp, number: typed::ExprId, text: typed::ExprId) -> Option<String> {
-        let literal = if let ExprKind::Text(t) = &self.ast.exprs[text as usize].kind { one_char(t) } else { None };
-        let is_character = self.is_character(number);
-        match (literal, &self.ast.exprs[number as usize].kind) {
-            // `+` is meant to join, so the number becomes a text.
-            (Some(_), _) if op == BinOp::Add && !is_character => self.convert(number, INT, TEXT),
-            // One byte is never this character.
-            (Some(c), ExprKind::Call { args, .. }) if is_character && args.len() == 2 && !c.is_ascii() => {
-                let (t, i) = (self.source(args[0]), self.source(args[1]));
-                Some(format!("write `{t}[{i}..{i} + {}] {} {}`", c.len_utf8(), op.symbol(), self.source(text)))
+        let (number_kind, text_kind) = (&self.ast.exprs[number as usize].kind, &self.ast.exprs[text as usize].kind);
+        let literal = if let ExprKind::Text(t) = text_kind { one_char(t) } else { None };
+        let is_equality = matches!(op, BinOp::Eq | BinOp::Ne);
+        // `+` is meant to join, so the number becomes a text. As two numbers, the program
+        // would compile and add them.
+        if op == BinOp::Add {
+            return self.convert(number, INT, TEXT);
+        }
+        if let Some(c) = literal {
+            let c_lit = char_lit(c as u32);
+            return match self.byte_of(number) {
+                Some(t) if !c.is_ascii() => Some(self.whole_characters(t, &c_lit)),
+                _ if self.is_character(number) => Some(format!("write `{c_lit}`")),
+                // `'5'` would compile and compare with 53.
+                _ if is_equality && (c.is_ascii_digit() || c == '-') => self.convert(number, INT, TEXT),
+                // The text of a number is never this one.
+                _ if matches!(number_kind, ExprKind::Int(_)) => None,
+                _ => Some(format!("write `{c_lit}` if `{}` is the number of a character", self.source(number))),
+            };
+        }
+        match (number_kind, text_kind) {
+            (ExprKind::Char(_), _) if is_equality => self.convert(number, INT, TEXT),
+            // `<` and `-` work on numbers.
+            (ExprKind::Char(c), ExprKind::Part { base, from, .. }) if *c < 128 => {
+                Some(format!("write `byte_at({}, {})` for the byte there", self.source(*base), self.source(*from)))
             }
-            (Some(c), _) => Some(format!("write `{}`", char_lit(c as u32))),
-            (None, _) if is_character && op != BinOp::Add => Some("compare it with one character, such as `'a'`".to_string()),
+            (ExprKind::Char(_), _) => None,
+            _ if self.is_character(number) => Some("compare it with one character, such as `'a'`".to_string()),
             _ => self.convert(number, INT, TEXT),
         }
+    }
+
+    /// `byte_and_character` for the cases of a `match`.
+    fn byte_and_cases<'p>(&mut self, scrutinee: typed::ExprId, cases: impl Iterator<Item = &'p Pattern>) {
+        for pat in cases {
+            if let PatternKind::Char(c) = pat.kind {
+                self.byte_and_character(scrutinee, c, pat.span);
+            }
+        }
+    }
+
+    /// C003 for `byte_at(t, i) == 'é'`: no byte is this character, but it can be a byte with
+    /// the same number, so the program would run and find something else.
+    fn byte_and_character(&mut self, byte: typed::ExprId, character: u32, at: Span) {
+        let Some(text) = self.byte_of(byte) else { return };
+        let Some(c) = char::from_u32(character).filter(|c| !c.is_ascii()) else { return };
+        let shown = char_lit(character);
+        let fix = self.whole_characters(text, &shown);
+        self.report("C003", format!("a byte is never the character `{shown}`, which has {} bytes", c.len_utf8()), at, Some(fix));
     }
 
     /// How to turn the number `id` into the other number type or into a text, or a text of
@@ -1576,7 +1631,12 @@ impl<'a> Checker<'a> {
                 self.expect(*index, it, INT);
                 let for_text = (t == TEXT).then(|| {
                     let (x, n) = (self.source(*base), self.source(*index));
-                    format!("write `byte_at({x}, {n})` for a byte, or `{x}[{n}..{n} + 1]` for a part")
+                    // The part has the index twice, and it would change the variable twice.
+                    if changes(&self.p, i, false).is_empty() {
+                        format!("write `byte_at({x}, {n})` for a byte, or `{x}[{n}..{n} + 1]` for a part")
+                    } else {
+                        format!("write `byte_at({x}, {n})`")
+                    }
                 });
                 match self.element(*base, t, for_text) {
                     Some(ty) => self.add(TExprKind::Index { base: b, index: i }, ty, at),
@@ -1609,6 +1669,7 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let (s, t) = self.scrutinee(*scrutinee);
+                self.byte_and_cases(*scrutinee, arms.iter().map(|a| &a.pat));
                 if arms.is_empty() {
                     // Without a case there is no type for the value.
                     self.report("C004", "a `match` that gives a value needs at least one case".to_string(), at, None);
@@ -1907,6 +1968,11 @@ impl<'a> Checker<'a> {
         }
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        for (byte, other) in [(lhs, rhs), (rhs, lhs)] {
+            if let (true, ExprKind::Char(c)) = (compares, &self.ast.exprs[other as usize].kind) {
+                self.byte_and_character(byte, *c, at);
+            }
+        }
         let mut ty = if lt == UNKNOWN { rt } else { lt };
         if lt != UNKNOWN && rt != UNKNOWN && lt != rt {
             let fix = match (lt, rt) {

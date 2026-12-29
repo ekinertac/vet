@@ -266,7 +266,8 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
         }
         TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call }),
         // `(take u).name` gets a C016 where the value is kept, and its fix has no `take`.
-        // So this `take` does not count, or one mistake would give two reports.
+        // So this `take` does not count, or one mistake would give two reports. The indexes
+        // and ends count: in `f((take t)[0..cut(edit u)], u)` they change another argument.
         TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Part { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
             let mut path = id;
             loop {
@@ -876,7 +877,8 @@ impl Owner<'_> {
     }
 
     /// Walks a path, but without the variable at its start, also after `take`. `give`
-    /// and `overlap` have looked at it.
+    /// and `overlap` have looked at it. An index or an end of a part can have a mistake of
+    /// its own, as in `let a = t[0..cut(edit t)];`.
     fn walk_inside(&mut self, id: ExprId) {
         match self.p.exprs[id as usize].kind {
             TExprKind::Field { base, .. } => self.walk_inside(base),
