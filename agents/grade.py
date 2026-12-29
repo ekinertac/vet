@@ -40,8 +40,10 @@ LANGUAGES = ("python", "rust", "vet")
 CASE_LIMIT = 10
 # Seconds for a compiler. The cases make the program longer than the one the model tested.
 BUILD_LIMIT = 120
-# A stop can cost a new start. After so many, the cases that are left do not run.
-MAX_RESTARTS = 100
+# A stop can cost a new start. After so many, the cases that are left do not run. Each stop
+# in Vet needs a new start (about 0.5 seconds), and a panic in Rust needs none. So this is more
+# than the cases of a task, or the two languages would be measured on different cases.
+MAX_RESTARTS = 1000
 # The same for cases that reach the time limit, which are much slower.
 MAX_LATE = 5
 OUTPUT_LIMIT = 64_000_000
