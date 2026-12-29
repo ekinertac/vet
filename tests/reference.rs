@@ -147,6 +147,8 @@ fn refused_forms_are_named_and_refused() {
         ("`^`", "print(1 ^ 2);", "C001"),
         ("`<<`", "print(1 << 2);", "C001"),
         ("`+=`", "x += 1;", "C001"),
+        ("fail catch list`", "let list = 1;", "C001"),
+        ("`copy push pop insert", "let copy = 1;", "C010"),
     ] {
         assert!(text.contains(named), "the reference does not name {named}");
         let (exit, out) = vet("refused", &main(body), &["check"]);

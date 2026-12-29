@@ -1,7 +1,8 @@
 // Type checker: resolves every name and type of a syntax tree and builds the
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015,
 // and C001 for the two syntax rules that need context (`break` outside a loop,
-// empty braces on a plain variant).
+// empty braces on a plain variant) and for each form that the parser and the
+// formatter already know, but no later stage (`not_yet`).
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, and
@@ -37,9 +38,14 @@ pub const MAX_SIZE: u64 = 1 << 20;
 const MAX_LEVELS: u32 = 200;
 const MAX_INT: u64 = i64::MAX as u64;
 
-const TYPE_NAMES: [&str; 4] = ["Int", "Float", "Bool", "Text"];
-const FUNC_NAMES: [&str; 5] = ["print", "len", "sqrt", "to_float", "to_int"];
+const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
+/// All reserved names, also of functions that this version does not have yet. So a
+/// program needs no other names when they come.
+const FUNC_NAMES: [&str; 14] = [
+    "print", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
+];
 
+/// `None` also for a reserved name whose function does not exist yet.
 fn builtin(name: &str) -> Option<Builtin> {
     Some(match name {
         "print" => Builtin::Print,
@@ -212,6 +218,14 @@ impl<'a> Checker<'a> {
         self.reports.push(r);
     }
 
+    /// C001 for a form that the parser knows and no later stage does. Once for each
+    /// `what`, because a program that uses lists uses them on many lines.
+    fn not_yet(&mut self, what: &str, at: Span) {
+        if self.unknown.insert(format!("not yet {what}")) {
+            self.report("C001", format!("this version of Vet has no {what} yet"), at, None);
+        }
+    }
+
     /// C002, once for each `key`.
     fn unknown(&mut self, key: String, message: String, at: Span, fix: Option<String>) {
         if self.unknown.insert(key) {
@@ -257,6 +271,8 @@ impl<'a> Checker<'a> {
     fn declare(&mut self, name: &'a Ident, sym: Sym) {
         let taken = if name.name == "result" {
             Some("`result` is the returned value in `ensures`, so nothing else can have this name".to_string())
+        } else if name.name == "old" && matches!(sym, Sym::Func(_)) {
+            Some("`old` is reserved for contracts, so a function cannot have this name".to_string())
         } else {
             self.taken(&name.name)
         };
@@ -338,36 +354,51 @@ impl<'a> Checker<'a> {
         let ast = self.ast;
         let t = &ast.types[id as usize];
         match &t.kind {
-            TypeKind::Named(n) => match n.as_str() {
-                "Int" => INT,
-                "Float" => FLOAT,
-                "Bool" => BOOL,
-                "Text" => {
-                    self.report("C003", "`Text` cannot be stored or passed: a text is only written directly inside `print`".to_string(), t.span, None);
-                    UNKNOWN
+            TypeKind::Named { name: n, args } => {
+                let ty = match n.as_str() {
+                    "Int" => INT,
+                    "Float" => FLOAT,
+                    "Bool" => BOOL,
+                    "Text" => {
+                        self.report("C003", "`Text` cannot be stored or passed: a text is only written directly inside `print`".to_string(), t.span, None);
+                        UNKNOWN
+                    }
+                    "List" | "Option" => {
+                        self.not_yet(if n == "List" { "lists" } else { "`Option`" }, t.span);
+                        UNKNOWN
+                    }
+                    _ => match self.sym(n) {
+                        Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
+                        Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
+                        Some(Sym::Func(_)) => {
+                            self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
+                            UNKNOWN
+                        }
+                        None if FUNC_NAMES.contains(&n.as_str()) => {
+                            self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
+                            UNKNOWN
+                        }
+                        None => {
+                            self.unknown_type(n, t.span);
+                            UNKNOWN
+                        }
+                    },
+                };
+                if ty != UNKNOWN && !args.is_empty() {
+                    self.no_types(n, t.span, n);
                 }
-                _ => match self.sym(n) {
-                    Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
-                    Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
-                    Some(Sym::Func(_)) => {
-                        self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
-                        UNKNOWN
-                    }
-                    None if FUNC_NAMES.contains(&n.as_str()) => {
-                        self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
-                        UNKNOWN
-                    }
-                    None => {
-                        self.unknown_type(n, t.span);
-                        UNKNOWN
-                    }
-                },
-            },
+                ty
+            }
             TypeKind::Array { elem, len } => {
                 let elem = self.resolve(*elem);
                 self.array(elem, *len, t.span)
             }
         }
+    }
+
+    /// C003 for `Color<Int>`. `right` is the form without `<..>`.
+    fn no_types(&mut self, name: &str, at: Span, right: &str) {
+        self.report("C003", format!("`{name}` takes no types"), at, Some(format!("write `{right}`")));
     }
 
     /// The array type, without a check of its total size. An element uses at
@@ -571,6 +602,9 @@ impl<'a> Checker<'a> {
             self.func_name = Some(f.name.name.clone());
             let mut params = vec![];
             for p in &f.params {
+                if p.mode != Mode::None {
+                    self.not_yet(&format!("`{}` parameters", p.mode.word()), p.span);
+                }
                 let ty = self.written(p.ty);
                 params.push(Local { name: p.name.name.clone(), span: p.name.span, ty, is_var: false });
             }
@@ -676,15 +710,17 @@ impl<'a> Checker<'a> {
             self.loops = 0;
             for (n, p) in f.params.iter().enumerate() {
                 let ty = self.p.funcs[i].params[n].ty;
-                if p.name.name == "result" {
-                    self.report(
-                        "C010",
-                        "`result` is the returned value in `ensures`, so a parameter cannot have this name".to_string(),
-                        p.name.span,
-                        Some("choose another name".to_string()),
-                    );
+                let reserved = match p.name.name.as_str() {
+                    "result" => Some("`result` is the returned value in `ensures`, so a parameter cannot have this name"),
+                    "old" => Some("`old` is reserved for contracts, so a parameter cannot have this name"),
+                    _ => None,
+                };
+                if let Some(message) = reserved {
+                    self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
                 }
-                self.add_local(&p.name, ty, false, "choose another name");
+                // Not C009 for an assignment to an `edit` parameter: its form is refused,
+                // and the advice to copy it would be wrong.
+                self.add_local(&p.name, ty, p.mode == Mode::Edit, "choose another name");
             }
             for clause in &f.clauses {
                 match clause {
@@ -838,6 +874,18 @@ impl<'a> Checker<'a> {
                 self.scope.truncate(mark);
                 TStmtKind::For { local, start: first, end: last, body }
             }
+            StmtKind::ForEach { var, items, body } => {
+                self.not_yet("`for` over elements", s.span);
+                let (items, _) = self.value(*items);
+                // A `For` around a hole, so the rules still see the items and the body.
+                let start = self.hole(INT, s.span, vec![items]);
+                let end = self.hole(INT, s.span, vec![]);
+                let mark = self.scope.len();
+                let local = self.add_local(var, UNKNOWN, false, "choose another name");
+                let body = self.loop_body(body);
+                self.scope.truncate(mark);
+                TStmtKind::For { local, start, end, body }
+            }
             StmtKind::Match { scrutinee, arms } => {
                 let (value, ty) = self.scrutinee(*scrutinee);
                 let mut seen = Seen::default();
@@ -975,6 +1023,10 @@ impl<'a> Checker<'a> {
 
     /// `MathError.Empty` as enum number and variant number.
     fn variant(&mut self, path: &VariantPath) -> Option<(u32, u32)> {
+        if path.ty.name == "Option" {
+            self.not_yet("`Option`", path.span);
+            return None;
+        }
         let e = match self.sym(&path.ty.name) {
             Some(Sym::Enum(e)) => e,
             None if !TYPE_NAMES.contains(&path.ty.name.as_str()) && !FUNC_NAMES.contains(&path.ty.name.as_str()) && !self.is_local(&path.ty.name) => {
@@ -1035,6 +1087,10 @@ impl<'a> Checker<'a> {
                     return TPattern { kind: TPatternKind::Wildcard, span: at };
                 }
                 (TPatternKind::Bool(*b), seen.bools.insert(*b), b.to_string())
+            }
+            PatternKind::Char(_) | PatternKind::Text(_) => {
+                self.not_yet(if matches!(pat.kind, PatternKind::Char(_)) { "characters" } else { "`match` on a text" }, at);
+                return TPattern { kind: TPatternKind::Wildcard, span: at };
             }
             PatternKind::Variant { path, fields } => {
                 let found = self.variant(path);
@@ -1200,6 +1256,37 @@ impl<'a> Checker<'a> {
                 self.hole(UNKNOWN, at, vec![])
             }
             ExprKind::Name(n) => self.name(n, at),
+            ExprKind::Char(_) => {
+                self.not_yet("characters", at);
+                self.hole(INT, at, vec![])
+            }
+            ExprKind::Take(x) | ExprKind::Edit(x) => {
+                let is_take = matches!(ast.exprs[id as usize].kind, ExprKind::Take(_));
+                self.not_yet(if is_take { "`take`" } else { "`edit` arguments" }, at);
+                let (x, ty) = self.value(*x);
+                self.hole(ty, at, vec![x])
+            }
+            ExprKind::List { elem, items } => {
+                self.not_yet("lists", at);
+                if let Some(ty) = elem {
+                    self.resolve(*ty);
+                }
+                let inside = self.values(items).into_iter().map(|(e, _)| e).collect();
+                self.hole(UNKNOWN, at, inside)
+            }
+            ExprKind::Part { base, from, to } => {
+                self.not_yet("parts such as `x[a..b]`", at);
+                let (b, _) = self.value(*base);
+                let mut inside = vec![b];
+                for end in [from, to] {
+                    let (e, ty) = self.value(*end);
+                    self.expect(*end, ty, INT);
+                    inside.push(e);
+                }
+                self.hole(UNKNOWN, at, inside)
+            }
+            // The parser puts it only before a `.`, and `Field` handles it there.
+            ExprKind::TypedName { name, .. } => self.name(&name.name, at),
             ExprKind::Array(items) => {
                 let items_ty = self.values(items);
                 let elem = items_ty.iter().map(|(_, t)| *t).find(|t| *t != UNKNOWN).unwrap_or(UNKNOWN);
@@ -1218,14 +1305,21 @@ impl<'a> Checker<'a> {
                     ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
                 }
             }
-            ExprKind::StructLit { path, fields } => self.struct_lit(path, fields, at),
+            ExprKind::StructLit { path, args, fields } => {
+                self.variant_types(path, args, at);
+                self.struct_lit(path, fields, at)
+            }
             ExprKind::Unary { op, operand } => self.unary(*op, *operand, at),
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, *lhs, *rhs, at),
             ExprKind::Field { base, name } => {
+                if let ExprKind::TypedName { name: ty, args } = &ast.exprs[*base as usize].kind {
+                    self.variant_types(&[ty.clone(), name.clone()], args, at);
+                    return self.variant_value(&VariantPath { ty: ty.clone(), variant: name.clone(), span: at }, None);
+                }
                 if let ExprKind::Name(n) = &ast.exprs[*base as usize].kind {
                     let ty = Ident { name: n.clone(), span: self.span(*base) };
                     // An unknown name with a capital is meant as a type.
-                    let is_type = matches!(self.sym(n), Some(Sym::Enum(_))) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
+                    let is_type = n == "Option" || matches!(self.sym(n), Some(Sym::Enum(_))) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
                     if !self.is_local(n) && is_type {
                         return self.variant_value(&VariantPath { ty, variant: name.clone(), span: at }, None);
                     }
@@ -1429,6 +1523,17 @@ impl<'a> Checker<'a> {
         self.hole(UNKNOWN, at, inside)
     }
 
+    /// Checks the types between `<` and `>` of `Option<Int>.None`. An enum of the
+    /// program has none; any other name gets its report from `variant`.
+    fn variant_types(&mut self, path: &[Ident], args: &[TypeId], at: Span) {
+        for a in args {
+            self.resolve(*a);
+        }
+        if let ([ty, variant], false, Some(Sym::Enum(_))) = (path, args.is_empty(), self.sym(&path[0].name)) {
+            self.no_types(&ty.name, at, &format!("{}.{}", ty.name, variant.name));
+        }
+    }
+
     /// `E.V`, or `E.V { .. }` when `lit` holds the fields and the whole span.
     fn variant_value(&mut self, path: &VariantPath, lit: Option<(&[FieldInit], Span)>) -> typed::ExprId {
         let (inits, at) = lit.unwrap_or((&[], path.span));
@@ -1554,6 +1659,16 @@ impl<'a> Checker<'a> {
         if let Some(b) = builtin(name) {
             return self.builtin_call(b, name, args, at);
         }
+        if FUNC_NAMES.contains(&name.as_str()) {
+            self.not_yet(&format!("function `{name}`"), callee.span);
+            let mut inside = vec![];
+            for a in args {
+                if !matches!(self.ast.exprs[*a as usize].kind, ExprKind::Text(_)) {
+                    inside.push(self.value(*a).0);
+                }
+            }
+            return self.hole(UNKNOWN, at, inside);
+        }
         let values = self.values(args);
         let Some(Sym::Func(f)) = self.sym(name) else {
             match self.sym(name) {
@@ -1571,7 +1686,7 @@ impl<'a> Checker<'a> {
                     self.report("C003", format!("`{name}` is not a function"), callee.span, fix);
                 }
                 None => {
-                    let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().map(|f| f.name.as_str())));
+                    let fix = similar(name, FUNC_NAMES.into_iter().filter(|n| builtin(n).is_some()).chain(self.p.funcs.iter().map(|f| f.name.as_str())));
                     self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);
                 }
             }

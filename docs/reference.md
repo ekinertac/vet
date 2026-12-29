@@ -127,7 +127,8 @@ total
 - `print` takes one value and always adds a newline. The function and all its callers need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
 - `Int` is the only integer type, also for an index.
-- More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch`.
+- More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
+- Lists and text values come in a later version. Their names are already reserved, so choose others for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
 
@@ -142,7 +143,7 @@ total
 - Values are copied on assignment, in calls and on return. There are no references: a function changes a `var` copy of an array and returns it.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
-- A text exists only directly inside `print`: `print("done");`. Escapes: `\n`, `\t`, `\"` and `\\`.
+- A text exists only directly inside `print`: `print("done");`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`.
 
 ## Expressions
 
@@ -312,6 +313,7 @@ Correct compile errors first: before that, no code runs.
 | C013 | Type contains itself, is too large or too deep | Use an index, or a smaller array |
 | C014 | Clause in the wrong order | See Signatures |
 | C015 | Bad or missing `main` | Write `fn main()` |
+| C021 | `read`, `edit` or `take` is missing or wrong | These words come in a later version, so do not use them yet |
 | R001 | `Int` overflow | Limit the inputs |
 | R002 | `Int` division by zero | Check the divisor |
 | R003 | Index out of range | Correct or limit it |

@@ -3,9 +3,14 @@
 //
 // Called by: the CLI and the formatter (Task 3), the type checker (Task 4),
 // tests. Depends on: `lexer.rs` (tokens), `ast.rs` (tree), `report.rs` (C001
-// and C014 errors).
+// and C014 errors, and C021 for a `take` without a path).
 //
 // Constraints:
+// - `read`, `edit` and `take` are names. They mean something else only before a name:
+//   the first two tokens of a parameter, of an argument (`edit`) or of a value (`take`).
+// - `Name <` starts types only if the matching `>` stands before a `.`. Before a `(`
+//   it is C001 if the names between can only be types. Everything else is a
+//   comparison, so no program without types changes its meaning.
 // - Recursive descent. Every recursive path counts against `MAX_DEPTH` (200):
 //   `expr`, unary operators, `stmt` (nested blocks, `else if` chains) and `ty`.
 //   Long left-leaning chains (`a + b + ..`, `a.b.c..`) use loops, not
@@ -35,6 +40,7 @@ use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 
 const MAX_DEPTH: u32 = 200;
+const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 
 // Boxed so a `Result` stays small: debug builds keep one per recursion frame.
 type R<X> = Result<X, Box<Report>>;
@@ -54,6 +60,7 @@ fn show(k: &T) -> String {
         T::Int(n) => return format!("`{n}`"),
         T::Float(f) => return format!("`{f:?}`"),
         T::Text(_) => return "a text".to_string(),
+        T::Char(_) => return "a character".to_string(),
         T::LParen => "(", T::RParen => ")", T::LBrace => "{", T::RBrace => "}",
         T::LBracket => "[", T::RBracket => "]", T::Comma => ",", T::Colon => ":",
         T::Semi => ";", T::Dot => ".", T::DotDot => "..", T::Arrow => "->",
@@ -66,6 +73,12 @@ fn show(k: &T) -> String {
         other => return format!("`{}`", format!("{other:?}").to_lowercase()),
     };
     format!("`{s}`")
+}
+
+/// These names cannot be the name of a value, so `f(a < Int, b > (c))` is no pair of
+/// comparisons.
+fn is_built_in_type(name: &str) -> bool {
+    matches!(name, "Int" | "Float" | "Bool" | "Text" | "List" | "Option")
 }
 
 fn is_item_start(k: &T) -> bool {
@@ -90,6 +103,8 @@ struct Parser<'a> {
     eof: Span,
     depth: u32,
     no_struct: bool,
+    /// Inside an `example`, where `edit` can stand before a made value.
+    in_example: bool,
     ast: Ast,
     /// Height of each expression, parallel to `ast.exprs`.
     heights: Vec<u32>,
@@ -107,6 +122,7 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         eof: Span { start: end, end },
         depth: 0,
         no_struct: false,
+        in_example: false,
         ast: Ast { text: src.text.clone(), ..Ast::default() },
         heights: Vec::new(),
         reports: Vec::new(),
@@ -222,8 +238,35 @@ impl<'a> Parser<'a> {
             Ok(Ident { name, span })
         } else {
             self.no_double_colon(place)?;
-            Err(self.expected("a name"))
+            let mut r = self.expected("a name");
+            if self.at(&T::List) {
+                r.fix = Some(LIST_AS_NAME.to_string());
+            }
+            Err(r)
         }
+    }
+
+    /// Whether the token at `n` starts a name. `list` counts, because the report about
+    /// it is better than one about the word before it.
+    fn is_name(&self, n: usize) -> bool {
+        matches!(self.peek_at(n), Some(T::Ident(_) | T::List))
+    }
+
+    fn at_word(&self, word: &str) -> bool {
+        matches!(self.peek(), Some(T::Ident(n)) if n == word)
+    }
+
+    fn text(&self, span: Span) -> &str {
+        &self.ast.text[span.start as usize..span.end as usize]
+    }
+
+    fn expr_text(&self, e: ExprId) -> &str {
+        self.text(self.ast.exprs[e as usize].span)
+    }
+
+    /// A name, a field or an element: a place that has a name in the source.
+    fn is_place(&self, e: ExprId) -> bool {
+        matches!(self.ast.exprs[e as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. })
     }
 
     /// Called after a name, and where a name is missing, because of `::Color`. Agents
@@ -302,6 +345,7 @@ impl<'a> Parser<'a> {
     fn recover(&mut self, item_start: usize) {
         self.depth = 0;
         self.no_struct = false;
+        self.in_example = false;
         self.pos = self.pos.max(item_start + 1);
         while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) {
             self.pos += 1;
@@ -431,17 +475,34 @@ impl<'a> Parser<'a> {
         self.expect(&T::Fn)?;
         let name = self.ident()?;
         self.expect(&T::LParen)?;
-        let params = self.delimited(&T::RParen, |p| {
-            let start = p.start();
-            let name = p.ident()?;
-            p.expect(&T::Colon)?;
-            let ty = p.ty()?;
-            Ok(Param { name, ty, span: p.span_from(start) })
-        })?;
+        let params = self.delimited(&T::RParen, |p| p.param())?;
         let ret = if self.eat(&T::Arrow) { Some(self.ty()?) } else { None };
         let clauses = self.clauses()?;
         let body = self.block()?;
         Ok(FnDecl { is_pub, name, params, ret, clauses, body, span: self.span_from(start) })
+    }
+
+    fn param(&mut self) -> R<Param> {
+        let start = self.start();
+        // `read: Int` is a parameter with the name `read`.
+        let mode = if !self.is_name(1) {
+            Mode::None
+        } else if self.at_word("read") {
+            Mode::Read
+        } else if self.at_word("edit") {
+            Mode::Edit
+        } else if self.at_word("take") {
+            Mode::Take
+        } else {
+            Mode::None
+        };
+        if mode != Mode::None {
+            self.pos += 1;
+        }
+        let name = self.ident()?;
+        self.expect(&T::Colon)?;
+        let ty = self.ty()?;
+        Ok(Param { mode, name, ty, span: self.span_from(start) })
     }
 
     fn clauses(&mut self) -> R<Vec<Clause>> {
@@ -501,7 +562,9 @@ impl<'a> Parser<'a> {
                     if rank == 2 { Clause::Requires { debug, expr, span } } else { Clause::Ensures { debug, expr, span } }
                 }
                 _ => {
+                    self.in_example = true;
                     let expr = self.header_expr()?;
+                    self.in_example = false;
                     let fails = if self.eat(&T::Fails) { Some(self.variant_path()?) } else { None };
                     Clause::Example { expr, fails, span: self.span_from(cstart) }
                 }
@@ -528,7 +591,8 @@ impl<'a> Parser<'a> {
                 Some(T::Ident(n)) => {
                     p.pos += 1;
                     p.no_double_colon(NamePlace::Type)?;
-                    TypeKind::Named(n)
+                    let args = if p.at(&T::Lt) { p.type_args()? } else { Vec::new() };
+                    TypeKind::Named { name: n, args }
                 }
                 Some(T::LBracket) => {
                     p.pos += 1;
@@ -540,11 +604,63 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     p.no_double_colon(NamePlace::Type)?;
-                    return Err(p.expected("a type"));
+                    let mut r = p.expected("a type");
+                    if p.at(&T::List) {
+                        r.fix = Some("write the type as `List<..>`".to_string());
+                    }
+                    return Err(r);
                 }
             };
             p.ast.types.push(Type { kind, span: p.span_from(start) });
             Ok(p.ast.types.len() as u32 - 1)
+        })
+    }
+
+    /// `<A, B>`, at least one type and no comma at the end.
+    fn type_args(&mut self) -> R<Vec<TypeId>> {
+        self.expect(&T::Lt)?;
+        let mut args = vec![self.ty()?];
+        while self.eat(&T::Comma) {
+            args.push(self.ty()?);
+        }
+        self.expect(&T::Gt)?;
+        Ok(args)
+    }
+
+    /// Called in an expression at a `<` after a name: the place behind the matching
+    /// `>`, if only the tokens of types stand between. The limit of levels also keeps
+    /// the search short in a long list of comparisons.
+    fn type_args_end(&self) -> Option<usize> {
+        let (mut angles, mut squares) = (0, 0);
+        let mut n = 0;
+        loop {
+            match self.peek_at(n)? {
+                T::Lt if angles < MAX_DEPTH => angles += 1,
+                T::Gt => {
+                    angles -= 1;
+                    if angles == 0 {
+                        return Some(n + 1);
+                    }
+                }
+                T::LBracket => squares += 1,
+                T::RBracket if squares > 0 => squares -= 1,
+                T::Semi | T::Int(_) if squares > 0 => {}
+                T::Ident(_) | T::Comma => {}
+                _ => return None,
+            }
+            n += 1;
+        }
+    }
+
+    /// Called with the place that `type_args_end` gave, when a `(` stands there.
+    /// `f(a < b, c > (d))` has the same tokens as a call with types and is valid, so a
+    /// comma needs a name that can only be a type.
+    fn is_call_with_types(&self, end: usize) -> bool {
+        let inside = &self.toks[self.pos..self.pos + end];
+        let has_comma = inside.iter().any(|t| t.kind == T::Comma);
+        inside.iter().any(|t| match &t.kind {
+            T::Ident(n) => is_built_in_type(n) || (!has_comma && n.starts_with(char::is_uppercase)),
+            _ => false,
         })
     }
 
@@ -611,7 +727,13 @@ impl<'a> Parser<'a> {
                 let var = self.ident()?;
                 self.expect(&T::In)?;
                 let from = self.header_expr()?;
-                self.expect(&T::DotDot)?;
+                if self.at(&T::LBrace) {
+                    let body = self.block()?;
+                    return Ok(self.push_stmt(StmtKind::ForEach { var, items: from, body }, start));
+                }
+                if !self.eat(&T::DotDot) {
+                    return Err(self.expected("`..` or `{`"));
+                }
                 let to = self.header_expr()?;
                 let body = self.block()?;
                 Ok(self.push_stmt(StmtKind::For { var, start: from, end: to, body }, start))
@@ -656,7 +778,7 @@ impl<'a> Parser<'a> {
                 let e = self.expr()?;
                 let espan = self.ast.exprs[e as usize].span;
                 if self.eat(&T::Eq) {
-                    if !matches!(self.ast.exprs[e as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                    if !self.is_place(e) {
                         return Err(c001("cannot assign to this expression".to_string(), espan, Some("assign to a name, a field or an element".to_string())));
                     }
                     let value = self.expr()?;
@@ -728,6 +850,14 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 PatternKind::Bool(v)
             }
+            Some(T::Char(c)) => {
+                self.pos += 1;
+                PatternKind::Char(c)
+            }
+            Some(T::Text(s)) => {
+                self.pos += 1;
+                PatternKind::Text(s)
+            }
             Some(T::Ident(_)) => {
                 let path = self.variant_path()?;
                 let mut fields = Vec::new();
@@ -745,7 +875,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.no_double_colon(NamePlace::Value)?;
-                return Err(self.expected("a pattern (`Type.Variant`, a number, `true`, `false` or `_`)"));
+                return Err(self.expected("a pattern (`Type.Variant`, a number, a character, a text, `true`, `false` or `_`)"));
             }
         };
         Ok(Pattern { kind, span: self.span_from(start) })
@@ -835,15 +965,11 @@ impl<'a> Parser<'a> {
         let at = Span { start: op.start, end: self.here().end };
         self.pos += 1;
         let value = self.expr()?;
-        let text = |span: Span| &self.ast.text[span.start as usize..span.end as usize];
-        let sign = text(op);
-        let target = &self.ast.exprs[target as usize];
-        let is_target = matches!(target.kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
-        let fix = is_target.then(|| {
-            let value = &self.ast.exprs[value as usize];
-            let (name, right) = (text(target.span), text(value.span));
+        let sign = self.text(op);
+        let fix = self.is_place(target).then(|| {
+            let (name, right) = (self.expr_text(target), self.expr_text(value));
             // `a -= b - 1` means `a - (b - 1)`.
-            let is_binary = matches!(value.kind, ExprKind::Binary { .. });
+            let is_binary = matches!(self.ast.exprs[value as usize].kind, ExprKind::Binary { .. });
             let right = if is_binary { format!("({right})") } else { right.to_string() };
             format!("write `{name} = {name} {sign} {right}`")
         });
@@ -860,15 +986,15 @@ impl<'a> Parser<'a> {
         let next = self.peek_at(2);
         let has_value = matches!(
             next,
-            Some(T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::True | T::False | T::LParen | T::LBracket | T::Match | T::Minus | T::Bang)
+            Some(T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::List | T::True | T::False | T::LParen | T::LBracket | T::Match | T::Minus | T::Bang)
         );
         if next.is_none() || (has_value && sign == T::Minus) {
             return Ok(());
         }
+        let is_place = self.is_place(target);
         let target = &self.ast.exprs[target as usize];
-        let is_target = matches!(target.kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
-        let fix = (is_target && !has_value).then(|| {
-            let name = &self.ast.text[target.span.start as usize..target.span.end as usize];
+        let fix = (is_place && !has_value).then(|| {
+            let name = self.text(target.span);
             let sign = if sign == T::Plus { '+' } else { '-' };
             let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < target.span.start).map(|t| &t.kind);
             let is_statement = matches!(before, Some(T::LBrace | T::RBrace | T::Semi)) && next == Some(&T::Semi);
@@ -927,22 +1053,187 @@ impl<'a> Parser<'a> {
         self.mk(ExprKind::Unary { op, operand }, span, &[operand])
     }
 
-    /// `Name` or `Name.Variant` as a list of names, for a struct literal.
-    fn path_of(&self, e: ExprId) -> Option<Vec<Ident>> {
+    /// `Name` or `Name.Variant` as a list of names, for a struct literal, with the
+    /// types of `Name<..>.Variant`.
+    fn path_of(&self, e: ExprId) -> Option<(Vec<Ident>, Vec<TypeId>)> {
         let ex = &self.ast.exprs[e as usize];
         match &ex.kind {
-            ExprKind::Name(n) => Some(vec![Ident { name: n.clone(), span: ex.span }]),
+            ExprKind::Name(n) => Some((vec![Ident { name: n.clone(), span: ex.span }], Vec::new())),
             ExprKind::Field { base, name } => match &self.ast.exprs[*base as usize] {
-                Expr { kind: ExprKind::Name(n), span } => Some(vec![Ident { name: n.clone(), span: *span }, name.clone()]),
+                Expr { kind: ExprKind::Name(n), span } => Some((vec![Ident { name: n.clone(), span: *span }, name.clone()], Vec::new())),
+                Expr { kind: ExprKind::TypedName { name: ty, args }, .. } => Some((vec![ty.clone(), name.clone()], args.clone())),
                 _ => None,
             },
             _ => None,
         }
     }
 
+    /// One argument of a call. `edit` is a word of the language only if a value
+    /// follows it: `edit (x)` is a call, and `edit - 5` is a subtraction. An example
+    /// cannot read a variable, so there `edit -5` can only be a changed value.
+    fn argument(&mut self) -> R<ExprId> {
+        let is_edit = self.at_word("edit")
+            && match self.peek_at(1) {
+                Some(T::Ident(_) | T::List) => true,
+                Some(T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::True | T::False | T::Minus | T::LBracket) => self.in_example,
+                _ => false,
+            };
+        if !is_edit {
+            return self.expr();
+        }
+        let start = self.start();
+        self.pos += 1;
+        let e = self.expr()?;
+        let span = self.span_from(start);
+        self.mk(ExprKind::Edit(e), span, &[e])
+    }
+
+    /// `take x` or `take x.a.b`, at the `take`.
+    fn take(&mut self) -> R<ExprId> {
+        let start = self.start();
+        self.pos += 1;
+        let path_start = self.start();
+        let first = self.ident_at(NamePlace::Value)?;
+        let mut path = self.mk(ExprKind::Name(first.name), first.span, &[])?;
+        while self.eat(&T::Dot) {
+            let name = self.ident()?;
+            let span = self.span_from(path_start);
+            path = self.mk(ExprKind::Field { base: path, name }, span, &[path])?;
+        }
+        if self.at(&T::LParen) || self.at(&T::LBracket) {
+            return Err(self.bad_take(start, path_start, path)?);
+        }
+        let span = self.span_from(start);
+        self.mk(ExprKind::Take(path), span, &[path])
+    }
+
+    /// The report for `take f()` and `take xs[0]`, at the `(` or the `[`. The rest of
+    /// the expression decides what to write instead, so an error in it comes first.
+    fn bad_take(&mut self, start: u32, path_start: u32, path: ExprId) -> R<Box<Report>> {
+        let is_call = self.at(&T::LParen);
+        let whole = self.postfix_from(path_start, path)?;
+        let text = self.expr_text(whole);
+        let (message, fix) = if is_call {
+            let gives_all = matches!(self.ast.exprs[whole as usize].kind, ExprKind::Call { .. } | ExprKind::Try(_) | ExprKind::Catch { .. });
+            let fix = if gives_all { "remove `take`: a call already gives its value away" } else { "store the made value in a `let` first" };
+            ("`take` works on a variable or on a field of one, not on a made value", fix.to_string())
+        } else {
+            let fix = match self.ast.exprs[whole as usize].kind {
+                ExprKind::Index { base, index } if base == path => {
+                    let (xs, i) = (self.expr_text(path), self.expr_text(index));
+                    format!("write `copy({text})`, or `remove(edit {xs}, {i})` if `{xs}` is a list")
+                }
+                _ => format!("write `copy({text})`"),
+            };
+            ("`take` cannot take an element or a part out of its place", fix)
+        };
+        Ok(report("C021", message.to_string(), self.span_from(start), Some(fix)))
+    }
+
+    /// `[index]` or `[from..to]` after `base`, at the `[`.
+    fn index_or_part(&mut self, start: u32, base: ExprId) -> R<ExprId> {
+        // With the parentheses of `(a + b)[..2]`, which are not in the span of `base`.
+        let base_span = self.span_from(start);
+        self.pos += 1;
+        let saved = std::mem::replace(&mut self.no_struct, false);
+        let from = if self.at(&T::DotDot) { None } else { Some(self.expr()?) };
+        let e = if self.eat(&T::DotDot) {
+            let to = if self.at(&T::RBracket) { None } else { Some(self.expr()?) };
+            self.expect(&T::RBracket)?;
+            let span = self.span_from(start);
+            let (Some(from), Some(to)) = (from, to) else {
+                let x = self.text(base_span);
+                let from = from.map_or("0", |e| self.expr_text(e));
+                let fix = match to {
+                    Some(to) => format!("write `{x}[{from}..{}]`", self.expr_text(to)),
+                    None if self.is_place(base) => format!("write `{x}[{from}..len({x})]`"),
+                    // The long form would make the value two times.
+                    None => "store the value before the `[` in a `let` first, and write its length with `len(..)`".to_string(),
+                };
+                return Err(c001("a part needs both ends".to_string(), span, Some(fix)));
+            };
+            self.mk(ExprKind::Part { base, from, to }, span, &[base, from, to])?
+        } else {
+            self.expect(&T::RBracket)?;
+            let span = self.span_from(start);
+            // `from` is missing only before a `..`.
+            let Some(index) = from else { return Err(self.expected("an expression")) };
+            self.mk(ExprKind::Index { base, index }, span, &[base, index])?
+        };
+        self.no_struct = saved;
+        Ok(e)
+    }
+
+    /// Called at a `[` or a `.`: a part can only be passed on, not read further.
+    fn nothing_after_part(&self, base: ExprId) -> R<()> {
+        if !matches!(self.ast.exprs[base as usize].kind, ExprKind::Part { .. }) {
+            return Ok(());
+        }
+        let part = self.expr_text(base);
+        let is_length = self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if matches!(n.as_str(), "len" | "length" | "size"));
+        let fix = if is_length { format!("write `len({part})`") } else { format!("read from the whole value, or store `copy({part})` in a `let` first") };
+        Err(c001("nothing can be read from a part".to_string(), self.here(), Some(fix)))
+    }
+
+    /// `list [a, b]` or `list<T> [a, b]`, at the `list`.
+    fn list(&mut self) -> R<ExprId> {
+        let start = self.start();
+        self.pos += 1;
+        let elem = if self.eat(&T::Lt) {
+            let ty = self.ty()?;
+            self.expect(&T::Gt)?;
+            Some(ty)
+        } else if self.at(&T::LBracket) {
+            None
+        } else {
+            let mut r = self.expected("`[` or `<` after `list`");
+            r.fix = Some(LIST_AS_NAME.to_string());
+            return Err(r);
+        };
+        self.expect(&T::LBracket)?;
+        let items = self.delimited(&T::RBracket, |p| p.expr())?;
+        let span = self.span_from(start);
+        self.mk(ExprKind::List { elem, items: items.clone() }, span, &items)
+    }
+
+    /// A name, or a name with types such as `Option<Int>` before a `.`.
+    fn name(&mut self, name: String) -> R<ExprId> {
+        let span = self.here();
+        // The formatter writes `(edit) - 5` without parentheses, and the start of an
+        // argument would then change its meaning. No variable is known here anyway.
+        if self.in_example && name == "edit" && matches!(self.peek_at(1), Some(T::Minus | T::LBracket)) {
+            return Err(c001("an `example` cannot read a variable".to_string(), span, Some("write a value, because an example chooses its own inputs".to_string())));
+        }
+        self.pos += 1;
+        self.no_double_colon(NamePlace::Value)?;
+        if self.at(&T::Lt) {
+            if let Some(end) = self.type_args_end() {
+                match self.peek_at(end) {
+                    Some(T::Dot) => {
+                        let args = self.type_args()?;
+                        let all = self.span_from(span.start);
+                        return self.mk(ExprKind::TypedName { name: Ident { name, span }, args }, all, &[]);
+                    }
+                    Some(T::LParen) if self.is_call_with_types(end) => {
+                        let at = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
+                        let fix = format!("remove `{}`: the types follow from the arguments", self.text(at));
+                        return Err(c001("a call does not name types".to_string(), at, Some(fix)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.mk(ExprKind::Name(name), span, &[])
+    }
+
     fn postfix(&mut self) -> R<ExprId> {
         let start = self.start();
-        let mut e = self.primary()?;
+        let e = self.primary()?;
+        self.postfix_from(start, e)
+    }
+
+    /// Everything that can follow the value `e`, which begins at `start`.
+    fn postfix_from(&mut self, start: u32, mut e: ExprId) -> R<ExprId> {
         loop {
             match self.peek().cloned() {
                 Some(T::LParen) => {
@@ -957,20 +1248,16 @@ impl<'a> Parser<'a> {
                         }
                     };
                     self.pos += 1;
-                    let args = self.delimited(&T::RParen, |p| p.expr())?;
+                    let args = self.delimited(&T::RParen, |p| p.argument())?;
                     let span = self.span_from(start);
                     e = self.mk(ExprKind::Call { callee, args: args.clone() }, span, &args)?;
                 }
                 Some(T::LBracket) => {
-                    self.pos += 1;
-                    let saved = std::mem::replace(&mut self.no_struct, false);
-                    let index = self.expr()?;
-                    self.no_struct = saved;
-                    self.expect(&T::RBracket)?;
-                    let span = self.span_from(start);
-                    e = self.mk(ExprKind::Index { base: e, index }, span, &[e, index])?;
+                    self.nothing_after_part(e)?;
+                    e = self.index_or_part(start, e)?;
                 }
                 Some(T::Dot) => {
+                    self.nothing_after_part(e)?;
                     self.pos += 1;
                     let name = self.ident()?;
                     let span = self.span_from(start);
@@ -990,7 +1277,7 @@ impl<'a> Parser<'a> {
                     e = self.mk(ExprKind::Catch { call: e, arms }, span, &kids)?;
                 }
                 Some(T::LBrace) => {
-                    let Some(path) = self.path_of(e) else { break };
+                    let Some((path, types)) = self.path_of(e) else { break };
                     if self.no_struct {
                         // `{ name :` cannot start a block, so the writer meant a literal.
                         // But `match c { Color::Red` is a block with a wrong pattern.
@@ -1014,7 +1301,7 @@ impl<'a> Parser<'a> {
                     })?;
                     let kids: Vec<ExprId> = fields.iter().map(|f| f.value).collect();
                     let span = self.span_from(start);
-                    e = self.mk(ExprKind::StructLit { path, fields }, span, &kids)?;
+                    e = self.mk(ExprKind::StructLit { path, args: types, fields }, span, &kids)?;
                 }
                 _ => break,
             }
@@ -1043,11 +1330,13 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.mk(ExprKind::Bool(v), span, &[])
             }
-            Some(T::Ident(n)) => {
+            Some(T::Char(c)) => {
                 self.pos += 1;
-                self.no_double_colon(NamePlace::Value)?;
-                self.mk(ExprKind::Name(n), span, &[])
+                self.mk(ExprKind::Char(c), span, &[])
             }
+            Some(T::List) => self.list(),
+            Some(T::Ident(n)) if n == "take" && self.is_name(1) => self.take(),
+            Some(T::Ident(n)) => self.name(n),
             Some(T::LParen) => {
                 self.pos += 1;
                 let saved = std::mem::replace(&mut self.no_struct, false);
@@ -1105,9 +1394,22 @@ impl<'a> Parser<'a> {
 
 fn ty_str(ast: &Ast, t: TypeId) -> String {
     match &ast.types[t as usize].kind {
-        TypeKind::Named(n) => n.clone(),
+        TypeKind::Named { name, args } => name.clone() + &args_str(ast, args),
         TypeKind::Array { elem, len } => format!("[{}; {}]", ty_str(ast, *elem), len),
     }
+}
+
+/// `<Int, Text>`, or nothing without types.
+fn args_str(ast: &Ast, args: &[TypeId]) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    format!("<{}>", args.iter().map(|t| ty_str(ast, *t)).collect::<Vec<_>>().join(", "))
+}
+
+fn param_str(ast: &Ast, p: &Param) -> String {
+    let mode = if p.mode == Mode::None { String::new() } else { format!("{} ", p.mode.word()) };
+    format!("({mode}{} {})", p.name.name, ty_str(ast, p.ty))
 }
 
 fn field_str(ast: &Ast, f: &FieldDecl) -> String {
@@ -1127,6 +1429,8 @@ fn pat_str(p: &Pattern) -> String {
         PatternKind::Wildcard => "_".to_string(),
         PatternKind::Int { negative, magnitude } => format!("{}{}", if *negative { "-" } else { "" }, magnitude),
         PatternKind::Bool(b) => b.to_string(),
+        PatternKind::Char(c) => format!("(char {c})"),
+        PatternKind::Text(s) => format!("{s:?}"),
         PatternKind::Variant { path, fields } if fields.is_empty() => format!("({})", vpath(path)),
         PatternKind::Variant { path, fields } => format!("({} {})", vpath(path), names(fields)),
     }
@@ -1141,11 +1445,19 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::Float(f) => format!("{f:?}"),
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Text(s) => format!("{s:?}"),
+        ExprKind::Char(c) => format!("(char {c})"),
         ExprKind::Name(n) => n.clone(),
+        ExprKind::TypedName { name, args } => name.name.clone() + &args_str(ast, args),
+        ExprKind::Take(x) => format!("(take {})", e(*x)),
+        ExprKind::Edit(x) => format!("(edit {})", e(*x)),
         ExprKind::Array(items) => format!("(array{})", list(items)),
+        ExprKind::List { elem, items } => {
+            let elem = elem.map_or(String::new(), |t| format!("<{}>", ty_str(ast, t)));
+            format!("(list{elem}{})", list(items))
+        }
         ExprKind::Repeat { elem, len } => format!("(repeat {} {})", e(*elem), len),
-        ExprKind::StructLit { path, fields } => {
-            let path = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
+        ExprKind::StructLit { path, args, fields } => {
+            let path = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(&format!("{}.", args_str(ast, args)));
             let fields: String = fields.iter().map(|f| format!(" ({} {})", f.name.name, e(f.value))).collect();
             format!("(lit {path}{fields})")
         }
@@ -1154,6 +1466,7 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::Binary { op, lhs, rhs } => format!("({} {} {})", op.symbol(), e(*lhs), e(*rhs)),
         ExprKind::Field { base, name } => format!("(. {} {})", e(*base), name.name),
         ExprKind::Index { base, index } => format!("(idx {} {})", e(*base), e(*index)),
+        ExprKind::Part { base, from, to } => format!("(part {} {} {})", e(*base), e(*from), e(*to)),
         ExprKind::Call { callee, args } => format!("(call {}{})", callee.name, list(args)),
         ExprKind::Try(x) => format!("(? {})", e(*x)),
         ExprKind::Catch { call, arms: a } => format!("(catch {}{})", e(*call), arms(a)),
@@ -1183,6 +1496,7 @@ fn stmt_str(ast: &Ast, id: StmtId) -> String {
         StmtKind::For { var, start, end, body } => {
             format!("(for {} {} {} (body{}))", var.name, e(*start), e(*end), stmts_str(ast, &body.stmts))
         }
+        StmtKind::ForEach { var, items, body } => format!("(each {} {} (body{}))", var.name, e(*items), stmts_str(ast, &body.stmts)),
         StmtKind::Match { scrutinee, arms } => {
             let arms: String = arms
                 .iter()
@@ -1225,7 +1539,7 @@ pub fn dump(ast: &Ast) -> String {
             Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
             Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),
             Item::Fn(f) => {
-                let params = f.params.iter().map(|p| format!("({} {})", p.name.name, ty_str(ast, p.ty))).collect::<Vec<_>>().join(" ");
+                let params = f.params.iter().map(|p| param_str(ast, p)).collect::<Vec<_>>().join(" ");
                 let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", ty_str(ast, t)));
                 out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name));
                 for c in &f.clauses {

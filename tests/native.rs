@@ -481,7 +481,7 @@ fn c_names_are_safe() {
 fn text_is_escaped() {
     let quote = "\"";
     let body = format!(
-        "  print({quote}100% %s %n %d{quote});\n  print({quote}\\{quote}q\\{quote} back\\\\slash \\t tab \\n line{quote});\n  \
+        "  print({quote}100% %s %n %d{quote});\n  print({quote}\\{quote}q\\{quote} back\\\\slash \\t tab \\r\\n line{quote});\n  \
          print({quote}??/ ??= ??( ??' /* x */ // y{quote});\n  print({quote}çöğüş 漢字 🙂 1\u{1}2{quote});\n  \
          print({quote}nul \u{0} after{quote});\n  print({quote}{quote});\n  print({quote}\\\\{quote});\n  print({quote}é1f{quote});"
     );

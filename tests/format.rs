@@ -187,6 +187,142 @@ fn h() -> [Int; 2] {
     assert_eq!(fmt_checked(DECLS_IN), expected);
 }
 
+const NEW_FORMS: &str = "\
+struct Lexed {
+  tokens: List<List<Int>>,
+  kinds: Pair<Int, [Option<Text>; 3]>,
+}
+
+fn first(edit out: List<Int>, take key: Text, read rows: [Int; 2], n: Int) -> Option<Int>
+  example first(edit list [1], \"a\", [1, 2], -5) == Option.None
+  example first(edit [2, 1], edit -5, edit 'a', edit \"b\") == (Option<Int>.Some { value: 1 })
+{
+  append(edit out, take key);
+  push(edit state.rows[n + 1].names, copy(rows[0..n]));
+  return Option<Int>.None;
+}
+
+fn lists() {
+  let a = list [1, 2];
+  let b = list<Int> [];
+  let c = list<List<Text>> [list [], list [\"a\"]];
+  let d = take state.out;
+  let e = (take state).out;
+  let f = join(take a)?;
+}
+
+fn characters(read word: Text) {
+  let quote = '\\'';
+  let others = ['\"', '\\\\', '\\n', '\\t', '\\r', 'é', ' '];
+  print(\"a\\r\\n'\");
+  for c in word[a + 1..len(word) - 1] {
+    match c {
+      'a' => {}
+      '\\n' => {}
+      _ => {}
+    }
+  }
+  for name in names {
+    print(name);
+  }
+  match word[0..2] {
+    \"fn\\r\" => {}
+    \"\" => {}
+    _ => {}
+  }
+  let kind = match word {
+    \"let\" => 1,
+    _ => 2,
+  };
+}
+";
+
+#[test]
+fn new_forms_are_canonical() {
+    assert_eq!(fmt_checked(NEW_FORMS), NEW_FORMS);
+    for (input, expected) in [
+        ("list[1,2 ,]", "list [1, 2]"),
+        ("list < Int > [ ]", "list<Int> []"),
+        ("Option < Int > . None", "Option<Int>.None"),
+        ("Option<Int>.Some{value:1}", "Option<Int>.Some { value: 1 }"),
+        ("x[ a .. (b + 1) ]", "x[a..b + 1]"),
+        ("x[(a)..b.c]", "x[a..b.c]"),
+        ("g(edit  x,take   y)", "g(edit x, take y)"),
+        ("g(edit(x), edit - 5, (edit)[0])", "g(edit(x), edit - 5, edit[0])"),
+        ("(take x).a + (take x)[0] + (take x)", "(take x).a + (take x)[0] + take x"),
+        ("(take x)[0..1] == (take x)?", "(take x)[0..1] == take x?"),
+        ("(a + b)[0..1]", "(a + b)[0..1]"),
+        ("-(take x)", "-take x"),
+    ] {
+        assert_eq!(expr_fmt(input), expected, "input `{input}`");
+    }
+    let out = fmt_checked("fn f() { for x in (R { a: 1 }).a { } match (Option<Int>.Some { value: 1 }) { _ => { } } }");
+    assert!(out.contains("for x in (R { a: 1 }).a {}") && out.contains("match (Option<Int>.Some { value: 1 }) {"), "{out}");
+}
+
+/// One more token at every place, or one token instead of another. Most results do not
+/// parse. The others are forms that nobody wrote down here: each must keep its meaning
+/// in the formatter, and the type checker must not panic.
+#[test]
+fn changed_new_forms_keep_their_meaning() {
+    let words = ["edit", "take", "read", "list", "list []", "'a'", "\"a\"", "(", ")", "[", "]", "[0]", "[0..1]", "<", ">", "<Int>", "..", ".", ".x", "-", "?", "x", "5", "{", "}", ",", ";"];
+    let tokens = lex(&Source::new("t.vet", NEW_FORMS)).tokens;
+    let mut count = 0;
+    for t in &tokens {
+        let (from, to) = (t.span.start as usize, t.span.end as usize);
+        for word in words {
+            for start in [from, to] {
+                let text = format!("{} {word} {}", &NEW_FORMS[..start], &NEW_FORMS[to..]);
+                if let Ok(tree) = parse(&Source::new("t.vet", &text)) {
+                    let once = format(&tree);
+                    let again = parse(&Source::new("t.vet", &once)).unwrap_or_else(|r| panic!("does not parse again: {r:?}\n{text}\n->\n{once}"));
+                    assert_eq!(dump(&tree), dump(&again), "meaning changed:\n{text}\n->\n{once}");
+                    assert_eq!(format(&again), once, "not stable:\n{text}");
+                    assert!(vet::types::check_types(&tree).is_err());
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert!(count > 1000, "only {count} programs parse");
+}
+
+#[test]
+fn long_list_breaks() {
+    let input = "fn f() { let a = list<Int> [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth_parameter]; let b = list [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth_parameter]; add(edit out, list [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth]); }";
+    let expected = "\
+fn f() {
+  let a = list<Int> [
+    first_parameter,
+    second_parameter,
+    third_parameter,
+    fourth_parameter_value,
+    fifth_parameter,
+  ];
+  let b = list [
+    first_parameter,
+    second_parameter,
+    third_parameter,
+    fourth_parameter_value,
+    fifth_parameter,
+  ];
+  add(
+    edit out,
+    list [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth],
+  );
+}
+";
+    assert_fmt(input, expected);
+}
+
+#[test]
+fn long_parts_and_modes_break() {
+    let input = "fn a_long_function_name(edit first_parameter: List<Int>, take second_parameter: Text, read third: Text) { let part = some_function(first_parameter, second_parameter)[first_parameter + second_parameter..third_parameter + fourth]; add(edit some_function_name(first_parameter, second_parameter, third_parameter, fourth_parameter_value)); }";
+    let out = fmt_checked(input);
+    assert!(out.starts_with("fn a_long_function_name(\n  edit first_parameter: List<Int>,\n  take second_parameter: Text,\n  read third: Text,\n) {\n"), "{out}");
+    assert!(out.contains("  add(\n    edit some_function_name(\n      first_parameter,\n"), "{out}");
+}
+
 #[test]
 fn empty_input_is_empty_output() {
     assert_eq!(fmt(""), "");
@@ -328,9 +464,18 @@ const OPS: [&str; 13] = ["||", "&&", "==", "!=", "<", "<=", ">", ">=", "+", "-",
 
 /// A random expression, written with parentheses around every compound part,
 /// so it always parses and the tree is exactly what the text says.
+/// `take` stands only before a path, and `edit` only in an argument.
 fn random_expr(r: &mut Rng, depth: u32) -> String {
     if depth == 0 || r.next(5) == 0 {
-        return match r.next(8) {
+        return match r.next(16) {
+            8 => ["'a'", "'\\n'", "'\\t'", "'\\r'", "'\\\\'", "'\\''", "'\"'", "'é'"][r.next(8) as usize].to_string(),
+            9 => "take x".to_string(),
+            10 => "take x.f.g".to_string(),
+            11 => "Option<Int>.None".to_string(),
+            12 => "Pair<List<Int>, [Option<Text>; 2]>.Both".to_string(),
+            13 => "list []".to_string(),
+            14 => "list<List<Int>> []".to_string(),
+            15 => "\"a\\r\\n\"".to_string(),
             0 => r.next(100).to_string(),
             1 => format!("{}.{}", r.next(10), r.next(100)),
             2 => "true".to_string(),
@@ -341,9 +486,22 @@ fn random_expr(r: &mut Rng, depth: u32) -> String {
             _ => "z".to_string(),
         };
     }
-    let kind = r.next(11);
+    let kind = r.next(17);
     let a = random_expr(r, depth - 1);
     match kind {
+        10 => {
+            // No `.` or `[` can follow a part, so the caller gets it inside a call.
+            let (b, c) = (random_expr(r, depth - 1), random_expr(r, depth - 1));
+            format!("g((({a}))[{b}..{c}], x[{b}..{c}] == y)")
+        }
+        11 => {
+            let b = random_expr(r, depth - 1);
+            format!("list [{a}, ({b})]")
+        }
+        12 => format!("list<[Int; 2]> [{a}]"),
+        13 => format!("g(edit x.f[{a}], take y.f, edit x)"),
+        14 => format!("g(edit x + ({a}), edit take x, edit edit(x))"),
+        15 => format!("(Option<Int>.Some {{ value: {a} }})"),
         0..=4 => {
             let b = random_expr(r, depth - 1);
             let op = OPS[r.next(OPS.len() as u64) as usize];
@@ -369,7 +527,7 @@ fn random_wrapped(r: &mut Rng) -> String {
     let e = random_expr(r, 5);
     match r.next(5) {
         0 => format!("(R {{ a: ({e}), b: 1 }}).a"),
-        1 => format!("(({e})) catch {{ E.A => 1, E.B {{ c }} => c, _ => 0, }}"),
+        1 => format!("(({e})) catch {{ E.A => 1, E.B {{ c }} => c, 'a' => 2, \"a\\\"\\r\" => 3, _ => 0, }}"),
         2 => format!("match ({e}) {{ true => 1, _ => 2, }}"),
         _ => e,
     }
@@ -385,6 +543,7 @@ fn random_expressions_keep_their_meaning() {
             format!("fn f() {{ if {e} {{ }} }}"),
             format!("fn f() {{ while {e} {{ }} }}"),
             format!("fn f() {{ for i in ({e})..({e}) {{ }} }}"),
+            format!("fn f() {{ for x in {e} {{ g(x); }} }}"),
             format!("fn f() {{ match {e} {{ _ => {{ return; }} }} }}"),
             format!("fn f() requires {e} {{ return {e}; }}"),
             format!("fn f() {{ g({e}, [{e}; 3]); }}"),
@@ -763,6 +922,8 @@ fn a_comment_after_any_token_is_kept() {
         STATEMENTS_IN,
         DECLS_IN,
         "fn f(a: [Int; 2]) -> Int errors E requires a[0] > -1 example f([1, 2]) fails E.Bad { let x = match a[0] { 1 => 2, _ => 3, }; let y = g(1, 2)? + (x - 3) * 4; let z = R { a: 1, b: -y }; return z.a; }",
+        NEW_FORMS,
+        "fn f() { let x = g(edit xs, list<Int> [match a { 1 => take b, _ => 'c', }, 2], xs[g() catch { E.A => 1, }..2]); }",
         "fn f() { for i in 0..3 { if !(i < 2) && true { break; } else if i == 1 { continue; } } while false { } match 1 { -5 => { } true => { } E.A { x, y } => { } _ => { } } }",
     ];
     for text in programs {

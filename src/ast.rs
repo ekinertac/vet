@@ -20,7 +20,8 @@
 //   `Name` is a variable (field access) or a type (enum or error variant), so it
 //   resolves this. The exception is a struct literal: `Name { .. }` and
 //   `Name.Variant { .. }` are `StructLit` with a path of one or two names,
-//   because the braces settle what they are.
+//   because the braces settle what they are. With types, `Option<Int>.None` is a
+//   `Field` whose base is a `TypedName`, which stands nowhere else.
 // - Calls are by plain name only: `Call { callee, .. }`. There are no methods.
 // - Clauses of a function keep the order they were written in, so a stage can
 //   report or print them as written. The parser already reports a wrong order
@@ -126,8 +127,30 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+/// How a function uses a parameter. `None` stands for no word: a plain value is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    None,
+    Read,
+    Edit,
+    Take,
+}
+
+impl Mode {
+    /// The word in the source, empty for `None`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::None => "",
+            Mode::Read => "read",
+            Mode::Edit => "edit",
+            Mode::Take => "take",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Param {
+    pub mode: Mode,
     pub name: Ident,
     pub ty: TypeId,
     pub span: Span,
@@ -172,8 +195,9 @@ pub struct Type {
 
 #[derive(Clone, Debug)]
 pub enum TypeKind {
-    /// `Int`, `Float`, `Bool`, a struct, an enum. The checker resolves the name.
-    Named(String),
+    /// `Int`, a struct, `List<Int>`. The checker resolves the name. `args` is empty
+    /// without `<..>`: the parser refuses `List<>`.
+    Named { name: String, args: Vec<TypeId> },
     /// `[T; N]`. `len` is the number literal as written, never 0.
     Array { elem: TypeId, len: u64 },
 }
@@ -204,6 +228,8 @@ pub enum StmtKind {
     While { cond: ExprId, body: Block },
     /// `for var in start..end`
     For { var: Ident, start: ExprId, end: ExprId, body: Block },
+    /// `for var in items`
+    ForEach { var: Ident, items: ExprId, body: Block },
     /// A `match` statement: every arm has a block.
     Match { scrutinee: ExprId, arms: Vec<StmtArm> },
     Return(Option<ExprId>),
@@ -246,6 +272,9 @@ pub enum PatternKind {
     /// `negative` is true for `-5`. The magnitude is kept as written.
     Int { negative: bool, magnitude: u64 },
     Bool(bool),
+    /// The number of the character in `'c'`.
+    Char(u32),
+    Text(String),
     /// `Shape.Circle` or `Shape.Circle { radius }`. Each name in `fields` is a
     /// field of the variant and binds a local of the same name.
     Variant { path: VariantPath, fields: Vec<Ident> },
@@ -312,18 +341,33 @@ pub enum ExprKind {
     Bool(bool),
     /// Only valid as an argument of `print`; the checker enforces it.
     Text(String),
+    /// The number of the character in `'c'`. Not an `Int`, so the formatter can write
+    /// the character again.
+    Char(u32),
     Name(String),
+    /// `Option<Int>`. Stands only as the base of a `Field`: `Option<Int>.None`.
+    TypedName { name: Ident, args: Vec<TypeId> },
+    /// `take x` or `take x.a.b`. The operand is always a `Name` or a `Field` of one.
+    Take(ExprId),
+    /// `edit x`. Stands only as an argument of a call. The operand is any expression,
+    /// because an example can write `edit [1, 2]`; the type checker looks at it.
+    Edit(ExprId),
     /// `[a, b, c]`, never empty.
     Array(Vec<ExprId>),
+    /// `list [a, b]` or `list<Int> []`. `elem` is the type between `<` and `>`.
+    List { elem: Option<TypeId>, items: Vec<ExprId> },
     /// `[elem; len]`, `len` is never 0.
     Repeat { elem: ExprId, len: u64 },
-    /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names).
-    StructLit { path: Vec<Ident>, fields: Vec<FieldInit> },
+    /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names). `args`
+    /// holds the types of `Option<Int>.Some { .. }` and is empty without `<..>`.
+    StructLit { path: Vec<Ident>, args: Vec<TypeId>, fields: Vec<FieldInit> },
     Unary { op: UnOp, operand: ExprId },
     Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
     /// `base.name`. Also the form of `Name.Variant`; see the file header.
     Field { base: ExprId, name: Ident },
     Index { base: ExprId, index: ExprId },
+    /// `base[from..to]`. The parser refuses a `[` or a `.` after it.
+    Part { base: ExprId, from: ExprId, to: ExprId },
     Call { callee: Ident, args: Vec<ExprId> },
     /// `operand?`
     Try(ExprId),

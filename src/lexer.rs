@@ -15,6 +15,11 @@
 //   other `\r` is an error: a comment ends at `\n`, so in a file with only `\r` the
 //   first comment would hide the rest of the program.
 // - `Source` drops a byte order mark at the start of a file, so no position counts it.
+// - A character literal such as `'a'` becomes the number of its character, because it
+//   is an `Int` in Vet. The token does not keep how it was written.
+// - `list` is a keyword: `list [0]` would else look like an element of a local `list`.
+//   `read`, `edit` and `take` are names, and the parser knows them by their place.
+// - This file is ported to Vet next, so new code here has no closures and no macros.
 // - An error stops the lexer, but the tokens before it stay. The parser uses them to
 //   report the errors that come first in the file.
 
@@ -82,10 +87,12 @@ pub enum TokenKind {
     Int(u64),
     Float(f64),
     Text(String),
+    /// The number of the character: 97 for `'a'`.
+    Char(u32),
     // Keywords
     Struct, Enum, Error, Fn, Pub, Effects, Errors, Requires, Ensures, Example,
     Fails, Debug, Let, Var, If, Else, While, For, In, Match, Return, Fail,
-    Break, Continue, Catch, True, False,
+    Break, Continue, Catch, True, False, List,
     // Punctuation and operators
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Colon, Semi, Dot, DotDot, Arrow, FatArrow, Question, Underscore,
@@ -124,6 +131,7 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "if" => If, "else" => Else, "while" => While, "for" => For, "in" => In,
         "match" => Match, "return" => Return, "fail" => Fail, "break" => Break,
         "continue" => Continue, "catch" => Catch, "true" => True, "false" => False,
+        "list" => List,
         _ => return None,
     })
 }
@@ -145,7 +153,7 @@ fn lone_cr(bytes: &[u8], i: usize) -> Option<Report> {
 /// Whether a value can end with this token, so that an operator can follow.
 fn ends_value(kind: &TokenKind) -> bool {
     use TokenKind::*;
-    matches!(kind, Ident(_) | Int(_) | Float(_) | Text(_) | True | False | RParen | RBracket | RBrace | Question)
+    matches!(kind, Ident(_) | Int(_) | Float(_) | Text(_) | Char(_) | True | False | RParen | RBracket | RBrace | Question)
 }
 
 /// What to write in place of `&` and `|`, which other languages have. `rest` is the
@@ -162,6 +170,112 @@ fn single_operator_fix(c: char, before: Option<&Token>, rest: &str) -> Option<St
         '|' if is_operator => Some("for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits".to_string()),
         _ => None,
     }
+}
+
+struct CharLiteral {
+    number: u32,
+    /// Offset behind the closing `'`.
+    end: usize,
+}
+
+/// The character at `i`, or `None` at the end of the line or of the file.
+fn char_in_line(text: &str, i: usize) -> Result<Option<char>, Report> {
+    let Some(c) = text[i..].chars().next() else {
+        return Ok(None);
+    };
+    if let Some(report) = lone_cr(text.as_bytes(), i) {
+        return Err(report);
+    }
+    if c == '\n' || c == '\r' {
+        return Ok(None);
+    }
+    Ok(Some(c))
+}
+
+/// The literal whose opening `'` is at `start`.
+fn char_literal(text: &str, start: usize) -> Result<CharLiteral, Report> {
+    let mut i = start + 1;
+    let Some(first) = char_in_line(text, i)? else {
+        return Err(open_char(text, start, i));
+    };
+    i += first.len_utf8();
+    if first == '\'' {
+        // `'''` is a quote without its escape, and `''` is an empty text elsewhere.
+        if text[i..].starts_with('\'') {
+            return Err(bad_char(start, i + 1, "write `'\\''`"));
+        }
+        return Err(bad_char(start, i, "write `\"\"` for an empty text"));
+    }
+    let mut number = first as u32;
+    if first == '\\' {
+        let Some(escape) = char_in_line(text, i)? else {
+            return Err(open_char(text, start, i));
+        };
+        i += escape.len_utf8();
+        number = match escape {
+            'n' => 10,
+            't' => 9,
+            'r' => 13,
+            '\\' | '\'' => escape as u32,
+            _ => return Err(bad_escape(escape, start + 1, i)),
+        };
+    }
+    if text[i..].starts_with('\'') {
+        return Ok(CharLiteral { number, end: i + 1 });
+    }
+    // Agents write texts between `'` in other languages, so look for the other end.
+    let mut end = i;
+    while let Some(c) = char_in_line(text, end)? {
+        end += c.len_utf8();
+        if c == '\'' {
+            let inside = &text[start + 1..end - 1];
+            if inside.contains('"') || inside.contains('\\') {
+                return Err(bad_char(start, end, "write a text between `\"`, with `\\\"` for each `\"` in it"));
+            }
+            let mut fix = String::from("write `\"");
+            fix.push_str(inside);
+            fix.push_str("\"` for a text");
+            return Err(bad_char(start, end, &fix));
+        }
+    }
+    Err(open_char(text, start, i))
+}
+
+fn bad_char(start: usize, end: usize, fix: &str) -> Report {
+    let mut report = c001(String::from("a character literal holds exactly one character"), start, end);
+    report.fix = Some(String::from(fix));
+    report
+}
+
+/// `end` is the offset behind the first character of the literal, if there is one.
+fn open_char(text: &str, start: usize, end: usize) -> Report {
+    let mut report = c001(String::from("a character literal is not closed"), start, end);
+    let inside = &text[start + 1..end];
+    let mut is_word = false;
+    if let Some(next) = text[end..].chars().next() {
+        is_word = next.is_alphanumeric();
+    }
+    // `'abc` can be a text, and `'` or `'\` alone does not say which character it is.
+    if inside.is_empty() || inside == "\\" || is_word {
+        report.fix = Some(String::from("write one character between `'`, or a text between `\"`"));
+    } else {
+        let mut fix = String::from("write `'");
+        fix.push_str(inside);
+        fix.push_str("'`");
+        report.fix = Some(fix);
+    }
+    report
+}
+
+fn bad_escape(escape: char, start: usize, end: usize) -> Report {
+    let mut message = String::from("unknown escape `\\");
+    message.push(escape);
+    message.push('`');
+    let mut report = c001(message, start, end);
+    // Only a text needs this one.
+    let fix = if escape == '"' { "write `'\"'`" } else { "the escapes of a character are `\\n`, `\\t`, `\\r`, `\\\\` and `\\'`" };
+    report.fix = Some(String::from(fix));
+    report
 }
 
 pub fn lex(src: &Source) -> Lexed {
@@ -266,6 +380,7 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
                         match e {
                             'n' => value.push('\n'),
                             't' => value.push('\t'),
+                            'r' => value.push('\r'),
                             '"' => value.push('"'),
                             '\\' => value.push('\\'),
                             _ => return Err(c001(format!("unknown escape `\\{e}`"), esc_start, i)),
@@ -275,6 +390,12 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
                 }
             }
             tokens.push(Token { kind: TokenKind::Text(value), span: span(i) });
+            continue;
+        }
+        if b == b'\'' {
+            let literal = char_literal(text, start)?;
+            i = literal.end;
+            tokens.push(Token { kind: TokenKind::Char(literal.number), span: span(i) });
             continue;
         }
 

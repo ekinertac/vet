@@ -59,6 +59,69 @@ fn operators_and_text() {
 }
 
 #[test]
+fn char_literals() {
+    for (text, number) in [
+        ("'a'", 97), (r"'\n'", 10), (r"'\t'", 9), (r"'\r'", 13), (r"'\\'", 92), (r"'\''", 39), ("'\"'", 34), ("' '", 32),
+        ("'é'", 233), ("'€'", 8364), ("'😀'", 0x1F600),
+    ] {
+        let lexed = lexed(text);
+        assert_eq!(lexed.tokens.len(), 1, "{text}");
+        assert_eq!(lexed.tokens[0].kind, T::Char(number), "{text}");
+        assert_eq!(lexed.tokens[0].span, Span { start: 0, end: text.len() as u32 }, "{text}");
+    }
+    assert_eq!(kinds("'a'..'z'"), vec![T::Char(97), T::DotDot, T::Char(122)]);
+    // `//` in a literal starts no comment.
+    assert_eq!(kinds("'/'// '"), vec![T::Char(47)]);
+}
+
+/// The last text is the literal after the fix. It must lex.
+#[test]
+fn bad_char_literals_are_c001() {
+    let one = "a character literal holds exactly one character";
+    let open = "a character literal is not closed";
+    for (wrong, message, fix, right) in [
+        ("''", one, "write `\"\"` for an empty text", "\"\""),
+        ("'''", one, r"write `'\''`", r"'\''"),
+        ("'ab'", one, "write `\"ab\"` for a text", "\"ab\""),
+        ("'hello, world'", one, "write `\"hello, world\"` for a text", "\"hello, world\""),
+        ("'\\nx'", one, r#"write a text between `"`, with `\"` for each `"` in it"#, "\"\\nx\""),
+        ("'a\"b'", one, r#"write a text between `"`, with `\"` for each `"` in it"#, "\"a\\\"b\""),
+        ("'a", open, "write `'a'`", "'a'"),
+        ("'a;", open, "write `'a'`", "'a';"),
+        ("'a\n'", open, "write `'a'`", "'a'"),
+        ("'a\r\n'", open, "write `'a'`", "'a'"),
+        ("'\\n", open, r"write `'\n'`", r"'\n'"),
+        ("'abc", open, "write one character between `'`, or a text between `\"`", "\"abc\""),
+        ("'", open, "write one character between `'`, or a text between `\"`", "'a'"),
+        ("'\n'", open, "write one character between `'`, or a text between `\"`", "'a'"),
+        ("'\\", open, "write one character between `'`, or a text between `\"`", "'a'"),
+        ("'\\\n'", open, "write one character between `'`, or a text between `\"`", "'a'"),
+        (r"'\0'", r"unknown escape `\0`", r"the escapes of a character are `\n`, `\t`, `\r`, `\\` and `\'`", r"'\n'"),
+        (r"'\é'", r"unknown escape `\é`", r"the escapes of a character are `\n`, `\t`, `\r`, `\\` and `\'`", r"'é'"),
+        (r#"'\"'"#, r#"unknown escape `\"`"#, r#"write `'"'`"#, r#"'"'"#),
+    ] {
+        let report = error(wrong);
+        assert_eq!((report.code, report.message.as_str(), report.fix.as_deref()), ("C001", message, Some(fix)), "{wrong:?}");
+        assert!((report.at.end as usize) <= wrong.len() && report.at.start < report.at.end, "{wrong:?}");
+        kinds(right);
+    }
+    assert_eq!(error("let a = 'ab';").at, Span { start: 8, end: 12 });
+    // A line end of an old Mac has its own report, as in a text.
+    assert!(error("'a\rb'").message.contains("ends with CR"));
+    assert!(error("'\rb'").message.contains("ends with CR"));
+}
+
+#[test]
+fn carriage_return_escape() {
+    assert_eq!(kinds(r#""a\r\n""#), vec![T::Text("a\r\n".into())]);
+}
+
+#[test]
+fn list_is_a_keyword() {
+    assert_eq!(kinds("list lists List"), vec![T::List, T::Ident("lists".into()), T::Ident("List".into())]);
+}
+
+#[test]
 fn keeps_comments() {
     let lexed = lexed("let a = 1; // note\nlet b = 2;");
     assert_eq!(lexed.comments.len(), 1);

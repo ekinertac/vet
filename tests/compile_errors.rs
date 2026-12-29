@@ -701,6 +701,108 @@ fn typed_tree_resolves_places_and_locals() {
     assert_eq!(&text[s.start as usize..s.end as usize], "p.y[n]");
 }
 
+/// Each form that the parser knows and no later stage: one report, and no panic.
+#[test]
+fn new_forms_are_refused() {
+    for (text, line, what) in [
+        ("fn f(read a: Int) {\n}\n", 1, "`read` parameters"),
+        ("fn f(edit a: [Int; 2]) {\n}\n", 1, "`edit` parameters"),
+        ("fn f(edit a: Int) {\n  a = 1;\n}\n", 1, "`edit` parameters"),
+        ("fn f(n: Int,\n  take a: Int) {\n}\n", 2, "`take` parameters"),
+        ("fn f(a: List<Int>) {\n}\n", 1, "lists"),
+        ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
+        ("fn f(a: List) {\n}\n", 1, "lists"),
+        ("fn f() -> Option<Int> {\n  while true {\n  }\n}\n", 1, "`Option`"),
+        ("fn f(a: Int) {\n  let b = take a;\n}\n", 2, "`take`"),
+        ("struct P {\n  x: Int,\n}\nfn f(p: P) -> Int {\n  return take p.x;\n}\n", 5, "`take`"),
+        ("fn f(n: Int) {\n  f(edit n);\n}\n", 2, "`edit` arguments"),
+        ("fn f(n: Int) -> Int\n  example f(edit -5) == -5\n{\n  return n;\n}\n", 2, "`edit` arguments"),
+        ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
+        ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
+        ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts such as `x[a..b]`"),
+        ("fn f() -> Int {\n  return 'a';\n}\n", 2, "characters"),
+        ("fn f(n: Int) {\n  match n {\n    'a' => {\n    }\n    _ => {\n    }\n  }\n}\n", 3, "characters"),
+        ("fn f(n: Int) {\n  match n {\n    \"a\" => {\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`match` on a text"),
+        ("fn f(n: Int) -> Int {\n  return match n {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 3, "`match` on a text"),
+        ("fn f() {\n  let a = Option.None;\n}\n", 2, "`Option`"),
+        ("fn f() {\n  let a = Option<Int>.None;\n}\n", 2, "`Option`"),
+        ("fn f() {\n  let a = Option.Some { value: 1 };\n}\n", 2, "`Option`"),
+        ("fn f() {\n  let a = Option<Int>.Some { value: 1 };\n}\n", 2, "`Option`"),
+        ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
+        ("fn f(n: Int) {\n  match n {\n    Option.Some { value } => {\n      let a = value;\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`Option`"),
+        ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
+        ("fn f(n: Int) {\n  let a = copy(n);\n}\n", 2, "function `copy`"),
+        ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
+        ("fn f(n: Int) {\n  append(n, \"a\");\n}\n", 2, "function `append`"),
+        ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0) + byte_at(n, 0);\n}\n", 2, "function `pop`"),
+    ] {
+        let r = errs(text);
+        let found = r.iter().find(|r| r.message == format!("this version of Vet has no {what} yet")).unwrap_or_else(|| panic!("{r:#?}\n{text}"));
+        assert_eq!((found.code, Source::new("t.vet", text).line_col(found.at.start).0), ("C001", line), "{text}");
+        // Two texts hold more than one form.
+        let forms = if text.contains("Option<List") { 2 } else if text.contains("byte_at") { 3 } else { 1 };
+        assert_eq!(r.len(), forms, "{r:#?}\n{text}");
+        // The whole command: exit code 1, and the later stages do not run.
+        let file = std::env::temp_dir().join(format!("vet-new-forms-{}.vet", std::process::id()));
+        std::fs::write(&file, text).expect("writable");
+        for command in ["check", "run"] {
+            assert_eq!(vet::cli::run(vec![command.to_string(), file.to_str().expect("UTF-8").to_string()]), 1, "{command}\n{text}");
+        }
+        std::fs::remove_file(&file).expect("removable");
+    }
+    // One report for each form, not for each use.
+    one("fn f(a: List<Int>, b: List<Int>) -> List<Int> {\n  return list [1];\n}\n", "C001", 1);
+}
+
+/// The mistakes inside a refused form still get their reports, and calls in it count.
+#[test]
+fn refused_forms_keep_their_parts() {
+    assert_eq!(codes("fn f() {\n  let a = list [\n    b,\n  ];\n}\n"), [("C001", 2), ("C002", 3)]);
+    assert_eq!(codes("fn f(a: [Int; 2]) {\n  let b = a[0..\n    true];\n}\n"), [("C001", 2), ("C003", 3)]);
+    assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C001", 2), ("C002", 3)]);
+    let program = "error E {\n  A,\n}\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int\n  errors E\n{\n  return take(g()?);\n}\nfn take(n: Int) -> Int {\n  return n;\n}\n";
+    ok(program);
+    one(&program.replace("take(g()?)", "copy(g()?)"), "C001", 12);
+}
+
+#[test]
+fn only_generic_types_take_types() {
+    let types = "enum Color { Red }\nstruct P { x: Int }\n";
+    for (wrong, fix, right) in [
+        ("fn f(a: Int<Int>) {\n}\n", "write `Int`", "fn f(a: Int) {\n}\n"),
+        ("fn f(a: Color<Int>) {\n}\n", "write `Color`", "fn f(a: Color) {\n}\n"),
+        ("fn f(a: P<Int, Bool>) {\n}\n", "write `P`", "fn f(a: P) {\n}\n"),
+        ("fn f() -> Color {\n  return Color<Int>.Red;\n}\n", "write `Color.Red`", "fn f() -> Color {\n  return Color.Red;\n}\n"),
+    ] {
+        let r = errs(&format!("{types}{wrong}"));
+        assert_eq!((r.len(), r[0].code, r[0].fix.as_deref()), (1, "C003", Some(fix)), "{r:#?}\n{wrong}");
+        ok(&format!("{types}{right}"));
+    }
+    one("fn f(a: Pear<Int>) {\n}\n", "C002", 1);
+}
+
+/// The names of the functions and types that come next, so that no program needs a
+/// change then.
+#[test]
+fn new_names_are_reserved() {
+    for name in ["copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap"] {
+        one(&format!("fn {name}() {{\n}}\n"), "C010", 1);
+        one(&format!("fn f({name}: Int) {{\n}}\n"), "C010", 1);
+        one(&body(&format!("  let {name} = 1;")), "C010", 2);
+        // A field is always behind a point, so its name is free.
+        ok(&format!("struct S {{ {name}: Int }}\n"));
+    }
+    for name in ["List", "Option"] {
+        one(&format!("struct {name} {{ x: Int }}\n"), "C010", 1);
+        one(&format!("enum {name} {{ A }}\n"), "C010", 1);
+    }
+    one("fn old() {\n}\n", "C010", 1);
+    one("fn f(old: Int) {\n}\n", "C010", 1);
+    ok("enum E { A { old: Int } }\nfn f(e: E) -> Int {\n  let old = 1;\n  return old;\n}\nfn g(e: E) -> Int {\n  return match e {\n    E.A { old } => old,\n  };\n}\n");
+    // No advice to use a function that does not exist yet.
+    assert_eq!(one(&body("  pusj(n);"), "C002", 2).fix, None);
+}
+
 #[test]
 fn typed_tree_of_the_sample() {
     let p = ok(SAMPLE);

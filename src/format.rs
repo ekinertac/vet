@@ -20,7 +20,7 @@
 // Parentheses are not in the tree, so they are added from the tree alone, where
 // the meaning needs them: precedence, left associativity (`a - (b - c)`),
 // comparisons that do not chain, an operator expression under a unary operator,
-// `?`, `catch`, `.` or `[`, and a struct literal in the header of `if`, `while`,
+// `?`, `catch`, `.` or `[`, a `take` before `.` or `[`, and a struct literal in the header of `if`, `while`,
 // `for` and `match` (the `ns` flag below, the parser's `no_struct`).
 //
 // Comments: every `//` comment is placed exactly once, so none is lost. A
@@ -35,8 +35,9 @@
 // - Layout depends on the tree and the comments only, so formatting twice
 //   gives the same text as once.
 // - Shortcut: a line that cannot be broken (a long name, a long `a.b.c` chain)
-//   stays too wide. Break points are call arguments, array elements, struct
-//   literal fields, signature parameters and binary operators.
+//   stays too wide. Break points are call arguments, elements of arrays and lists,
+//   struct literal fields, signature parameters and binary operators.
+// - This file is ported to Vet next, so new code here has no closures and no macros.
 
 use crate::ast::*;
 use crate::lexer::Span;
@@ -74,12 +75,29 @@ fn text_lit(s: &str) -> String {
         match c {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c => out.push(c),
         }
     }
     out.push('"');
+    out
+}
+
+/// `'c'`. The lexer made the number from a character, so there always is one.
+fn char_lit(number: u32) -> String {
+    let mut out = String::from("'");
+    match char::from_u32(number) {
+        Some('\n') => out.push_str("\\n"),
+        Some('\t') => out.push_str("\\t"),
+        Some('\r') => out.push_str("\\r"),
+        Some('\\') => out.push_str("\\\\"),
+        Some('\'') => out.push_str("\\'"),
+        Some(c) => out.push(c),
+        None => {}
+    }
+    out.push('\'');
     out
 }
 
@@ -92,6 +110,8 @@ fn pattern_text(p: &Pattern) -> String {
         PatternKind::Wildcard => "_".to_string(),
         PatternKind::Int { negative, magnitude } => format!("{}{}", if *negative { "-" } else { "" }, magnitude),
         PatternKind::Bool(b) => b.to_string(),
+        PatternKind::Char(c) => char_lit(*c),
+        PatternKind::Text(s) => text_lit(s),
         PatternKind::Variant { path, fields } if fields.is_empty() => path_text(path),
         PatternKind::Variant { path, fields } => {
             let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
@@ -101,12 +121,15 @@ fn pattern_text(p: &Pattern) -> String {
 }
 
 /// How tightly an expression binds: binary operators 1 to 5 (`BinOp::prec`),
-/// unary 6, everything else (names, literals, calls, `.`, `[`, `?`) 7.
+/// unary 6, `take` 7, everything else (names, literals, calls, `.`, `[`, `?`) 8.
+/// `take x?` is `(take x)?`, but `take x.a` is not `(take x).a`: only `.` and `[`
+/// need parentheses around a `take`.
 fn class(e: &Expr) -> u8 {
     match &e.kind {
         ExprKind::Binary { op, .. } => op.prec(),
         ExprKind::Unary { .. } => 6,
-        _ => 7,
+        ExprKind::Take(_) => 7,
+        _ => 8,
     }
 }
 
@@ -264,9 +287,47 @@ impl<'a> Fmt<'a> {
 
     fn ty(&self, t: TypeId) -> String {
         match &self.ast.types[t as usize].kind {
-            TypeKind::Named(n) => n.clone(),
+            TypeKind::Named { name, args } => self.with_types(name, args),
             TypeKind::Array { elem, len } => format!("[{}; {}]", self.ty(*elem), len),
         }
+    }
+
+    /// `Name`, or `Name<A, B>`.
+    fn with_types(&self, name: &str, args: &[TypeId]) -> String {
+        let mut out = String::from(name);
+        if args.is_empty() {
+            return out;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            out.push_str(if i == 0 { "<" } else { ", " });
+            out.push_str(&self.ty(*arg));
+        }
+        out.push('>');
+        out
+    }
+
+    /// `n: Int` or `edit out: Text`.
+    fn param_text(&self, p: &Param) -> String {
+        let mut out = String::from(p.mode.word());
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&p.name.name);
+        out.push_str(": ");
+        out.push_str(&self.ty(p.ty));
+        out
+    }
+
+    /// What stands before the elements of a list: `list [` or `list<Int> [`.
+    fn list_head(&self, elem: Option<TypeId>) -> String {
+        let mut out = String::from("list");
+        if let Some(ty) = elem {
+            out.push('<');
+            out.push_str(&self.ty(ty));
+            out.push('>');
+        }
+        out.push_str(" [");
+        out
     }
 
     fn field_text(&self, f: &FieldDecl) -> String {
@@ -342,7 +403,10 @@ impl<'a> Fmt<'a> {
     }
 
     fn fn_header(&self, f: &FnDecl) -> String {
-        let params: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name.name, self.ty(p.ty))).collect();
+        let mut params: Vec<String> = Vec::new();
+        for p in &f.params {
+            params.push(self.param_text(p));
+        }
         let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", self.ty(t)));
         let head = format!("{}fn {}(", if f.is_pub { "pub " } else { "" }, f.name.name);
         let flat = format!("{head}{}){ret}", params.join(", "));
@@ -460,6 +524,20 @@ impl<'a> Fmt<'a> {
                 let a = self.render(*start, ind, ind + width(&prefix), 2, true);
                 let b = self.render(*end, ind, ind + width(&prefix) + width(&a) + 2, 2, true);
                 self.open(format!("{}{prefix}{a}..{b} {{", pad(ind)), span.start);
+                self.block(body, ind, "");
+            }
+            StmtKind::ForEach { var, items, body } => {
+                let mut exempt = Vec::new();
+                self.arm_gaps(*items, &mut exempt);
+                self.lead(ind, span.start, &[(span.start, body.span.start)], &exempt);
+                let mut text = pad(ind);
+                text.push_str("for ");
+                text.push_str(&var.name);
+                text.push_str(" in ");
+                let items = self.render(*items, ind, width(&text), 2, true);
+                text.push_str(&items);
+                text.push_str(" {");
+                self.open(text, span.start);
                 self.block(body, ind, "");
             }
             StmtKind::Match { scrutinee, arms } => self.match_stmt(span, *scrutinee, arms, ind),
@@ -586,6 +664,18 @@ impl<'a> Fmt<'a> {
         }
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Name(_) => {}
+            ExprKind::Char(_) | ExprKind::TypedName { .. } => {}
+            ExprKind::Take(x) | ExprKind::Edit(x) => self.arm_gaps(*x, out),
+            ExprKind::List { items, .. } => {
+                for x in items {
+                    self.arm_gaps(*x, out);
+                }
+            }
+            ExprKind::Part { base, from, to } => {
+                self.arm_gaps(*base, out);
+                self.arm_gaps(*from, out);
+                self.arm_gaps(*to, out);
+            }
             ExprKind::Array(xs) => xs.iter().for_each(|x| self.arm_gaps(*x, out)),
             ExprKind::Call { args, .. } => args.iter().for_each(|x| self.arm_gaps(*x, out)),
             ExprKind::Repeat { elem, .. } => self.arm_gaps(*elem, out),
@@ -625,12 +715,43 @@ impl<'a> Fmt<'a> {
             ExprKind::Float(f) => float_text(*f),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Text(s) => text_lit(s),
+            ExprKind::Char(c) => char_lit(*c),
             ExprKind::Name(n) => n.clone(),
+            ExprKind::TypedName { name, args } => self.with_types(&name.name, args),
+            ExprKind::Take(x) => {
+                let mut out = String::from("take ");
+                out.push_str(&self.flat(*x, ns)?);
+                out
+            }
+            ExprKind::Edit(x) => {
+                let mut out = String::from("edit ");
+                out.push_str(&self.flat(*x, ns)?);
+                out
+            }
+            ExprKind::List { elem, items } => {
+                let mut out = self.list_head(*elem);
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&self.flat(*x, false)?);
+                }
+                out.push(']');
+                out
+            }
+            ExprKind::Part { base, from, to } => {
+                let mut out = self.operand(*base, 8, ns)?;
+                out.push('[');
+                out.push_str(&self.flat(*from, false)?);
+                out.push_str("..");
+                out.push_str(&self.flat(*to, false)?);
+                out.push(']');
+                out
+            }
             ExprKind::Array(xs) => format!("[{}]", list(xs)?),
             ExprKind::Repeat { elem, len } => format!("[{}; {}]", self.flat(*elem, false)?, len),
-            ExprKind::StructLit { path, fields } => {
-                let p: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
-                let p = p.join(".");
+            ExprKind::StructLit { path, args, fields } => {
+                let p = self.lit_path(path, args);
                 let body = if fields.is_empty() {
                     format!("{p} {{}}")
                 } else {
@@ -647,14 +768,28 @@ impl<'a> Fmt<'a> {
                 let (l, r) = Self::needs(*op);
                 format!("{} {} {}", self.operand(*lhs, l, ns)?, op.symbol(), self.operand(*rhs, r, ns)?)
             }
-            ExprKind::Field { base, name } => format!("{}.{}", self.operand(*base, 7, ns)?, name.name),
-            ExprKind::Index { base, index } => format!("{}[{}]", self.operand(*base, 7, ns)?, self.flat(*index, false)?),
+            ExprKind::Field { base, name } => format!("{}.{}", self.operand(*base, 8, ns)?, name.name),
+            ExprKind::Index { base, index } => format!("{}[{}]", self.operand(*base, 8, ns)?, self.flat(*index, false)?),
             ExprKind::Call { callee, args } => format!("{}({})", callee.name, list(args)?),
             ExprKind::Try(x) => format!("{}?", self.operand(*x, 7, ns)?),
             ExprKind::Catch { call, arms } if arms.is_empty() => format!("{} catch {{}}", self.operand(*call, 7, ns)?),
             ExprKind::Match { scrutinee, arms } if arms.is_empty() => format!("match {} {{}}", self.flat(*scrutinee, true)?),
             ExprKind::Catch { .. } | ExprKind::Match { .. } => return None,
         })
+    }
+
+    /// `Name`, `Name.Variant` or `Name<A>.Variant` before the fields of a literal.
+    fn lit_path(&self, path: &[Ident], args: &[TypeId]) -> String {
+        let mut out = String::new();
+        for (i, part) in path.iter().enumerate() {
+            if i == 0 {
+                out.push_str(&self.with_types(&part.name, args));
+            } else {
+                out.push('.');
+                out.push_str(&part.name);
+            }
+        }
+        out
     }
 
     /// Lowest `class` the left and right operand of `op` may have without
@@ -706,8 +841,29 @@ impl<'a> Fmt<'a> {
                 let el = self.render(*elem, ind, col + 1, 2 + width(&len.to_string()), false);
                 format!("[{el}; {len}]")
             }
-            ExprKind::StructLit { path, fields } => {
-                let p: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
+            ExprKind::Edit(x) => {
+                let mut out = String::from("edit ");
+                out.push_str(&self.render(*x, ind, col + 5, tail, ns));
+                out
+            }
+            ExprKind::List { elem, items } if !items.is_empty() => {
+                let mut texts = Vec::new();
+                for x in items {
+                    texts.push(self.render(*x, ind + 2, ind + 2, 1, false));
+                }
+                Self::broken(self.list_head(*elem), texts, "]", ind)
+            }
+            ExprKind::Part { base, from, to } => {
+                let mut out = self.child(*base, 8, ind, col, 0, ns);
+                out.push('[');
+                out.push_str(&self.render(*from, ind, col + 1, 2, false));
+                out.push_str("..");
+                out.push_str(&self.render(*to, ind, col + 3, tail + 1, false));
+                out.push(']');
+                out
+            }
+            ExprKind::StructLit { path, args, fields } => {
+                let p = self.lit_path(path, args);
                 let items: Vec<String> = fields
                     .iter()
                     .map(|f| {
@@ -717,7 +873,7 @@ impl<'a> Fmt<'a> {
                     })
                     .collect();
                 let (open, close) = if ns { ("(", "})") } else { ("", "}") };
-                Self::broken(format!("{open}{} {{", p.join(".")), items, close, ind)
+                Self::broken(format!("{open}{p} {{"), items, close, ind)
             }
             ExprKind::Unary { op, operand } => {
                 format!("{}{}", op.symbol(), self.child(*operand, 6, ind, col + 1, tail, ns))
@@ -729,9 +885,9 @@ impl<'a> Fmt<'a> {
                 let r = self.child(*rhs, rn, ind + 2, rcol, tail, ns);
                 format!("{l}\n{}{} {r}", pad(ind + 2), op.symbol())
             }
-            ExprKind::Field { base, name } => format!("{}.{}", self.child(*base, 7, ind, col, 0, ns), name.name),
+            ExprKind::Field { base, name } => format!("{}.{}", self.child(*base, 8, ind, col, 0, ns), name.name),
             ExprKind::Index { base, index } => {
-                let b = self.child(*base, 7, ind, col, 0, ns);
+                let b = self.child(*base, 8, ind, col, 0, ns);
                 let i = self.render(*index, ind, col + 1, 2, false);
                 format!("{b}[{i}]")
             }

@@ -484,6 +484,312 @@ fn empty_source_has_no_items() {
     assert_eq!(ok("// only a comment\n").comments.len(), 1);
 }
 
+// ---- owned values, lists and parts
+
+/// Dump of the first line of an item, such as the signature of a function.
+fn head_dump(text: &str) -> String {
+    dump(&ok(text)).lines().next().unwrap_or("").to_string()
+}
+
+#[test]
+fn modes_are_not_keywords() {
+    assert_eq!(
+        head_dump("fn first(edit out: List<Int>, take key: Text, read rows: [Int; 2], n: Int) -> Option<Int> { }"),
+        "(fn first ((edit out List<Int>) (take key Text) (read rows [Int; 2]) (n Int)) -> Option<Int>"
+    );
+    assert_eq!(head_dump("fn read(take: Int) { }"), "(fn read ((take Int))");
+    assert_eq!(head_dump("fn f(edit: Int, read: Int) { }"), "(fn f ((edit Int) (read Int))");
+    assert_eq!(head_dump("fn f(edit edit: Int, take read: Int) { }"), "(fn f ((edit edit Int) (take read Int))");
+    assert_eq!(expr_dump("take(x)"), "(call take x)");
+    assert_eq!(expr_dump("edit(x)"), "(call edit x)");
+    assert_eq!(expr_dump("f(edit x, take y, copy(z))"), "(call f (edit x) (take y) (call copy z))");
+    assert_eq!(expr_dump("f(edit(x), take(y), read(z))"), "(call f (call edit x) (call take y) (call read z))");
+    assert_eq!(expr_dump("f(edit - 5)"), "(call f (- edit 5))");
+    assert_eq!(expr_dump("f(edit[0], edit, take, read)"), "(call f (idx edit 0) edit take read)");
+    assert_eq!(expr_dump("f(edit xs[i].name)"), "(call f (edit (. (idx xs i) name)))");
+    assert_eq!(expr_dump("take + read * edit"), "(+ take (* read edit))");
+    assert_eq!(expr_dump("where + old"), "(+ where old)");
+    assert_eq!(body_dump("take = edit; read.take = 1;"), "(assign take edit) (assign (. read take) 1)");
+    ok("struct Order { read: Int, take: Int, where: Int }");
+}
+
+#[test]
+fn take_is_a_prefix_of_a_path() {
+    assert_eq!(expr_dump("take x"), "(take x)");
+    assert_eq!(expr_dump("take s.a.b"), "(take (. (. s a) b))");
+    assert_eq!(expr_dump("take x + 1"), "(+ (take x) 1)");
+    assert_eq!(expr_dump("(take x).a"), "(. (take x) a)");
+    assert_eq!(expr_dump("P { a: take a, b: [take b] }"), "(lit P (a (take a)) (b (array (take b))))");
+    assert_eq!(body_dump("return take x;"), "(return (take x))");
+    assert_eq!(body_dump("match take token { _ => { } }"), "(match (take token) (arm _ (body)))");
+    assert_eq!(body_dump("s = f(take s)?;"), "(assign s (? (call f (take s))))");
+}
+
+#[test]
+fn edit_in_an_example() {
+    for (call, tree) in [
+        ("f(edit -5)", "(call f (edit (neg 5)))"),
+        ("f(edit [1, 2])", "(call f (edit (array 1 2)))"),
+        ("f(edit list [1], 5)", "(call f (edit (list 1)) 5)"),
+        ("f(edit \"a\")", "(call f (edit \"a\"))"),
+        ("f(edit 'a', edit 1, edit 1.5, edit true)", "(call f (edit (char 97)) (edit 1) (edit 1.5) (edit true))"),
+        ("f(edit P { a: 1 })", "(call f (edit (lit P (a 1))))"),
+        ("f(g(edit -5))", "(call f (call g (edit (neg 5))))"),
+        ("f(edit(5))", "(call f (call edit 5))"),
+    ] {
+        let d = dump(&ok(&format!("fn f() example {call} {{ g(edit - 5); }}")));
+        assert!(d.contains(&format!("(example {tree})")), "{call}:\n{d}");
+        // The rule ends with the clause.
+        assert!(d.contains("(call g (- edit 5))"), "{d}");
+    }
+}
+
+#[test]
+fn list_forms() {
+    assert_eq!(expr_dump("list []"), "(list)");
+    assert_eq!(expr_dump("list<Int> []"), "(list<Int>)");
+    assert_eq!(expr_dump("list [1, 2,]"), "(list 1 2)");
+    assert_eq!(expr_dump("list<[Text; 2]> [a]"), "(list<[Text; 2]> a)");
+    assert_eq!(expr_dump("list [list [1], list []][0]"), "(idx (list (list 1) (list)) 0)");
+    assert_eq!(body_dump("if xs == list [P { a: 1 }] { }"), "(if (== xs (list (lit P (a 1)))) (then))");
+}
+
+#[test]
+fn nested_type_arguments() {
+    assert_eq!(head_dump("fn f(a: List<List<Int>>) { }"), "(fn f ((a List<List<Int>>))");
+    assert_eq!(head_dump("struct S { a: Pair<Int, [Option<Text>; 3]> }"), "(struct S (a Pair<Int, [Option<Text>; 3]>))");
+    assert_eq!(expr_dump("list<List<List<Int>>> []"), "(list<List<List<Int>>>)");
+}
+
+#[test]
+fn typed_variant() {
+    assert_eq!(expr_dump("Option<Int>.None"), "(. Option<Int> None)");
+    assert_eq!(expr_dump("Option<Int>.Some { value: 1 }"), "(lit Option<Int>.Some (value 1))");
+    assert_eq!(expr_dump("Pair<Int, List<[Int; 2]>>.Both"), "(. Pair<Int, List<[Int; 2]>> Both)");
+    assert_eq!(body_dump("if x == Option<Int>.None { }"), "(if (== x (. Option<Int> None)) (then))");
+    let ast = ok("fn f() { let x = Option<Int>.None; }");
+    assert!(ast.exprs.iter().any(|e| matches!(&e.kind, ExprKind::TypedName { name, args } if name.name == "Option" && args.len() == 1)));
+    // All other `<` stay comparisons.
+    assert_eq!(expr_dump("a < b"), "(< a b)");
+    assert_eq!(expr_dump("f(a < b, c > d)"), "(call f (< a b) (> c d))");
+    assert_eq!(expr_dump("f(a < b, c > (d))"), "(call f (< a b) (> c d))");
+    assert_eq!(expr_dump("f(a < B, C > (d))"), "(call f (< a B) (> C d))");
+    assert_eq!(expr_dump("f(a < b, c > d.e)"), "(call f (< a b) (> c (. d e)))");
+    assert_eq!(expr_dump("a < b && c > d"), "(&& (< a b) (> c d))");
+}
+
+#[test]
+fn parts() {
+    assert_eq!(expr_dump("x[a..b + 1]"), "(part x a (+ b 1))");
+    assert_eq!(expr_dump("x[0..len(x)]"), "(part x 0 (call len x))");
+    assert_eq!(expr_dump("s.rows[i][1..2]"), "(part (idx (. s rows) i) 1 2)");
+    assert_eq!(expr_dump("f(x[a..b])"), "(call f (part x a b))");
+    assert_eq!(body_dump("for i in 0..n { }"), "(for i 0 n (body))");
+    assert_eq!(body_dump("match s[a..b] { \"fn\" => { } _ => { } }"), "(match (part s a b) (arm \"fn\" (body)) (arm _ (body)))");
+}
+
+#[test]
+fn for_each() {
+    assert_eq!(body_dump("for x in items { f(x); }"), "(each x items (body (call f x)))");
+    assert_eq!(body_dump("for c in s.name[1..n] { }"), "(each c (part (. s name) 1 n) (body))");
+    assert_eq!(body_dump("for x in list [1] { }"), "(each x (list 1) (body))");
+    assert_eq!(body_dump("for i in xs[0]..xs[1] { }"), "(for i (idx xs 0) (idx xs 1) (body))");
+}
+
+#[test]
+fn character_and_text_patterns() {
+    assert_eq!(body_dump("match c { 'a' => { } '\\n' => { } _ => { } }"), "(match c (arm (char 97) (body)) (arm (char 10) (body)) (arm _ (body)))");
+    assert_eq!(expr_dump("match w { \"a\" => 1, _ => 2 }"), "(match w (arm \"a\" 1) (arm _ 2))");
+    assert_eq!(expr_dump("'a'"), "(char 97)");
+}
+
+#[test]
+fn old_is_free_for_locals() {
+    assert_eq!(body_dump("let old = copy(prices);"), "(let old (call copy prices))");
+    ok("struct S { old: Int }");
+    ok("fn f() { match e { E.A { old } => { } } }");
+}
+
+/// A program with a mistake, its only report, and the same program after the fix.
+fn assert_fixes(code: &str, table: &[(&str, &str, &str, &str)]) {
+    for (wrong, message, fix, right) in table {
+        let r = errs(wrong);
+        assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), [code], "{wrong}: {r:?}");
+        assert_eq!((r[0].message.as_str(), r[0].fix.as_deref()), (*message, Some(*fix)), "{wrong}");
+        ok(right);
+    }
+}
+
+#[test]
+fn take_needs_a_path() {
+    let made = "`take` works on a variable or on a field of one, not on a made value";
+    let element = "`take` cannot take an element or a part out of its place";
+    assert_fixes("C021", &[
+        ("fn f() { let a = take g(); }", made, "remove `take`: a call already gives its value away", "fn f() { let a = g(); }"),
+        ("fn f() { let a = take g()?; }", made, "remove `take`: a call already gives its value away", "fn f() { let a = g()?; }"),
+        ("fn f() { let a = take load(1).name; }", made, "store the made value in a `let` first", "fn f() { let user = load(1); let a = take user.name; }"),
+        ("fn f() { let a = take load()[0]; }", made, "store the made value in a `let` first", "fn f() { let rows = load(); let a = copy(rows[0]); }"),
+        ("fn f() { h(take xs[0]); }", element, "write `copy(xs[0])`, or `remove(edit xs, 0)` if `xs` is a list", "fn f() { h(copy(xs[0]), remove(edit xs, 0)); }"),
+        ("fn f() { h(take s.xs[i + 1]); }", element, "write `copy(s.xs[i + 1])`, or `remove(edit s.xs, i + 1)` if `s.xs` is a list", "fn f() { h(copy(s.xs[i + 1]), remove(edit s.xs, i + 1)); }"),
+        ("fn f() { h(take xs[0].name); }", element, "write `copy(xs[0].name)`", "fn f() { h(copy(xs[0].name)); }"),
+        ("fn f() { h(take t[1..2]); }", element, "write `copy(t[1..2])`", "fn f() { h(copy(t[1..2])); }"),
+    ]);
+    let text = "fn f() { h(1, take xs[0]); }";
+    let at = errs(text)[0].at;
+    assert_eq!(&text[at.start as usize..at.end as usize], "take xs[0]");
+}
+
+#[test]
+fn call_with_types_is_c001() {
+    let message = "a call does not name types";
+    assert_fixes("C001", &[
+        ("fn f() { let a = g<Int>(x); }", message, "remove `<Int>`: the types follow from the arguments", "fn f() { let a = g(x); }"),
+        ("fn f() { g<Point>(x); }", message, "remove `<Point>`: the types follow from the arguments", "fn f() { g(x); }"),
+        ("fn f() { h(g<Kind, List<Int>>(x)); }", message, "remove `<Kind, List<Int>>`: the types follow from the arguments", "fn f() { h(g(x)); }"),
+    ]);
+}
+
+#[test]
+fn open_part_is_c001() {
+    let message = "a part needs both ends";
+    assert_fixes("C001", &[
+        ("fn f() { g(x[a..]); }", message, "write `x[a..len(x)]`", "fn f() { g(x[a..len(x)]); }"),
+        ("fn f() { g(s.x[a + 1..]); }", message, "write `s.x[a + 1..len(s.x)]`", "fn f() { g(s.x[a + 1..len(s.x)]); }"),
+        ("fn f() { g(x[..b]); }", message, "write `x[0..b]`", "fn f() { g(x[0..b]); }"),
+        ("fn f() { g(x[..]); }", message, "write `x[0..len(x)]`", "fn f() { g(x[0..len(x)]); }"),
+        ("fn f() { g(h()[1..]); }", message, "store the value before the `[` in a `let` first, and write its length with `len(..)`", "fn f() { let x = h(); g(x[1..len(x)]); }"),
+    ]);
+}
+
+#[test]
+fn nothing_after_a_part() {
+    let message = "nothing can be read from a part";
+    let fix = "read from the whole value, or store `copy(x[1..3])` in a `let` first";
+    assert_fixes("C001", &[
+        ("fn f() { g(x[1..3][0]); }", message, fix, "fn f() { let part = copy(x[1..3]); g(part[0], x[1 + 0]); }"),
+        ("fn f() { g(x[1..3][0..1]); }", message, fix, "fn f() { let part = copy(x[1..3]); g(part[0..1]); }"),
+        ("fn f() { g((x[1..3])[0]); }", message, fix, "fn f() { let part = copy(x[1..3]); g(part[0]); }"),
+        ("fn f() { g(x[1..3].name); }", message, fix, "fn f() { g(x.name); }"),
+        ("fn f() { g(x[1..3].len()); }", message, "write `len(x[1..3])`", "fn f() { g(len(x[1..3])); }"),
+    ]);
+    assert_eq!(assert_c001("fn f() { x[1..3] = y; }").message, "cannot assign to this expression");
+}
+
+#[test]
+fn list_as_a_name_is_c001() {
+    let (message, fix) = ("expected a name, found `list`", "`list` makes a list; choose another name");
+    assert_fixes("C001", &[
+        ("fn f() { let list = 1; }", message, fix, "fn f() { let ranks = 1; }"),
+        ("fn f(list: Int) { }", message, fix, "fn f(ranks: Int) { }"),
+        ("fn f(edit list: Int) { }", message, fix, "fn f(edit ranks: Int) { }"),
+        ("fn list() { }", message, fix, "fn ranks() { }"),
+        ("struct S { list: Int }", message, fix, "struct S { ranks: Int }"),
+        ("fn f() { for list in 0..3 { } }", message, fix, "fn f() { for rank in 0..3 { } }"),
+        ("fn f() { g(s.list); }", message, fix, "fn f() { g(s.ranks); }"),
+        ("fn f() { g(take list); }", message, fix, "fn f() { g(take ranks); }"),
+        ("fn f() { g(edit list); }", "expected `[` or `<` after `list`, found `)`", fix, "fn f() { g(edit ranks); }"),
+        ("fn f() { g(list); }", "expected `[` or `<` after `list`, found `)`", fix, "fn f() { g(ranks); }"),
+        ("fn f() { list.x = 1; }", "expected `[` or `<` after `list`, found `.`", fix, "fn f() { ranks.x = 1; }"),
+        ("fn f(a: list<Int>) { }", "expected a type, found `list`", "write the type as `List<..>`", "fn f(a: List<Int>) { }"),
+    ]);
+}
+
+#[test]
+fn an_example_reads_no_variable_named_edit() {
+    let r = assert_c001("fn f() example g(1 + edit[0]) == 1 { }");
+    assert_eq!(r.message, "an `example` cannot read a variable");
+    assert_c001("fn f() example edit - 5 == 1 { }");
+}
+
+/// Forms that come later, or never. Each one is a plain syntax error.
+#[test]
+fn forms_outside_this_grammar_are_c001() {
+    for text in [
+        "fn f<T>(a: T) { }",
+        "struct S<T> { a: T }",
+        "fn f(edit a: [Int]) { }",
+        "fn f() { let a = list [0; n]; }",
+        "fn f() where T: Order { }",
+        "fn f(a: List<>) { }",
+        "fn f(a: List<Int,>) { }",
+        "fn f(a: List<Int) { }",
+        "fn f() { let a = Option<>.None; }",
+        "fn f() { let a = edit x; }",
+        "fn f() { g(edit 5); }",
+        "fn f() { take x; }",
+        "fn f() { take x = 1; }",
+        "fn f() { let a = x[]; }",
+        "fn f() { let a = x[1..=2]; }",
+        "fn f() { for x items { } }",
+        "fn f() { for x in items }",
+        "fn f() { let a = take 5; }",
+        "fn f() { match a { -'a' => { } } }",
+    ] {
+        let r = errs(text);
+        assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C001"], "{text}: {r:?}");
+    }
+    assert_eq!(assert_c001("fn f() { for i in 0, 3 { } }").message, "expected `..` or `{`, found `,`");
+    assert!(assert_c001("fn f() { if x == Option<Int>.Some { value: 1 } { } }").message.contains("needs parentheses"));
+    ok("fn f() { if x == (Option<Int>.Some { value: 1 }) { } }");
+}
+
+const NEW_FORMS: &str = "struct S { rows: List<List<Int>>, name: Option<Text> } \
+    fn f(edit out: List<Int>, take key: Text, read s: S, n: Int) -> Option<Int> example f(edit list [1], \"a\", edit -5, edit ['b']) == Option<Int>.None { \
+    var a = list<Int> []; let b = list [1, 'c', '\\n', '\\'']; g(edit out, take key, take s.name, copy(b[1..n + 1])); \
+    for c in key[0..2] { match c { 'a' => { } _ => { } } } \
+    match key { \"let\\r\" => { return Option<Int>.Some { value: 1 }; } _ => { } } return Option.None; }";
+
+/// Every beginning of a program, and every program with one token removed or doubled:
+/// no panic, no endless loop, and each refusal has a report.
+#[test]
+fn broken_new_forms_never_panic() {
+    ok(NEW_FORMS);
+    let refused = |text: &str| match parse(&Source::new("t.vet", text)) {
+        Ok(ast) => {
+            let _ = dump(&ast);
+        }
+        Err(r) => assert!(!r.is_empty() && r.iter().all(|r| r.at.start <= r.at.end && r.at.end as usize <= text.len()), "{text}: {r:?}"),
+    };
+    for (i, c) in NEW_FORMS.char_indices() {
+        refused(&NEW_FORMS[..i]);
+        refused(&format!("{}{}", &NEW_FORMS[..i], &NEW_FORMS[i + c.len_utf8()..]));
+        refused(&format!("{}\n{}", &NEW_FORMS[..i], &NEW_FORMS[i..]));
+    }
+    let tokens = vet::lexer::lex(&Source::new("t.vet", NEW_FORMS)).tokens;
+    for t in &tokens {
+        let (from, to) = (t.span.start as usize, t.span.end as usize);
+        refused(&format!("{} {}", &NEW_FORMS[..from], &NEW_FORMS[to..]));
+        for other in &tokens {
+            let word = &NEW_FORMS[other.span.start as usize..other.span.end as usize];
+            refused(&format!("{} {word} {}", &NEW_FORMS[..to], &NEW_FORMS[to..]));
+        }
+        // A bad character ends the tokens, and no report is about that end.
+        let text = format!("{} # {}", &NEW_FORMS[..to], &NEW_FORMS[to..]);
+        assert_eq!(messages(&text), [("unexpected character `#`".to_string(), None)], "{text}");
+    }
+}
+
+#[test]
+fn new_forms_have_the_nesting_limit() {
+    let n = 5_000;
+    for (name, text) in [
+        ("lists", format!("fn f() {{ let x = {}1{}; }}", "list [".repeat(n), "]".repeat(n))),
+        ("open lists", format!("fn f() {{ let x = {}", "list [".repeat(n))),
+        ("types", format!("fn f(a: {}Int{}) {{ }}", "List<".repeat(n), ">".repeat(n))),
+        ("types of a list", format!("fn f() {{ let x = list<{}Int{}> []; }}", "List<".repeat(n), ">".repeat(n))),
+        ("types of a variant", format!("fn f() {{ let x = {}Int{}.None; }}", "Option<".repeat(n), ">".repeat(n))),
+        ("open types of a variant", format!("fn f() {{ let x = {}", "Option<".repeat(n))),
+        ("parts", format!("fn f() {{ let x = {}1{}; }}", "a[0..".repeat(n), "]".repeat(n))),
+        ("take", format!("fn f() {{ let x = {}1{}; }}", "take a[".repeat(n), "]".repeat(n))),
+        ("path of take", format!("fn f() {{ let x = take a{}; }}", ".b".repeat(n))),
+        ("edit", format!("fn f() {{ {}1{}; }}", "g(edit a, ".repeat(n), ")".repeat(n))),
+        ("each", format!("fn f() {{ {}{} }}", "for x in a { ".repeat(n), "}".repeat(n))),
+        ("comparisons", format!("fn f() {{ g({}1 < < ); }}", "a < b, ".repeat(n))),
+    ] {
+        assert_eq!(errs(&text)[0].code, "C001", "{name}");
+    }
+}
+
 // ---- Task 2 review: rejected forms and messages
 
 fn assert_c001(text: &str) -> Report {
