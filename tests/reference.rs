@@ -8,7 +8,6 @@
 //   even a warning or a note.
 // - `output`: what `vet run` prints for the `vet` block before it.
 // - `wrong CODE`: a complete file. `vet check` prints errors with this code only.
-// - `report`: the exact text of `vet check shelf.vet` for the `wrong` block before it.
 // - `text`: not a program and not tested.
 // Other tests compare the report in `README.md`, and the limits in the text with the
 // constants in the code.
@@ -121,7 +120,7 @@ fn reference_outputs_are_real() {
 #[test]
 fn wrong_samples_give_the_named_code() {
     let wrong: Vec<Block> = blocks().into_iter().filter(|b| b.label.starts_with("wrong")).collect();
-    assert!(wrong.len() >= 2, "found only {} `wrong` blocks", wrong.len());
+    assert!(!wrong.is_empty(), "found no `wrong` block");
     for b in wrong {
         let want = b.label.strip_prefix("wrong ").expect("`wrong` and a code");
         let (code, out) = vet("wrong", &b.text, &["check", "--json"]);
@@ -173,14 +172,13 @@ fn claims_about_catch_and_contracts_are_true() {
     assert!(reference().contains("It always stops the run in `vet check`."));
 }
 
+/// The text names one value of a report instead of the whole report.
 #[test]
-fn reference_report_is_real() {
-    let all = blocks();
-    let reports: Vec<_> = all.windows(2).filter(|p| p[1].label == "report").collect();
-    assert!(!reports.is_empty(), "the reference shows no report");
-    for pair in reports {
-        assert_eq!(vet("report", &pair[0].text, &["check"]), (1, pair[1].text.clone()), "the report on line {}", pair[1].line);
-    }
+fn the_named_value_is_in_the_report() {
+    let wrong = blocks().into_iter().find(|b| b.label == "wrong R003").expect("a sample for R003");
+    assert!(reference().contains("This gives R003 with `place = 4`."));
+    let (code, out) = vet("report", &wrong.text, &["check"]);
+    assert!(code == 1 && out.contains("  value     place = 4\n"), "{out}");
 }
 
 /// The README shows one report. It must be what a reader gets from the same command.
@@ -196,7 +194,7 @@ fn readme_report_is_real() {
 #[test]
 fn every_label_is_known() {
     for b in blocks() {
-        let known = matches!(b.label.as_str(), "vet" | "output" | "report" | "text") || b.label.starts_with("wrong ");
+        let known = matches!(b.label.as_str(), "vet" | "output" | "text") || b.label.starts_with("wrong ");
         assert!(known, "the block on line {} has the label `{}`, so nothing tests it", b.line, b.label);
     }
 }

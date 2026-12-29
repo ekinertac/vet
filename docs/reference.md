@@ -5,7 +5,7 @@ Vet is a small, strict language that looks like Rust. A program is one file that
 ## A complete program
 
 ```vet
-// Adds up the orders of a shop and sorts a list.
+// Adds up the orders of a shop.
 enum Kind {
   Retail,
   Bulk { percent_off: Int },
@@ -60,22 +60,6 @@ fn total(orders: [Order; 2]) -> Int
   return sum;
 }
 
-fn sorted(values: [Int; 5]) -> [Int; 5]
-  ensures result[0] <= result[4]
-{
-  var out = values;
-  for i in 1..len(out) {
-    var k = i;
-    while k > 0 && out[k - 1] > out[k] {
-      let moved = out[k];
-      out[k] = out[k - 1];
-      out[k - 1] = moved;
-      k = k - 1;
-    }
-  }
-  return out;
-}
-
 pub fn main()
   effects Console
 {
@@ -87,10 +71,6 @@ pub fn main()
   };
   print("total");
   print(cents);
-  let smallest_first = sorted([5, 3, 9, 1, 7]);
-  for i in 0..len(smallest_first) {
-    print(smallest_first[i]);
-  }
   match orders[1].kind {
     Kind.Retail => {
       print("retail");
@@ -107,11 +87,6 @@ It prints:
 ```output
 total
 1350
-1
-3
-5
-7
-9
 20
 ```
 
@@ -177,7 +152,6 @@ pub fn main()
 - To give a variable away, write `take name`, also in `let`, `=`, `return` and `fail`. To keep it, write `copy(name)`. Without a word it is C016.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value. In a loop, give it a new value before the next round.
 - A `read` parameter cannot be given away. Return `copy(name)`.
-- One call cannot look at a variable and take it: `f(name, take name)` is C018.
 - `len`, `print`, `==`, `!=` and `copy` only look.
 - A field or an element cannot be taken: write `copy(user.name)`. It can get a new value: `user.name = "Ada";`.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`.
@@ -215,7 +189,7 @@ pub fn main()
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
 - An `edit` parameter needs a value at each `return`, `fail` and `?`: after `take name`, assign a new one first (C017).
-- While a call edits a value, no other argument can edit, take or look at it: `append(edit name, name)` is C018. Plain values are copied first, so `add(edit n, n)` is right. The two sides of `==` follow the same rule. An index cannot edit its own array, and a `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the array and both indexes.
+- While a call edits or takes a value, no other argument can edit, take or look at it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values are copied first, so `add(edit n, n)` is right. The two sides of `==` follow the same rule. An index cannot edit its own array, and a `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the array and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
 
 ## Expressions
@@ -243,10 +217,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `let`, `var`, `x = value;`, `items[i].field = value;`, and calls such as `show(3);`.
-- `if`, `else if`, `else` and `while` as in Rust, with a `Bool` condition.
-- `for i in low..high { .. }` as in Rust: it counts up and excludes `high`. It cannot loop over elements or count down.
-- `break;`, `continue;`, `return value;` and, without a result, `return;`.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over elements or count down.
 - `match` works on `Int`, `Bool`, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
 - A `match` covers all cases. On `Int` it needs `_`. Put `_` last.
@@ -277,31 +248,8 @@ A missing `effects` or `errors` means none. An unused one is an error.
 
 An **error** is an expected failure. A call that can fail needs one of these, and on any other call they give C003:
 
-- `?` passes the error to the caller. The function with the `?` declares the error too.
+- `?` passes the error to the caller. The function with the `?` declares the error too. Each call needs its own: `take_one(take_one(stock)?)?`.
 - `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, without `return` or `fail`. On a call without a result, each case is such a call too: `E.A => print("empty"),`.
-
-```wrong C006
-error StockError {
-  Missing,
-}
-
-fn take(stock: Int) -> Int
-  errors StockError
-{
-  if stock <= 0 {
-    fail StockError.Missing;
-  }
-  return stock - 1;
-}
-
-fn take_two(stock: Int) -> Int
-  errors StockError
-{
-  return take(take(stock)?);
-}
-```
-
-The last line must be `return take(take(stock)?)?;`.
 
 A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the run in `vet check`. A native program stops with exit code 101, but checks fewer contracts (see above).
 
@@ -315,19 +263,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int {
 }
 ```
 
-```report
-error R003: index 4 is outside an array of length 4
-  at        shelf.shelf_count, line 2: shelves[place]
-  value     place = 4
-  value     len(shelves) = 4
-  value     shelves = [0, 0, 0, 0]
-  created   shelf.shelf_count, generated input
-  blame     shelf_count
-  fix       add `requires place >= 0 && place < 4` to `shelf_count`, or check `place` before this access
-  replay    vet check shelf.shelf_count --replay r1_52c30004084548
-```
-
-If a function is correct only for some inputs, say so with `requires`:
+This gives R003 with `place = 4`. If a function is correct only for some inputs, say so with `requires`:
 
 ```vet
 fn shelf_count(shelves: [Int; 4], place: Int) -> Int
@@ -344,13 +280,11 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 ## Reading a report
 
-`at` is the place of the problem. `value` lines show the values there and the generated input. `created` is the place that made the bad value. `blame` is the function to correct, or `caller` when the function in `at` made a bad call. `replay` runs the same input again.
+`at` is the place of the problem. `value` lines show the values there and the generated input. `created` is the place that made the bad value. `blame` is the function to correct, or `caller` when the function in `at` made a bad call. `fix` says what to change. `replay` runs the same input again.
 
 - An **error** must be corrected.
 - A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
 - A **note** (N codes) means that something was not tested well.
-
-Correct compile errors first: before that, no code runs.
 
 ## Commands
 
@@ -360,7 +294,7 @@ Correct compile errors first: before that, no code runs.
 | `vet check FILE.FUNCTION` | One function: `vet check shelf.shelf_count` |
 | `vet run FILE.vet` | Builds and runs `main`, without generated inputs |
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
-| `vet fmt FILE.vet` | Rewrites the file in the standard layout. `--check` only tests it. |
+| `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 
 `vet check` also has `--seed N` for other inputs, `--json` for one JSON object per report and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns the program's exit code. A native bug report goes to stderr, without `created`, `fix` and `replay`.
 
@@ -369,40 +303,40 @@ Correct compile errors first: before that, no code runs.
 - No lists, no input, no files, no modules.
 - `vet check` tries about 250 inputs per function, so it misses rare cases. It does not find bugs that need `nan`, `inf` or a huge `Float`.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
-- `vet check` reports R006 at more than 10,000 nested calls. A native program does it only when its stack is full, and an endless recursion can also run forever there.
+- `vet check` reports R006 at more than 10,000 nested calls.
 
 ## All codes
 
-| Code | Meaning | What to do |
-| --- | --- | --- |
-| C001 | Syntax | Compare with this text |
-| C002 | Unknown name | Correct or declare it |
-| C003 | Wrong type | Correct or convert it |
-| C004 | `match` or `catch` misses a case | Add it, or `_` |
-| C005 | Error not declared | Add it to `errors` |
-| C006 | Error not handled | Add `?` or `catch` |
-| C007 | Effect not declared | Add `effects Console` |
-| C008 | Declared effect or error never used | Remove it |
-| C009 | Assignment to a name that cannot change, or `edit` of it | Use `var` |
-| C010 | Name already used, or case repeated | Rename or remove it |
-| C011 | A path has no `return` | Return on each path |
-| C012 | Contract prints, can fail or changes a value | Call another function |
-| C013 | Type contains itself, is too large or too deep | Use an index, or a smaller array |
-| C014 | Clause in the wrong order | See Signatures |
-| C015 | Bad or missing `main` | Write `fn main()` |
-| C016 | An owned value would be copied silently | Write `take x` or `copy(x)` |
-| C017 | Used after `take`, or an `edit` parameter has no value at a way out | Use `copy(x)` before, or assign a new value |
-| C018 | One expression looks at a value and takes or edits it, or a `match` case changes what it looks at | Give `copy(x)`, use two statements, or `match copy(x)` |
-| C021 | `read`, `edit` or `take` is missing or wrong | See Text |
-| R001 | `Int` overflow | Limit the inputs |
-| R002 | `Int` division by zero | Check the divisor |
-| R003 | Index out of range | Correct or limit it |
-| R004 | `Float` does not fit in an `Int` | Check it before `to_int` |
-| R006 | Calls nested too deeply | Correct the end condition |
-| R008 | No more memory, only in a native program | Make fewer or smaller texts |
-| R012 | `requires` broken | Correct the caller |
-| R013 | `ensures` broken | Correct the function |
-| R014 | `example` broken | Correct the function or the example |
-| N001 | Input did not finish | Correct, limit or ignore the loop |
-| N002 | Most inputs broke `requires` | Add an `example` |
-| N003 | Slow function, so fewer inputs ran | Ignore it |
+| Code | Meaning |
+| --- | --- |
+| C001 | Syntax |
+| C002 | Unknown name |
+| C003 | Wrong type |
+| C004 | `match` or `catch` misses a case |
+| C005 | Error not declared |
+| C006 | Error not handled |
+| C007 | Effect not declared |
+| C008 | Declared effect or error never used |
+| C009 | A name changes that is no `var` and no `edit` parameter |
+| C010 | Name already used, or case repeated |
+| C011 | A path has no `return` |
+| C012 | Contract prints, can fail or changes a value. Call another function. |
+| C013 | Type contains itself, is too large or too deep |
+| C014 | Clause in the wrong order |
+| C015 | Bad or missing `main` |
+| C016 | An owned value would be copied silently |
+| C017 | Used after `take`, or an `edit` parameter has no value at a way out |
+| C018 | One expression looks at a value and takes or edits it, or a `match` case changes what it looks at |
+| C021 | `read`, `edit` or `take` is missing or wrong |
+| R001 | `Int` overflow |
+| R002 | `Int` division by zero |
+| R003 | Index out of range |
+| R004 | `Float` does not fit in an `Int` |
+| R006 | Calls nested too deeply |
+| R008 | No more memory, only in a native program |
+| R012 | `requires` broken |
+| R013 | `ensures` broken |
+| R014 | `example` broken |
+| N001 | Input did not finish. Correct, limit or ignore the loop. |
+| N002 | Most inputs broke `requires`. Add an `example`. |
+| N003 | Slow function, so fewer inputs ran. Ignore it. |
