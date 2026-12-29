@@ -1160,7 +1160,9 @@ impl<'a> Parser<'a> {
         if !is_edit {
             return self.expr();
         }
-        if !self.in_example && !self.is_name(1) {
+        // `edit list` alone gets the report about the name `list`.
+        let is_list = self.peek_at(1) == Some(&T::List) && matches!(self.peek_at(2), Some(T::LBracket | T::Lt));
+        if !self.in_example && (is_list || !self.is_name(1)) {
             return Err(misplaced_edit(self.here(), STORE_FOR_EDIT));
         }
         let start = self.start();

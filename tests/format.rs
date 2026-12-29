@@ -561,7 +561,7 @@ fn random_expressions_keep_their_meaning() {
     for n in 0..900 {
         let marked = random_wrapped(&mut r);
         let example = |e: &str| {
-            format!("fn f() example g(match m(1) {{ E.A {{ x, y }} => {e}, _ => h({e}), }}, h() catch {{ E.B {{ z }} => {e}, _ => 2, }}) == ({e}) {{ }}")
+            format!("fn f() example g(match m(1) {{ E.A {{ x, y }} => {e}, _ => h({e}), }}, h() catch {{ E.B {{ z }} => {e}, _ => 2, }}, edit -({e}), edit [{e}, {e}], edit list [{e}]) == ({e}) {{ }}")
         };
         let as_name = marked.replace(MARK, "edit");
         let e = &as_name;

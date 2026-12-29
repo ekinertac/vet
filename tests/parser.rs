@@ -719,6 +719,8 @@ fn an_example_reads_no_value_named_edit() {
         let r = assert_c001(&format!("fn f() example {call} == 1 {{ }}"));
         assert_eq!((r.message.as_str(), r.fix.as_deref()), (message, Some(fix)), "{call}");
     }
+    // The programs after this fix.
+    ok("fn f() example g(edit [1, 2], edit -5) == 1 { }");
     let text = "fn f() example g(match a { E.A { edit } => 1, }) == 2 { }";
     let at = errs(text)[0].at;
     assert_eq!(&text[at.start as usize..at.end as usize], "edit");
@@ -747,6 +749,8 @@ fn types_in_comparisons_do_not_depend_on_parentheses() {
         let r = errs(&format!("fn f() {{ let x = {text}; }}"));
         assert_eq!(r.len(), 1, "{text}");
         assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", "`Int` is a type, not a value", Some("compare with a value")), "{text}");
+        // The program after the fix.
+        ok(&format!("fn f() {{ let x = {}; }}", text.replace("Int", "limit")));
     }
 }
 
@@ -823,6 +827,8 @@ fn modes_in_wrong_places() {
         ("fn f() { g(edit \"a\"); }", edit, store, "fn f() { var a = \"a\"; g(edit a); }"),
         ("fn f() { g(edit [1, 2]); }", edit, store, "fn f() { var a = [1, 2]; g(edit a); }"),
         ("fn f() { g(edit [0; 3]); }", edit, store, "fn f() { var a = [0; 3]; g(edit a); }"),
+        ("fn f() { g(edit list [1, 2]); }", edit, store, "fn f() { var a = list [1, 2]; g(edit a); }"),
+        ("fn f() { g(edit list<Int> []); }", edit, store, "fn f() { var a = list<Int> []; g(edit a); }"),
         ("fn f() { g(edit []); }", edit, store, "fn f() { var a = list []; g(edit a); }"),
     ]);
 }
