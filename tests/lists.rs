@@ -1194,6 +1194,154 @@ fn parts_in_contracts() {
     assert!(err.starts_with("error R012: contract broken: len(t) > 0 && byte_at(t, 0) == ' '\n"), "{err}");
 }
 
+// ---------------------------------------------------------------- Option
+
+/// Needs no word anywhere, because nothing in it is owned.
+#[test]
+fn option_of_int_is_plain() {
+    let out = prints(
+        "option-int",
+        "struct Point {\n  x: Int,\n  y: Int,\n}\nfn find(numbers: [Int; 4], wanted: Int) -> Option<Int>\n  example find([1, 2, 3, 4], 9) == Option.None\n  example find([1, 2, 3, 4], 2) == (Option.Some { value: 1 })\n{\n  \
+         for i in 0..len(numbers) {\n    if numbers[i] == wanted {\n      return Option.Some { value: i };\n    }\n  }\n  return Option.None;\n}\n\
+         fn or(o: Option<Int>, other: Int) -> Int {\n  return match o {\n    Option.Some { value } => value,\n    Option.None => other,\n  };\n}\n\
+         fn clear(edit o: Option<Int>) -> Bool {\n  let had = o != Option.None;\n  o = Option.None;\n  return had;\n}\n\
+         fn far(p: Point) -> Option<Point> {\n  if p.x > 5 {\n    return Option.Some { value: p };\n  }\n  return Option.None;\n}\n",
+        "  let numbers = [5, 6, 7, 8];\n  print(or(find(numbers, 7), -1));\n  print(or(find(numbers, 9), -1));\n  var best = Option<Int>.None;\n  \
+         for i in 0..4 {\n    match best {\n      Option.None => {\n        best = Option.Some { value: numbers[i] };\n      }\n      Option.Some { value } => {\n        best = Option.Some { value: value * 10 };\n      }\n    }\n  }\n  \
+         let kept = best;\n  print(or(best, 0));\n  print(kept == best);\n  print(or(best, 0) + or(kept, 0) - or(Option.None, 9));\n  print(clear(edit best));\n  print(clear(edit best));\n  print(kept == best);\n  \
+         let all = [Option.Some { value: 1.5 }, Option.None, Option<Float>.Some { value: 2.0 }];\n  print(all[0] == all[2]);\n  print(all[1] == Option.None);\n  \
+         match far(Point { x: 6, y: 7 }) {\n    Option.Some { value } => {\n      print(value.y);\n    }\n    Option.None => {\n      print(0);\n    }\n  }\n  print(far(Point { x: 1, y: 1 }) == Option.None);",
+    );
+    assert_eq!(out, "2\n-1\n5000\ntrue\n9991\ntrue\nfalse\nfalse\nfalse\ntrue\n7\ntrue\n");
+}
+
+/// Functions on texts that can be missing.
+const OPTIONS: &str = "\
+fn wrap(n: Int) -> Option<Text> {
+  if n < 0 {
+    return Option.None;
+  }
+  return Option.Some { value: to_text(n) };
+}
+
+fn pass(take o: Option<Text>) -> Option<Text> {
+  return take o;
+}
+
+fn or_empty(take o: Option<Text>) -> Text {
+  return match take o {
+    Option.Some { value } => take value,
+    Option.None => \"\",
+  };
+}
+
+fn size(read o: Option<Text>) -> Int {
+  return match o {
+    Option.Some { value } => len(value),
+    Option.None => -1,
+  };
+}
+
+fn wrap_risky(n: Int) -> Option<Text>
+  errors E
+{
+  return Option.Some { value: risky(n)? };
+}
+
+";
+
+#[test]
+fn option_of_text_is_owned() {
+    let options = |name: &str, body: &str| prints(name, OPTIONS, body);
+    let out = options(
+        "option-text",
+        "  let a = wrap(12);\n  let b = wrap(-1);\n  print(size(a));\n  print(size(b));\n  print(size(wrap(345)));\n  print(a == wrap(12));\n  print(a == b);\n  \
+         var c = copy(a);\n  c = pass(pass(take c));\n  print(or_empty(take c));\n  c = Option.None;\n  print(size(c));\n  c = Option.Some { value: to_text(1.5) };\n  \
+         print(or_empty(copy(c)));\n  wrap(7);\n  wrap(8) == c;\n  print(or_empty(pass(take a)));\n  print(or_empty(take b) == \"\");"
+            .replace("  wrap(8) == c;\n", "")
+            .as_str(),
+    );
+    assert_eq!(out, "2\n-1\n3\ntrue\nfalse\n12\n-1\n1.5\n12\ntrue\n");
+    // The new value is built from the old one, and a case gives the variable a new value
+    // while its names still have the text of the old one.
+    let out = options(
+        "option-renew",
+        "  var x = wrap(5);\n  x = match take x {\n    Option.Some { value } => Option.Some { value: same(take value) },\n    Option.None => Option.None,\n  };\n  print(size(x));\n  \
+         match take x {\n    Option.Some { value } => {\n      x = wrap(len(value) + 98);\n      print(value);\n    }\n    Option.None => {\n      x = Option.None;\n    }\n  }\n  print(size(x));\n  \
+         match take x {\n    _ => {\n      x = wrap(1234);\n    }\n  }\n  print(size(x));\n  x = pass(match x {\n    Option.Some { value } => Option.Some { value: copy(value) },\n    Option.None => wrap(3),\n  });\n  print(size(x));\n  \
+         for i in 0..3 {\n    match wrap(i - 1) {\n      Option.Some { value } => {\n        if i == 2 {\n          break;\n        }\n        print(value);\n        continue;\n      }\n      _ => {\n        print(i);\n      }\n    }\n  }",
+    );
+    assert_eq!(out, "1\n5\n2\n4\n4\n0\n0\n");
+    // Errors, with a half built value and with a `catch` that gives one.
+    let out = options(
+        "option-errors",
+        "  for n in 1..5 {\n    let got = wrap_risky(n) catch {\n      E.Stop { at } => match at {\n        3 => Option.None,\n        _ => Option.Some { value: to_text(at * 11111) },\n      },\n    };\n    print(size(got));\n    print(or_empty(take got));\n  }",
+    );
+    assert_eq!(out, "3\n100\n3\n200\n-1\n\n5\n44444\n");
+}
+
+#[test]
+fn option_in_a_struct_and_as_a_result() {
+    let functions = format!("{OPTIONS}{}", "\
+        struct Person {\n  name: Text,\n  title: Option<Text>,\n  age: Option<Int>,\n}\nenum Entry {\n  Free,\n  Used { by: Option<Person> },\n}\n\
+        fn person(n: Int) -> Person {\n  return Person { name: to_text(n), title: wrap(n - 5), age: Option.Some { value: n } };\n}\n\
+        fn entry(n: Int) -> Entry {\n  return match n > 0 {\n    true => Entry.Used { by: Option.Some { value: person(n) } },\n    false => Entry.Used { by: Option.None },\n  };\n}\n\
+        fn shown(read p: Person) -> Text {\n  var out = copy(p.name);\n  match p.title {\n    Option.Some { value } => {\n      append(edit out, value);\n    }\n    Option.None => {\n      append(edit out, \"-\");\n    }\n  }\n  \
+        match p.age {\n    Option.Some { value } => {\n      append(edit out, to_text(value));\n    }\n    Option.None => {\n    }\n  }\n  return take out;\n}\n");
+    let out = prints(
+        "option-struct",
+        &functions,
+        "  var a = person(7);\n  print(shown(a));\n  print(shown(person(3)));\n  a.title = Option.None;\n  a.age = Option.None;\n  print(shown(a));\n  a.title = Option.Some { value: copy(a.name) };\n  print(shown(a));\n  \
+         print(person(8).title == wrap(3));\n  print(person(8).age == Option.None);\n  let title = copy(person(9).title);\n  print(size(title));\n  \
+         for n in 0..2 {\n    match entry(n * 9) {\n      Entry.Used { by } => {\n        match take by {\n          Option.Some { value } => {\n            print(shown(value));\n          }\n          Option.None => {\n            print(\"nobody\");\n          }\n        }\n      }\n      Entry.Free => {\n      }\n    }\n  }\n  \
+         var row = [wrap(1), Option.None, wrap(22)];\n  row[1] = pass(copy(row[2]));\n  row[0] = Option.None;\n  print(size(row[0]) + size(row[1]) * 10 + size(row[2]) * 100);",
+    );
+    assert_eq!(out, "727\n3-3\n7-\n77\ntrue\nfalse\n1\nnobody\n949\n219\n");
+}
+
+/// Two patterns cannot bind `value` in the same place, so a function looks into the inner
+/// one.
+#[test]
+fn option_of_an_option() {
+    let functions = format!("{OPTIONS}{}", "\
+        fn nest(n: Int) -> Option<Option<Text>> {\n  if n == 0 {\n    return Option.None;\n  }\n  return Option.Some { value: wrap(n) };\n}\n\
+        fn depth(read o: Option<Option<Text>>) -> Int {\n  return match o {\n    Option.None => 0,\n    Option.Some { value } => size(value) + 2,\n  };\n}\n\
+        fn flat(take o: Option<Option<Text>>) -> Option<Text> {\n  return match take o {\n    Option.None => Option.None,\n    Option.Some { value } => take value,\n  };\n}\n");
+    let out = prints(
+        "option-option",
+        &functions,
+        "  for n in -1..2 {\n    print(depth(nest(n)));\n    print(or_empty(flat(nest(n))));\n  }\n  var a = nest(44);\n  let b = copy(a);\n  print(a == b);\n  a = Option.Some { value: Option.None };\n  print(a == b);\n  print(a == Option.None);\n  \
+         print(a == (Option.Some { value: Option.None }));\n  print(depth(a));\n  a = Option.Some { value: flat(take a) };\n  print(depth(a));\n  a = nest(5);\n  match take a {\n    Option.Some { value } => {\n      a = Option.Some { value: pass(take value) };\n    }\n    _ => {\n      a = Option.None;\n    }\n  }\n  print(depth(a));\n  \
+         let c = Option<Option<Int>>.Some { value: Option.Some { value: 3 } };\n  print(c == (Option.Some { value: Option.None }));",
+    );
+    assert_eq!(out, "1\n\n0\n\n3\n1\ntrue\nfalse\nfalse\ntrue\n1\n1\n3\nfalse\n");
+}
+
+/// The type names `Option<..>` have characters that no C name can have, and a program can
+/// have types and names that look like what a compiler would make of them.
+#[test]
+fn types_with_similar_names_are_safe_in_c() {
+    let code = "struct Option_Int {\n  value: Option<Int>,\n}\nstruct Option_Option_Int {\n  value: Option<Option<Int>>,\n}\nenum T5_Option {\n  None,\n  Some { value: Option<[Int; 2]> },\n}\n\
+        struct Some {\n  None: Option<[Option<Int>; 2]>,\n}\nfn Option_(a: Option<Option_Int>, b: Option<T5_Option>, c: Option<Some>) -> Int {\n  var n = 0;\n  if a == Option.None {\n    n = n + 1;\n  }\n  if b == Option.None {\n    n = n + 10;\n  }\n  if c == Option.None {\n    n = n + 100;\n  }\n  return n;\n}\n";
+    let out = prints(
+        "option-names",
+        code,
+        "  let two = [1, 2];\n  let a = Option_Int { value: Option.Some { value: 3 } };\n  let b = T5_Option.Some { value: Option.Some { value: two } };\n  let c = Some { None: Option.Some { value: [Option.None, Option.Some { value: 4 }] } };\n  \
+         print(Option_(Option.Some { value: a }, Option.None, Option.Some { value: c }));\n  print(Option_(Option.None, Option.Some { value: b }, Option.None));\n  let d = Option_Option_Int { value: Option.Some { value: a.value } };\n  print(d.value == Option.None);\n  print(b == T5_Option.None);",
+    );
+    assert_eq!(out, "10\n101\nfalse\nfalse\n");
+}
+
+/// A report writes a value as the source does, and both engines agree.
+#[test]
+fn a_report_shows_an_option() {
+    let code = "pub fn first(read name: Option<Text>, age: Option<Int>) -> Int\n  requires name != Option.None || age == Option.None\n{\n  return 1;\n}\npub fn last(read name: Option<Text>, age: Option<Int>) -> Int\n  requires name == Option.None || age != Option.None\n{\n  return 1;\n}\n";
+    let err = report("option-report", &format!("{code}{}", main_with("  print(first(Option.None, Option.Some { value: 5 }));")));
+    assert!(err.contains("  value     name = Option.None\n  value     age = Option.Some { value: 5 }\n"), "{err}");
+    let err = report("option-report-text", &format!("{code}{}", main_with("  print(last(Option.Some { value: to_text(5) }, Option.None));")));
+    assert!(err.contains("  value     name = Option.Some { value: \"5\" }\n  value     age = Option.None\n"), "{err}");
+}
+
 /// Only a native program can get R008: the interpreter stops at its step limit.
 #[test]
 fn no_memory_is_r008() {

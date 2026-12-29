@@ -261,7 +261,9 @@ impl<'a> Emitter<'a> {
             Ty::Unit => "void".to_string(),
             Ty::Array { .. } => format!("T{ty}"),
             Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].name),
-            Ty::Enum(e) | Ty::Error(e) => format!("T{ty}_{}", self.p.enums[e as usize].name),
+            // No C name can have the `<` of `Option<Int>`, and the number already tells the
+            // copies apart.
+            Ty::Enum(e) | Ty::Error(e) => format!("T{ty}_{}", self.p.enums[e as usize].plain_name()),
         }
     }
 
@@ -462,7 +464,7 @@ impl<'a> Emitter<'a> {
                 let def = &p.enums[e as usize];
                 self.open(&format!("switch ({x}.tag) {{"));
                 for (i, v) in def.variants.iter().enumerate() {
-                    let name = format!("{}.{}", def.name, v.name);
+                    let name = format!("{}.{}", def.plain_name(), v.name);
                     self.open(&format!("case {i}:"));
                     if v.fields.is_empty() {
                         self.line(&format!("vet_err({});", sized(&name)));

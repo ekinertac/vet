@@ -720,19 +720,14 @@ fn new_forms_are_refused() {
         ("fn f(a: List<Int>) {\n}\n", 1, "lists"),
         ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
         ("fn f(a: List) {\n}\n", 1, "lists"),
-        ("fn f() -> Option<Int> {\n  while true {\n  }\n}\n", 1, "`Option`"),
+        ("fn f(a: Option<List<Int>>) {\n}\n", 1, "lists"),
         ("fn f(edit n: Int) {\n  var m = n;\n  push(edit m, 1);\n}\n", 3, "function `push`"),
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
         ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
         ("fn f(read t: Text) {\n  match t {\n    \"a\" => {\n    }\n    _ => {\n    }\n  }\n}\n", 2, "`match` on a text"),
         ("fn f(read t: Text) -> Int {\n  return match t {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 2, "`match` on a text"),
-        ("fn f() {\n  let a = Option.None;\n}\n", 2, "`Option`"),
-        ("fn f() {\n  let a = Option<Int>.None;\n}\n", 2, "`Option`"),
-        ("fn f() {\n  let a = Option.Some { value: 1 };\n}\n", 2, "`Option`"),
-        ("fn f() {\n  let a = Option<Int>.Some { value: 1 };\n}\n", 2, "`Option`"),
         ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
-        ("fn f(n: Int) {\n  match n {\n    Option.Some { value } => {\n      let a = value;\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`Option`"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
         ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
         ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0);\n}\n", 2, "function `pop`"),
@@ -740,8 +735,8 @@ fn new_forms_are_refused() {
         let r = errs(text);
         let found = r.iter().find(|r| r.message == format!("this version of Vet has no {what} yet")).unwrap_or_else(|| panic!("{r:#?}\n{text}"));
         assert_eq!((found.code, Source::new("t.vet", text).line_col(found.at.start).0), ("C001", line), "{text}");
-        // Two texts hold more than one form.
-        let forms = if text.contains("Option<List") || text.contains("remove") { 2 } else { 1 };
+        // One text holds more than one form.
+        let forms = if text.contains("remove") { 2 } else { 1 };
         assert_eq!(r.len(), forms, "{r:#?}\n{text}");
         // The whole command: exit code 1, and the later stages do not run.
         let file = std::env::temp_dir().join(format!("vet-new-forms-{}.vet", std::process::id()));
@@ -780,6 +775,229 @@ fn only_generic_types_take_types() {
         ok(&format!("{types}{right}"));
     }
     one("fn f(a: Pear<Int>) {\n}\n", "C002", 1);
+}
+
+// ---------------------------------------------------------------- Option
+
+const NO_TYPE: &str = "the type of `Option.None` is not known here";
+const WITH_TYPE: &str = "write `Option<Int>.None` with the right type";
+
+/// A row is a statement in a function with these parameters, the only report for it, and
+/// the statement after the fix, which must compile.
+fn option_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
+    let around = |s: &str| {
+        format!(
+            "struct P {{ x: Int, o: Option<Int> }}\nerror Stop {{ A }}\nfn find(n: Int) -> Option<Int> {{\n  return Option.Some {{ value: n }};\n}}\nfn text(n: Int) -> Option<Text> {{\n  return Option.Some {{ value: to_text(n) }};\n}}\n\
+             fn use(o: Option<Int>) {{\n}}\nfn own(take o: Option<Text>) {{\n}}\nfn int(n: Int) {{\n}}\nfn look(read t: Text) {{\n}}\nfn eat(take t: Text) {{\n}}\n\
+             fn f(n: Int, b: Bool, opt: Option<Int>, take name: Text, take title: Option<Text>, read seen: Option<Text>) -> Int\n  effects Console\n{{\n  var o = opt;\n  var p = P {{ x: n, o: opt }};\n{s}\n  print(o == p.o);\n  return 1;\n}}\n"
+        )
+    };
+    for (wrong, code, message, fix, right) in rows {
+        let text = around(wrong);
+        let r = parse(&Source::new("t.vet", &text)).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [(*code, *message, *fix)], "{wrong}");
+        ok(&around(right));
+    }
+}
+
+#[test]
+fn none_gets_its_type_from_its_position() {
+    ok("struct P { o: Option<Int> }\nenum E { A { o: Option<Option<Int>> } }\nfn use(o: Option<Int>, n: Int) -> Option<Int>\n  requires o != Option.None\n  ensures result == Option.None || n > 0\n  example use(Option.Some { value: 1 }, 1) == Option.None\n{\n  \
+        var a = o;\n  a = Option.None;\n  var p = P { o: Option.None };\n  p.o = Option.None;\n  let e = E.A { o: Option.Some { value: Option.None } };\n  var all = [a, Option.None];\n  all[0] = Option.None;\n  let c = [a; 3];\n  \
+        a = match n {\n    0 => Option.None,\n    _ => match n > 1 {\n      true => Option.None,\n      false => o,\n    },\n  };\n  let d = match n {\n    0 => o,\n    _ => Option.None,\n  };\n  \
+        if a == Option.None && n > 1 {\n    return use(Option.None, 1);\n  }\n  return Option.None;\n}\n");
+    let r = one("fn f() {\n  let a = Option.None;\n}\n", "C019", 2);
+    assert_eq!((r.message.as_str(), r.fix.as_deref()), (NO_TYPE, Some(WITH_TYPE)));
+    option_fixes(&[
+        ("  var best = Option.None;\n  best = opt;", "C019", NO_TYPE, WITH_TYPE, "  var best = Option<Int>.None;\n  best = opt;"),
+        ("  let a = Option.Some { value: Option.None };", "C019", NO_TYPE, WITH_TYPE, "  let a = Option.Some { value: Option<Int>.None };"),
+        ("  let a = [Option.None, opt, Option.None];", "C019", NO_TYPE, WITH_TYPE, "  let a = [Option<Int>.None, opt, Option.None];"),
+        ("  let a = [Option.None, Option.None];", "C019", NO_TYPE, WITH_TYPE, "  let a = [Option<Int>.None, Option.None];"),
+        ("  let a = [Option.None; 2];", "C019", NO_TYPE, WITH_TYPE, "  let a = [Option<Int>.None; 2];"),
+        // The type goes from the left to the right.
+        ("  let a = Option.None == opt;", "C019", NO_TYPE, WITH_TYPE, "  let a = Option<Int>.None == opt;"),
+        ("  let a = match n {\n    0 => Option.None,\n    _ => opt,\n  };", "C019", NO_TYPE, WITH_TYPE, "  let a = match n {\n    0 => Option<Int>.None,\n    _ => opt,\n  };"),
+    ]);
+    // Rust takes the value out of an `Option` with `?`.
+    let r = errs("fn find() -> Option<Int> {\n  return Option.None;\n}\nfn f() -> Int {\n  return find()?;\n}\n");
+    let fixes: Vec<_> = r.iter().filter_map(|r| r.fix.as_deref()).collect();
+    assert_eq!(fixes, ["write `match find() { Option.Some { value } => value, Option.None => .. }`", "remove the `?`"]);
+    // One mistake gives one report: these positions have no type because of another one.
+    one("fn f(o: Pear) {\n  g(Option.None);\n}\nfn g(o: Pear) {\n}\n", "C002", 1);
+    one("fn f() {\n  h(Option.None);\n}\n", "C002", 2);
+    one("fn f() {\n  let a = b == Option.None;\n}\n", "C002", 2);
+}
+
+#[test]
+fn option_needs_one_type() {
+    let fix = "write `Option<Int>` with the right type";
+    for (ty, found) in [("Option", 0), ("Option<Int, Int>", 2)] {
+        let r = one(&format!("fn f(a: {ty}) {{\n}}\n"), "C003", 1);
+        assert_eq!((r.message, r.fix.as_deref()), (format!("`Option` needs one type, found {found}"), Some(fix)));
+    }
+    one("fn f() {\n  let a = Option<Int, Int>.None;\n}\n", "C003", 2);
+    one("fn f(a: Option<Pear>) {\n}\n", "C002", 1);
+    let p = ok("fn f(a: Option<Int>, b: Option<Int>, c: Option<Option<Int>>) -> Option<Int> {\n  return Option.Some { value: 1 };\n}\n");
+    let f = &p.funcs[0];
+    assert_eq!((f.params[0].ty, f.params[0].ty), (f.params[1].ty, f.ret));
+    assert_eq!((p.enums.len(), p.type_name(f.params[2].ty).as_str()), (2, "Option<Option<Int>>"));
+}
+
+/// An old program keeps the numbers of its types.
+#[test]
+fn option_has_no_number_until_a_program_uses_it() {
+    assert!(ok(SAMPLE).enums.len() == 1 && ok("fn f() {\n}\n").types.len() == 5);
+}
+
+#[test]
+fn type_that_contains_itself_through_option() {
+    let r = one("struct Node {\n  size: Int,\n  next: Option<Node>,\n}\n", "C013", 3);
+    assert_eq!(r.message, "`Node` contains itself: Node -> Node");
+    // Another type uses `Option<Node>` first, and the report is still at the field that must change.
+    one("struct Tree {\n  root: Node,\n}\nstruct Row {\n  first: Option<Node>,\n}\nstruct Node {\n  next: [Option<Option<Node>>; 2],\n}\n", "C013", 8);
+    let r = one("struct A {\n  b: Option<B>,\n}\nenum B {\n  C { a: Option<A> },\n}\n", "C013", 5);
+    assert_eq!(r.message, "`A` contains itself: A -> B -> A");
+    // The other limits of a type count too, also for a type that only a value has.
+    one("struct S {\n  a: Option<[Int; 131072]>,\n}\n", "C013", 2);
+    one("fn f(a: Option<[Int; 131072]>) {\n}\n", "C013", 1);
+    one("fn f(a: [Int; 131072]) {\n  let b = Option.Some { value: a };\n}\n", "C013", 2);
+    ok("fn f(a: [Int; 131071]) {\n  let b = Option.Some { value: a };\n}\n");
+    let deep: String = (1..250).map(|i| format!("  let a{i} = Option.Some {{ value: a{} }};\n", i - 1)).collect();
+    one(&format!("fn f(a0: Int) {{\n{deep}}}\n"), "C013", 201);
+}
+
+#[test]
+fn patterns_of_an_option() {
+    let missing = "this `match` misses `Option.None`";
+    let add = "add `Option.None => { .. }`, or `_ => { .. }` for all other cases";
+    let nested = "move the inner `match` into a function: two patterns cannot both bind `value` in one place";
+    option_fixes(&[
+        ("  match opt {\n    Option.Some { value } => {\n      int(value);\n    }\n  }", "C004", missing, add, "  match opt {\n    Option.Some { value } => {\n      int(value);\n    }\n    Option.None => {\n    }\n  }"),
+        ("  match n {\n    Option.None => {\n    }\n    _ => {\n    }\n  }", "C003", "this `match` is on `Int`, but the case is a variant of `Option`", "", "  match n {\n    0 => {\n    }\n    _ => {\n    }\n  }"),
+        ("  match opt {\n    Option.Nothing => {\n    }\n    _ => {\n    }\n  }", "C002", "`Option` has no variant `Nothing`", "the variants are `None`, `Some`", "  match opt {\n    Option.None => {\n    }\n    _ => {\n    }\n  }"),
+        ("  match opt {\n    Option.Some { it } => {\n    }\n    _ => {\n    }\n  }", "C002", "`Option.Some` has no field `it`", "the fields are `value`", "  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }"),
+        ("  match opt {\n    Option.None => {\n    }\n    Option.None => {\n    }\n    _ => {\n    }\n  }", "C010", "the case `Option.None` appears twice", "remove one of the two cases", "  match opt {\n    Option.None => {\n    }\n    _ => {\n    }\n  }"),
+        (
+            "  match opt {\n    Option.Some { value } => {\n      match find(value) {\n        Option.Some { value } => {\n        }\n        _ => {\n        }\n      }\n    }\n    _ => {\n    }\n  }",
+            "C010",
+            "the name `value` is already used on line 25",
+            nested,
+            "  match opt {\n    Option.Some { value } => {\n      use(find(value));\n    }\n    _ => {\n    }\n  }",
+        ),
+        (
+            "  let value = 1;\n  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }",
+            "C010",
+            "the name `value` is already used on line 24",
+            "a pattern uses the name of the field, so rename the other one",
+            "  let first = 1;\n  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }",
+        ),
+    ]);
+    one("error E {\n  A,\n}\nfn f()\n  errors E\n{\n  fail E.A;\n}\nfn g() {\n  f() catch {\n    Option.None => g(),\n    _ => g(),\n  };\n}\n", "C003", 11);
+    one("fn f() -> Int\n  example f() fails Option.None\n{\n  return 1;\n}\n", "C003", 2);
+}
+
+/// What agents write from other languages. Each fix gives a program that compiles.
+#[test]
+fn options_of_other_languages() {
+    let get = "write `match opt { Option.Some { value } => value, Option.None => .. }`";
+    let only = "only a function name can be called";
+    let missing = "if this can be missing, give it the type `Option<Int>` and write `Option.None`";
+    let int = |fix: &'static str| ("C003", "expected `Int`, found `Option<Int>`", fix);
+    let wrap = |fix: &'static str| ("C003", "expected `Option<Int>`, found `Int`", fix);
+    let (take_out, wrap_n) = (int(get), wrap("write `Option.Some { value: n }`"));
+    option_fixes(&[
+        ("  o = Some(n);", "C002", "unknown function `Some`", "write `Option.Some { value: n }`", "  o = Option.Some { value: n };"),
+        ("  let a = Some(n + 1);", "C002", "unknown function `Some`", "write `Option.Some { value: n + 1 }`", "  let a = Option.Some { value: n + 1 };"),
+        ("  if o == Some(n) {\n  }", "C002", "unknown function `Some`", "write `(Option.Some { value: n })`", "  if o == (Option.Some { value: n }) {\n  }"),
+        ("  if (o == Some(n)) {\n  }", "C002", "unknown function `Some`", "write `(Option.Some { value: n })`", "  if (o == (Option.Some { value: n })) {\n  }"),
+        ("  own(Some(take name));", "C002", "unknown function `Some`", "write `Option.Some { value: take name }`", "  own(Option.Some { value: take name });"),
+        ("  own(Some(name));", "C002", "unknown function `Some`", "write `Option.Some { value: take name }`, or `copy(name)` there to keep `name`", "  own(Option.Some { value: take name });"),
+        ("  let a = Some { value: n };", "C002", "unknown type `Some`", "write `Option.Some { .. }`", "  let a = Option.Some { value: n };"),
+        ("  o = None;", "C002", "unknown name `None`", "write `Option.None`", "  o = Option.None;"),
+        ("  o = null;", "C002", "unknown name `null`", "write `Option.None`", "  o = Option.None;"),
+        ("  if o == nil {\n  }", "C002", "unknown name `nil`", "write `Option.None`", "  if o == Option.None {\n  }"),
+        ("  let a = None;", "C002", "unknown name `None`", WITH_TYPE, "  let a = Option<Int>.None;"),
+        ("  int(null);", "C002", "unknown name `null`", missing, "  use(Option.None);"),
+        ("  int(Option.None);", "C003", "expected `Int`, found `Option.None`", missing, "  use(Option.None);"),
+        // Values without the wrapper, and with one too much.
+        ("  o = n;", wrap_n.0, wrap_n.1, wrap_n.2, "  o = Option.Some { value: n };"),
+        ("  own(name);", "C003", "expected `Option<Text>`, found `Text`", "write `Option.Some { value: take name }`, or `copy(name)` there to keep `name`", "  own(Option.Some { value: take name });"),
+        ("  own(\"a\");", "C003", "expected `Option<Text>`, found `Text`", "write `Option.Some { value: \"a\" }`", "  own(Option.Some { value: \"a\" });"),
+        ("  if o == n {\n  }", "C003", "`==` needs the same type on both sides, found `Option<Int>` and `Int`", "write `(Option.Some { value: n })`", "  if o == (Option.Some { value: n }) {\n  }"),
+        ("  let a = title == name;", "C003", "`==` needs the same type on both sides, found `Option<Text>` and `Text`", "write `(Option.Some { value: copy(name) })`", "  let a = title == (Option.Some { value: copy(name) });"),
+        ("  int(opt);", take_out.0, take_out.1, take_out.2, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
+        ("  let a = opt + 1;", "C003", "`+` needs the same type on both sides, found `Option<Int>` and `Int`", get, "  let a = match opt { Option.Some { value } => value, Option.None => 0 } + 1;"),
+        ("  print(find(1));", "C003", "`print` takes an `Int`, a `Float`, a `Bool` or a text, not `Option<Int>`", "write `match find(1) { Option.Some { value } => value, Option.None => .. }`", "  print(match find(1) { Option.Some { value } => value, Option.None => 0 });"),
+        ("  print(title);", "C003", "`print` takes an `Int`, a `Float`, a `Bool` or a text, not `Option<Text>`", "write `match title { Option.Some { value } => copy(value), Option.None => .. }`", "  print(match title { Option.Some { value } => copy(value), Option.None => \"\" });"),
+        ("  eat(text(1));", "C003", "expected `Text`, found `Option<Text>`", "write `match text(1) { Option.Some { value } => take value, Option.None => .. }`", "  eat(match text(1) { Option.Some { value } => take value, Option.None => \"\" });"),
+        ("  if opt {\n  }", "C003", "expected `Bool`, found `Option<Int>`", "write `opt != Option.None`", "  if opt != Option.None {\n  }"),
+        ("  if !opt {\n  }", "C003", "expected `Bool`, found `Option<Int>`", "write `(opt != Option.None)`", "  if !(opt != Option.None) {\n  }"),
+        // Methods.
+        ("  int(opt.unwrap());", "C001", only, get, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
+        ("  int(opt.expect(\"no\"));", "C001", only, get, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
+        ("  int(opt.unwrap_or(n + 1));", "C001", only, "write `match opt { Option.Some { value } => value, Option.None => n + 1 }`", "  int(match opt { Option.Some { value } => value, Option.None => n + 1 });"),
+        ("  let a = opt.is_some();", "C001", only, "write `opt != Option.None`", "  let a = opt != Option.None;"),
+        ("  if title.is_none() && b {\n  }", "C001", only, "write `title == Option.None`", "  if title == Option.None && b {\n  }"),
+        ("  if !opt.is_some() {\n  }", "C001", only, "write `(opt != Option.None)`", "  if !(opt != Option.None) {\n  }"),
+        ("  let a = opt.is_some() == b;", "C001", only, "write `(opt != Option.None)`", "  let a = (opt != Option.None) == b;"),
+        // `::`.
+        ("  o = Option::Some(n);", "C001", "Vet has no `::`", "write `Option.Some { value: n }`", "  o = Option.Some { value: n };"),
+        ("  if o == Option::Some(find(1) == o) {\n  }", "C001", "Vet has no `::`", "write `(Option.Some { value: find(1) == o })`", "  if o == Option<Int>.None {\n  }"),
+        ("  o = Option::None;", "C001", "Vet has no `::`", "write `Option.None`", "  o = Option.None;"),
+        ("  let a = opt?;", "C003", "`?` must directly follow a call", get, "  let a = match opt { Option.Some { value } => value, Option.None => 0 };"),
+    ]);
+}
+
+/// The names in the cases are always `value`, so a fix for another name says that too.
+#[test]
+fn cases_of_an_option_from_other_languages() {
+    let on = |some: &str, none: &str, x: &str| format!("  match opt {{\n    {some} => {{\n      int({x});\n    }}\n    {none} => {{\n    }}\n  }}");
+    let right = on("Option.Some { value }", "Option.None", "value");
+    let not = "a case names the variant as `Type.Variant { field }`";
+    let rename = "write `Option.Some { value }`, and use `value` for `x` in this case";
+    let get = "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }`, and use `value` for `x`";
+    let rows = [
+        (on("Some(x)", "None", "x"), not, rename),
+        (on("Option.Some(x)", "Option.None", "x"), not, rename),
+        (on("Option::Some(x)", "Option::None", "x"), "Vet has no `::`", rename),
+        (on("Some(value)", "None", "value"), not, "write `Option.Some { value }`"),
+        (on("Some(_)", "_", "1"), not, "write `Option.Some`"),
+        (on("Some(1)", "_", "1"), not, "write `Option.Some { value }`, and test `value` inside the case"),
+        (on("Option.Some { value }", "None", "value"), not, "write `Option.None`"),
+        (on("Option.Some { value }", "null", "value"), not, "write `Option.None`"),
+        (on("Option.Some { value: x }", "Option.None", "x"), not, rename),
+        ("  if let Some(x) = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
+        ("  if let Option::Some(x) = opt {\n    int(x);\n  } else {\n  }".to_string(), "Vet has no `if let`", get),
+        ("  if let x = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
+        ("  if let Some(value) = opt {\n    int(value);\n  }".to_string(), "Vet has no `if let`", "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }`"),
+        ("  let Some(x) = opt else {\n    return 0;\n  };\n  int(x);".to_string(), "Vet has no `let` with a pattern", "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }` with the rest of the block in the first case, and use `value` for `x`"),
+        ("  if let P.A = p {\n  }".to_string(), "Vet has no `if let`", "write a `match`"),
+    ];
+    let rows: Vec<_> = rows.iter().map(|(wrong, message, fix)| (wrong.as_str(), "C001", *message, *fix, right.as_str())).collect();
+    option_fixes(&rows);
+    option_fixes(&[(
+        "  while let Some(x) = find(n) {\n    int(x);\n  }",
+        "C001",
+        "Vet has no `while let`",
+        "write `while true { match find(n) { Option.Some { value } => { .. } Option.None => { break; } } }`, and use `value` for `x`",
+        "  while true {\n    match find(n) {\n      Option.Some { value } => {\n        int(value);\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }",
+    )]);
+}
+
+#[test]
+fn option_types_of_other_languages() {
+    for (wrong, code, message, fix, right) in [
+        ("Int?", "C001", "Vet has no `?` after a type", "write `Option<Int>`", "Option<Int>"),
+        ("[Int; 2]?", "C001", "Vet has no `?` after a type", "write `Option<[Int; 2]>`", "Option<[Int; 2]>"),
+        ("Option<Int?>", "C001", "Vet has no `?` after a type", "write `Option<Int>`", "Option<Option<Int>>"),
+        ("Optional<Int>", "C002", "unknown type `Optional`", "write `Option<Int>`", "Option<Int>"),
+        ("Maybe", "C002", "unknown type `Maybe`", "write `Option<..>` with the type of the value", "Option<Int>"),
+    ] {
+        let of = |ty: &str| format!("struct S {{\n  a: {ty},\n}}\nfn f(a: {ty}) -> {ty} {{\n  return a;\n}}\n");
+        let r = parse(&Source::new("t.vet", &of(wrong))).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), (code, message, Some(fix)), "{wrong}");
+        ok(&of(right));
+    }
 }
 
 /// The names of the functions and types that come next, so that no program needs a
@@ -824,6 +1042,13 @@ const PARTS: &str = "struct S { name: Text } fn g(edit out: Text, read s: S, tak
     if next == \"a\" { out = copy(u); } else { append(edit out, to_text(len(u) + 1)); } \
     let b = byte_at(u, 0); let c = b; if c == '-' && next == \"-\" { return take u; } return take first; }";
 
+const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> } fn h(n: Int) -> Option<Int> { return Option.Some { value: n }; } \
+    fn g(edit out: Option<Text>, read s: S, take u: Option<Text>, n: Int) -> Option<Text> { \
+    var a = Option<Int>.None; let b = [h(n), Option.None, a]; a = Option.Some { value: n + 1 }; if a != Option.None && b[0] == a { out = copy(s.name); } \
+    match s.size { Option.Some { value } => { a = value; } Option.None => { out = Option.None; } } \
+    let c = match a { Option.Some { value } => value, Option.None => n }; \
+    return match take u { Option.Some { value } => Option.Some { value: take value }, Option.None => Option.Some { value: to_text(c) } }; }";
+
 /// Programs with up to three tokens replaced, removed, doubled or exchanged, through the
 /// whole checker: no panic, no endless search, and each refusal has a report in the text.
 /// A stack overflow ends the whole test binary, without a report of this test.
@@ -832,7 +1057,7 @@ fn changed_tokens_never_stop_the_checker() {
     let is_name = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
     let mut rng = Rng::new(1);
     let mut checked = 0;
-    for program in [CHARACTERS, PARTS] {
+    for program in [CHARACTERS, PARTS, OPTIONS] {
         ok(program);
         let tokens = vet::lexer::lex(&Source::new("t.vet", program)).tokens;
         let words: Vec<&str> = tokens.iter().map(|t| &program[t.span.start as usize..t.span.end as usize]).collect();

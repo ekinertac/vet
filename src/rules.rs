@@ -326,7 +326,7 @@ impl<'a> Rules<'a> {
             let def = &self.p.enums[*e as usize];
             for (v, variant) in def.variants.iter().enumerate() {
                 if !covered.contains(&(*e, v as u32)) {
-                    out.push(format!("{}.{}", def.name, variant.name));
+                    out.push(format!("{}.{}", def.plain_name(), variant.name));
                 }
             }
         }

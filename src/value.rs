@@ -205,7 +205,7 @@ fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut Strin
         (Value::Enum { variant, fields }, Ty::Enum(id) | Ty::Error(id)) => {
             let def = &p.enums[id as usize];
             let variant = &def.variants[*variant as usize];
-            out.push_str(&format!("{}.{}", def.name, variant.name));
+            out.push_str(&format!("{}.{}", def.plain_name(), variant.name));
             if !fields.is_empty() {
                 write_fields(p, &variant.fields, fields, left, out);
             }

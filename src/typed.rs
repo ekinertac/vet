@@ -94,13 +94,27 @@ pub struct StructDef {
     pub fields: Vec<FieldDef>,
 }
 
+/// A declared enum or error, or one copy of a generic enum for the types in `args`.
+/// Copies come after all declared ones.
 #[derive(Clone, Debug)]
 pub struct EnumDef {
+    /// With the types: `Option<Int>`.
     pub name: String,
+    /// Empty for a copy of `Option`, which is written nowhere. So are the spans in its
+    /// variants.
     pub span: Span,
     pub ty: TyId,
     pub is_error: bool,
+    /// Empty for an enum without type parameters. Never holds `UNKNOWN`.
+    pub args: Vec<TyId>,
     pub variants: Vec<VariantDef>,
+}
+
+impl EnumDef {
+    /// The name without types, as in `Option.None`: values and patterns have none.
+    pub fn plain_name(&self) -> &str {
+        self.name.split('<').next().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug)]

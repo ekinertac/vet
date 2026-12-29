@@ -44,6 +44,8 @@ use crate::report::Report;
 
 const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
+/// What other languages write for `Option.None`. They are free names in Vet.
+pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
 // Boxed so a `Result` stays small: debug builds keep one per recursion frame.
 type R<X> = Result<X, Box<Report>>;
@@ -109,6 +111,28 @@ enum NamePlace {
     Errors,
     /// A declaration or a field: always one name.
     Plain,
+}
+
+/// What a pattern such as `Some(x)` of other languages does with the value.
+#[derive(PartialEq)]
+enum Inside {
+    /// It has no name for it: `Some(_)`.
+    Nothing,
+    /// It names it `value`, as Vet does.
+    Value,
+    Name(String),
+    /// It tests it: `Some(1)`, `Some(None)`.
+    Test,
+}
+
+/// A variant of `Option`, as Vet or another language writes it.
+struct OptionPattern {
+    is_some: bool,
+    inside: Inside,
+    /// `Option.None` or `Option.Some { x }`. The type checker knows whether `x` is right.
+    is_right: bool,
+    /// The place behind it.
+    end: usize,
 }
 
 struct Parser<'a> {
@@ -333,6 +357,11 @@ impl<'a> Parser<'a> {
             (NamePlace::Errors | NamePlace::Plain, []) => "write one name without `::`".to_string(),
             // `::Red` alone does not say which type it belongs to.
             (NamePlace::Value, [name]) if !is_upper(name) || is_declared(name, is_item_start) => format!("write `{name}`"),
+            (NamePlace::Value, [.., "Option", "None"]) => "write `Option.None`".to_string(),
+            (NamePlace::Value, [.., "Option", "Some"]) => match self.in_parentheses(n) {
+                Some((value, _)) => self.some_of("Option", value),
+                None => "write `Option.Some { value: .. }`".to_string(),
+            },
             // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
             (NamePlace::Value, [.., ty, variant]) if has_variants(ty) && is_upper(variant) => {
                 if self.peek_at(n) == Some(&T::LParen) {
@@ -344,6 +373,143 @@ impl<'a> Parser<'a> {
             (NamePlace::Value, _) => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
         };
         Err(c001("Vet has no `::`".to_string(), at, Some(fix)))
+    }
+
+    /// The text between the `(` at `n` and its `)`, and the place behind.
+    fn in_parentheses(&self, n: usize) -> Option<(&str, usize)> {
+        if self.peek_at(n) != Some(&T::LParen) {
+            return None;
+        }
+        let mut open = 1;
+        let mut end = n + 1;
+        loop {
+            match self.peek_at(end)? {
+                T::LParen => open += 1,
+                T::RParen if open == 1 => break,
+                T::RParen => open -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        let inside = Span { start: self.toks[self.pos + n].span.end, end: self.toks[self.pos + end].span.start };
+        Some((self.text(inside).trim(), end + 1))
+    }
+
+    /// The fix for `Option.Some(value)`. `name` can have types: `Option<Int>`.
+    fn some_of(&self, name: &str, value: &str) -> String {
+        let (open, close) = if self.no_struct { ("(", ")") } else { ("", "") };
+        format!("write `{open}{name}.Some {{ value: {value} }}{close}`")
+    }
+
+    /// A variant of `Option` at the token `n`, where a pattern stands. Names that this
+    /// program can give a meaning, such as `Some.A`, are none.
+    fn option_pattern(&self, n: usize) -> Option<OptionPattern> {
+        let Some(T::Ident(first)) = self.peek_at(n) else { return None };
+        let (at, has_dot) = if first == "Option" {
+            let behind = if self.peek_at(n + 1) == Some(&T::Lt) { self.type_args_end(n + 1, 1)? } else { n + 1 };
+            match self.peek_at(behind) {
+                Some(T::Dot) => (behind + 1, behind == n + 1),
+                Some(T::Colon) if self.is_double(behind, &T::Colon) => (behind + 2, false),
+                _ => return None,
+            }
+        } else if self.peek_at(n + 1) == Some(&T::Dot) || self.is_double(n + 1, &T::Colon) {
+            return None;
+        } else {
+            (n, false)
+        };
+        let Some(T::Ident(name)) = self.peek_at(at) else { return None };
+        let end = at + 1;
+        if name == "None" || (first != "Option" && NULLS.contains(&name.as_str())) {
+            return Some(OptionPattern { is_some: false, inside: Inside::Nothing, is_right: has_dot, end });
+        }
+        if name != "Some" {
+            return None;
+        }
+        let of_name = |x: &str| match x {
+            "value" => Inside::Value,
+            _ if is_upper(x) => Inside::Test,
+            _ => Inside::Name(x.to_string()),
+        };
+        let mut is_right = has_dot;
+        let (inside, end) = match (self.peek_at(end), self.peek_at(end + 1), self.peek_at(end + 2)) {
+            (Some(T::LParen), Some(T::Underscore), Some(T::RParen)) => (Inside::Nothing, end + 3),
+            (Some(T::LParen), Some(T::Ident(x)), Some(T::RParen)) => (of_name(x), end + 3),
+            (Some(T::LParen), ..) => (Inside::Test, self.in_parentheses(end)?.1),
+            (Some(T::LBrace), Some(T::Ident(x)), Some(T::RBrace)) => (of_name(x), end + 3),
+            (Some(T::LBrace), Some(T::Ident(_)), Some(T::Colon)) => {
+                is_right = false;
+                match (self.peek_at(end + 3), self.peek_at(end + 4)) {
+                    (Some(T::Ident(x)), Some(T::RBrace)) => (of_name(x), end + 5),
+                    _ => (Inside::Test, end + 3),
+                }
+            }
+            _ => (Inside::Nothing, end),
+        };
+        is_right &= self.peek_at(at + 1) != Some(&T::LParen);
+        Some(OptionPattern { is_some: true, inside, is_right, end })
+    }
+
+    /// The report for a pattern of other languages, such as `Some(x)`.
+    fn no_foreign_pattern(&self) -> R<()> {
+        let Some(found) = self.option_pattern(0).filter(|f| !f.is_right) else { return Ok(()) };
+        let fix = match found.inside {
+            _ if !found.is_some => "write `Option.None`".to_string(),
+            Inside::Nothing => "write `Option.Some`".to_string(),
+            Inside::Value => "write `Option.Some { value }`".to_string(),
+            Inside::Name(x) => format!("write `Option.Some {{ value }}`, and use `value` for `{x}` in this case"),
+            Inside::Test => "write `Option.Some { value }`, and test `value` inside the case".to_string(),
+        };
+        if self.is_double(1, &T::Colon) {
+            let at = Span { start: self.toks[self.pos + 1].span.start, end: self.toks[self.pos + 2].span.end };
+            return Err(c001("Vet has no `::`".to_string(), at, Some(fix)));
+        }
+        let at = Span { start: self.start(), end: self.toks[self.pos + found.end - 1].span.end };
+        Err(c001("a case names the variant as `Type.Variant { field }`".to_string(), at, Some(fix)))
+    }
+
+    /// The report for `if let`, `while let` and `let Some(x) = ..`, at the `let`. `start` is
+    /// where the statement begins.
+    fn let_with_pattern(&mut self, start: u32, word: &str) -> R<Box<Report>> {
+        self.pos += 1;
+        let found = self.option_pattern(0);
+        let mut name = String::new();
+        if let (None, Some(T::Ident(x)), Some(T::Eq)) = (&found, self.peek(), self.peek_at(1)) {
+            // `if let x = f()`.
+            name = x.clone();
+        }
+        let is_known = found.is_some() || !name.is_empty();
+        self.pos += found.as_ref().map_or(usize::from(self.peek().is_some()), |f| f.end);
+        let at = self.span_from(start);
+        let message = match word {
+            "let" => "Vet has no `let` with a pattern".to_string(),
+            _ => format!("Vet has no `{word} let`"),
+        };
+        if !is_known || !self.eat(&T::Eq) {
+            return Ok(c001(message, at, Some("write a `match`".to_string())));
+        }
+        let of = self.header_expr()?;
+        let x = self.expr_text(of);
+        if let Some(OptionPattern { is_some: false, .. }) = found {
+            return Ok(c001(message, at, Some(format!("write `{word} {x} == Option.None`"))));
+        }
+        let found = found.map(|f| f.inside);
+        if let Some(Inside::Name(x)) = &found {
+            name = x.clone();
+        }
+        let cases = |none: &str| format!("match {x} {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ {none} }} }}");
+        let mut fix = match word {
+            "while" => format!("write `while true {{ {} }}`", cases("break;")),
+            _ => format!("write `{}`", cases("..")),
+        };
+        if word == "let" {
+            fix += " with the rest of the block in the first case";
+        }
+        if found == Some(Inside::Test) {
+            fix += ", and test `value` inside the first case";
+        } else if !name.is_empty() && name != "value" {
+            fix += &format!(", and use `value` for `{name}`");
+        }
+        Ok(c001(message, at, Some(fix)))
     }
 
     fn int_literal(&mut self) -> R<u64> {
@@ -636,6 +802,10 @@ impl<'a> Parser<'a> {
                     return Err(r);
                 }
             };
+            if p.at(&T::Question) {
+                let fix = format!("write `Option<{}>`", p.text(p.span_from(start)));
+                return Err(c001("Vet has no `?` after a type".to_string(), p.here(), Some(fix)));
+            }
             p.ast.types.push(Type { kind, span: p.span_from(start) });
             Ok(p.ast.types.len() as u32 - 1)
         })
@@ -776,6 +946,10 @@ impl<'a> Parser<'a> {
         match self.peek().cloned() {
             Some(T::Let) | Some(T::Var) => {
                 let is_var = self.at(&T::Var);
+                // `let none = 1;` is a name.
+                if self.option_pattern(1).is_some_and(|f| f.is_some && f.end > 2) {
+                    return Err(self.let_with_pattern(start, "let")?);
+                }
                 self.pos += 1;
                 let name = self.ident()?;
                 if self.at(&T::Colon) {
@@ -793,6 +967,9 @@ impl<'a> Parser<'a> {
             Some(T::If) => self.if_stmt(),
             Some(T::While) => {
                 self.pos += 1;
+                if self.at(&T::Let) {
+                    return Err(self.let_with_pattern(start, "while")?);
+                }
                 let cond = self.header_expr()?;
                 let body = self.block()?;
                 Ok(self.push_stmt(StmtKind::While { cond, body }, start))
@@ -894,6 +1071,9 @@ impl<'a> Parser<'a> {
     fn if_stmt(&mut self) -> R<StmtId> {
         let start = self.start();
         self.expect(&T::If)?;
+        if self.at(&T::Let) {
+            return Err(self.let_with_pattern(start, "if")?);
+        }
         let cond = self.header_expr()?;
         let then = self.block()?;
         let otherwise = if self.eat(&T::Else) {
@@ -939,6 +1119,7 @@ impl<'a> Parser<'a> {
                 PatternKind::Text(s)
             }
             Some(T::Ident(_)) => {
+                self.no_foreign_pattern()?;
                 let path = self.variant_path()?;
                 let mut fields = Vec::new();
                 if self.eat(&T::LBrace) {
@@ -1357,9 +1538,10 @@ impl<'a> Parser<'a> {
                         let types = self.text(types);
                         let fix = match self.peek_at(2) {
                             _ if name == "List" => format!("write `list{types} []`"),
-                            Some(T::Ident(v)) if is_upper(v) && self.peek_at(3) == Some(&T::LParen) => {
-                                format!("write `{name}{types}.{v} {{ .. }}` with the name of each field")
-                            }
+                            Some(T::Ident(v)) if is_upper(v) && self.peek_at(3) == Some(&T::LParen) => match self.in_parentheses(3) {
+                                Some((value, _)) if name == "Option" && v == "Some" => self.some_of(&format!("{name}{types}"), value),
+                                _ => format!("write `{name}{types}.{v} {{ .. }}` with the name of each field"),
+                            },
                             Some(T::Ident(v)) if is_upper(v) => format!("write `{name}{types}.{v}`"),
                             _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
                         };
@@ -1397,24 +1579,34 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let args = self.delimited(&T::RParen, |p| p.argument())?;
         if let Some((base, name)) = method {
-            let fix = self.function_for(&name, self.expr_text(base), &args);
+            let start = self.ast.exprs[base as usize].span.start;
+            let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < start).map(|t| &t.kind);
+            let is_compared = |k: Option<&T>| matches!(k, Some(T::EqEq | T::NotEq));
+            let is_operand = before == Some(&T::Bang) || is_compared(before) || is_compared(self.peek());
+            let fix = self.function_for(&name, self.expr_text(base), &args, is_operand);
             return Ok(c001(message, at, fix));
         }
         let name = self.expr_text(e);
-        let is_some = name.starts_with("Option") && name.ends_with(".Some");
+        let option = name.strip_suffix(".Some").filter(|n| n.starts_with("Option"));
         let (open, close) = if self.no_struct { ("(", ")") } else { ("", "") };
-        let fix = match args[..] {
-            [] => format!("write `{name}`"),
-            [value] if is_some => format!("write `{open}{name} {{ value: {} }}{close}`", self.expr_text(value)),
+        let fix = match (&args[..], option) {
+            ([], _) => format!("write `{name}`"),
+            ([value], Some(option)) => self.some_of(option, self.expr_text(*value)),
             _ => format!("write `{open}{name} {{ .. }}{close}` with the name of each field"),
         };
         Ok(c001(message, at, Some(fix)))
     }
 
     /// What to write in place of a method of other languages, `x.name(args)`. `None` for a
-    /// name that has no clear match.
-    fn function_for(&self, name: &str, x: &str, args: &[ExprId]) -> Option<String> {
+    /// name that has no clear match. A comparison gets parentheses if `is_operand`.
+    fn function_for(&self, name: &str, x: &str, args: &[ExprId], is_operand: bool) -> Option<String> {
+        let (open, close) = if is_operand { ("(", ")") } else { ("", "") };
+        let unwrap = |other: &str| format!("write `match {x} {{ Option.Some {{ value }} => value, Option.None => {other} }}`");
         Some(match (name, args) {
+            ("is_some", []) => format!("write `{open}{x} != Option.None{close}`"),
+            ("is_none", []) => format!("write `{open}{x} == Option.None{close}`"),
+            ("unwrap" | "unwrap_or_default", []) | ("expect", [_]) => unwrap(".."),
+            ("unwrap_or", [other]) => unwrap(self.expr_text(*other)),
             ("len" | "length" | "size", []) => format!("write `len({x})`"),
             ("is_empty", []) => format!("write `len({x}) == 0`"),
             ("clone" | "copy", []) => format!("write `copy({x})`"),

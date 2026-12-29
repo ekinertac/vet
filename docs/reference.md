@@ -115,11 +115,13 @@ total
 | `Bool` | `true`, `false` |
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
+| `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
 - All values are copied on assignment, in calls and on return, except owned ones: see Text. An `edit` parameter is not copied.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
+- `Option.None` gets its type from its parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None`.
 
 ## Text
 
@@ -156,7 +158,7 @@ pub fn main()
 - `t[from..to]` is a **part**: its bytes `from` to `to - 1`, not copied. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test whether `t` starts with `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for c in t { .. }` gives characters, and `t` cannot change in the loop. A character has 1 to 4 bytes, so counting rounds does not count bytes. For byte positions, use `len(t)` and `byte_at(t, i)`.
 - A field or an element cannot be taken: write `copy(user.name)`. It can get a new value: `user.name = "Ada";`.
-- `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`.
+- `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
 - Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`), and there is no `t[i]` or `match` for texts. Instead of `+`, use `append`.
 
 ## Changing a value of the caller
@@ -330,6 +332,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
 | C018 | One expression looks at a value and takes or edits it, or a `match` case changes what it looks at |
+| C019 | The type of `Option.None` is not known |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |

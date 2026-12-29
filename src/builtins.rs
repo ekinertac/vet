@@ -46,11 +46,12 @@ pub(crate) fn builtin_name(func: Builtin) -> &'static str {
 }
 
 impl Checker<'_> {
-    pub(crate) fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+    /// `want` is the type that the position of the call has, which only `copy` can use.
+    pub(crate) fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
         let (_, _, mut ret, takes) = *TABLE.iter().find(|row| row.1 == func).expect("each function has a row");
         let wanted = func.holds().len();
         if args.len() != wanted {
-            let inside = args.iter().map(|a| self.value(*a).0).collect();
+            let inside = self.values_of_mistake(args.iter().copied());
             let fix = match func {
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
@@ -63,16 +64,27 @@ impl Checker<'_> {
             return self.append_call(args, at);
         }
         if func == Builtin::ByteAt {
-            let (text, ty) = self.value(args[0]);
+            let (text, ty) = self.value(args[0], Some(TEXT));
             if !matches!(ty, TEXT | UNKNOWN) {
                 self.wrong_argument(name, takes, args[0], ty);
             }
-            let (index, got) = self.value(args[1]);
-            self.expect(args[1], got, INT);
+            let index = self.wanted(args[1], INT);
             return self.add(TExprKind::Builtin { func, args: vec![text, index] }, INT, at);
         }
         let arg = args[0];
-        let (e, ty) = self.value(arg);
+        let want = match func {
+            Builtin::Copy => want,
+            Builtin::ToFloat => Some(INT),
+            Builtin::Sqrt | Builtin::ToInt => Some(FLOAT),
+            // They take several types, so no type can be missing: C019 would lead to a
+            // value that they do not take either.
+            _ if self.source(arg) == "Option.None" => {
+                self.report("C003", format!("`{name}` takes {takes}, not `Option.None`"), self.span(arg), None);
+                return self.hole(ret, at, vec![]);
+            }
+            _ => None,
+        };
+        let (e, ty) = self.value(arg, want);
         let is_wrong = match func {
             Builtin::Print => {
                 let is_wrong = !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN);
@@ -120,9 +132,7 @@ impl Checker<'_> {
     fn append_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
         let mut values = vec![];
         for a in args {
-            let (e, ty) = self.value(*a);
-            self.expect(*a, ty, TEXT);
-            values.push(e);
+            values.push(self.wanted(*a, TEXT));
         }
         if matches!(self.part, Part::Requires | Part::Ensures) {
             self.no_change("append", args[0], at);
@@ -140,6 +150,14 @@ impl Checker<'_> {
     }
 
     fn wrong_argument(&mut self, name: &str, takes: &str, arg: typed::ExprId, ty: TyId) {
-        self.report("C003", format!("`{name}` takes {takes}, not `{}`", self.p.type_name(ty)), self.span(arg), None);
+        // Only when the function takes the value inside.
+        let fix = self.inside_option(ty).filter(|inner| match name {
+            "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. }),
+            "byte_at" => *inner == TEXT,
+            "to_text" => matches!(*inner, INT | FLOAT | BOOL),
+            _ => matches!(*inner, INT | FLOAT | BOOL | TEXT),
+        });
+        let fix = fix.map(|inner| self.unwrapped(arg, inner));
+        self.report("C003", format!("`{name}` takes {takes}, not `{}`", self.p.type_name(ty)), self.span(arg), fix);
     }
 }

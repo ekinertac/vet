@@ -779,7 +779,7 @@ fn a_type_before_a_value_names_the_right_form() {
         ("fn f() { g(take List<[Int; 2]> [[1, 2]]); }", "`List<[Int; 2]>` is a type, not a value", "write `list<[Int; 2]> [[1, 2]]`", "fn f() { g(list<[Int; 2]> [[1, 2]]); }"),
         ("fn f() { let a = List<Int>::new(); }", double, "write `list<Int> []`", "fn f() { let a = list<Int> []; }"),
         ("fn f() { let a = Option<Int>::None; }", double, "write `Option<Int>.None`", "fn f() { let a = Option<Int>.None; }"),
-        ("fn f() { let a = Option<Int>::Some(1); }", double, "write `Option<Int>.Some { .. }` with the name of each field", "fn f() { let a = Option<Int>.Some { value: 1 }; }"),
+        ("fn f() { let a = Option<Int>::Some(1); }", double, "write `Option<Int>.Some { value: 1 }`","fn f() { let a = Option<Int>.Some { value: 1 }; }"),
         ("fn f() { let a = Option<Int>::none; }", double, "write a variant as `Type.Variant`, and call a function by its plain name", "fn f() { let a = Option<Int>.None; }"),
     ]);
     // Not a list of two comparisons.

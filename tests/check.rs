@@ -169,6 +169,32 @@ fn texts_inside_other_types_are_generated_and_shrink() {
     assert_has(&r, 1, &["error R012: contract broken: len(user.name) > 0\n", "  value     user.name = \"\"\n", "  blame     caller\n"]);
 }
 
+/// `None` is the first variant, so it is what a value becomes when the bug does not need
+/// it.
+#[test]
+fn option_is_generated_and_shrinks_to_none() {
+    let functions = "struct Row {\n  name: Option<Text>,\n  next: Option<Option<Int>>,\n}\nfn size(read o: Option<Text>) -> Int {\n  return match o {\n    Option.Some { value } => len(value),\n    Option.None => 0,\n  };\n}\n";
+    let bug = |parameter: &str, condition: &str| format!("{functions}fn f(read unused: Option<Text>, {parameter}, n: Option<Int>) -> Int {{\n  if {condition} {{\n    return 1 / 0;\n  }}\n  return 0;\n}}\n");
+    for (i, (parameter, condition, values)) in [
+        ("read a: Option<Text>", "size(a) > 1", ["a = Option.Some { value: \"", "n = Option.None"]),
+        ("read a: Option<Text>", "a != Option.None && n != Option.None", ["a = Option.Some { value: \"\" }", "n = Option.Some { value: 0 }"]),
+        ("read a: Row", "a.next == (Option.Some { value: Option.None })", ["a = Row { name: Option.None, next: Option.Some { value: Option.None } }", "n = Option.None"]),
+        ("read a: Row", "size(a.name) > 0 && a.next != Option.None", ["next: Option.Some { value: Option.None } }", "n = Option.None"]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = bug(parameter, condition);
+        let dir = folder(&format!("option-{i}"), &text);
+        let r = vet(&dir, &["check", "t.vet"]);
+        assert_has(&r, 1, &["error R002: division by zero", "unused = Option.None", values[0], values[1]]);
+        let args = replay_args(&r.out);
+        let again = vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_has(&again, 1, &["error R002", values[0], values[1]]);
+        std::fs::remove_dir_all(&dir).expect("removable");
+    }
+}
+
 /// Advice about a parameter that the call takes: before the call it is still there.
 #[test]
 fn a_fix_names_a_text_without_take() {
