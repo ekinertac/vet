@@ -228,7 +228,19 @@ impl Emitter<'_> {
         self.close("}");
     }
 
-    // ------------------------------------------------------------ plain parts
+    // ------------------------------------------------------------ parts
+
+    /// The value before a field or an index. After `take`, it moves out of the variable:
+    /// it lives until the end of the statement, and the variable can get a new value
+    /// before that, as in `x = f((take x).name)`.
+    pub(crate) fn whole(&mut self, id: ExprId) -> String {
+        let place = self.value(id);
+        if !matches!(self.p.exprs[id as usize].kind, TExprKind::Take(_)) {
+            return place;
+        }
+        self.given(&place);
+        self.owned_temp(self.p.exprs[id as usize].ty, &place)
+    }
 
     /// Whether the expression is a plain field or element of an owned value.
     pub(crate) fn is_inside_owned(&self, id: ExprId) -> bool {

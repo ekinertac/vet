@@ -554,6 +554,21 @@ fn contracts_with_parts() {
     }
 }
 
+/// The variable can get a new value while a part of its old one is still in use.
+#[test]
+fn part_of_a_taken_variable() {
+    let out = typed(
+        "taken-part",
+        "fn named(read t: Text) -> User {\n  return User { name: copy(t), age: len(t) };\n}\n",
+        "  var u = make_user(12345);\n  u = named((take u).name);\n  print(u.name);\n  print(u.age);\n  \
+         var l = make_load(3);\n  match (take l).state {\n    State.Both { first, second } => {\n      l = make_load(2);\n      print(first);\n      print(second);\n    }\n    _ => {\n      l = make_load(0);\n    }\n  }\n  print(state_text(l.state));\n  \
+         var all = [to_text(41), to_text(42)];\n  all = [copy((take all)[1]), to_text(43)];\n  print(all[0]);\n  \
+         var i = 0;\n  while len((take u).name) + i < 5 {\n    i = i + 1;\n    u = make_user(i);\n  }\n  print(i);\n  \
+         print((take l).sizes[1] + len(all));",
+    );
+    assert_eq!(out, "12345\n5\n30\n300\n22\n42\n0\n5\n");
+}
+
 /// Element by element, also with the ways through `&&`, and as temporaries.
 #[test]
 fn parts_as_temporaries() {

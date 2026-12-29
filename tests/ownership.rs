@@ -719,7 +719,7 @@ const NAMES: TyId = 10;
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (1, 0, Writer::change_and_read)],
+    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (1, 0, Writer::change_and_read)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -1028,7 +1028,8 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 14] = [
+const SHAPES: [&str; 15] = [
+    "a new value from a part of the old one",
     "a `?` while a literal waits",
     "a new value for a part",
     "a `match` that looks into a variable",
@@ -1479,8 +1480,37 @@ impl Writer {
     fn part(&mut self, ty: TyId) -> Option<String> {
         let fit: Vec<_> = PARTS.iter().filter(|p| p.1 == ty).collect();
         let (whole, _, steps) = *self.pick(&fit);
-        let base = if self.one_in(5) { format!("({})", self.call(whole, 1, false)?) } else { self.name_of(whole)? };
+        let base = match self.rng.below(12) {
+            0 => self.taken_base(whole)?,
+            1 | 2 => format!("({})", self.call(whole, 1, false)?),
+            _ => self.name_of(whole)?,
+        };
         Some(self.path(&base, steps))
+    }
+
+    /// `(take x)` before a field. Without the word it is right too, so it has no mark.
+    fn taken_base(&mut self, ty: TyId) -> Option<String> {
+        let taken = self.take(ty)?;
+        Some(format!("({})", taken.strip_prefix(NEEDED).unwrap_or(&taken)))
+    }
+
+    /// `x = f((take x).name);`: the variable gets a new value while a part of the old one
+    /// is still in use.
+    fn renew_from_part(&mut self, _: u32) -> Option<String> {
+        let fit: Vec<usize> = (0..self.vars.len())
+            .filter(|i| matches!(self.vars[*i].ty, USER | NAMES) && self.vars[*i].can_change)
+            .filter(|i| !self.ways.gone.contains(i) && !self.locked.contains(i))
+            .collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let i = self.pick(&fit);
+        self.shapes.insert("a new value from a part of the old one");
+        let x = &self.vars[i].name;
+        Some(match self.vars[i].ty {
+            USER => format!("{x} = make_user(len((take {x}).name));\n"),
+            _ => format!("{x} = [copy((take {x})[1]), \"\"];\n"),
+        })
     }
 
     fn path(&mut self, base: &str, steps: &str) -> String {

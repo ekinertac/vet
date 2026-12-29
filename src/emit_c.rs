@@ -1235,12 +1235,12 @@ impl<'a> Emitter<'a> {
             TExprKind::Local(l) => self.local(*l),
             TExprKind::Result => "result".to_string(),
             TExprKind::Field { base, field } => {
-                let place = self.value(*base);
-                let path = format!("{place}.v_{}", self.field_name(*base, *field));
+                let place = self.whole(*base);
+                let path =format!("{place}.v_{}", self.field_name(*base, *field));
                 self.settled(id, path)
             }
             TExprKind::Index { base, index } => {
-                let place = self.value(*base);
+                let place = self.whole(*base);
                 let name = self.text(self.span(*base));
                 let i = self.index(*index, p.exprs[*base as usize].ty, &name, e.span);
                 self.settled(id, format!("{place}.a[{i}]"))
