@@ -718,7 +718,7 @@ const NAMES: TyId = 10;
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (3, 1, Writer::match_state)],
+    statements: &[(6, 0, Writer::assign_part), (3, 1, Writer::match_state), (1, 0, Writer::part_and_take)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -903,6 +903,18 @@ fn put(take b: Box, take s: State, n: Int) -> Box {
 fn older(take u: User, n: Int) -> Int {
   return u.age + len(u.name) + n % 10;
 }
+fn fresh_name(take u: User) -> Text {
+  return to_text(9 - u.age % 10);
+}
+fn fresh_word(take all: [Text; 2]) -> Text {
+  return to_text(10 - len(all[0]));
+}
+fn fresh_user(take b: Box) -> User {
+  return make_user(9 - b.user.age % 10);
+}
+fn fresh_state(take b: Box) -> State {
+  return State.Named { name: to_text(9 - b.user.age % 10), size: 0 };
+}
 fn risky_user(take u: User, n: Int) -> User
   errors E
 {
@@ -1048,8 +1060,17 @@ impl Written {
             if part.starts_with("take ") {
                 needed.push((at..at + 5, String::new()));
             } else {
-                let name = part.strip_prefix("copy(").and_then(|p| p.split_once(')')).expect("the mark is before `take` or `copy`").0;
-                needed.push((at..at + name.len() + 6, name.to_string()));
+                let inside = part.strip_prefix("copy(").expect("the mark is before `take` or `copy`");
+                // A path can have a call inside, as in `copy(x1[place(n)])`.
+                let mut open = 1;
+                let end = inside.find(|c| {
+                    open += i32::from(c == '(') - i32::from(c == ')');
+                    open == 0
+                });
+                // Without an end, another mark is inside. Then this word stays.
+                if let Some(end) = end {
+                    needed.push((at..at + end + 6, inside[..end].to_string()));
+                }
             }
         }
         Written { text, needed, shapes }
@@ -1304,8 +1325,8 @@ impl Writer {
 
     fn copy(&mut self, ty: TyId, depth: u32) -> String {
         let looked = self.look(ty, depth.saturating_sub(1));
-        // A path with a call inside is a place too, but `Written` could not read it.
-        let is_place = self.root(&looked).is_some() && !looked.contains('(');
+        // Only a part of a new value starts with a parenthesis.
+        let is_place = self.root(&looked).is_some() || looked.starts_with('(');
         let mark = if is_place { NEEDED.to_string() } else { String::new() };
         format!("{mark}copy({looked})")
     }
@@ -1525,6 +1546,40 @@ impl Writer {
         self.looked.pop();
         self.shapes.insert("a new value for a part");
         Some(format!("{place} = {value};\n"))
+    }
+
+    /// `x.name == fresh_name(take x)`, in both orders. The checker must always refuse it.
+    /// Without the rule, the part is read after its end, and the new value often stands
+    /// in the same memory.
+    fn part_and_take(&mut self, _: u32) -> Option<String> {
+        // Rare, because each program with it is lost for the other rules.
+        if !self.one_in(15) {
+            return None;
+        }
+        let height = self.loops.last().map_or(0, |l| l.height);
+        let fit: Vec<usize> = (0..self.vars.len())
+            .filter(|i| matches!(self.vars[*i].ty, USER | BOX | NAMES) && self.vars[*i].can_take)
+            .filter(|i| !self.ways.gone.contains(i) && !self.locked.contains(i) && (*i >= height || self.vars[*i].can_change))
+            .collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let i = self.pick(&fit);
+        let name = self.vars[i].name.clone();
+        let (steps, function) = match self.vars[i].ty {
+            USER => (self.pick(&[".name", ".nick"]), "fresh_name"),
+            BOX => self.pick(&[(".user", "fresh_user"), (".states[]", "fresh_state")]),
+            _ => ("[]", "fresh_word"),
+        };
+        let mut sides = [self.path(&name, steps), format!("{function}(take {name})")];
+        if self.one_in(2) {
+            sides.reverse();
+        }
+        if !self.ways.dead {
+            self.ways.gone.insert(i);
+        }
+        self.prints = true;
+        Some(format!("print({} == {});\n", sides[0], sides[1]))
     }
 
     /// Runs `write` with the names of a pattern.
