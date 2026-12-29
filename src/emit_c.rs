@@ -1109,7 +1109,7 @@ impl<'a> Emitter<'a> {
     /// used many times, so it must be a plain place.
     fn switch<B: Copy>(&mut self, scrutinee: ExprId, value: &str, arms: &[(&TPattern, B)], body: impl Fn(&mut Self, B)) {
         let ty = self.p.exprs[scrutinee as usize].ty;
-        let owned = self.taken_apart(scrutinee, value);
+        let mut owned = self.taken_apart(scrutinee, value);
         // Clang warns about a `switch` on a Bool. A third arm would never run.
         if ty == BOOL {
             let (pattern, first) = arms[0];
@@ -1125,7 +1125,7 @@ impl<'a> Emitter<'a> {
         }
         let on = match ty {
             INT => value.to_string(),
-            TEXT => self.text_case(value, owned.is_some(), arms.iter().map(|a| a.0)),
+            TEXT => self.text_case(value, owned.take().is_some(), arms.iter().map(|a| a.0)),
             _ => format!("{value}.tag"),
         };
         self.open(&format!("switch ({on}) {{"));
@@ -1157,6 +1157,9 @@ impl<'a> Emitter<'a> {
     /// The number of the case whose text is the one in `value`, or -1. All comparisons come
     /// before the first case, which can free or change the text. They stand one after the
     /// other, because Clang has a limit for an `else if` inside an `else if`.
+    ///
+    /// No case has a name for a part of the text, so an owned one is freed here once. With
+    /// one free in each case, Clang needed more than 20 seconds for 1,200 cases.
     fn text_case<'p>(&mut self, value: &str, is_owned: bool, patterns: impl Iterator<Item = &'p TPattern>) -> String {
         let text = if is_owned { self.look_at(TEXT, value) } else { value.to_string() };
         let case = self.temp(INT, "-1");
@@ -1167,6 +1170,9 @@ impl<'a> Emitter<'a> {
                 _ if i == 0 => self.line(&format!("(void){text};")),
                 _ => {}
             }
+        }
+        if is_owned {
+            self.free_value(TEXT, value);
         }
         case
     }

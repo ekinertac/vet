@@ -466,6 +466,18 @@ fn run_c(name: &str, body: &str, more_flags: &str) -> (String, Option<i32>) {
     (text(&got.stderr), got.status.code())
 }
 
+/// With one free in each case, Clang needed more than 20 seconds for 1,200 cases of a
+/// `match` on a made text. So the number of cases must not change the number of frees.
+#[test]
+fn a_matched_text_is_freed_once() {
+    let frees = |count: i64| {
+        let cases: String = (0..count).map(|i| format!("    \"{i}\" => {i},\n")).collect();
+        let src = Source::new("t.vet", &format!("fn f(n: Int) -> Int {{\n  return match to_text(n) {{\n{cases}    _ => -1,\n  }};\n}}\nfn main() {{\n  let x = f(1);\n}}\n"));
+        emit_c(&program(&src), &src).matches("vet_free_text(").count()
+    };
+    assert_eq!(frees(1), frees(50));
+}
+
 /// All other tests trust this count, so it must see a leak and a second free.
 #[test]
 fn lost_memory_is_counted() {

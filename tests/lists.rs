@@ -1243,9 +1243,14 @@ fn match_on_a_text_inside_an_option() {
 /// The cases do not nest in C, so their number has no limit there.
 #[test]
 fn match_with_many_texts() {
-    let cases: String = (0..3000).map(|i| format!("    \"{i}\" => {i},\n")).collect();
-    let out = parts("match-many", &format!("fn number(read t: Text) -> Int {{\n  return match t {{\n{cases}    _ => -1,\n  }};\n}}\n"), "  print(number(make_text(2999)));\n  print(number(\"3000\"));");
-    assert_eq!(out, "2999\n-1\n");
+    let number = |name: &str, on: &str, count: i64| {
+        let cases: String = (0..count).map(|i| format!("    \"{i}\" => {i},\n")).collect();
+        format!("fn {name}(read t: Text) -> Int {{\n  return match {on} {{\n{cases}    _ => -1,\n  }};\n}}\n")
+    };
+    // `a_matched_text_is_freed_once` in `tests/native.rs` says why the made text is apart.
+    let functions = number("number", "t", 3000) + &number("made", "copy(t)", 1000);
+    let out = parts("match-many", &functions, "  print(number(make_text(2999)));\n  print(number(\"3000\"));\n  print(made(make_text(999)));\n  print(made(\"1000\"));");
+    assert_eq!(out, "2999\n-1\n999\n-1\n");
 }
 
 #[test]
