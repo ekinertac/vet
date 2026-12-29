@@ -48,7 +48,7 @@
 // - A function with a `Hole` is skipped, because its values are not known. A program
 //   without owned variables gets no new statement and no list.
 // - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree, and
-//   `verify.rs` calls `changes` and `has_path` to choose the fix for a bug.
+//   `verify.rs` and `advice.rs` call `changes` to choose the fix for a mistake.
 // - One mistake gives one report, so a variable counts as present after its C017.
 
 use crate::advice;

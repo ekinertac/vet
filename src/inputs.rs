@@ -13,7 +13,7 @@
 //   value after the other, as many as the types need, and `LONGEST` limits texts and
 //   lists. So a few bytes cannot make it use all memory.
 // - A list has few elements, but lists of lists would still grow without end, so an
-//   input with `MOST_VALUES` values gets only empty lists after that.
+//   input with `MOST_VALUES` values gets only empty lists after that. Copies count too.
 // - A generated Float is finite and inside the 32-bit range in both ranges. A nan
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these

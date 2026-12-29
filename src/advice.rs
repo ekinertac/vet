@@ -4,7 +4,7 @@
 // Called by: `own.rs` (C018) and `verify.rs` (bugs behind an `edit` or a `take`, and a part
 // that cuts a character).
 // Depends on: `rules.rs` to walk over the tree, which must be complete: `own.rs` asks
-// only when it has walked all functions.
+// only when it has walked all functions. `own.rs` for `changes` and places.
 //
 // Constraint: an agent follows a fix literally. A `let` before the statement runs once in
 // each case, but a part of a `while` condition runs in each round, and one behind `else
