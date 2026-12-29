@@ -1020,6 +1020,41 @@ mod tests {
         assert!(small[0].same(&text("a b".to_string())), "{small:?}");
     }
 
+    /// A text at each place inside a value: a field, a payload and an element.
+    #[test]
+    fn texts_inside_other_types() {
+        let source = "struct User {\n  name: Text,\n  age: Int,\n}\nenum State {\n  Empty,\n  Named { name: Text, on: Bool },\n}\nstruct All {\n  users: [User; 2],\n  state: State,\n  words: [Text; 3],\n}\nfn f(read a: All) {\n}\n";
+        let p = crate::types::check_types(&crate::parser::parse(&Source::new("t.vet", source)).unwrap()).unwrap();
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        let texts = |v: &Value| v.parts().iter().map(Value::text_bytes).collect::<Vec<_>>();
+        let mut most = vec![0; 3];
+        for _ in 0..200 {
+            let args = inputs.args(0, Range::Small, false);
+            let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
+            assert!(args[0].same(&back[0]), "{args:?} {back:?}");
+            most = most.into_iter().zip(texts(&args[0])).map(|(a, b)| a.max(b)).collect();
+        }
+        assert!(most.iter().all(|n| *n > 8), "each place gets a text: {most:?}");
+
+        // Only the texts that the bug needs stay, and each is as short as it can be.
+        let args = loop {
+            let args = inputs.args(0, Range::Small, false);
+            if texts(&args[0]).iter().all(|n| *n > 8) {
+                break args;
+            }
+        };
+        let needs = &mut |args: &[Value]| {
+            let [users, state, words] = args[0].parts() else { panic!() };
+            users.parts()[1].text_bytes() > 0 && state.text_bytes() > 0 && words.parts()[2].text_bytes() > 0
+        };
+        let has_all = needs(&args);
+        let small = if has_all { shrink(&p, 0, args, needs) } else { panic!("choose another seed: {args:?}") };
+        assert_eq!(texts(&small[0]).iter().filter(|n| **n > 2).count(), 0, "{small:?}");
+        let [users, state, words] = small[0].parts() else { panic!() };
+        assert!(is_zero(&users.parts()[0]) && is_zero(&words.parts()[0]) && is_zero(&words.parts()[1]) && is_zero(&state.parts()[1]), "{small:?}");
+    }
+
     #[test]
     fn drawn_texts_have_all_lengths_and_characters() {
         let p = program("read a: Text");

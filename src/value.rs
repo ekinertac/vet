@@ -110,6 +110,28 @@ impl Value {
         }
     }
 
+    /// The bytes of all texts inside, for the cost of a copy or a comparison.
+    pub fn text_bytes(&self) -> usize {
+        match self {
+            Value::Text(t, _) => t.as_str().len(),
+            // Without a look at each element of an array of numbers.
+            Value::Array(v) if matches!(v.first(), Some(Value::Int(..) | Value::Float(..) | Value::Bool(..))) => 0,
+            _ => self.parts().iter().map(Value::text_bytes).sum(),
+        }
+    }
+
+    /// `copy` of Vet: each text in the result has bytes of its own.
+    pub fn copied(&self) -> Value {
+        let all = |parts: &[Value]| parts.iter().map(Value::copied).collect();
+        match self {
+            Value::Text(t, made) => Value::Text(Chars::new(t.as_str().to_string()), *made),
+            Value::Array(v) => Value::Array(all(v)),
+            Value::Struct(v) => Value::Struct(all(v)),
+            Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields) },
+            Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Unit => self.clone(),
+        }
+    }
+
     /// The origin of a number, Bool or Text.
     pub fn origin(&self) -> Option<Origin> {
         match self {

@@ -144,6 +144,31 @@ fn texts_are_generated_and_shrink() {
     assert_has(&r, 1, &["error R012: contract broken: len(t) > 0\n", "t = \"\"\n", "  blame     caller\n"]);
 }
 
+/// The same for a text inside a struct, an enum and an array.
+#[test]
+fn texts_inside_other_types_are_generated_and_shrink() {
+    let types = "struct User {\n  name: Text,\n  age: Int,\n}\nenum State {\n  Empty,\n  Named { name: Text, size: Int },\n}\n";
+    let body = "  match state {\n    State.Named { name } => {\n      if len(name) > 1 && len(user.name) > 2 && len(words[1]) > 0 {\n        return 1 / (user.age - user.age);\n      }\n    }\n    State.Empty => {\n    }\n  }\n  return 0;\n";
+    let text = format!("{types}fn f(take user: User, read state: State, read words: [Text; 2]) -> Int {{\n{body}}}\n");
+    let dir = folder("inner-texts", &text);
+    let r = vet(&dir, &["check", "t.vet"]);
+    // Without its last character, each text would be too short for the bug.
+    let sizes: Vec<usize> = ["user = User { name: \"", "state = State.Named { name: \"", "words = [\"\", \""]
+        .iter()
+        .map(|start| r.out.split_once(start).unwrap_or_else(|| panic!("no {start} in:\n{}", r.out)).1.split('"').next().unwrap().chars().count())
+        .collect();
+    assert_eq!(sizes, [3, 2, 1], "{}", r.out);
+    assert_has(&r, 1, &["error R002: division by zero"]);
+    let args = replay_args(&r.out);
+    let again = vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_has(&again, 1, &["error R002"]);
+    let values = |out: &str| out.lines().filter(|l| l.starts_with("  value ") || l.starts_with("  input ")).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(values(&r.out), values(&again.out));
+    std::fs::remove_dir_all(&dir).expect("removable");
+    let r = check("inner-contract", &format!("{types}pub fn f(read user: User) -> Int\n  requires len(user.name) > 0\n{{\n  return 10 / len(user.name);\n}}\nfn g(take user: User) -> Int {{\n  return f(user);\n}}\n"));
+    assert_has(&r, 1, &["error R012: contract broken: len(user.name) > 0\n", "  value     user.name = \"\"\n", "  blame     caller\n"]);
+}
+
 /// Advice about a parameter that the call takes: before the call it is still there.
 #[test]
 fn a_fix_names_a_text_without_take() {

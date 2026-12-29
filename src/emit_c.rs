@@ -16,13 +16,16 @@
 //   no later part of the same expression, range or call changes the variable. The one
 //   thing that can is `take`. So a plain value that is still a path must go into a
 //   temporary when a later part takes its variable: rule O10 of
-//   `docs/plan-ownership.md`; `own::changes` finds each `take`. Today only a Text can
-//   be taken, and the only plain value that comes from one is `len(t)`, so it always
-//   goes into a temporary. `own.rs` refuses a call that takes and looks (C018).
+//   `docs/plan-ownership.md`. So `len(t)` and each number inside an owned value always
+//   go into one. A larger plain part of an owned value stays a path: a `take` leaves
+//   the bytes of the variable as they are, and only texts are elsewhere. Lists will
+//   need more. `own.rs` refuses a call that takes and looks (C018).
 // - `value` of an owned expression returns the place of a value that waits for an
 //   owner, and `look` returns a look at it. `emit_own.rs` explains who frees it.
 // - `into` builds an array, struct or variant directly in the variable that keeps
-//   it. A value can use 1 MiB, and the stack must not hold it twice.
+//   it. A value can use 1 MiB, and the stack must not hold it twice. Only its owned
+//   parts are temporaries until all of them are ready, because a `?` in a later part
+//   must free them.
 // - An argument of more than 16 bytes is passed as a pointer. The called function
 //   cannot change a parameter, and the caller waits, so nobody sees the difference.
 //
@@ -33,7 +36,8 @@
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
 //   q2_NAME       checks the public `requires` of function 2, for the caller
-//   c3            stops because a contract is broken; `eq5` and `show5` for type 5
+//   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
+//                 `free5` and `copy5` if it is owned
 //
 // Constraints:
 // - Native code has only the contracts of `pub` functions, without `debug`.
@@ -73,6 +77,10 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
             let _ = writeln!(prototypes, "{};\n{};", e.equality_signature(ty), e.show_signature(ty));
             e.equality(ty);
             e.show_function(ty);
+            if p.is_owned(ty) {
+                let _ = writeln!(prototypes, "{};\n{};", e.free_signature(ty), e.copy_signature(ty));
+                e.owner_functions(ty);
+            }
         }
     }
     for f in 0..p.funcs.len() as u32 {
@@ -104,7 +112,7 @@ pub(crate) struct Emitter<'a> {
     /// The locals that a `match` or `catch` in the current contract binds. The
     /// report needs them, so they are declared outside, with a flag `hN` that tells
     /// whether they have a value.
-    bound: Vec<LocalId>,
+    pub(crate) bound: Vec<LocalId>,
     /// Caller, called function, and the call.
     calls: Vec<(u32, u32, Span)>,
     /// The owned temporaries that have a value now: type and C place. See `emit_own.rs`.
@@ -188,12 +196,12 @@ impl<'a> Emitter<'a> {
         self.code.push('\n');
     }
 
-    fn open(&mut self, text: &str) {
+    pub(crate) fn open(&mut self, text: &str) {
         self.line(text);
         self.indent += 1;
     }
 
-    fn close(&mut self, text: &str) {
+    pub(crate) fn close(&mut self, text: &str) {
         self.indent -= 1;
         self.line(text);
     }
@@ -234,7 +242,7 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ types
 
-    fn type_name(&self, ty: TyId) -> String {
+    pub(crate) fn type_name(&self, ty: TyId) -> String {
         match self.p.types[ty as usize] {
             Ty::Int => "int64_t".to_string(),
             Ty::Float => "double".to_string(),
@@ -259,18 +267,18 @@ impl<'a> Emitter<'a> {
         !self.is_simple(ty) && self.p.sizes[ty as usize] > 16
     }
 
-    fn param(&self, ty: TyId, name: &str) -> String {
+    pub(crate) fn param(&self, ty: TyId, name: &str) -> String {
         let pointer = if self.by_pointer(ty) { " const *restrict" } else { "" };
         format!("{}{pointer} {name}", self.type_name(ty))
     }
 
     /// The argument for a parameter of this type. `value` comes from `value`.
-    fn arg(&self, ty: TyId, value: &str) -> String {
+    pub(crate) fn arg(&self, ty: TyId, value: &str) -> String {
         if self.by_pointer(ty) { format!("&{value}") } else { value.to_string() }
     }
 
     /// How a function reads its parameter.
-    fn param_place(&self, ty: TyId, name: &str) -> String {
+    pub(crate) fn param_place(&self, ty: TyId, name: &str) -> String {
         if self.by_pointer(ty) { format!("(*{name})") } else { name.to_string() }
     }
 
@@ -324,7 +332,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A C condition that is true when both values are the same. An owned value comes
-    /// from `look`.
+    /// from `look` or `look_at`.
     fn same(&mut self, ty: TyId, a: &str, b: &str) -> String {
         if ty == TEXT {
             return format!("vet_eq_text({a}, {b})");
@@ -348,13 +356,14 @@ impl<'a> Emitter<'a> {
         self.open(&format!("{signature} {{"));
         let fields = |e: &mut Self, fields: &[FieldDef], at: &str| {
             for f in fields {
-                let same = e.same(f.ty, &format!("{x}{at}.v_{}", f.name), &format!("{y}{at}.v_{}", f.name));
+                let part = |e: &Self, of: &str| e.look_at(f.ty, &format!("{of}{at}.v_{}", f.name));
+                let same = e.same(f.ty, &part(e, &x), &part(e, &y));
                 e.line(&format!("if (!({same})) return false;"));
             }
         };
         match p.types[ty as usize] {
             Ty::Array { elem, len } => {
-                let same = self.same(elem, &format!("{x}.a[i]"), &format!("{y}.a[i]"));
+                let same = self.same(elem, &self.look_at(elem, &format!("{x}.a[i]")), &self.look_at(elem, &format!("{y}.a[i]")));
                 self.open(&format!("for (int64_t i = 0; i < {len}; i++) {{"));
                 self.line(&format!("if (!({same})) return false;"));
                 self.close("}");
@@ -380,7 +389,7 @@ impl<'a> Emitter<'a> {
 
     /// The statement that writes a value into a bug report. `left` is a C pointer to
     /// the count of numbers that the text can still show. An owned value comes from
-    /// `look`.
+    /// `look` or `look_at`.
     fn show(&mut self, ty: TyId, value: &str, left: &str) -> String {
         match self.p.types[ty as usize] {
             Ty::Int => format!("vet_err_int({value}); vet_shown({left});"),
@@ -411,7 +420,8 @@ impl<'a> Emitter<'a> {
                 e.line("break;");
                 e.close("}");
                 e.line(&format!("vet_err({});", sized(&format!("{}: ", f.name))));
-                let show = e.show(f.ty, &format!("{x}{at}.v_{}", f.name), "left");
+                let part = e.look_at(f.ty, &format!("{x}{at}.v_{}", f.name));
+                let show = e.show(f.ty, &part, "left");
                 e.line(&show);
             }
             e.close("} while (false);");
@@ -428,7 +438,8 @@ impl<'a> Emitter<'a> {
                 self.line("vet_err(\" more\", 5);");
                 self.line("break;");
                 self.close("}");
-                let show = self.show(elem, &format!("{x}.a[i]"), "left");
+                let part = self.look_at(elem, &format!("{x}.a[i]"));
+                let show = self.show(elem, &part, "left");
                 self.line(&show);
                 self.close("}");
                 self.line("vet_err(\"]\", 1);");
@@ -546,18 +557,15 @@ impl<'a> Emitter<'a> {
         match self.p.exprs[id as usize].kind {
             TExprKind::Local(l) => {
                 let local = &self.p.funcs[self.func as usize].locals[l as usize];
-                let place = if self.p.is_owned(local.ty) { self.look_at_local(l) } else { self.local(l) };
-                Some((local.name.clone(), place, self.bound.contains(&l).then_some(l)))
+                Some((local.name.clone(), self.look_at_local(l), self.bound.contains(&l).then_some(l)))
             }
-            TExprKind::Result => {
-                let ty = self.p.exprs[id as usize].ty;
-                let place = if self.p.is_owned(ty) { self.look_at(ty, "result") } else { "result".to_string() };
-                Some(("result".to_string(), place, None))
-            }
+            TExprKind::Result => Some(("result".to_string(), self.look_at(self.p.exprs[id as usize].ty, "result"), None)),
             TExprKind::Field { base, field } => {
+                // A look at a struct is its place, so it can go on to a field.
                 let (name, place, local) = self.field_path(base)?;
                 let field = self.field_name(base, field);
-                Some((format!("{name}.{field}"), format!("{place}.v_{field}"), local))
+                let place = self.look_at(self.p.exprs[id as usize].ty, &format!("{place}.v_{field}"));
+                Some((format!("{name}.{field}"), place, local))
             }
             _ => None,
         }
@@ -579,7 +587,7 @@ impl<'a> Emitter<'a> {
             let ty = self.p.funcs[self.func as usize].locals[l as usize].ty;
             let (type_name, name) = (self.type_name(ty), self.local(l));
             // The call of the report function reads it, also without a value.
-            let start = if self.is_simple(ty) { "0" } else { "{0}" };
+            let start = if self.is_simple(ty) && ty != TEXT { "0" } else { "{0}" };
             self.line(&format!("{type_name} {name} = {start};"));
             self.line(&format!("bool h{l} = false;"));
         }
@@ -594,7 +602,7 @@ impl<'a> Emitter<'a> {
         let (mut params, mut args) = if requires { (vec!["const vet_site *site".to_string()], vec!["site".to_string()]) } else { (vec![], vec![]) };
         let mut body = String::new();
         for (i, (name, ty, place, local)) in paths.iter().enumerate() {
-            params.push(if self.p.is_owned(*ty) { format!("{} x{i}", self.look_type(*ty)) } else { self.param(*ty, &format!("x{i}")) });
+            params.push(self.look_param(*ty, &format!("x{i}")));
             args.push(self.arg(*ty, place));
             let mut conditions = vec![];
             if let Some(l) = local {
@@ -645,7 +653,7 @@ impl<'a> Emitter<'a> {
         let p = self.p;
         p.funcs[f as usize].params.iter().enumerate().map(|(i, l)| {
             let name = format!("v{i}_{}", l.name);
-            if p.is_owned(l.ty) && l.hold == Hold::Look { format!("{} {name}", self.look_type(l.ty)) } else { self.param(l.ty, &name) }
+            if l.hold == Hold::Look { self.look_param(l.ty, &name) } else { self.param(l.ty, &name) }
         }).collect()
     }
 
@@ -848,7 +856,7 @@ impl<'a> Emitter<'a> {
             TStmtKind::Match { scrutinee, arms } => {
                 let value = self.value(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, &a.body)).collect();
-                self.switch(p.exprs[*scrutinee as usize].ty, &value, &cases, |e, body| e.block(body));
+                self.switch(*scrutinee, &value, &cases, |e, body| e.block(body));
                 self.free_down_to(alive);
             }
             TStmtKind::Return { value, frees } => {
@@ -945,7 +953,11 @@ impl<'a> Emitter<'a> {
             self.line("goto finish;");
         } else if self.p.funcs[self.func as usize].errors.is_empty() {
             self.scoped(|e| {
-                let v = e.value(value);
+                let mut v = e.value(value);
+                let ty = e.p.exprs[value as usize].ty;
+                if !e.is_simple(ty) && e.is_inside_owned(value) {
+                    v = e.temp(ty, &v);
+                }
                 e.given(&v);
                 e.frees(frees);
                 e.free_above(0);
@@ -970,7 +982,8 @@ impl<'a> Emitter<'a> {
         1 + self.p.funcs[self.func as usize].errors.iter().position(|e| *e == id).expect("the checker knows the errors of a function")
     }
 
-    /// `frees` is what is left of the old value.
+    /// `frees` is what is left of the old value of a variable. A field or an element is
+    /// always whole, so its old value is freed here.
     fn assign(&mut self, place: &Place, value: ExprId, frees: &[OwnPath]) {
         let root = &self.p.funcs[self.func as usize].locals[place.local as usize];
         let mut target = self.local(place.local);
@@ -992,7 +1005,8 @@ impl<'a> Emitter<'a> {
         // `a = [a[1], a[0]]` must read the old elements, so it is built elsewhere.
         // If the value stops early, no code can see the half-built target: either the
         // program ends or the function returns.
-        if !self.is_simple(ty) && !self.reads(value, place.local) {
+        let is_owned = self.p.is_owned(ty);
+        if !self.is_simple(ty) && !is_owned && !self.reads(value, place.local) {
             return self.into(value, &target);
         }
         // An owned value is always finished first: it can read the old one, which ends
@@ -1000,6 +1014,9 @@ impl<'a> Emitter<'a> {
         let value = self.value(value);
         self.given(&value);
         self.frees(frees);
+        if is_owned && !place.steps.is_empty() {
+            self.free_value(ty, &target);
+        }
         // Clang warns about `x = x`.
         if value != target {
             self.line(&format!("{target} = {value};"));
@@ -1012,9 +1029,11 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ match
 
-    /// Runs the first arm that fits the value of type `ty`. `value` is used many
-    /// times, so it must be a plain place.
-    fn switch<B: Copy>(&mut self, ty: TyId, value: &str, arms: &[(&TPattern, B)], body: impl Fn(&mut Self, B)) {
+    /// Runs the first arm that fits. `value` comes from `value` of the scrutinee. It is
+    /// used many times, so it must be a plain place.
+    fn switch<B: Copy>(&mut self, scrutinee: ExprId, value: &str, arms: &[(&TPattern, B)], body: impl Fn(&mut Self, B)) {
+        let ty = self.p.exprs[scrutinee as usize].ty;
+        let owned = self.taken_apart(scrutinee, value);
         // Clang warns about a `switch` on a Bool. A third arm would never run.
         if ty == BOOL {
             let (pattern, first) = arms[0];
@@ -1039,14 +1058,19 @@ impl<'a> Emitter<'a> {
                 TPatternKind::Variant { variant, .. } => format!("case {variant}"),
                 _ => unreachable!("`_` is the last arm, and only a Bool has Bool arms"),
             };
-            self.arm(&case, pattern, value, *b, &body);
+            self.arm(&case, pattern, value, |e| {
+                if let Some(ty) = owned {
+                    e.free_rest(pattern, ty, value);
+                }
+                body(e, *b);
+            });
         }
         self.close("}");
     }
 
     /// One case of a `switch`. `value` is the enum or error that the pattern takes
     /// its fields from.
-    fn arm<B>(&mut self, case: &str, pattern: &TPattern, value: &str, b: B, body: &impl Fn(&mut Self, B)) {
+    fn arm(&mut self, case: &str, pattern: &TPattern, value: &str, body: impl FnOnce(&mut Self)) {
         self.open(&format!("{case}: {{"));
         if let TPatternKind::Variant { id, variant, binds } = &pattern.kind {
             let variant = &self.p.enums[*id as usize].variants[*variant as usize];
@@ -1063,7 +1087,7 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        body(self, b);
+        body(self);
         self.line("break;");
         self.close("}");
     }
@@ -1099,7 +1123,18 @@ impl<'a> Emitter<'a> {
                 _ => (0, String::new()),
             };
             let case = if i + 1 == arms.len() { "default".to_string() } else { format!("case {key}ULL") };
-            self.arm(&case, &a.pat, &place, a, &|e: &mut Self, a| e.arm_value(a, dest));
+            self.arm(&case, &a.pat, &place, |e| {
+                match a.pat.kind {
+                    TPatternKind::Variant { id, .. } => {
+                        let ty = p.enums[id as usize].ty;
+                        if p.is_owned(ty) {
+                            e.free_rest(&a.pat, ty, &place);
+                        }
+                    }
+                    _ => e.free_error(&result, f),
+                }
+                e.arm_value(a, dest);
+            });
         }
         self.close("}");
         self.close("}");
@@ -1121,19 +1156,18 @@ impl<'a> Emitter<'a> {
         let TExprKind::Call { func, args } = &p.exprs[id as usize].kind else { unreachable!("only a call") };
         let f = &p.funcs[*func as usize];
         let mut given: Vec<String> = vec![];
+        let mut kept: Vec<String> = vec![];
         for (a, l) in args.iter().zip(&f.params) {
-            if p.is_owned(l.ty) && l.hold == Hold::Look {
-                given.push(self.look(*a));
-                continue;
-            }
-            let value = self.value(*a);
+            let looks = p.is_owned(l.ty) && l.hold == Hold::Look;
+            let value = if looks { self.look(*a) } else { self.value(*a) };
             given.push(self.arg(l.ty, &value));
+            if p.is_owned(l.ty) && !looks {
+                kept.push(value);
+            }
         }
         // Only now: until the last argument is ready, a `?` must free the others.
-        for (value, l) in given.iter().zip(&f.params) {
-            if p.is_owned(l.ty) && l.hold == Hold::Own {
-                self.given(value);
-            }
+        for value in kept {
+            self.given(&value);
         }
         self.calls.push((self.func, *func, self.span(id)));
         let call = format!("v_{}({})", f.name, given.join(", "));
@@ -1202,13 +1236,14 @@ impl<'a> Emitter<'a> {
             TExprKind::Result => "result".to_string(),
             TExprKind::Field { base, field } => {
                 let place = self.value(*base);
-                format!("{place}.v_{}", self.field_name(*base, *field))
+                let path = format!("{place}.v_{}", self.field_name(*base, *field));
+                self.settled(id, path)
             }
             TExprKind::Index { base, index } => {
                 let place = self.value(*base);
                 let name = self.text(self.span(*base));
                 let i = self.index(*index, p.exprs[*base as usize].ty, &name, e.span);
-                format!("{place}.a[{i}]")
+                self.settled(id, format!("{place}.a[{i}]"))
             }
             TExprKind::Array(_) | TExprKind::Repeat { .. } | TExprKind::Struct { .. } | TExprKind::Variant { .. } | TExprKind::Match { .. } | TExprKind::Catch { .. } => {
                 if e.ty == UNIT {
@@ -1352,6 +1387,26 @@ impl<'a> Emitter<'a> {
     fn into(&mut self, id: ExprId, dest: &str) {
         let p = self.p;
         let e = &p.exprs[id as usize];
+        if p.is_owned(e.ty) {
+            let mut parts = vec![];
+            match &e.kind {
+                TExprKind::Array(items) => {
+                    parts.extend(items.iter().enumerate().map(|(i, item)| (format!("{dest}.a[{i}]"), *item)));
+                    return self.owned_into(parts);
+                }
+                TExprKind::Struct { id: s, fields } => {
+                    parts.extend(fields.iter().map(|f| (format!("{dest}.v_{}", p.structs[*s as usize].fields[f.field as usize].name), f.value)));
+                    return self.owned_into(parts);
+                }
+                TExprKind::Variant { id: e, variant, fields } => {
+                    let def = &p.enums[*e as usize].variants[*variant as usize];
+                    self.line(&format!("{dest}.tag = {variant};"));
+                    parts.extend(fields.iter().map(|f| (format!("{dest}.u.v_{}.v_{}", def.name, def.fields[f.field as usize].name), f.value)));
+                    return self.owned_into(parts);
+                }
+                _ => {}
+            }
+        }
         match &e.kind {
             TExprKind::Array(items) => {
                 if let Some(table) = self.constants(items) {
@@ -1388,7 +1443,7 @@ impl<'a> Emitter<'a> {
             TExprKind::Match { scrutinee, arms } => {
                 let value = self.value(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, a)).collect();
-                self.switch(p.exprs[*scrutinee as usize].ty, &value, &cases, |e, a| e.arm_value(a, dest));
+                self.switch(*scrutinee, &value,&cases, |e, a| e.arm_value(a, dest));
             }
             TExprKind::Catch { call, arms, frees } => self.catch(*call, arms, frees, dest),
             // Without a temporary, because the result can be large.
@@ -1403,6 +1458,23 @@ impl<'a> Emitter<'a> {
                     self.given(&value);
                 }
             }
+        }
+    }
+
+    /// Puts the parts of an owned value into their places, in this order. Until the last
+    /// one is ready, a `?` must free the owned ones, so they are temporaries.
+    fn owned_into(&mut self, parts: Vec<(String, ExprId)>) {
+        let mut ready = vec![];
+        for (dest, id) in parts {
+            if self.p.is_owned(self.p.exprs[id as usize].ty) {
+                ready.push((dest, self.value(id)));
+            } else {
+                self.into(id, &dest);
+            }
+        }
+        for (dest, value) in ready {
+            self.line(&format!("{dest} = {value};"));
+            self.given(&value);
         }
     }
 

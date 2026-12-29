@@ -27,7 +27,7 @@ const TABLE: [(&str, Builtin, TyId, &str); 7] = [
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
     ("to_float", Builtin::ToFloat, FLOAT, "an `Int`"),
     ("to_int", Builtin::ToInt, INT, "a `Float`"),
-    ("copy", Builtin::Copy, UNKNOWN, "a text"),
+    ("copy", Builtin::Copy, UNKNOWN, "a text, or a value with a text inside"),
     ("to_text", Builtin::ToText, TEXT, "an `Int`, a `Float` or a `Bool`"),
 ];
 

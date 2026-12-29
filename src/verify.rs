@@ -522,7 +522,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
     // value needs a `let`. `all` are the operands in their order: one that reads the same
     // variable must be stored too, or it comes after the `take`.
     let to_store = |checked: &[ExprId], all: &[ExprId]| -> Vec<ExprId> {
-        let taken: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e)).map(|c| c.local).collect();
+        let taken: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e)).map(|c| c.place.local).collect();
         all.iter().copied().filter(|e| taken.iter().any(|l| uses_local(p, *e, *l))).collect()
     };
     let stored = |names: Vec<String>| format!("store {} in a `let`{}", names.join(" and "), if names.len() > 1 { " each" } else { "" });

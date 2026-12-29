@@ -268,6 +268,306 @@ fn rows_of_the_plan() {
     assert_eq!(out, "4\n1\n1\n1\n\n");
 }
 
+// ---------------------------------------------------------------- text inside other types
+
+/// Types with a text for the programs below. All texts own memory.
+const TYPES: &str = "\
+struct User {
+  name: Text,
+  age: Int,
+}
+enum State {
+  Empty,
+  Sized { size: Int },
+  Named { name: Text },
+  Both { first: Text, size: Int, second: Text },
+}
+struct Load {
+  state: State,
+  users: [User; 2],
+  sizes: [Int; 3],
+}
+error Bad {
+  Named { name: Text },
+  Both { first: Text, second: Text },
+  Sized { size: Int },
+}
+error Other {
+  Deep { load: Load },
+  Plain,
+}
+fn make_user(n: Int) -> User {
+  return User { name: to_text(n), age: n };
+}
+fn make_state(n: Int) -> State {
+  return match n {
+    0 => State.Empty,
+    1 => State.Sized { size: 11 },
+    2 => State.Named { name: to_text(22) },
+    _ => State.Both { first: to_text(n * 10), size: n, second: to_text(n * 100) },
+  };
+}
+fn make_load(n: Int) -> Load {
+  return Load { users: [make_user(n), make_user(n + 1)], sizes: [n, n + 1, n + 2], state: make_state(n) };
+}
+fn state_text(read s: State) -> Text {
+  return match s {
+    State.Empty => \"empty\",
+    State.Sized { size } => to_text(size),
+    State.Named { name } => copy(name),
+    State.Both { second, first } => longer(first, second),
+  };
+}
+fn longer(read a: Text, read b: Text) -> Text {
+  if len(a) > len(b) {
+    return copy(a);
+  }
+  return copy(b);
+}
+fn failing(n: Int) -> Text
+  errors Bad, Other
+{
+  match n {
+    1 => {
+      fail Bad.Named { name: to_text(100) };
+    }
+    2 => {
+      fail Bad.Both { first: to_text(201), second: to_text(202) };
+    }
+    3 => {
+      fail Bad.Sized { size: 300 };
+    }
+    4 => {
+      fail Other.Deep { load: make_load(4) };
+    }
+    5 => {
+      fail Other.Plain;
+    }
+    _ => {
+    }
+  }
+  return to_text(n);
+}
+";
+
+/// `prints` with `TYPES`.
+fn typed(name: &str, functions: &str, body: &str) -> String {
+    prints(name, &format!("{TYPES}{functions}"), body)
+}
+
+#[test]
+fn text_in_structs_enums_arrays_and_errors() {
+    let out = typed(
+        "parts-struct",
+        "fn older(take u: User) -> User {\n  return User { age: u.age + 1, name: copy(u.name) };\n}\nfn name_of(read u: User) -> Text {\n  return copy(u.name);\n}\nfn pass(take u: User) -> User {\n  return take u;\n}\n",
+        "  let a = make_user(5);\n  var b = copy(a);\n  print(b.name);\n  print(a == b);\n  b = older(take b);\n  print(a == b);\n  print(b.age);\n  \
+         print(name_of(b));\n  print(name_of(make_user(6)));\n  print(make_user(7).name);\n  print(make_user(8).age);\n  let age = make_user(9).age;\n  print(age);\n  \
+         b = pass(pass(take b));\n  print(b.name);\n  b.name = \"literal\";\n  print(b.name);\n  b.name = same(copy(b.name));\n  b.age = b.age * 2;\n  print(b.age);\n  \
+         make_user(1);\n  copy(b);\n  let c = User { name: copy(a.name), age: len(b.name) };\n  print(c != a);\n  print(c.age);",
+    );
+    assert_eq!(out, "5\ntrue\nfalse\n6\n5\n6\n7\n8\n9\n5\nliteral\n12\ntrue\n7\n");
+    let out = typed(
+        "parts-enum",
+        "fn wrap(take t: Text) -> State {\n  return State.Named { name: take t };\n}\n",
+        "  for n in 0..4 {\n    let s = make_state(n);\n    let other = copy(s);\n    print(state_text(s));\n    print(s == other);\n    print(s == make_state(3));\n    print(s == make_state(n + 1));\n  }\n  \
+         var s = make_state(3);\n  s = wrap(state_text(s));\n  print(state_text(s));\n  s = State.Empty;\n  s = make_state(3);\n  s = State.Sized { size: 1 };\n  make_state(3);",
+    );
+    assert_eq!(out, "empty\ntrue\nfalse\nfalse\n11\ntrue\nfalse\nfalse\n22\ntrue\nfalse\nfalse\n300\ntrue\ntrue\nfalse\n300\n");
+    let out = typed(
+        "parts-array",
+        "fn count(read all: [Text; 3]) -> Int {\n  var sum = 0;\n  for i in 0..len(all) {\n    sum = sum + len(all[i]);\n  }\n  return sum;\n}\nfn head_of(take all: [Text; 3]) -> Text {\n  return copy(all[0]);\n}\n",
+        "  var a = [to_text(1), \"\", copy(\"three\")];\n  print(count(a));\n  let b = copy(a);\n  print(a == b);\n  a[1] = to_text(22);\n  print(a == b);\n  print(a[1]);\n  print(head_of(take a));\n  \
+         a = [to_text(4), to_text(5), to_text(6)];\n  print(a[len(b[0])]);\n  let deep = [[make_state(2)], [make_state(3)]];\n  print(state_text(deep[1][0]));\n  \
+         let rows = [make_user(1), make_user(2)];\n  print(rows[1].name);\n  print([make_user(3), make_user(4)][1].name);\n  print(len([to_text(1), to_text(2)]));",
+    );
+    assert_eq!(out, "6\ntrue\nfalse\n22\n1\n5\n300\n2\n4\n2\n");
+    let out = typed(
+        "parts-deep",
+        "fn look(read l: Load) -> Int\n  effects Console\n{\n  print(state_text(l.state));\n  print(l.users[1].name);\n  return l.sizes[2] + l.users[0].age;\n}\n",
+        "  var l = make_load(2);\n  print(look(l));\n  l.users[1] = make_user(77);\n  l.users[1].age = 1;\n  l.users[0].name = to_text(88);\n  l.state = make_state(3);\n  l.sizes = [7, 8, 9];\n  \
+         print(look(l));\n  let sizes = l.sizes;\n  let m = take l;\n  l = make_load(0);\n  print(look(l));\n  print(sizes[0] + look(m));\n  print(l == m);\n  print(m == copy(m));\n  let gone = take m;",
+    );
+    assert_eq!(out, "22\n3\n6\n300\n77\n11\nempty\n1\n2\n300\n77\n18\nfalse\ntrue\n");
+}
+
+/// Each case of errors that own texts, with `catch`, with `?`, and with `_`.
+#[test]
+fn owned_errors() {
+    let functions = "fn through(n: Int) -> Int\n  errors Bad, Other\n{\n  let kept = make_load(n);\n  let k = both(to_text(7), failing(n)?);\n  return k + len(kept.users);\n}\n\
+        fn some(n: Int) -> Text {\n  return failing(n) catch {\n    Bad.Named { name } => take name,\n    Bad.Both { second } => take second,\n    Bad.Sized { size } => to_text(size),\n    Other.Deep { load } => copy(load.users[1].name),\n    Other.Plain => \"plain\",\n  };\n}\n\
+        fn few(n: Int) -> Text {\n  return failing(n) catch {\n    Bad.Both { first, second } => longer(first, second),\n    _ => \"other\",\n  };\n}\n\
+        fn none(n: Int) -> Text {\n  return failing(n) catch { _ => to_text(n) };\n}\n\
+        fn again(n: Int) -> Text\n  errors Bad\n{\n  let t = failing(n) catch {\n    Bad.Named { name } => rethrow(take name)?,\n    _ => \"rest\",\n  };\n  return take t;\n}\n\
+        fn rethrow(take name: Text) -> Text\n  errors Bad\n{\n  let problem = Bad.Named { name: take name };\n  fail take problem;\n}\n";
+    let out = typed(
+        "parts-errors",
+        functions,
+        "  for n in 0..7 {\n    print(some(n));\n    print(few(n));\n    print(none(n));\n    print(through(n) catch {\n      Bad.Named { name } => len(name),\n      Other.Deep { load } => load.sizes[0],\n      _ => -1,\n    });\n    \
+         print(again(n) catch {\n      Bad.Named { name } => take name,\n      _ => \"never\",\n    });\n  }",
+    );
+    let want = [
+        ["0", "0", "0", "13", "0"],
+        ["100", "other", "1", "3", "100"],
+        ["202", "202", "2", "-1", "rest"],
+        ["300", "other", "3", "-1", "rest"],
+        ["5", "other", "4", "4", "rest"],
+        ["plain", "other", "5", "-1", "rest"],
+        ["6", "6", "6", "13", "6"],
+    ];
+    assert_eq!(out, want.map(|row| row.join("\n") + "\n").concat());
+}
+
+/// A later part of a value fails, so the parts before it must end.
+#[test]
+fn half_built_struct_is_freed() {
+    let functions = "struct Pair {\n  a: Text,\n  n: [Int; 3],\n  b: Text,\n}\nenum Box {\n  Full { pair: Pair, t: Text },\n}\n\
+        fn in_let(n: Int) -> Int\n  errors E\n{\n  let p = Pair { a: make_text(n), n: [n, n, n], b: risky(n)? };\n  return len(p.b);\n}\n\
+        fn in_return(n: Int) -> Pair\n  errors E\n{\n  return Pair { b: make_text(n), n: [n, n, n], a: risky(n)? };\n}\n\
+        fn in_array(n: Int) -> [Text; 3]\n  errors E\n{\n  return [make_text(n), risky(n)?, risky(n + 1)?];\n}\n\
+        fn in_variant(n: Int) -> Box\n  errors E\n{\n  return Box.Full { pair: Pair { a: make_text(n), n: [n, n, n], b: risky(n)? }, t: risky(n + 1)? };\n}\n\
+        fn in_assign(n: Int) -> Int\n  errors E\n{\n  var p = Pair { a: make_text(n), n: [n, n, n], b: make_text(n) };\n  p = Pair { a: make_text(n), n: p.n, b: risky(n)? };\n  p.b = risky(n + 1)?;\n  return len(p.b);\n}\n\
+        fn in_fail(n: Int) -> Int\n  errors E, Bad\n{\n  if n > 0 {\n    fail Bad.Both { first: make_text(n), second: risky(n)? };\n  }\n  return 0;\n}\n\
+        pub fn checked(n: Int) -> Pair\n  errors E\n  ensures len(result.a) > 0 && result.n[0] == n\n{\n  return Pair { a: make_text(n), n: [n, n, n], b: risky(n)? };\n}\n";
+    let mut body = "  for n in 1..4 {\n".to_string();
+    for call in ["in_let(n)", "len(in_return(n)", "len(in_array(n)", "in_variant(n)", "in_assign(n)", "len(checked(n)"] {
+        let line = match call.strip_prefix("len(") {
+            Some(c) if c.starts_with("in_array") => format!("    print(({c} catch {{ E.Stop {{ at }} => [to_text(at), \"\", \"\"] }})[0]);\n"),
+            Some(c) => format!("    print(({c} catch {{ E.Stop {{ at }} => Pair {{ a: to_text(at), n: [0, 0, 0], b: \"\" }} }}).a);\n"),
+            None if call.starts_with("in_variant") => format!("    let v = {call} catch {{ E.Stop {{ at }} => Box.Full {{ pair: Pair {{ a: \"\", n: [at, 0, 0], b: \"\" }}, t: \"caught\" }} }};\n    match v {{\n      Box.Full {{ pair, t }} => {{\n        print(pair.n[0]);\n        print(t);\n      }}\n    }}\n"),
+            None => format!("    print({call} catch {{ E.Stop {{ at }} => 0 - at }});\n"),
+        };
+        body.push_str(&line);
+    }
+    body.push_str("    print(in_fail(n) catch {\n      Bad.Both { second } => len(second),\n      _ => -1,\n    });\n  }");
+    let out = typed("half-built", functions, &body);
+    let want = "3\n100\n1\n1\n200\n3\n1\n3\n\
+                3\n200\n3\n3\ncaught\n-3\n2\n3\n\
+                -3\n3\n3\n3\ncaught\n-3\n3\n-1\n";
+    assert_eq!(out, want);
+}
+
+/// The case owns the fields: those with a name can move on, and the others end. Each
+/// kind of made value, and each number of names.
+#[test]
+fn match_on_a_taken_value_owns() {
+    let functions = "fn all(take s: State) -> Text {\n  match take s {\n    State.Named { name } => {\n      return take name;\n    }\n    State.Both { first, second } => {\n      if len(first) > 2 {\n        return take first;\n      }\n      return longer(first, second);\n    }\n    State.Sized { size } => {\n      return to_text(size);\n    }\n    State.Empty => {\n    }\n  }\n  return \"end\";\n}\n\
+        fn one_name(n: Int) -> Int {\n  var sum = 0;\n  match make_state(n) {\n    State.Both { second } => {\n      sum = eat(take second);\n    }\n    State.Named { name } => {\n      sum = len(name);\n    }\n    _ => {\n      sum = 50;\n    }\n  }\n  return sum;\n}\n\
+        fn no_name(n: Int) -> Int {\n  match make_state(n) {\n    State.Both { size } => {\n      return size;\n    }\n    _ => {\n      return 60;\n    }\n  }\n}\n\
+        fn as_value(take s: State) -> Text {\n  return match take s {\n    State.Both { first } => take first,\n    State.Named { name } => copy(name),\n    _ => \"none\",\n  };\n}\n\
+        fn next(take s: State) -> State {\n  var now = take s;\n  match take now {\n    State.Named { name } => {\n      now = State.Both { first: take name, size: 1, second: to_text(9) };\n    }\n    State.Both { second } => {\n      now = State.Named { name: take second };\n    }\n    _ => {\n      now = State.Empty;\n    }\n  }\n  return take now;\n}\n\
+        fn in_loop(n: Int) -> Int\n  errors E\n{\n  var sum = 0;\n  for i in 0..n {\n    match make_state(i) {\n      State.Named { name } => {\n        sum = sum + len(name);\n        continue;\n      }\n      State.Both { first, second } => {\n        if i == 4 {\n          break;\n        }\n        if n == 9 {\n          fail E.Stop { at: eat(take first) };\n        }\n        if n == 8 {\n          return len(second);\n        }\n        sum = sum + len(risky(n - 5)?);\n      }\n      _ => {\n      }\n    }\n  }\n  return sum;\n}\n";
+    let mut body = "  for n in 0..4 {\n    print(all(make_state(n)));\n    print(one_name(n));\n    print(no_name(n));\n    print(as_value(make_state(n)));\n    print(state_text(next(make_state(n))));\n  }\n".to_string();
+    for n in [3, 4, 5, 6, 8, 9] {
+        body.push_str(&format!("  print(in_loop({n}) catch {{ E.Stop {{ at }} => 0 - at }});\n"));
+    }
+    let out = typed("owning-match", functions, body.trim_end());
+    let states = ["end\n50\n60\nnone\nempty\n", "11\n50\n60\nnone\nempty\n", "22\n2\n60\n22\n22\n", "300\n3\n3\n30\n300\n"];
+    assert_eq!(out, states.concat() + "2\n6\n3\n5\n3\n-2\n");
+}
+
+/// Names that look: the variable keeps its value, and a made value ends after the
+/// `match`, also when a case leaves.
+#[test]
+fn match_on_a_place_keeps_the_value() {
+    let functions = "fn leaves(take l: Load, way: Int) -> Int\n  errors E\n{\n  for i in 0..3 {\n    match l.state {\n      State.Both { first, size } => {\n        if way == 1 {\n          return len(first) + size;\n        }\n        if way == 2 {\n          fail E.Stop { at: len(first) };\n        }\n        if way == 3 {\n          break;\n        }\n        if way == 4 {\n          continue;\n        }\n        l_note(risky(way)?);\n      }\n      _ => {\n        return 90;\n      }\n    }\n  }\n  return len(state_text(l.state));\n}\n\
+        fn l_note(read t: Text) {\n}\nfn three(take s: State) -> Int {\n  return 3;\n}\n\
+        fn whole(take s: State) -> State {\n  match s {\n    State.Both { first } => {\n      if len(first) == 2 {\n        return take s;\n      }\n    }\n    _ => {\n    }\n  }\n  return State.Empty;\n}\n";
+    let mut body = "  let l = make_load(3);\n".to_string();
+    for way in 0..6 {
+        body.push_str(&format!("  print(leaves(copy(l), {way}) catch {{ E.Stop {{ at }} => 0 - at }});\n"));
+    }
+    body.push_str("  print(leaves(make_load(1), 1) catch { E.Stop { at } => at });\n  print(state_text(whole(make_state(3))));\n  print(state_text(whole(make_state(30))));\n  \
+        var s = make_state(3);\n  match s {\n    State.Both { size } => {\n      print(size + three(take s));\n      s = make_state(size - 1);\n    }\n    _ => {\n    }\n  }\n  print(state_text(s));\n  \
+        let n = match s { State.Named { name } => len(name), _ => 0 };\n  print(n + match make_load(3).state { State.Both { first, second } => len(first) * 10 + len(second), _ => 0 });");
+    let out = typed("looking-match", functions, &body);
+    assert_eq!(out, "3\n5\n-2\n3\n3\n-5\n90\n300\nempty\n6\n22\n25\n");
+}
+
+/// An assignment to a part makes the new value, ends the old one, and then stores.
+#[test]
+fn assignment_to_an_element_frees_the_old_one() {
+    let out = typed(
+        "elements",
+        "fn turn(take a: [Text; 3], n: Int) -> [Text; 3]\n  errors E\n{\n  var b = take a;\n  let first = copy(b[0]);\n  for i in 0..2 {\n    b[i] = copy(b[i + 1]);\n  }\n  b[2] = take first;\n  b[n] = risky(n + 1)?;\n  return take b;\n}\n",
+        "  var a = [to_text(1), to_text(2), to_text(3)];\n  a = turn(take a, 0) catch { _ => [\"\", \"\", \"\"] };\n  print(a[0]);\n  print(a[1]);\n  print(a[2]);\n  \
+         a = turn(take a, 2) catch { E.Stop { at } => [to_text(at), \"\", \"\"] };\n  print(a[0]);\n  a[0] = same(copy(a[0]));\n  a[0] = \"x\";\n  a[0] = \"y\";\n  a[0] = to_text(5);\n  print(a[0]);\n  \
+         var l = make_load(3);\n  l.users[1].name = copy(l.users[0].name);\n  l.users[0] = copy(l.users[1]);\n  l.users = [make_user(8), copy(l.users[0])];\n  l.state = State.Named { name: state_text(l.state) };\n  \
+         print(l.users[0].name);\n  print(l.users[1].name);\n  print(state_text(l.state));\n  var s = User { name: \"a\", age: 1 };\n  s = User { name: copy(s.name), age: s.age + 1 };\n  print(s.age);",
+    );
+    assert_eq!(out, "100\n3\n1\n3\n5\n8\n3\n300\n2\n");
+}
+
+/// Rows of the plan with fields, and a plain part that is read before its owner goes.
+#[test]
+fn rows_of_the_plan_with_parts() {
+    let out = typed(
+        "h3c",
+        "fn f(n: Int)\n  effects Console\n{\n  match make_load(n).state {\n    State.Named { name } => {\n      print(name);\n    }\n    State.Both { first, second } => {\n      print(first);\n      print(second);\n    }\n    _ => {\n      print(0);\n    }\n  }\n}\n",
+        "  f(0);\n  f(2);\n  f(3);",
+    );
+    assert_eq!(out, "0\n22\n30\n300\n");
+    let out = typed(
+        "n3",
+        "fn f(n: Int) -> Int {\n  match make_state(n) {\n    State.Named { name } => {\n      return eat(take name);\n    }\n    _ => {\n      return 7;\n    }\n  }\n}\n",
+        "  print(f(0));\n  print(f(2));\n  print(f(3));",
+    );
+    assert_eq!(out, "7\n2\n7\n");
+    let out = typed(
+        "plain-parts",
+        "fn eat_load(take l: Load) -> Int {\n  l_gone(take l);\n  return 1;\n}\nfn l_gone(take l: Load) {\n}\nfn sum(a: [Int; 3], n: Int) -> Int {\n  return a[0] + a[1] + a[2] + n;\n}\nfn with(a: [Int; 3], take l: Load) -> Int {\n  l_gone(take l);\n  return a[2];\n}\n\
+         fn middle(take l: Load) -> Int {\n  return l.sizes[1];\n}\nfn sizes(take l: Load) -> [Int; 3] {\n  return l.sizes;\n}\nstruct Flags {\n  t: Text,\n  on: Bool,\n}\nfn flags(on: Bool) -> Flags {\n  return Flags { t: to_text(on), on: on };\n}\n",
+        "  var l = make_load(1);\n  print(l.sizes[2] + eat_load(take l));\n  l = make_load(2);\n  print(sum(l.sizes, eat_load(take l)));\n  l = make_load(3);\n  print(with(l.sizes, take l));\n  l = make_load(4);\n  \
+         let all = [l.sizes[0], eat_load(take l)];\n  print(all[0]);\n  print(middle(make_load(5)));\n  print(sizes(make_load(6))[0]);\n  if flags(true).on {\n    print(flags(false).on);\n  }\n  var i = 0;\n  while flags(i < 2).on && !flags(i > 5).on {\n    i = i + 1;\n  }\n  print(i);\n  \
+         for k in make_load(1).sizes[0]..make_load(1).sizes[2] {\n    print(k);\n  }",
+    );
+    assert_eq!(out, "4\n10\n5\n4\n6\n6\nfalse\n2\n1\n2\n");
+}
+
+/// Contracts look at parts, and at names of a pattern. Native code writes the values
+/// after the condition is known, so a name that looked into a made value is not shown.
+#[test]
+fn contracts_with_parts() {
+    let functions = "pub fn named(read s: State, take u: User) -> User\n  requires match s { State.Named { name } => name != u.name, _ => true }\n  requires len(state_text(s)) > 0 && make_user(u.age).name == u.name\n  \
+        requires u.age > 0 && match make_state(u.age) { State.Both { first, second } => len(first) < len(second), _ => true }\n  \
+        requires match make_load(u.age).state { State.Both { first } => len(first) > 1, _ => true }\n  ensures result.name == to_text(result.age) && len(result.name) > 0\n  \
+        ensures match s { State.Both { second } => second == state_text(s), _ => s == copy(s) }\n{\n  return take u;\n}\n";
+    let out = typed("contracts", functions, "  for n in 1..4 {\n    print(named(make_state(n), make_user(n)).name);\n  }");
+    assert_eq!(out, "1\n2\n3\n");
+    let bugs = [
+        ("field", "len(l.users[0].name) > n && l.state == State.Empty", "l.state = State.Both { first: \"30\", size: 3, second: \"300\" }"),
+        ("whole", "l == make_load(n)", "l = Load { state: State.Both { first: \"30\", size: 3, second: \"300\" }, users: [User { name: \"3\", age: 3 }, User { name: \"4\", age: 4 }], sizes: [3, 4, 5] }"),
+        ("name", "match l.state { State.Both { first, size } => len(first) > size, _ => true }", "first = \"30\""),
+        ("made", "match make_state(3) { State.Both { first, size } => len(first) > size, _ => true }", "size = 3"),
+        ("path", "n > 5 || match make_load(3).state { State.Both { first, size } => len(first) > size, _ => true }", "size = 3"),
+        ("inner", "match (Wrap.Some { state: make_state(3) }) { Wrap.Some { state } => match state { State.Both { first, size } => len(first) > size, _ => true } }", "size = 3"),
+    ];
+    for (name, condition, shown) in bugs {
+        for (clause, code) in [("requires", "R012"), ("ensures", "R013")] {
+            // `l == make_load(n)` must be false.
+            let n = if name == "whole" { 5 } else { 4 };
+            let f = format!("{TOOLS}{TYPES}enum Wrap {{\n  Some {{ state: State }},\n}}\npub fn f(read l: Load, n: Int) -> Int\n  {clause} {condition}\n{{\n  return n;\n}}\n");
+            let err = report(&format!("contract-{name}-{clause}"), &format!("{f}{}", main_with(&format!("  print(f(make_load(3), {n}));"))));
+            assert!(err.starts_with(&format!("error {code}")) && err.contains(shown), "{err}");
+            // The text has ended there.
+            assert!(!matches!(name, "made" | "path" | "inner") || !err.contains("first = "), "{err}");
+        }
+    }
+}
+
+/// Element by element, also with the ways through `&&`, and as temporaries.
+#[test]
+fn parts_as_temporaries() {
+    let out = typed(
+        "part-temporaries",
+        "fn both_named(read a: User, read b: User) -> Bool {\n  return a.name == b.name && len(a.name) > 0;\n}\nfn way(ok: Bool, take u: User) -> Int {\n  if ok && eat_user(take u) > 1 {\n    return 1;\n  }\n  return 0;\n}\nfn eat_user(take u: User) -> Int {\n  return u.age;\n}\n\
+         fn pick(take a: User, take b: User, n: Int) -> User {\n  return match n {\n    0 => take a,\n    1 => take b,\n    _ => User { name: copy(a.name), age: b.age },\n  };\n}\n",
+        "  print(both_named(make_user(1), make_user(1)));\n  let a = make_user(12);\n  print(both_named(a, a) || both_named(make_user(1), a));\n  print(way(true, make_user(3)));\n  print(way(false, make_user(3)));\n  \
+         for n in 0..3 {\n    print(pick(make_user(1), make_user(2), n).name);\n  }\n  print(match make_user(5).name == \"5\" { true => make_user(6), false => make_user(7) }.name);\n  \
+         let ok = make_state(3) == make_state(3) && make_state(2) != make_state(3);\n  print(ok);",
+    );
+    assert_eq!(out, "true\ntrue\n1\n0\n1\n2\n1\n6\ntrue\n");
+}
+
 /// The report of a contract that is broken by this text, which is a Vet literal.
 fn report_of(name: &str, literal: &str) -> String {
     let code = format!(

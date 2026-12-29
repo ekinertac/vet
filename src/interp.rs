@@ -30,7 +30,8 @@
 //   only with `take`, so a `take` after it does not change what it gave (rule O10 of
 //   `docs/plan-ownership.md`). The C output must do the same.
 // - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
-//   the slot, and nothing reads it again. The debug build checks both.
+//   the slot, and nothing reads it again. The debug build checks both. A name of a
+//   pattern has a part of the value or of a clone of it; to Rust both are the same.
 // - `print` writes one line: the value and `\n`.
 
 use crate::ast::{BinOp, UnOp};
@@ -864,9 +865,10 @@ impl<'a> Machine<'a, '_> {
                     self.out.push('\n');
                     Value::Unit
                 }
-                (Builtin::Copy, Value::Text(t, made)) => {
-                    self.spend_bytes(t.as_str().len())?;
-                    Value::Text(Chars::new(t.as_str().to_string()), made)
+                (Builtin::Copy, value) => {
+                    self.spend_bytes(value.text_bytes())?;
+                    self.spend(value.size() / COPY_PER_STEP)?;
+                    value.copied()
                 }
                 (Builtin::ToText, value) => Value::Text(Chars::new(number_text(&value)), origin),
                 (Builtin::Len, Value::Text(t, _)) => Value::Int(t.as_str().len() as i64, origin),
@@ -909,9 +911,7 @@ impl<'a> Machine<'a, '_> {
         let origin = self.origin(self.expr(id).span);
         let value = match (op, &a.1, &b.1) {
             (BinOp::Eq | BinOp::Ne, x, y) => {
-                if let Value::Text(t, _) = x {
-                    self.spend_bytes(t.as_str().len())?;
-                }
+                self.spend_bytes(x.text_bytes())?;
                 self.spend(x.size() / COPY_PER_STEP)?;
                 Value::Bool(x.same(y) == (op == BinOp::Eq), origin)
             }

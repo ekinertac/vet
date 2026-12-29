@@ -128,7 +128,7 @@ total
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
 - `Int` is the only integer type, also for an index.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
-- There is no `&`, `String` or lifetime. A text parameter needs `read` or `take`: see Text.
+- There is no `&`, `String` or lifetime. An owned parameter needs `read` or `take`: see Text.
 - Lists come in a later version. Some names are already reserved, so choose others for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
@@ -142,13 +142,13 @@ total
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
-- All values except `Text` are copied on assignment, in calls and on return. A function changes a `var` copy of an array and returns it.
+- All values are copied on assignment, in calls and on return, except owned ones: see Text. A function changes a `var` copy of an array and returns it.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Store an index into an array instead.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
 
 ## Text
 
-A `Text` has one owner and is never copied silently. The compiler frees it.
+A `Text` is **owned**, and so is each array, struct, enum or error type with a text inside. An owned value has one owner and is never copied silently. The compiler frees it.
 
 ```vet
 fn is_short(read name: Text) -> Bool {
@@ -173,13 +173,15 @@ pub fn main()
 }
 ```
 
-- A `Text` parameter needs a word. `read` only looks: the caller keeps the text and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
-- To give a variable away, write `take name`, also in `let`, `=` and `return`. To keep it, write `copy(name)`. Without a word it is C016.
+- An owned parameter needs a word. `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
+- To give a variable away, write `take name`, also in `let`, `=`, `return` and `fail`. To keep it, write `copy(name)`. Without a word it is C016.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value. In a loop, give it a new value before the next round.
 - A `read` parameter cannot be given away. Return `copy(name)`.
 - One call cannot look at a variable and take it: `f(name, take name)` is C018.
 - `len`, `print`, `==`, `!=` and `copy` only look.
-- Other types have no `read` or `take`. A text cannot be inside an array, struct, enum or error yet, and there is no `+`, index or `match` for texts.
+- A field or an element cannot be taken: write `copy(user.name)`. It can get a new value: `user.name = "Ada";`.
+- `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`.
+- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`), and there is no `+`, index or `match` for texts.
 - A contract cannot use `take`.
 
 ## Expressions
@@ -198,7 +200,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 | --- | --- |
 | `print(x)` | Prints one `Int`, `Float`, `Bool` or text. A `Float` shows a point or an exponent: `1.0`, `1e17`. |
 | `len(x)` | `Int`: the elements of an array, or the bytes of a text |
-| `copy(text)` | A new `Text` with the same content |
+| `copy(x)` | A new owned value with the same content |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as `print` shows it |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
@@ -352,9 +354,9 @@ Correct compile errors first: before that, no code runs.
 | C013 | Type contains itself, is too large or too deep | Use an index, or a smaller array |
 | C014 | Clause in the wrong order | See Signatures |
 | C015 | Bad or missing `main` | Write `fn main()` |
-| C016 | A text would be copied silently | Write `take x` or `copy(x)` |
+| C016 | An owned value would be copied silently | Write `take x` or `copy(x)` |
 | C017 | Used after `take` | Use `copy(x)` before, or assign a new value |
-| C018 | One expression looks at a text and takes it | Give `copy(x)`, or use two statements |
+| C018 | One expression looks at a value and takes it, or a `match` case changes what it looks at | Give `copy(x)`, use two statements, or `match take x` |
 | C021 | `read` or `take` is missing or wrong | See Text |
 | R001 | `Int` overflow | Limit the inputs |
 | R002 | `Int` division by zero | Check the divisor |

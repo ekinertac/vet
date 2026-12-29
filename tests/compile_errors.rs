@@ -585,23 +585,6 @@ fn text_types() {
     one_fix("fn f(read t: Text, take u: Text, n: Int) {\n}\nfn g() {\n  f(\"a\");\n}\n", "C003", 4, "the signature is `f(read t: Text, take u: Text, n: Int)`");
 }
 
-/// No later stage can free a text there yet.
-#[test]
-fn text_inside_other_types_is_refused() {
-    for program in [
-        "struct S { a: Int, t: Text }\n".to_string(),
-        "enum E { A { t: Text } }\n".to_string(),
-        "error E { A { t: Text } }\n".to_string(),
-        "fn f(read a: [Text; 2]) {\n}\n".to_string(),
-        "fn f() -> [[Text; 2]; 2] {\n}\n".replace("{\n}", "{\n  while true {\n  }\n}"),
-        body("  let a = [\"a\", \"b\"];").replace('\n', " "),
-        body("  let a = [\"a\"; 3];").replace('\n', " "),
-    ] {
-        let r = one(&program, "C001", 1);
-        assert_eq!(r.message, "this version of Vet has no `Text` inside other types yet", "{program}");
-    }
-}
-
 #[test]
 fn builtin_signatures() {
     ok("fn f(n: Int, x: Float) -> Float {\n  let a = to_int(x) + len([1, 2]);\n  return sqrt(to_float(n + a));\n}\n");

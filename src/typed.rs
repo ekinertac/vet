@@ -50,7 +50,7 @@ pub enum Ty {
     Int,
     Float,
     Bool,
-    /// Owned. Not yet inside other types.
+    /// Owned, and so is each type that holds one.
     Text,
     /// The result of a function without `->`. No local, field or argument has it.
     Unit,
@@ -131,11 +131,12 @@ pub struct Local {
 /// What a function may do with the value of a local. It matters only for owned types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// The function owns the value: a `let`, a `var` or a `take` parameter. Also each
-    /// parameter with a plain type, which is a copy.
+    /// The function owns the value: a `let`, a `var` or a `take` parameter, or a name in
+    /// a pattern when the `match` or `catch` owns the value. Also each parameter with a
+    /// plain type, which is a copy.
     Own,
-    /// The value belongs to another variable: a `read` parameter, or a name of a loop
-    /// or a pattern.
+    /// The value belongs to something else: a `read` parameter, a name of a loop, or a
+    /// name in a pattern when the `match` looks into a variable or a temporary.
     Look,
     /// An `edit` parameter.
     Edit,
@@ -145,7 +146,7 @@ pub enum Hold {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnPath {
     pub local: LocalId,
-    /// The fields after the variable. Always empty until structs can be owned.
+    /// The fields after the variable. Always empty until `take` works on a field.
     pub fields: Vec<u32>,
 }
 
@@ -208,7 +209,8 @@ pub enum TStmtKind {
     /// `let` and `var`.
     Let { local: LocalId, init: ExprId },
     /// `frees` is what is left of the old value. It goes after the new value is made
-    /// and before it is stored.
+    /// and before it is stored. For a field or an element it is empty: nothing can be
+    /// taken out of one, so its old value is always whole and ends at the same moment.
     Assign { place: Place, value: ExprId, frees: Vec<OwnPath> },
     /// A call, maybe with `Try` or `Catch`. The result is dropped.
     Expr(ExprId),
@@ -336,7 +338,8 @@ pub struct TExprArm {
     pub pat: TPattern,
     pub value: ExprId,
     pub span: Span,
-    /// After the value is made.
+    /// After the value is made. In a contract also names with `Hold::Look` whose value
+    /// may end here: a report must not show them after that.
     pub frees: Vec<OwnPath>,
 }
 
@@ -358,7 +361,10 @@ pub enum TPatternKind {
     Variant { id: u32, variant: u32, binds: Vec<Bind> },
 }
 
-/// Copies one field of the variant into a local. Fields can be left out.
+/// Gives a local the value of one field of the variant: a copy of a plain one, and an
+/// owned one as `Local::hold` says. Fields can be left out. If the `match` or `catch`
+/// owns the value, an owned field without a name ends at the start of the case, and for
+/// `Wildcard` the whole value does. The tree has no list for that.
 #[derive(Clone, Copy, Debug)]
 pub struct Bind {
     pub field: u32,
@@ -370,6 +376,13 @@ impl Program {
     /// looked at and never copied silently. False for `UNKNOWN`.
     pub fn is_owned(&self, ty: TyId) -> bool {
         self.owned.get(ty as usize).is_some_and(|o| *o)
+    }
+
+    /// Whether the expression makes a value that has no owner yet, so that the position
+    /// where it stands can keep it. A variable and a field or an element of any value
+    /// do not. A `match` that looks at a made value owns its fields.
+    pub fn makes_value(&self, id: ExprId) -> bool {
+        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. })
     }
 
     /// The type as written in source, for messages.

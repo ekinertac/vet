@@ -128,6 +128,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     };
     c.declare_names();
     c.declare_fields();
+    c.find_owned();
     c.check_layouts();
     c.declare_signatures();
     c.check_functions();
@@ -292,7 +293,7 @@ impl<'a> Checker<'a> {
         for item in &self.ast.items {
             let ty = self.p.types.len() as TyId;
             if !matches!(item, Item::Fn(_)) {
-                // `fields` refuses each field that would make the type owned.
+                // `find_owned` knows it when the fields are there.
                 self.p.owned.push(false);
             }
             match item {
@@ -342,18 +343,33 @@ impl<'a> Checker<'a> {
         self.unique(fields.iter().map(|f| &f.name), "field");
         fields.iter().map(|f| {
             let ty = self.resolve(f.ty);
-            FieldDef { name: f.name.name.clone(), span: f.span, ty: self.plain_part(ty, f.span) }
+            FieldDef { name: f.name.name.clone(), span: f.span, ty }
         }).collect()
     }
 
-    /// The type of a field or an element. `UNKNOWN` for an owned one, because no later
-    /// stage can free a part of a value yet.
-    fn plain_part(&mut self, ty: TyId, at: Span) -> TyId {
-        if !self.p.is_owned(ty) {
-            return ty;
+    /// Finds the owned types when all fields are known. A field can have a type that is
+    /// declared later, so this goes round until nothing changes. A type that contains
+    /// itself needs no care: it stops too, and `check_layouts` refuses it.
+    fn find_owned(&mut self) {
+        // shortcut: each round goes over all types, and there can be as many rounds as a
+        // type has levels; fine for some thousand types.
+        loop {
+            let mut changed = false;
+            for ty in 0..self.p.types.len() {
+                let is_owned = match self.p.types[ty] {
+                    _ if self.p.owned[ty] => continue,
+                    Ty::Array { elem, .. } => self.p.is_owned(elem),
+                    Ty::Struct(i) => self.p.structs[i as usize].fields.iter().any(|f| self.p.is_owned(f.ty)),
+                    Ty::Enum(i) | Ty::Error(i) => self.p.enums[i as usize].variants.iter().flat_map(|v| &v.fields).any(|f| self.p.is_owned(f.ty)),
+                    _ => false,
+                };
+                self.p.owned[ty] = is_owned;
+                changed |= is_owned;
+            }
+            if !changed {
+                return;
+            }
         }
-        self.not_yet("`Text` inside other types", at);
-        UNKNOWN
     }
 
     /// The type that is written at `id`. Does not check its size, because the
@@ -410,7 +426,6 @@ impl<'a> Checker<'a> {
     /// least one byte, so a length over `MAX_SIZE` is always too large, and
     /// each accepted length fits a u32.
     fn array(&mut self, elem: TyId, len: u64, at: Span) -> TyId {
-        let elem = self.plain_part(elem, at);
         if elem == UNKNOWN {
             return UNKNOWN;
         }
@@ -920,11 +935,12 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Match { scrutinee, arms } => {
                 let (value, ty) = self.scrutinee(*scrutinee);
+                let hold = self.hold_of_names(value);
                 let mut seen = Seen::default();
                 let mut out = vec![];
                 for a in arms {
                     let mark = self.scope.len();
-                    let pat = self.pattern(&a.pat, Some(ty), &mut seen);
+                    let pat = self.pattern(&a.pat, Some(ty), hold, &mut seen);
                     let body = self.block(&a.body);
                     self.scope.truncate(mark);
                     out.push(TStmtArm { pat, body, span: a.span });
@@ -1063,6 +1079,12 @@ impl<'a> Checker<'a> {
         (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN)
     }
 
+    /// The names in a `match` on a made value own the fields. On a variable, or a part of
+    /// any value, they only look.
+    fn hold_of_names(&self, scrutinee: typed::ExprId) -> Hold {
+        if self.p.makes_value(scrutinee) { Hold::Own } else { Hold::Look }
+    }
+
     /// `MathError.Empty` as enum number and variant number.
     fn variant(&mut self, path: &VariantPath) -> Option<(u32, u32)> {
         if path.ty.name == "Option" {
@@ -1093,9 +1115,9 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks a pattern and declares the names that it binds. `subject` is the
-    /// matched type, `None` in a `catch`. After a mistake the pattern becomes
-    /// `_`, so the rules do not also report a missing case.
-    fn pattern(&mut self, pat: &Pattern, subject: Option<TyId>, seen: &mut Seen) -> TPattern {
+    /// matched type, `None` in a `catch`, and `hold` is for the names. After a mistake
+    /// the pattern becomes `_`, so the rules do not also report a missing case.
+    fn pattern(&mut self, pat: &Pattern, subject: Option<TyId>, hold: Hold, seen: &mut Seen) -> TPattern {
         let at = pat.span;
         if seen.wildcard && !seen.after_wildcard {
             seen.after_wildcard = true;
@@ -1136,7 +1158,7 @@ impl<'a> Checker<'a> {
             }
             PatternKind::Variant { path, fields } => {
                 let found = self.variant(path);
-                let binds = self.binds(found, fields);
+                let binds = self.binds(found, fields, hold);
                 let Some((id, variant)) = found else {
                     return TPattern { kind: TPatternKind::Wildcard, span: at };
                 };
@@ -1159,7 +1181,7 @@ impl<'a> Checker<'a> {
 
     /// Declares a local for each field that a pattern names. An unknown field
     /// gives a local too, so its uses stay silent.
-    fn binds(&mut self, variant: Option<(u32, u32)>, names: &[Ident]) -> Vec<Bind> {
+    fn binds(&mut self, variant: Option<(u32, u32)>, names: &[Ident], hold: Hold) -> Vec<Bind> {
         let def = variant.map(|(e, v)| {
             let e = &self.p.enums[e as usize];
             let v = &e.variants[v as usize];
@@ -1184,7 +1206,7 @@ impl<'a> Checker<'a> {
                 _ => UNKNOWN,
             };
             let fix = if self.is_local(&n.name) { "a pattern uses the name of the field, so rename the other one" } else { "rename the field, or leave it out of the pattern" };
-            let local = self.add_local(n, ty, false, Hold::Look, fix);
+            let local = self.add_local(n, ty, false, hold, fix);
             out.push(Bind { field: field.unwrap_or(0) as u32, local });
         }
         out
@@ -1352,6 +1374,10 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Repeat { elem, len } => {
                 let (e, t) = self.value(*elem);
+                if self.p.is_owned(t) {
+                    self.report("C003", "an owned value cannot be repeated".to_string(), at, Some("write each element".to_string()));
+                    return self.hole(UNKNOWN, at, vec![e]);
+                }
                 let ty = self.array(t, *len, at);
                 match self.sized(ty, at) {
                     UNKNOWN => self.hole(UNKNOWN, at, vec![e]),
@@ -1409,7 +1435,7 @@ impl<'a> Checker<'a> {
                 let ok = self.can_handle(*call, c, "catch", at);
                 let ty = self.ty(c);
                 // The types of the arms do not matter when the `catch` must go.
-                let (arms, _) = self.arms(arms, None, Some(if ok { ty } else { UNKNOWN }));
+                let (arms, _) = self.arms(arms, None, Hold::Own, Some(if ok { ty } else { UNKNOWN }));
                 if !ok {
                     let inside = std::iter::once(c).chain(arms.iter().map(|a| a.value)).collect();
                     return self.hole(ty, at, inside);
@@ -1423,7 +1449,7 @@ impl<'a> Checker<'a> {
                     self.report("C004", "a `match` that gives a value needs at least one case".to_string(), at, None);
                     return self.hole(UNKNOWN, at, vec![s]);
                 }
-                let (arms, ty) = self.arms(arms, Some(t), None);
+                let (arms, ty) = self.arms(arms, Some(t), self.hold_of_names(s), None);
                 self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
             }
         }
@@ -1431,13 +1457,13 @@ impl<'a> Checker<'a> {
 
     /// Arms that give a value. All have the type `want`, or the type of the first
     /// arm that has one. Returns that type.
-    fn arms(&mut self, arms: &[ExprArm], subject: Option<TyId>, want: Option<TyId>) -> (Vec<TExprArm>, TyId) {
+    fn arms(&mut self, arms: &[ExprArm], subject: Option<TyId>, hold: Hold, want: Option<TyId>) -> (Vec<TExprArm>, TyId) {
         let mut ty = want.unwrap_or(UNKNOWN);
         let mut seen = Seen::default();
         let mut out = vec![];
         for a in arms {
             let mark = self.scope.len();
-            let pat = self.pattern(&a.pat, subject, &mut seen);
+            let pat = self.pattern(&a.pat, subject, hold, &mut seen);
             let value = self.expr(a.value);
             self.scope.truncate(mark);
             let got = self.ty(value);

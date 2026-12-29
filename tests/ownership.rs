@@ -337,6 +337,300 @@ fn other_mistakes_do_not_hide_these() {
     assert_eq!(codes, ["C016", "C002", "C002"], "{r:#?}");
 }
 
+// ---------------------------------------------------------------- text inside other types
+
+/// Types that hold a text, and functions for them. Stands after the program, as
+/// `HELPERS` does.
+const TYPES: &str = "\
+struct User {
+  name: Text,
+  age: Int,
+}
+enum State {
+  Empty,
+  Sized { size: Int },
+  Named { name: Text },
+  Both { name: Text, size: Int },
+}
+struct Load {
+  state: State,
+  note: Text,
+  sizes: [Int; 2],
+}
+error Bad {
+  Named { name: Text },
+  Sized { size: Int },
+}
+fn make_user() -> User {
+  return User { name: make(), age: 1 };
+}
+fn make_state() -> State {
+  return State.Named { name: make() };
+}
+fn make_load() -> Load {
+  return Load { state: make_state(), note: make(), sizes: [1, 2] };
+}
+fn eat_user(take u: User) -> Int {
+  return u.age;
+}
+fn eat_state(take s: State) -> Int {
+  return 1;
+}
+fn eat_load(take l: Load) -> Int {
+  return 1;
+}
+fn eat_names(take a: [Text; 3]) -> Int {
+  return 1;
+}
+fn join(take a: [Text; 3]) -> Text {
+  return copy(a[0]);
+}
+fn look_and_eat(read t: Text, take a: [Text; 3]) -> Int {
+  return len(t);
+}
+fn bad(n: Int) -> Int
+  errors Bad
+{
+  if n > 0 {
+    fail Bad.Named { name: make() };
+  }
+  return n;
+}
+";
+
+/// A function with `var u: User`, `var s: State`, `var l: Load`, `var a: [Text; 3]`, `n`
+/// and `ok`. Its body starts on line 2.
+fn typed(text: &str) -> String {
+    let start = "var u = make_user(); var s = make_state(); var l = make_load(); var a = [make(), make(), make()];";
+    format!("fn f(n: Int, ok: Bool) -> Int {{ {start}\n{text}\n}}\n{TYPES}")
+}
+
+fn is_owned(what: &str) -> String {
+    format!("`{what}` is owned, so it is not copied here")
+}
+
+/// The positions of O2 that keep a value, with a part of a variable.
+#[test]
+fn text_in_a_field_is_not_copied() {
+    for position in [
+        "let x = #;",
+        "var x = #; x = \"\";",
+        "let x = eat(#);",
+        "u.name = #;",
+        "a[1] = #;",
+        "let x = User { name: #, age: 1 };",
+        "let x = State.Named { name: # };",
+        "let x = [#, \"\"];",
+        "let x = [\"\", #];",
+        "let x = match ok { true => #, false => \"\" };",
+        "let x = risky(n) catch { _ => # };",
+    ] {
+        let program = |word: &str| typed(&format!("  {}\n  return 1;", position.replace('#', word)));
+        for place in ["l.note", "u.name"] {
+            one(&program(place), "C016", 2, &is_owned(place), &format!("write `copy({place})`"));
+            ok(&program(&format!("copy({place})")));
+        }
+        ok(&program("make()"));
+    }
+    one(&typed("  let x = l.state;\n  return 1;"), "C016", 2, &is_owned("l.state"), "write `copy(l.state)`");
+    one(&typed("  let x = u;\n  return 1;"), "C016", 2, &is_owned("u"), "write `take u` to give it away, or `copy(u)`");
+    one(&format!("fn f(read u: User) -> Text {{\n  return u.name;\n}}\n{TYPES}"), "C016", 2, &is_owned("u.name"), "write `copy(u.name)`");
+    one(&format!("fn f() -> User\n  ensures eat(result.name) > 0\n{{\n  return make_user();\n}}\n{TYPES}"), "C016", 2, &is_owned("result.name"), "write `copy(result.name)`");
+    // Looking needs no word, and a plain field is copied.
+    ok(&typed("  let x = u.age + l.sizes[0] + len(u.name) + show(l.note) + mix(u.name, len(l.note));\n  if u.name == l.note || u == make_user() || s != l.state {\n  }\n  return x;"));
+}
+
+#[test]
+fn element_of_an_array_can_only_be_copied() {
+    one(&typed("  let x = a[0];\n  return 1;"), "C016", 2, &is_owned("a[0]"), "write `copy(a[0])`");
+    one(&typed("  let x = [take u];\n  let y = x[0].name;\n  return 1;"), "C016", 3, &is_owned("x[0].name"), "write `copy(x[0].name)`");
+    ok(&typed("  let x = copy(a[n]);\n  a[n] = take x;\n  let b = take a;\n  return len(b) + len(b[1]);"));
+}
+
+/// Until `take` of one field exists.
+#[test]
+fn a_part_cannot_be_taken() {
+    let part = |place: &str, of: &str| format!("`{place}` is a part of `{of}`, and `take` moves only a whole variable");
+    one(&typed("  let x = take u.name;\n  return 1;"), "C021", 2, &part("u.name", "u"), "write `copy(u.name)`");
+    one(&typed("  match take l.state {\n    _ => {\n    }\n  }\n  return 1;"), "C021", 2, &part("l.state", "l"), "write `copy(l.state)`");
+    one(&typed("  return len(take u.name);"), "C021", 2, "`len` only looks at `u.name`, so `take` would throw it away", "remove `take`");
+    one(&typed("  let x = take State.Empty;\n  return 1;"), "C021", 2, "`State.Empty` is a new value, so it needs no `take`", "remove `take`");
+    one(&typed("  return take u.age;"), "C021", 2, "`u.age` is plain, so it is copied", "remove `take`");
+}
+
+#[test]
+fn repeated_text_is_c003() {
+    let message = "an owned value cannot be repeated";
+    for value in ["make()", "\"a\"", "copy(u.name)", "make_user()", "[make(), make()]"] {
+        one(&typed(&format!("  let x = [{value}; 3];\n  return 1;")), "C003", 2, message, "write each element");
+    }
+}
+
+/// Also when the declaration comes after its use, and through an array.
+#[test]
+fn a_type_that_holds_an_owned_one_is_owned() {
+    let program = |word: &str| format!("fn f({word}o: Outer) -> Int {{\n  return len(o.rows);\n}}\nstruct Outer {{\n  rows: [Middle; 2],\n}}\nstruct Middle {{\n  inner: Inner,\n}}\nenum Inner {{\n  Plain,\n  Owned {{ user: User }},\n}}\n{TYPES}");
+    one(&program(""), "C021", 1, "the owned parameter `o` needs a mode", "write `read o: ..` to look, `edit` to change it, or `take` to own it");
+    ok(&program("read "));
+    ok(&program("take "));
+}
+
+#[test]
+fn struct_contains_itself() {
+    let fix = "keep the values in an array and store an `Int` index here";
+    one("fn f(read n: Node) -> Int {\n  return len(n.name);\n}\nstruct Node {\n  name: Text,\n  next: Node,\n}\n", "C013", 6, "`Node` contains itself: Node -> Node", fix);
+    one("fn f(read b: B) {\n}\nstruct A {\n  b: [B; 2],\n}\nstruct B {\n  a: A,\n  t: Text,\n}\n", "C013", 7, "`A` contains itself: A -> B -> A", fix);
+}
+
+/// Row H3a, and the same with an element.
+#[test]
+fn part_of_a_made_value_is_not_kept() {
+    one(&typed("  let x = make_user().name;\n  return 1;"), "C016", 2, &is_owned("make_user().name"), "write `copy(make_user().name)`, or store `make_user()` in a `let` first");
+    one(&typed("  let x = eat([make(), make()][1]);\n  return 1;"), "C016", 2, &is_owned("[make(), make()][1]"), "write `copy([make(), make()][1])`, or store `[make(), make()]` in a `let` first");
+    ok(&typed("  let x = make_user().age + len(make_user().name) + show(make_load().note);\n  let y = copy(make_user().name);\n  return x;"));
+}
+
+/// Row H1f.
+#[test]
+fn look_at_a_part_and_take_the_whole() {
+    one(&typed("  return look_and_eat(a[0], take a);"), "C018", 2, "`take a` and `a[0]` overlap in this call", "write `look_and_eat(a[0], copy(a))`");
+    one(&typed("  return mix(u.name, eat_user(take u));"), "C018", 2, "`take u` and `u.name` overlap in this call", "write `eat_user(copy(u))`");
+    one(&typed("  if a[1] == join(take a) {\n  }\n  return 1;"), "C018", 2, "`take a` and `a[1]` overlap in this comparison", "write `join(copy(a))`");
+    one(&typed("  if join(take a) != a[n] {\n  }\n  return 1;"), "C018", 2, "`take a` and `a[n]` overlap in this comparison", "write `join(copy(a))`");
+    // A plain part is copied when its turn comes.
+    ok(&typed("  return u.age + eat_user(take u);"));
+    ok(&typed("  return mix(l.note, eat_user(take u));"));
+    one(&typed("  return eat_user(take u) + u.age;"), "C017", 2, "`u` was taken on line 2", "write `copy(u)` on line 2, or give `u` a new value first");
+}
+
+/// Rows H6b, and an index that takes away what it stands in.
+#[test]
+fn take_inside_a_place() {
+    let target = "`take a` and `a[0]` overlap in this assignment";
+    one(&typed("  a[0] = join(take a);\n  return 1;"), "C018", 2, target, "write `join(copy(a))`");
+    one(&typed("  l.sizes[0] = eat_load(take l);\n  return 1;"), "C018", 2, "`take l` and `l.sizes[0]` overlap in this assignment", "write `eat_load(copy(l))`");
+    let index = "`take a` and `a` overlap in this index";
+    one(&typed("  return len(a[eat_names(take a)]);"), "C018", 2, index, "write `eat_names(copy(a))`");
+    one(&typed("  a[eat_names(take a)] = \"\";\n  return 1;"), "C018", 2, index, "write `eat_names(copy(a))`");
+    one(&typed("  return l.sizes[eat_load(take l)];"), "C018", 2, "`take l` and `l.sizes` overlap in this index", "write `eat_load(copy(l))`");
+    ok(&typed("  a[eat_user(take u)] = \"\";\n  return len(a[eat_load(take l)]);"));
+}
+
+/// Row H7a: the other fields have no value either.
+#[test]
+fn a_field_needs_the_whole() {
+    let fix = "write `copy(u)` on line 2, or give `u` a new value first";
+    let gone = "`u` was taken on line 2";
+    for use_it in ["u.name = \"\";", "u.age = 1;", "let x = u.age;", "let x = len(u.name);", "let x = copy(u.name);", "let x = u.name;"] {
+        one(&typed(&format!("  let old = take u;\n  {use_it}\n  return 1;")), "C017", 3, gone, fix);
+    }
+    one(&typed("  u.age = eat_user(take u);\n  return 1;"), "C017", 2, gone, fix);
+    ok(&typed("  let old = take u;\n  u = User { name: \"\", age: old.age };\n  u.name = \"b\";\n  return u.age;"));
+    one(&format!("fn f(take u: User) -> Int\n  ensures u.age > 0\n{{\n  return 1;\n}}\n{TYPES}"), "C017", 2, "`u` is gone when `ensures` is checked, because the function takes it", "write this check into `requires`");
+}
+
+// ---------------------------------------------------------------- names of a pattern
+
+/// A `match` as a statement. The `match` is on line 2 and `inside` on line 4.
+fn case(on: &str, pattern: &str, inside: &str) -> String {
+    typed(&format!("  match {on} {{\n    State.{pattern} => {{\n      {inside}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;"))
+}
+
+/// The same as a value. All of it is on line 2.
+fn value_case(on: &str, pattern: &str, value: &str) -> String {
+    typed(&format!("  let x = match {on} {{ State.{pattern} => {value}, _ => 0 }};\n  return x;"))
+}
+
+/// Row H3d too: the names look into the value of a variable, or into one that ends
+/// after the `match`.
+#[test]
+fn match_on_a_place_looks() {
+    let message = "`name` looks into another value, so it cannot be given away";
+    for on in ["s", "l.state", "make_load().state", "[make_state(), make_state()][0]"] {
+        for pattern in ["Named { name }", "Both { name, size }"] {
+            one(&case(on, pattern, "let x = eat(take name);"), "C021", 4, message, "write `copy(name)`");
+            one(&case(on, pattern, "let x = name;"), "C016", 4, &is_owned("name"), "write `copy(name)`");
+            one(&value_case(on, pattern, "eat(take name)"), "C021", 2, message, "write `copy(name)`");
+            ok(&case(on, pattern, "let x = eat(copy(name)) + len(name);"));
+            ok(&value_case(on, pattern, "eat(copy(name)) + len(name)"));
+        }
+    }
+    // The variable keeps its value.
+    ok(&typed("  match s {\n    State.Named { name } => {\n      let x = len(name);\n    }\n    _ => {\n    }\n  }\n  return eat_state(take s);"));
+}
+
+/// Row N3: a made value belongs to the case.
+#[test]
+fn match_on_a_made_value_owns() {
+    for on in ["make_state()", "take s", "copy(l.state)", "(State.Named { name: make() })", "(match ok { true => make_state(), false => State.Empty })"] {
+        ok(&case(on, "Named { name }", "let x = eat(take name);"));
+        ok(&value_case(on, "Both { name, size }", "eat(take name) + size"));
+        one(&case(on, "Named { name }", "let x = name;"), "C016", 4, &is_owned("name"), "write `take name` to give it away, or `copy(name)`");
+        one(&case(on, "Named { name }", "let x = eat(take name) + len(name);"), "C017", 4, "`name` was taken on line 4", "write `copy(name)` on line 4");
+    }
+    one(&typed("  match take s {\n    _ => {\n    }\n  }\n  return eat_state(take s);"), "C017", 6, "`s` was taken on line 2", "write `copy(s)` on line 2, or give `s` a new value first");
+    ok(&case("take s", "Named { name }", "s = State.Named { name: take name };"));
+    ok(&typed("  return bad(n) catch { Bad.Named { name } => eat(take name), Bad.Sized { size } => size };"));
+}
+
+#[test]
+fn match_with_an_owned_name_keeps_its_value() {
+    let message = "`s` cannot change while the `match` on line 2 reads it";
+    one(&case("s", "Named { name }", "s = State.Empty;"), "C018", 4, message, "write `match take s` or `match copy(s)`");
+    one(&case("s", "Named { name }", "let x = eat_state(take s);"), "C018", 4, message, "write `eat_state(copy(s))`");
+    one(&case("s", "Named { name }", "let x = take s;"), "C018", 4, message, "write `copy(s)`");
+    one(&value_case("s", "Named { name }", "eat_state(take s) + len(name)"), "C018", 2, message, "write `eat_state(copy(s))`");
+    // Only the call inside the case is part of the fix.
+    one(&typed("  return mix(\"\", match s { State.Named { name } => match ok { true => len(name), false => eat_state(take s) }, _ => 0 });"), "C018", 2, message, "write `eat_state(copy(s))`");
+    // Parts: only `copy` can work.
+    let part = "`l.state` cannot change while the `match` on line 2 reads it";
+    one(&case("l.state", "Named { name }", "l.state = State.Empty;"), "C018", 4, part, "write `match copy(l.state)`");
+    let whole = "`l` cannot change while the `match` on line 2 reads `l.state`";
+    one(&case("l.state", "Named { name }", "l = make_load();"), "C018", 4, whole, "write `match copy(l.state)`");
+    one(&case("l.state", "Named { name }", "let x = eat_load(take l);"), "C018", 4, whole, "write `eat_load(copy(l))`");
+    let rows = |inside: &str| typed(&format!("  var rows = [make_load(), make_load()]; match rows[0].state {{\n    State.Named {{ name }} => {{\n      {inside}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;"));
+    one(&rows("rows[1].state = State.Empty;"), "C018", 4, "`rows[1].state` cannot change while the `match` on line 2 reads `rows[0].state`", "write `match copy(rows[0].state)`");
+    // Other fields do not overlap, and after the `match` all is allowed.
+    ok(&rows("rows[1].note = \"\"; rows[0].sizes[1] = 5;"));
+    ok(&case("l.state", "Named { name }", "l.note = copy(name);"));
+    ok(&typed("  match s {\n    State.Named { name } => {\n    }\n    _ => {\n      s = State.Empty;\n    }\n  }\n  s = State.Empty;\n  return 1;"));
+}
+
+/// Through a second `match`: `inner` looks into `outer`, which looks into `w`.
+#[test]
+fn names_of_names_look_into_the_same_value() {
+    let program = |inside: &str| format!("enum Wrap {{\n  Some {{ outer: State }},\n  None,\n}}\nfn f(take first: Wrap) -> Int {{\n  var w = take first;\n  match w {{\n    Wrap.Some {{ outer }} => {{\n      match outer {{\n        State.Named {{ name }} => {{\n          {inside}\n        }}\n        _ => {{\n        }}\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;\n}}\n{TYPES}");
+    one(&program("w = Wrap.None;"), "C018", 11, "`w` cannot change while the `match` on line 7 reads it", "write `match take w` or `match copy(w)`");
+    one(&program("let x = take outer;"), "C021", 11, "`outer` looks into another value, so it cannot be given away", "write `copy(outer)`");
+}
+
+/// Plain fields are copied at the start of the case.
+#[test]
+fn match_with_plain_names_does_not() {
+    ok(&case("s", "Sized { size }", "s = State.Sized { size: size + 1 };"));
+    ok(&case("s", "Both { size }", "let x = eat_state(take s) + size; s = State.Empty;"));
+    ok(&value_case("s", "Sized { size }", "eat_state(take s) + size"));
+    ok(&case("s", "Empty", "s = make_state();"));
+}
+
+/// Nothing reads `name` after the value has left.
+#[test]
+fn a_whole_value_can_leave_its_match() {
+    ok(&format!("fn f(take s: State) -> State {{\n  match s {{\n    State.Named {{ name }} => {{\n      if len(name) > 3 {{\n        return take s;\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return State.Empty;\n}}\n{TYPES}"));
+    let message = "`s` cannot change while the `match` on line 2 reads it";
+    one(&case("s", "Named { name }", "return eat_state(take s);"), "C018", 4, message, "write `eat_state(copy(s))`");
+}
+
+/// Without step 9 of task A2, `return` and `fail` both need the word.
+#[test]
+fn fail_follows_return() {
+    let program = |word: &str| format!("fn f(take problem: Bad) -> Int\n  errors Bad\n{{\n  fail {word};\n}}\n{TYPES}");
+    one(&program("problem"), "C016", 4, &is_owned("problem"), "write `take problem` to give it away, or `copy(problem)`");
+    ok(&program("take problem"));
+    ok(&program("copy(problem)"));
+    ok(&program("Bad.Named { name: make() }"));
+}
+
 // ---------------------------------------------------------------- random programs: the forms
 
 /// The groups of forms that a random program can have. A later task switches its group

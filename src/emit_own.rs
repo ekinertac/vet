@@ -10,14 +10,28 @@
 //   in which they were made. `value` adds a value that a call or an operation made, or
 //   that `take` moved out of a variable. A position that keeps the value removes it
 //   with `given`. The end of the statement frees what is left with `free_down_to`.
+// - A `match` or `catch` that owns its value takes it apart: the value is no temporary
+//   any more, and each case frees at its start what has no name there (`free_rest`).
+//   The names are variables, and `own.rs` frees them.
+// - The old value of a field or an element: `Emitter::assign`, because `OwnPath` cannot
+//   say which element.
 // - A way out of a function frees everything in `alive`, also what belongs to a `match`
 //   or `for` around it, and `break` and `continue` free what the loop body made. The
 //   list itself stays, because the code after it belongs to another way.
 //
+// How an owned value looks in C:
+// - A `Text` is a `vet_text`, and a look at one is a `vet_str`.
+// - All other owned types are arrays, structs and enums with a text somewhere inside,
+//   laid out as the plain ones. A look is the place itself, which goes to a function as a
+//   pointer. `freeN` and `copyN` do the work for type N.
+// - A name of a pattern is a copy of the field without its bytes, also when it only
+//   looks. So the variable can get a new value while the names of the old one live.
+//
 // Constraints:
 // - A plain result must be ready before the first free, or it could read freed memory.
-//   Today no plain value is inside an owned one, and `len` always makes a temporary.
-//   With owned structs and lists, a path such as `s.i` needs a temporary here.
+//   So a number inside an owned value goes into a temporary (`settled`). A larger plain
+//   part stays a path, except in `return`: today it is never inside freed memory, because
+//   only the bytes of a text are. With lists, this must change.
 // - Only this file and `Emitter::type_name` know how an owned type looks in C.
 
 use crate::emit_c::{sized, Emitter};
@@ -25,27 +39,25 @@ use crate::lexer::Span;
 use crate::typed::*;
 
 impl Emitter<'_> {
-    /// The C type for looking at an owned value.
-    pub(crate) fn look_type(&self, ty: TyId) -> &'static str {
-        match self.p.types[ty as usize] {
-            Ty::Text => "vet_str",
-            _ => unreachable!("only a text is owned"),
-        }
+    // ------------------------------------------------------------ looking
+
+    /// The C parameter for a look at an owned value.
+    pub(crate) fn look_param(&self, ty: TyId, name: &str) -> String {
+        if ty == TEXT { format!("vet_str {name}") } else { self.param(ty, name) }
     }
 
-    /// Looks at the owned value in a C place.
+    /// Looks at the value in a C place. A plain value stays as it is.
     pub(crate) fn look_at(&self, ty: TyId, place: &str) -> String {
-        match self.p.types[ty as usize] {
-            Ty::Text => format!("vet_look({place})"),
-            _ => unreachable!("only a text is owned"),
-        }
+        if ty == TEXT { format!("vet_look({place})") } else { place.to_string() }
     }
 
     /// Looks at an owned variable. A `read` parameter is already a look.
     pub(crate) fn look_at_local(&mut self, l: LocalId) -> String {
-        let local = &self.p.funcs[self.func as usize].locals[l as usize];
+        let func = &self.p.funcs[self.func as usize];
+        let local = &func.locals[l as usize];
+        let is_look = local.hold == Hold::Look && (l as usize) < func.params.len();
         let place = self.local(l);
-        if local.hold == Hold::Look { place } else { self.look_at(local.ty, &place) }
+        if is_look { place } else { self.look_at(local.ty, &place) }
     }
 
     /// Writes the code for an owned expression in a position that only looks. A value
@@ -62,20 +74,79 @@ impl Emitter<'_> {
         }
     }
 
+    // ------------------------------------------------------------ freeing and copying
+
     /// The statement that frees the value in a C place.
     pub(crate) fn free_value(&mut self, ty: TyId, place: &str) {
-        match self.p.types[ty as usize] {
-            Ty::Text => self.line(&format!("vet_free_text({place});")),
-            _ => unreachable!("only a text is owned"),
+        if ty == TEXT {
+            return self.line(&format!("vet_free_text({place});"));
         }
+        let place = self.arg(ty, place);
+        self.line(&format!("free{ty}({place});"));
     }
 
     /// A C expression with a copy of the value that `looked` looks at.
     pub(crate) fn copy_value(&mut self, ty: TyId, looked: &str, at: Span) -> String {
         let site = self.memory_site(at);
-        match self.p.types[ty as usize] {
-            Ty::Text => format!("vet_copy_text({looked}, {site})"),
-            _ => unreachable!("only a text is owned"),
+        self.copy_with(ty, looked, &site)
+    }
+
+    fn copy_with(&self, ty: TyId, looked: &str, site: &str) -> String {
+        if ty == TEXT { format!("vet_copy_text({looked}, {site})") } else { format!("copy{ty}({}, {site})", self.arg(ty, looked)) }
+    }
+
+    pub(crate) fn free_signature(&self, ty: TyId) -> String {
+        format!("static void free{ty}({})", self.param(ty, "x"))
+    }
+
+    pub(crate) fn copy_signature(&self, ty: TyId) -> String {
+        format!("static {} copy{ty}({}, const vet_site *site)", self.type_name(ty), self.param(ty, "x"))
+    }
+
+    /// `freeN` and `copyN` for an owned type with parts.
+    pub(crate) fn owner_functions(&mut self, ty: TyId) {
+        let x = self.param_place(ty, "x");
+        self.open(&format!("{} {{", self.free_signature(ty)));
+        self.owned_parts(ty, &x, &|e, part, path| e.free_value(part, &format!("{x}{path}")));
+        self.close("}");
+        self.open(&format!("{} {{", self.copy_signature(ty)));
+        self.line(&format!("{} out = {x};", self.type_name(ty)));
+        self.owned_parts(ty, &x, &|e, part, path| {
+            let looked = e.look_at(part, &format!("{x}{path}"));
+            let copy = e.copy_with(part, &looked, "site");
+            e.line(&format!("out{path} = {copy};"));
+        });
+        self.line("return out;");
+        self.close("}");
+    }
+
+    /// Runs `write` for each owned part of the value in `x`, with the type of the part
+    /// and its path in C.
+    fn owned_parts(&mut self, ty: TyId, x: &str, write: &dyn Fn(&mut Self, TyId, &str)) {
+        let p = self.p;
+        let fields = |e: &mut Self, fields: &[FieldDef], at: &str| {
+            for f in fields.iter().filter(|f| p.is_owned(f.ty)) {
+                write(e, f.ty, &format!("{at}.v_{}", f.name));
+            }
+        };
+        match p.types[ty as usize] {
+            Ty::Array { elem, len } => {
+                self.open(&format!("for (int64_t i = 0; i < {len}; i++) {{"));
+                write(self, elem, ".a[i]");
+                self.close("}");
+            }
+            Ty::Struct(s) => fields(self, &p.structs[s as usize].fields, ""),
+            Ty::Enum(id) | Ty::Error(id) => {
+                self.open(&format!("switch ({x}.tag) {{"));
+                for (i, v) in p.enums[id as usize].variants.iter().enumerate().filter(|(_, v)| v.fields.iter().any(|f| p.is_owned(f.ty))) {
+                    self.open(&format!("case {i}:"));
+                    fields(self, &v.fields, &format!(".u.v_{}", v.name));
+                    self.close("break;");
+                }
+                self.line("default: break;");
+                self.close("}");
+            }
+            _ => unreachable!("a text has no parts, and other types are plain"),
         }
     }
 
@@ -98,14 +169,84 @@ impl Emitter<'_> {
         self.site(&head, ["", ""], &blame)
     }
 
-    /// Frees variables, as `own.rs` decided.
+    // ------------------------------------------------------------ variables
+
+    /// Frees variables, as `own.rs` decided. In a contract, the report must not show a
+    /// name after its value has ended. There the list also has names that only look.
     pub(crate) fn frees(&mut self, paths: &[OwnPath]) {
         for path in paths {
-            let ty = self.p.funcs[self.func as usize].locals[path.local as usize].ty;
-            let place = self.local(path.local);
-            self.free_value(ty, &place);
+            let local = &self.p.funcs[self.func as usize].locals[path.local as usize];
+            if local.hold != Hold::Look {
+                let place = self.local(path.local);
+                self.free_value(local.ty, &place);
+            }
+            if self.bound.contains(&path.local) {
+                self.line(&format!("h{} = false;", path.local));
+            }
         }
     }
+
+    // ------------------------------------------------------------ values that are taken apart
+
+    /// Called with the C place of what a `match` looks at. If the cases own the value,
+    /// it is no temporary from now on, and the result is its type.
+    pub(crate) fn taken_apart(&mut self, scrutinee: ExprId, place: &str) -> Option<TyId> {
+        let ty = self.p.exprs[scrutinee as usize].ty;
+        if !self.p.is_owned(ty) || !self.p.makes_value(scrutinee) {
+            return None;
+        }
+        self.given(place);
+        Some(ty)
+    }
+
+    /// At the start of a case that owns the value in `place`: frees what gets no name.
+    pub(crate) fn free_rest(&mut self, pattern: &TPattern, ty: TyId, place: &str) {
+        let TPatternKind::Variant { id, variant, binds } = &pattern.kind else { return self.free_value(ty, place) };
+        let variant = &self.p.enums[*id as usize].variants[*variant as usize];
+        for (i, f) in variant.fields.iter().enumerate() {
+            if self.p.is_owned(f.ty) && binds.iter().all(|b| b.field != i as u32) {
+                self.free_value(f.ty, &format!("{place}.u.v_{}.v_{}", variant.name, f.name));
+            }
+        }
+    }
+
+    /// The same for `_` in a `catch`, which stands for all errors that are left. `result`
+    /// is the result of a call of function `f`.
+    pub(crate) fn free_error(&mut self, result: &str, f: u32) {
+        let p = self.p;
+        let types: Vec<TyId> = p.funcs[f as usize].errors.iter().map(|e| p.enums[*e as usize].ty).collect();
+        if !types.iter().any(|ty| p.is_owned(*ty)) {
+            return;
+        }
+        self.open(&format!("switch ({result}.tag) {{"));
+        for (i, ty) in types.into_iter().enumerate().filter(|(_, ty)| p.is_owned(*ty)) {
+            self.open(&format!("case {}:", i + 1));
+            self.free_value(ty, &format!("{result}.u.e{i}"));
+            self.close("break;");
+        }
+        self.line("default: break;");
+        self.close("}");
+    }
+
+    // ------------------------------------------------------------ plain parts
+
+    /// Whether the expression is a plain field or element of an owned value.
+    pub(crate) fn is_inside_owned(&self, id: ExprId) -> bool {
+        let e = &self.p.exprs[id as usize];
+        match e.kind {
+            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => !self.p.is_owned(e.ty) && (self.p.is_owned(self.p.exprs[base as usize].ty) || self.is_inside_owned(base)),
+            _ => false,
+        }
+    }
+
+    /// The value of a field or an element, from its path. A number inside an owned value
+    /// is read now: later the value can be gone.
+    pub(crate) fn settled(&mut self, id: ExprId, path: String) -> String {
+        let ty = self.p.exprs[id as usize].ty;
+        if matches!(ty, INT | FLOAT | BOOL) && self.is_inside_owned(id) { self.temp(ty, &path) } else { path }
+    }
+
+    // ------------------------------------------------------------ temporaries
 
     /// A new temporary for an owned value.
     pub(crate) fn owned_temp(&mut self, ty: TyId, value: &str) -> String {
