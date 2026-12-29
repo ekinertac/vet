@@ -62,6 +62,7 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
             if t.contains('.') { t } else { format!("{t}.0") }
         }
         (Value::Array(items), Ty::Array { elem, .. }) => format!("[{}]", items.iter().map(|v| literal(p, elem, v)).collect::<Vec<_>>().join(", ")),
+        (Value::List(items, _), Ty::List { elem }) => format!("list<{}> [{}]", p.type_name(elem), items.as_slice().iter().map(|v| literal(p, elem, v)).collect::<Vec<_>>().join(", ")),
         (Value::Struct(values), Ty::Struct(s)) => {
             let def = &p.structs[s as usize];
             format!("{}{}", def.name, braces(&def.fields, values))
@@ -90,7 +91,9 @@ fn pattern(p: &Program, e: u32, variant: usize) -> (String, String) {
     let v = &def.variants[variant];
     let names: Vec<&str> = v.fields.iter().map(|f| f.name.as_str()).collect();
     let fields = if names.is_empty() { String::new() } else { format!(" {{ {} }}", names.join(", ")) };
-    (format!("{}.{}{fields}", def.name, v.name), names.join(", "))
+    // A pattern has no `<Int>`, because the matched value gives it.
+    let name = def.name.split('<').next().expect("a name");
+    (format!("{name}.{}{fields}", v.name), names.join(", "))
 }
 
 /// `show_N` for each type of the program.
@@ -98,7 +101,8 @@ fn show_functions(p: &Program) -> String {
     let mut out = String::new();
     for (i, ty) in p.types.iter().enumerate() {
         let body = match *ty {
-            Ty::Array { elem, .. } => format!("  for place in 0..len(all) {{\n    {}\n  }}\n", show(elem, "all[place]")),
+            // The length shows where a list inside a list ends.
+            Ty::Array { elem, .. } | Ty::List { elem } => format!("  print(len(all));\n  for place in 0..len(all) {{\n    {}\n  }}\n", show(elem, "all[place]")),
             Ty::Struct(s) => p.structs[s as usize].fields.iter().map(|f| format!("  {}\n", show(f.ty, &format!("all.{}", f.name)))).collect(),
             Ty::Enum(e) => {
                 let mut arms = String::new();
