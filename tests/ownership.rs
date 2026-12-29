@@ -18,10 +18,13 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
 use vet::inputs::Rng;
@@ -378,6 +381,7 @@ const TEXTS: Group = Group {
         (5, 0, Writer::assign),
         (3, 0, Writer::call_alone),
         (3, 0, Writer::jump),
+        (1, 0, Writer::overlap),
         (3, 1, Writer::if_else),
         (1, 1, Writer::match_block),
         (2, 1, Writer::while_loop),
@@ -424,6 +428,9 @@ fn same(take t: Text) -> Text {
   return take t;
 }
 fn again(read t: Text) -> Text {
+  return copy(t);
+}
+fn fresh(take t: Text) -> Text {
   return copy(t);
 }
 fn eat(take t: Text) -> Int {
@@ -950,6 +957,30 @@ impl Writer {
         self.call(ty, 3, false).map(|call| format!("{call};\n"))
     }
 
+    /// Always breaks the rule about operands (O8.2). `==` reads bytes only if the
+    /// lengths are equal, and `fresh` gives equal bytes in new memory. Without this form
+    /// the loss of the rule is almost never seen.
+    fn overlap(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(10) {
+            return None;
+        }
+        // A `take` of an outer variable would break a second rule, which hides this one.
+        let inside = self.loops.last().map_or(0, |l| l.height);
+        let fit: Vec<usize> = (inside..self.vars.len())
+            .filter(|i| self.vars[*i].ty == TEXT && self.vars[*i].can_take && !self.ways.gone.contains(i))
+            .collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let i = self.pick(&fit);
+        if !self.ways.dead {
+            self.ways.gone.insert(i);
+        }
+        self.prints = true;
+        let name = &self.vars[i].name;
+        Some(format!("if {name} == fresh(take {name}) {{\nprint(1);\n}}\n"))
+    }
+
     fn if_else(&mut self, depth: u32) -> Option<String> {
         let cond = self.give(BOOL, 2);
         let before = self.ways.clone();
@@ -1034,7 +1065,9 @@ impl Writer {
         }
         let mut out = String::new();
         for i in self.ways.gone.clone() {
-            if i >= height || entry.contains(&i) || self.mistake() {
+            // More mistakes than elsewhere: many of them are refused for another reason,
+            // so the loss of C017 for an earlier round would be seen too rarely.
+            if i >= height || entry.contains(&i) || self.one_in(20) {
                 continue;
             }
             if !self.vars[i].can_change {
@@ -1205,15 +1238,18 @@ impl Writer {
 /// Programs in one native program. A build costs much more than a run.
 const BATCH: usize = 50;
 
-/// `None` if the checker refuses the program. A panic names the program.
-fn accepted(text: &str) -> Option<Program> {
-    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
-    let checked = catch_unwind(AssertUnwindSafe(|| check_types(&ast))).unwrap_or_else(|_| panic!("the checker panics for\n{text}"));
+/// A batch needs far less than a second, also with the sanitizers.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// `None` if the checker refuses the program. `name` says which one it is.
+fn accepted(text: &str, name: &str) -> Option<Program> {
+    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("{name} does not parse: {r:?}\n{text}"));
+    let checked = catch_unwind(AssertUnwindSafe(|| check_types(&ast))).unwrap_or_else(|_| panic!("the checker panics for {name}\n{text}"));
     match checked {
         Ok(p) => Some(p),
         Err(reports) => {
             let other = reports.iter().find(|r| !matches!(r.code, "C016" | "C017" | "C018" | "C021"));
-            assert!(other.is_none(), "the generator broke a rule that is not about ownership: {other:?}\n{text}");
+            assert!(other.is_none(), "{name} breaks a rule that is not about ownership: {other:?}\n{text}");
             None
         }
     }
@@ -1234,6 +1270,50 @@ fn renamed(text: &str, number: usize) -> String {
     own
 }
 
+/// Output, errors and exit code. The code is `None` after a signal.
+type End = (String, String, Option<i32>);
+
+/// Runs a native program. Wrong code can run forever or print without end, so this ends
+/// it after some time, or when it prints much more than `expected` bytes. The output
+/// goes to files in `dir`, because a full pipe would stop the program.
+fn run_limited(exe: &Path, args: &[String], dir: &Path, expected: usize) -> End {
+    let (out, err) = (dir.join("out"), dir.join("err"));
+    let file = |path: &Path| File::create(path).expect("writable");
+    let mut child = Command::new(exe).args(args).stdout(file(&out)).stderr(file(&err)).spawn().expect("the program starts");
+    let start = Instant::now();
+    let mut stopped = "";
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the program is a child") {
+            break status;
+        }
+        let printed = std::fs::metadata(&out).expect("the file exists").len() as usize;
+        if start.elapsed() > TIME_LIMIT {
+            stopped = "stopped by the test: it runs too long\n";
+        } else if printed > expected + 1_000_000 {
+            stopped = "stopped by the test: it prints too much\n";
+        }
+        if !stopped.is_empty() {
+            let _ = child.kill();
+            break child.wait().expect("the program is a child");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Freed memory can hold bytes that are no UTF-8.
+    let read = |path: &Path| String::from_utf8_lossy(&std::fs::read(path).expect("readable")).into_owned();
+    (read(&out), read(&err) + stopped, status.code())
+}
+
+/// The first line of the output that is different, and how the native program ended.
+fn difference(got: &End, want: &str) -> String {
+    let (native, right): (Vec<&str>, Vec<&str>) = (got.0.lines().collect(), want.lines().collect());
+    let line = (0..native.len().max(right.len())).find(|i| native.get(*i) != right.get(*i));
+    let output = match line {
+        Some(i) => format!("line {} of the output: native code prints {:?}, the interpreter {:?}", i + 1, native.get(i), right.get(i)),
+        None => "the output is the same".to_string(),
+    };
+    format!("{output}\nexit code of the native program: {:?}\n{}", got.2, got.1)
+}
+
 /// Writes `BATCH` accepted programs and runs them in both engines. Returns how many
 /// programs it wrote for that.
 fn random_batch(seed: u64) -> usize {
@@ -1243,13 +1323,14 @@ fn random_batch(seed: u64) -> usize {
         written += 1;
         assert!(written < 100 * BATCH, "only {} of {written} programs are accepted", texts.len());
         let text = random_program(&mut rng, &FORMS);
-        let Some(p) = accepted(&text) else { continue };
+        let name = format!("seed {seed}, written program {written}");
+        let Some(p) = accepted(&text, &name) else { continue };
         let src = Source::new("t.vet", &text);
         let run = || expected(&strip(&p), &src, index_of(&p, "main"), vec![], 300_000);
-        let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| panic!("the interpreter panics for\n{text}"));
+        let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| panic!("the interpreter panics for {name}\n{text}"));
         // Calls inside loops inside calls can take too many steps.
         let Some((out, err, status)) = end else { continue };
-        assert_eq!((err.as_str(), status), ("", 0), "a random program ends with a bug, so nothing shows its other mistakes\n{text}");
+        assert_eq!((err.as_str(), status), ("", 0), "{name} ends with a bug, so nothing shows its other mistakes\n{text}");
         texts.push(text);
         outputs.push(out);
     }
@@ -1259,19 +1340,15 @@ fn random_batch(seed: u64) -> usize {
     let dir = folder(&format!("random-{seed}"));
     let exe = dir.join("t");
     build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-    let run = |args: &[String]| {
-        let got = Command::new(&exe).args(args).output().expect("the program starts");
-        // Freed memory can hold bytes that are no UTF-8.
-        (String::from_utf8_lossy(&got.stdout).into_owned(), String::from_utf8_lossy(&got.stderr).into_owned(), got.status.code())
-    };
-    let good = |out: String| (out, String::new(), Some(0));
-    let want = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
-    let got = run(&[]);
-    if got != good(want) {
+    let is_good = |got: &End, want: &str| got.0 == want && got.1.is_empty() && got.2 == Some(0);
+    let want: String = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
+    let got = run_limited(&exe, &[], &dir, want.len());
+    if !is_good(&got, &want) {
         for (i, out) in outputs.iter().enumerate() {
-            assert_eq!(run(&[i.to_string()]), good(out.clone()), "seed {seed}, program {i} after {written}: native code (left) and the interpreter differ\n{}", texts[i]);
+            let got = run_limited(&exe, &[i.to_string()], &dir, out.len());
+            assert!(is_good(&got, out), "seed {seed}, program {i} of the batch: the engines differ\n{}\n{}", difference(&got, out), texts[i]);
         }
-        panic!("seed {seed}: the programs are right alone, but not together: {got:?}");
+        panic!("seed {seed}: the programs are right alone, but not together\n{}", difference(&got, &want));
     }
     let _ = std::fs::remove_dir_all(dir);
     written
@@ -1302,13 +1379,16 @@ fn random_programs_agree_and_free_everything() {
 #[test]
 fn wrong_programs_are_refused_for_a_reason() {
     const PROGRAMS: usize = 200;
+    const SEED: u64 = 7;
     on_big_stack(|| {
-        let mut rng = Rng::new(7);
+        let mut rng = Rng::new(SEED);
         let mut shapes: BTreeMap<&str, usize> = SHAPES.iter().map(|s| (*s, 0)).collect();
-        let (mut found, mut changed) = (0, 0);
+        let (mut found, mut changed, mut tried) = (0, 0, 0);
         while found < PROGRAMS {
+            tried += 1;
+            assert!(tried < 100 * PROGRAMS, "only {found} of {tried} programs are accepted");
             let w = written(&mut rng, &FORMS);
-            if accepted(&w.text).is_none() {
+            if accepted(&w.text, &format!("seed {SEED}, written program {tried}")).is_none() {
                 continue;
             }
             found += 1;

@@ -1216,3 +1216,35 @@ fn follow<'v>(p: &Program, id: ExprId, root: &impl Fn(&TExprKind) -> &'v Value, 
         other => root(other),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Source;
+    use crate::parser::parse;
+    use crate::types::check_types;
+
+    /// Whether the variable `t` of `f` has a value when the division by zero in `f`
+    /// stops the run. No program can see it: the checker refuses a read of `t` there.
+    fn t_has_value(body: &str) -> bool {
+        let text = format!("fn f() -> Int {{\n{body}\n}}\n");
+        let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
+        let mut out = String::new();
+        let mut m = Machine { p: &p, out: &mut out, steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![] };
+        let start = m.enter(0, None);
+        assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
+        let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");
+        !matches!(m.slots[t], Value::Unit)
+    }
+
+    #[test]
+    fn take_clears_the_variable() {
+        assert!(t_has_value("let t = to_text(1);\nlet u = copy(t);\nreturn 1 / (len(u) - 1);"));
+        assert!(!t_has_value("let t = to_text(1);\nlet u = take t;\nreturn 1 / (len(u) - 1);"));
+    }
+
+    #[test]
+    fn free_clears_the_variable() {
+        assert!(!t_has_value("var n = 1;\nif n == 1 {\nlet t = to_text(1);\nn = len(t) - 1;\n}\nreturn 1 / n;"));
+    }
+}
