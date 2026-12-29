@@ -1,15 +1,33 @@
 // Compile errors of ownership: who owns a value, when it is gone, and which words a
-// program needs (C016, C017, C018, and the part of C021 that needs types).
+// program needs (C016, C017, C018, and the part of C021 that needs types). And random
+// programs, which find a rule that is missing and memory that is freed wrongly.
 // `docs/plan-ownership.md` has the rules (O1 to O13) and the names of the test rows.
 //
-// Calls `vet::types::check_types`. The programs that are right run in both engines in
-// `tests/lists.rs`.
+// Calls `vet::types::check_types`, and `tests/common` for the random programs, which run
+// in both engines. The chosen programs that are right are in `tests/lists.rs`.
 //
-// `HELPERS` stands after each program, so line 1 is the first line of the test.
+// - `HELPERS` stands after each program with a mistake, so line 1 is the first line of
+//   the test.
+// - `random_program` writes programs. To add forms, write a `Group` and add it to
+//   `GROUPS` and `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`.
+// - Only native code can lose or reuse memory, and only if the text owns some. So most
+//   random texts are made when the program runs, and literals are rare.
 
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::*;
+use vet::inputs::Rng;
 use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
+use vet::stack::on_big_stack;
+use vet::typed::{Hold, Program, TyId, BOOL, INT, TEXT, UNIT};
 use vet::types::check_types;
 
 const HELPERS: &str = "\
@@ -312,4 +330,1003 @@ fn other_mistakes_do_not_hide_these() {
     let r = check("fn f(read t: Text) -> Text {\n  return t;\n}\nfn g() -> Int {\n  return missing;\n}\nfn h(read t: Text) -> Text {\n  let a = missing;\n  return t;\n}\n");
     let codes: Vec<_> = r.iter().map(|r| r.code).collect();
     assert_eq!(codes, ["C016", "C002", "C002"], "{r:#?}");
+}
+
+// ---------------------------------------------------------------- random programs: the forms
+
+/// The groups of forms that a random program can have. A later task switches its group
+/// on in `FORMS` and adds it to `GROUPS`.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // The groups without forms are for tasks A4 to A9.
+struct Forms {
+    texts: bool,
+    fields: bool,
+    edit: bool,
+    parts: bool,
+    options: bool,
+    lists: bool,
+    loops: bool,
+}
+
+const FORMS: Forms = Forms { texts: true, fields: false, edit: false, parts: false, options: false, lists: false, loops: false };
+
+/// Writes one form. The number says how many levels can still go inside it. `None`
+/// means that the form does not fit here. Then nothing has changed.
+type Form = fn(&mut Writer, u32) -> Option<String>;
+
+/// The forms of one group. The first number of a form is its weight, and the second
+/// one the levels that it needs. A type is the type of the value.
+struct Group {
+    is_on: fn(&Forms) -> bool,
+    statements: &'static [(u64, u32, Form)],
+    /// For a position that keeps the value. A plain value has forms only here.
+    gives: &'static [(TyId, u64, u32, Form)],
+    /// For a position that only looks at an owned value.
+    looks: &'static [(TyId, u64, u32, Form)],
+}
+
+/// Each list needs a form of level 0 that always fits, for each type.
+const GROUPS: &[Group] = &[TEXTS];
+
+const TEXTS: Group = Group {
+    is_on: |f| f.texts,
+    statements: &[
+        (2, 0, Writer::print),
+        (5, 0, Writer::declare),
+        (5, 0, Writer::assign),
+        (3, 0, Writer::call_alone),
+        (3, 0, Writer::jump),
+        (3, 1, Writer::if_else),
+        (1, 1, Writer::match_block),
+        (2, 1, Writer::while_loop),
+        (2, 1, Writer::for_loop),
+    ],
+    gives: &[
+        (TEXT, 2, 0, |w, _| Some(format!("to_text({})", w.give(INT, 0)))),
+        (TEXT, 6, 0, |w, _| w.take(TEXT)),
+        (TEXT, 2, 0, |w, depth| Some(w.copy(TEXT, depth))),
+        (TEXT, 1, 0, |_, _| Some("\"ab\"".to_string())),
+        (TEXT, 6, 1, |w, depth| w.call(TEXT, depth, false)),
+        (TEXT, 1, 1, |w, depth| Some(w.match_value(TEXT, depth))),
+        (INT, 2, 0, |w, _| Some(w.rng.below(5).to_string())),
+        (INT, 3, 0, |w, _| w.name_of(INT)),
+        (INT, 2, 0, |w, depth| Some(format!("len({})", w.look(TEXT, depth.saturating_sub(1))))),
+        (INT, 6, 1, |w, depth| w.call(INT, depth, false)),
+        (INT, 1, 1, |w, depth| Some(w.match_value(INT, depth))),
+        (INT, 2, 1, |w, depth| Some(w.operator(INT, &["+", "-"], depth))),
+        (BOOL, 3, 0, |w, depth| Some(w.operator(INT, &["<", ">", "==", "!="], depth))),
+        (BOOL, 3, 0, |w, depth| Some(w.operator(TEXT, &["==", "!="], depth))),
+        (BOOL, 1, 1, |w, depth| Some(format!("!({})", w.give(BOOL, depth - 1)))),
+        (BOOL, 3, 1, |w, depth| Some(w.and_or(depth))),
+    ],
+    looks: &[
+        (TEXT, 6, 0, |w, _| w.name_of(TEXT)),
+        (TEXT, 1, 0, |_, _| Some("\"abc\"".to_string())),
+        (TEXT, 1, 0, |w, _| Some(format!("to_text({})", w.give(INT, 0)))),
+        (TEXT, 3, 1, |w, depth| w.call(TEXT, depth, false)),
+        (TEXT, 1, 1, |w, depth| Some(w.match_value(TEXT, depth))),
+    ],
+};
+
+/// Functions that each random program can call. Their texts own memory, and `show`,
+/// `mixed` and `longer` read the bytes: only then a text that ended too early is seen.
+const TOOLS: &str = "\
+error E {
+  Stop { at: Int },
+  Full,
+}
+fn make_text(n: Int) -> Text {
+  return to_text(n);
+}
+fn same(take t: Text) -> Text {
+  return take t;
+}
+fn again(read t: Text) -> Text {
+  return copy(t);
+}
+fn eat(take t: Text) -> Int {
+  return len(t);
+}
+fn drop_it(take t: Text) {
+}
+fn show(read t: Text) -> Int
+  effects Console
+{
+  print(t);
+  return len(t);
+}
+fn both(take a: Text, take b: Text) -> Int {
+  return len(a) + 2 * len(b);
+}
+fn mixed(read a: Text, take b: Text) -> Int
+  effects Console
+{
+  print(a);
+  print(b);
+  return len(a) + 2 * len(b);
+}
+fn longer(take a: Text, read b: Text) -> Text {
+  if len(a) >= len(b) && a != b {
+    return take a;
+  }
+  return copy(b);
+}
+fn risky(n: Int) -> Text
+  errors E
+{
+  if n % 3 == 2 {
+    fail E.Stop { at: n };
+  }
+  return to_text(n);
+}
+fn risky_eat(take t: Text, n: Int) -> Int
+  errors E
+{
+  if n % 4 == 3 {
+    fail E.Full;
+  }
+  return n % 10 + len(t);
+}
+";
+
+// ---------------------------------------------------------------- random programs: the writer
+
+/// Stands before a word that the program needs: a `take` or `copy` of an owned place in
+/// a position that gives. `Written` removes it.
+const NEEDED: char = '\u{1}';
+
+/// One in this many choices breaks a rule. More would leave too few programs that the
+/// checker accepts, and without mistakes a rule that is missing in the checker would
+/// never be seen.
+const MISTAKES: u64 = 180;
+
+/// Levels of blocks inside a function.
+const BLOCKS: u32 = 3;
+
+/// Shapes in which mistakes were found or missed before. The test counts the programs
+/// that have them.
+const SHAPES: [&str; 8] = [
+    "a call with a `take` as an argument",
+    "a variable used twice in a statement",
+    "a `?` while an argument waits",
+    "a value from a round of a loop",
+    "a value from a round before a `continue`",
+    "a normal end frees what a `break` took",
+    "a `break` frees what the normal end took",
+    "a way of an expression frees what another took",
+];
+
+/// A random program, and what the writer knows about it.
+struct Written {
+    text: String,
+    /// The text to replace, and what stays of it, to forget one word.
+    needed: Vec<(Range<usize>, String)>,
+    shapes: BTreeSet<&'static str>,
+}
+
+impl Written {
+    fn new(marked: &str, shapes: BTreeSet<&'static str>) -> Written {
+        let (mut text, mut needed) = (String::new(), vec![]);
+        for (i, part) in marked.split(NEEDED).enumerate() {
+            let at = text.len();
+            text.push_str(part);
+            if i == 0 {
+                continue;
+            }
+            if part.starts_with("take ") {
+                needed.push((at..at + 5, String::new()));
+            } else {
+                let name = part.strip_prefix("copy(").and_then(|p| p.split_once(')')).expect("the mark is before `take` or `copy`").0;
+                needed.push((at..at + name.len() + 6, name.to_string()));
+            }
+        }
+        Written { text, needed, shapes }
+    }
+}
+
+#[derive(Clone)]
+struct Sig {
+    name: String,
+    /// The type, and whether the function only looks.
+    params: Vec<(TyId, bool)>,
+    ret: TyId,
+    fails: bool,
+    prints: bool,
+}
+
+struct Var {
+    name: String,
+    ty: TyId,
+    can_take: bool,
+    can_change: bool,
+}
+
+/// What the writer believes at one point: the variables without a value, as indexes
+/// into `Writer::vars`, and whether the point is never reached.
+#[derive(Clone, Default)]
+struct Ways {
+    gone: BTreeSet<usize>,
+    dead: bool,
+}
+
+impl Ways {
+    fn dead() -> Ways {
+        Ways { gone: BTreeSet::new(), dead: true }
+    }
+
+    fn join(ways: &[Ways]) -> Ways {
+        let arrive: Vec<&Ways> = ways.iter().filter(|w| !w.dead).collect();
+        Ways { gone: arrive.iter().flat_map(|w| &w.gone).copied().collect(), dead: arrive.is_empty() }
+    }
+}
+
+struct OpenLoop {
+    /// Before the first round, and how many variables there were.
+    entry: Ways,
+    height: usize,
+    breaks: Vec<Ways>,
+}
+
+/// Writes a random program. It knows roughly which variables have a value, because it
+/// prints them, and because a program with random moves is almost never right. The
+/// checker has the last word: at each choice the writer can ignore what it knows.
+struct Writer {
+    rng: Rng,
+    forms: Forms,
+    sigs: Vec<Sig>,
+    names: usize,
+    shapes: BTreeSet<&'static str>,
+    // The function that is written now.
+    vars: Vec<Var>,
+    ways: Ways,
+    loops: Vec<OpenLoop>,
+    ret: TyId,
+    can_fail: bool,
+    fails: bool,
+    prints: bool,
+    // The statement that is written now.
+    /// Variables that it uses already. They are chosen often.
+    near: Vec<usize>,
+    /// Variables that a call or comparison around this point looks at.
+    looked: Vec<usize>,
+    /// How many arguments with an owned value wait for their call.
+    waiting: usize,
+}
+
+/// A program with four functions and `main`, after `TOOLS`. It parses, its types are
+/// right, and it ends without a bug, but it can break the rules of ownership.
+fn random_program(rng: &mut Rng, forms: &Forms) -> String {
+    written(rng, forms).text
+}
+
+fn written(rng: &mut Rng, forms: &Forms) -> Written {
+    let tools = program(&Source::new("t.vet", TOOLS));
+    let sigs = tools.funcs.iter().map(|f| Sig {
+        name: f.name.clone(),
+        params: f.params.iter().map(|p| (p.ty, p.hold == Hold::Look)).collect(),
+        ret: f.ret,
+        fails: !f.errors.is_empty(),
+        prints: f.uses_console,
+    });
+    let mut w = Writer {
+        rng: Rng::new(rng.next()),
+        forms: *forms,
+        sigs: sigs.collect(),
+        names: 0,
+        shapes: BTreeSet::new(),
+        vars: vec![],
+        ways: Ways::default(),
+        loops: vec![],
+        ret: UNIT,
+        can_fail: false,
+        fails: false,
+        prints: false,
+        near: vec![],
+        looked: vec![],
+        waiting: 0,
+    };
+    let functions: String = (0..4).map(|i| w.function(i)).collect();
+    let main = w.main();
+    Written::new(&format!("{TOOLS}{functions}{main}"), w.shapes)
+}
+
+impl Writer {
+    // ------------------------------------------------------------ choices
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.rng.below(n) == 0
+    }
+
+    fn mistake(&mut self) -> bool {
+        self.one_in(MISTAKES)
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.rng.below(items.len() as u64) as usize]
+    }
+
+    fn form(&mut self, depth: u32, forms: Vec<(u64, u32, Form)>) -> String {
+        let forms: Vec<_> = forms.into_iter().filter(|f| f.1 <= depth).collect();
+        let all: u64 = forms.iter().map(|f| f.0).sum();
+        loop {
+            let mut at = self.rng.below(all);
+            let chosen = forms.iter().find(|f| {
+                let here = at < f.0;
+                at = at.saturating_sub(f.0);
+                here
+            });
+            if let Some(text) = chosen.expect("the weights cover `at`").2(self, depth) {
+                return text;
+            }
+        }
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &'static Group> {
+        let forms = self.forms;
+        GROUPS.iter().filter(move |g| (g.is_on)(&forms))
+    }
+
+    fn give(&mut self, ty: TyId, depth: u32) -> String {
+        let forms = self.groups().flat_map(|g| g.gives).filter(|f| f.0 == ty).map(|f| (f.1, f.2, f.3)).collect();
+        self.form(depth, forms)
+    }
+
+    fn look(&mut self, ty: TyId, depth: u32) -> String {
+        // A `take` where a look is enough.
+        if self.mistake() {
+            if let Some(i) = self.variable(ty, false) {
+                return format!("take {}", self.vars[i].name);
+            }
+        }
+        let forms = self.groups().flat_map(|g| g.looks).filter(|f| f.0 == ty).map(|f| (f.1, f.2, f.3)).collect();
+        self.form(depth, forms)
+    }
+
+    /// A variable for a use. Half of the time it is one that the statement uses already,
+    /// because most rules are about two uses at the same time.
+    fn variable(&mut self, ty: TyId, to_take: bool) -> Option<usize> {
+        let mistake = self.mistake();
+        let mut fit: Vec<usize> = (0..self.vars.len())
+            .filter(|i| self.vars[*i].ty == ty && (!to_take || self.vars[*i].can_take))
+            .filter(|i| mistake || !self.ways.gone.contains(i))
+            .collect();
+        // The rule about overlap needs its own mistakes, or the test would miss its loss.
+        if to_take && !self.one_in(6) {
+            fit.retain(|i| !self.looked.contains(i));
+        }
+        let near: Vec<usize> = fit.iter().copied().filter(|i| self.near.contains(i)).collect();
+        if !near.is_empty() && self.one_in(2) {
+            self.shapes.insert("a variable used twice in a statement");
+            fit = near;
+        }
+        if fit.is_empty() {
+            return None;
+        }
+        let i = self.pick(&fit);
+        self.near.push(i);
+        Some(i)
+    }
+
+    fn name_of(&mut self, ty: TyId) -> Option<String> {
+        self.variable(ty, false).map(|i| self.vars[i].name.clone())
+    }
+
+    /// Remembers that a call or an operator looks at this operand, if it is a variable.
+    fn looks_at(&mut self, operand: &str) {
+        self.looked.extend(self.vars.iter().position(|v| v.name == operand));
+    }
+
+    fn new_variable(&mut self, ty: TyId, can_change: bool) -> String {
+        self.names += 1;
+        let name = format!("x{}", self.names);
+        self.vars.push(Var { name: name.clone(), ty, can_take: true, can_change });
+        name
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn take(&mut self, ty: TyId) -> Option<String> {
+        let i = self.variable(ty, true)?;
+        // In a loop, only a way out can follow, so it is rare.
+        let is_outer = self.loops.last().is_some_and(|l| i < l.height);
+        if is_outer && !self.vars[i].can_change && !self.one_in(3) {
+            return None;
+        }
+        if !self.ways.dead {
+            self.ways.gone.insert(i);
+        }
+        let name = &self.vars[i].name;
+        let word = format!("{NEEDED}take {name}");
+        let bare = name.clone();
+        Some(if self.mistake() { bare } else { word })
+    }
+
+    fn copy(&mut self, ty: TyId, depth: u32) -> String {
+        let looked = self.look(ty, depth.saturating_sub(1));
+        let is_place = self.vars.iter().any(|v| v.name == looked);
+        let mark = if is_place { NEEDED.to_string() } else { String::new() };
+        format!("{mark}copy({looked})")
+    }
+
+    /// A call that gives this type, with its error handled. With `takes`, a `take` of a
+    /// variable stands somewhere in its arguments, if the writer finds one.
+    fn call(&mut self, ty: TyId, depth: u32, takes: bool) -> Option<String> {
+        let fit: Vec<usize> = (0..self.sigs.len())
+            .filter(|i| self.sigs[*i].ret == ty && (!takes || self.sigs[*i].params.contains(&(TEXT, false))))
+            .collect();
+        if fit.is_empty() {
+            return None;
+        }
+        // The functions of the program come last and are rarer: they do much more work.
+        let chosen = self.pick(&fit).min(self.pick(&fit));
+        let sig = self.sigs[chosen].clone();
+        self.prints |= sig.prints;
+        let looked = self.looked.len();
+        let waiting = self.waiting;
+        let mut args = vec![];
+        for (ty, looks) in &sig.params {
+            let arg = self.argument(*ty, *looks, depth);
+            if *looks {
+                self.looks_at(&arg);
+            }
+            // A value that this statement owns is a call or a `take`. A name and a
+            // literal have no parenthesis and no space.
+            if *ty == TEXT && arg.contains(['(', ' ']) {
+                self.waiting += 1;
+            }
+            args.push(arg);
+        }
+        self.looked.truncate(looked);
+        self.waiting = waiting;
+        let call = format!("{}({})", sig.name, args.join(", "));
+        Some(if sig.fails { self.handled(call, ty, depth) } else { call })
+    }
+
+    fn argument(&mut self, ty: TyId, looks: bool, depth: u32) -> String {
+        let below = depth.saturating_sub(1);
+        if depth > 0 && self.one_in(3) {
+            if let Some(call) = self.call(ty, below, true) {
+                if call.contains("take ") {
+                    self.shapes.insert("a call with a `take` as an argument");
+                }
+                return call;
+            }
+        }
+        if looks { self.look(ty, below) } else { self.give(ty, below) }
+    }
+
+    fn handled(&mut self, call: String, ty: TyId, depth: u32) -> String {
+        if self.can_fail && !self.one_in(3) {
+            self.fails = true;
+            if self.waiting > 0 {
+                self.shapes.insert("a `?` while an argument waits");
+            }
+            return format!("{call}?");
+        }
+        let before = self.ways.clone();
+        let mut ways = vec![before.clone()];
+        let mut arms = String::new();
+        // A pattern cannot use a name that is visible.
+        if !self.vars.iter().any(|v| v.name == "at") {
+            self.vars.push(Var { name: "at".to_string(), ty: INT, can_take: false, can_change: false });
+            arms = format!("E.Stop {{ at }} => {}, ", self.case(ty, depth));
+            ways.push(std::mem::replace(&mut self.ways, before));
+            self.vars.pop();
+            let at = self.vars.len();
+            self.near.retain(|i| *i != at);
+        }
+        arms.push_str(&format!("_ => {},", self.case(ty, depth)));
+        ways.push(self.ways.clone());
+        self.meet(&ways);
+        format!("{call} catch {{ {arms} }}")
+    }
+
+    /// The value of one case. After a call without a result it is such a call too.
+    fn case(&mut self, ty: TyId, depth: u32) -> String {
+        let below = depth.saturating_sub(1);
+        if ty == UNIT { format!("drop_it({})", self.give(TEXT, below)) } else { self.give(ty, below) }
+    }
+
+    /// Several ways through an expression end here.
+    fn meet(&mut self, ways: &[Ways]) {
+        self.ways = Ways::join(ways);
+        if ways.iter().any(|w| !w.dead && w.gone != self.ways.gone) {
+            self.shapes.insert("a way of an expression frees what another took");
+        }
+    }
+
+    fn match_value(&mut self, ty: TyId, depth: u32) -> String {
+        let on = self.give(INT, depth - 1);
+        let before = self.ways.clone();
+        let first = self.give(ty, depth - 1);
+        let after = std::mem::replace(&mut self.ways, before);
+        let other = self.give(ty, depth - 1);
+        self.meet(&[after, self.ways.clone()]);
+        format!("match ({on}) {{ 1 => {first}, _ => {other}, }}")
+    }
+
+    fn operator(&mut self, ty: TyId, signs: &[&str], depth: u32) -> String {
+        let below = depth.saturating_sub(1);
+        let looked = self.looked.len();
+        let mut sides = [String::new(), String::new()];
+        for side in &mut sides {
+            *side = if ty == INT { self.give(ty, below) } else { self.look(ty, below) };
+            if ty != INT {
+                self.looks_at(side);
+            }
+        }
+        self.looked.truncate(looked);
+        format!("({}) {} ({})", sides[0], self.pick(signs), sides[1])
+    }
+
+    fn and_or(&mut self, depth: u32) -> String {
+        let left = self.give(BOOL, depth - 1);
+        let skips = self.ways.clone();
+        let right = self.give(BOOL, depth - 1);
+        self.meet(&[skips, self.ways.clone()]);
+        format!("({left}) {} ({right})", self.pick(&["&&", "||"]))
+    }
+
+    // ------------------------------------------------------------ statements
+
+    /// The statements of a block, whose variables are still in scope after it.
+    fn statements(&mut self, depth: u32) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + self.rng.below(3) {
+            out.push_str(&self.statement(depth));
+            // Code that is never reached must be harmless too.
+            if self.ways.dead && !self.one_in(20) {
+                break;
+            }
+        }
+        // What this way took, and what the next round has no value for.
+        let owes = self.loops.last().is_some_and(|l| self.ways.gone.iter().any(|i| *i < l.height && !l.entry.gone.contains(i)));
+        if owes && self.one_in(2) {
+            out.push_str(&self.leave());
+        }
+        out
+    }
+
+    fn statement(&mut self, depth: u32) -> String {
+        self.near.clear();
+        let forms = self.groups().flat_map(|g| g.statements).copied().collect();
+        self.form(depth, forms)
+    }
+
+    fn close(&mut self, height: usize) {
+        self.vars.truncate(height);
+        self.near.retain(|i| *i < height);
+        self.ways.gone.retain(|i| *i < height);
+    }
+
+    fn block(&mut self, depth: u32) -> String {
+        let height = self.vars.len();
+        let out = self.statements(depth);
+        self.close(height);
+        out
+    }
+
+    fn print(&mut self, _: u32) -> Option<String> {
+        self.prints = true;
+        let ty = self.pick(&[TEXT, TEXT, INT]);
+        let value = if ty == INT { self.give(INT, 2) } else { self.look(ty, 2) };
+        Some(format!("print({value});\n"))
+    }
+
+    fn declare(&mut self, _: u32) -> Option<String> {
+        let ty = self.pick(&[TEXT, TEXT, INT]);
+        let value = self.small(ty);
+        let can_change = !self.one_in(3);
+        let name = self.new_variable(ty, can_change);
+        Some(format!("{} {name} = {value};\n", if can_change { "var" } else { "let" }))
+    }
+
+    /// A value for a variable. A number stays small, or a loop could make it too large.
+    fn small(&mut self, ty: TyId) -> String {
+        let value = self.give(ty, 3);
+        if ty == INT { format!("({value}) % 100") } else { value }
+    }
+
+    fn assign(&mut self, _: u32) -> Option<String> {
+        let mut fit: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].can_change).collect();
+        let gone: Vec<usize> = fit.iter().copied().filter(|i| self.ways.gone.contains(i)).collect();
+        if !gone.is_empty() && self.one_in(2) {
+            fit = gone;
+        }
+        if fit.is_empty() {
+            return None;
+        }
+        let i = self.pick(&fit);
+        self.near.push(i);
+        let value = self.small(self.vars[i].ty);
+        self.ways.gone.remove(&i);
+        Some(format!("{} = {value};\n", self.vars[i].name))
+    }
+
+    fn call_alone(&mut self, _: u32) -> Option<String> {
+        let ty = self.pick(&[TEXT, INT, UNIT]);
+        self.call(ty, 3, false).map(|call| format!("{call};\n"))
+    }
+
+    fn if_else(&mut self, depth: u32) -> Option<String> {
+        let cond = self.give(BOOL, 2);
+        let before = self.ways.clone();
+        let then = self.block(depth - 1);
+        let after = std::mem::replace(&mut self.ways, before);
+        let otherwise = if self.one_in(2) { format!(" else {{\n{}}}", self.block(depth - 1)) } else { String::new() };
+        self.ways = Ways::join(&[after, self.ways.clone()]);
+        Some(format!("if {cond} {{\n{then}}}{otherwise}\n"))
+    }
+
+    fn match_block(&mut self, depth: u32) -> Option<String> {
+        let on = self.give(INT, 2);
+        let before = self.ways.clone();
+        let first = self.block(depth - 1);
+        let after = std::mem::replace(&mut self.ways, before);
+        let other = self.block(depth - 1);
+        self.ways = Ways::join(&[after, self.ways.clone()]);
+        Some(format!("match ({on}) {{\n1 => {{\n{first}}}\n_ => {{\n{other}}}\n}}\n"))
+    }
+
+    // ------------------------------------------------------------ loops and ways out
+
+    fn while_loop(&mut self, depth: u32) -> Option<String> {
+        let i = self.new_variable(INT, false);
+        self.loops.push(OpenLoop { entry: self.ways.clone(), height: self.vars.len(), breaks: vec![] });
+        // The body counts first, so a `continue` cannot make the loop endless.
+        let (cond, normal, start) = match self.rng.below(3) {
+            0 => {
+                self.loops.last_mut().expect("a loop is open").breaks.push(self.ways.clone());
+                ("true".to_string(), Ways::dead(), format!("{i} = {i} + 1;\nif {i} > 3 {{\nbreak;\n}}\n"))
+            }
+            kind => {
+                let skips = self.ways.clone();
+                let cond = self.give(BOOL, 2);
+                let cond = if kind == 1 {
+                    format!("({cond}) && {i} < 3")
+                } else {
+                    self.ways = Ways::join(&[skips, self.ways.clone()]);
+                    format!("{i} < 3 && ({cond})")
+                };
+                (cond, self.ways.clone(), format!("{i} = {i} + 1;\n"))
+            }
+        };
+        let body = self.rounds(depth, normal);
+        Some(format!("var {i} = 0;\nwhile {cond} {{\n{start}{body}}}\n"))
+    }
+
+    fn for_loop(&mut self, depth: u32) -> Option<String> {
+        let (start, end) = (self.give(INT, 1), self.give(INT, 1));
+        let height = self.vars.len();
+        self.loops.push(OpenLoop { entry: self.ways.clone(), height, breaks: vec![] });
+        let i = self.new_variable(INT, false);
+        let body = self.rounds(depth, self.ways.clone());
+        self.close(height);
+        Some(format!("for {i} in ({start}) % 2..({end}) % 4 {{\n{body}}}\n"))
+    }
+
+    /// The body of a loop. `normal` is what the writer knows at the normal end.
+    fn rounds(&mut self, depth: u32, normal: Ways) -> String {
+        let height = self.vars.len();
+        let mut out = self.statements(depth - 1);
+        out.push_str(&self.repair("a value from a round of a loop"));
+        self.close(height);
+        let breaks = self.loops.pop().expect("a loop is open").breaks;
+        let joined = Ways::join(&[&[normal.clone()], &breaks[..]].concat());
+        if !normal.dead && normal.gone != joined.gone {
+            self.shapes.insert("a normal end frees what a `break` took");
+        }
+        if breaks.iter().any(|b| b.gone != joined.gone) {
+            self.shapes.insert("a `break` frees what the normal end took");
+        }
+        self.ways = joined;
+        out
+    }
+
+    /// The next round needs the values that this one took: gives new ones, or leaves.
+    fn repair(&mut self, shape: &'static str) -> String {
+        let open = self.loops.last().expect("a loop is open");
+        let (entry, height) = (open.entry.gone.clone(), open.height);
+        if !self.ways.dead && entry.iter().any(|i| !self.ways.gone.contains(i)) {
+            self.shapes.insert(shape);
+        }
+        let mut out = String::new();
+        for i in self.ways.gone.clone() {
+            if i >= height || entry.contains(&i) || self.mistake() {
+                continue;
+            }
+            if !self.vars[i].can_change {
+                return out + &self.leave();
+            }
+            out.push_str(&self.renew(i));
+        }
+        out
+    }
+
+    /// Gives a new value to a variable that has none.
+    fn renew(&mut self, i: usize) -> String {
+        let number = self.give(INT, 0);
+        self.ways.gone.remove(&i);
+        format!("{} = to_text({number});\n", self.vars[i].name)
+    }
+
+    /// A way out of the loop or of the function.
+    fn leave(&mut self) -> String {
+        let height = self.loops.last().map_or(0, |l| l.height);
+        if self.loops.is_empty() || self.one_in(4) {
+            return self.leave_function();
+        }
+        let mut now = std::mem::replace(&mut self.ways, Ways::dead());
+        now.gone.retain(|i| *i < height);
+        self.loops.last_mut().expect("checked").breaks.push(now);
+        "break;\n".to_string()
+    }
+
+    fn jump(&mut self, depth: u32) -> Option<String> {
+        // Outside of a block it ends the function, so most functions would be short.
+        if depth == BLOCKS && !self.one_in(6) {
+            return None;
+        }
+        if self.can_fail && self.one_in(4) {
+            self.fails = true;
+            let error = if self.one_in(3) { "E.Full".to_string() } else { format!("E.Stop {{ at: {} }}", self.give(INT, 2)) };
+            self.ways = Ways::dead();
+            return Some(format!("fail {error};\n"));
+        }
+        if self.loops.is_empty() || self.one_in(3) {
+            return Some(self.leave());
+        }
+        // A variable that was gone before the loop often gets a value just before.
+        let gone = self.loops.last().expect("checked").entry.gone.clone();
+        let mut out = String::new();
+        for i in gone {
+            if self.ways.gone.contains(&i) && self.vars[i].can_change && !self.one_in(3) {
+                out.push_str(&self.renew(i));
+            }
+        }
+        out.push_str(&self.repair("a value from a round before a `continue`"));
+        if !self.ways.dead {
+            out.push_str("continue;\n");
+            self.ways = Ways::dead();
+        }
+        Some(out)
+    }
+
+    /// Prints all variables that have a value, so each of them must still be right.
+    fn leave_function(&mut self) -> String {
+        let mut out = String::new();
+        for i in 0..self.vars.len() {
+            if !self.ways.gone.contains(&i) {
+                self.prints = true;
+                out.push_str(&format!("print({});\n", self.vars[i].name));
+            }
+        }
+        let value = if self.ret == UNIT { String::new() } else { format!(" {}", self.returned()) };
+        self.ways = Ways::dead();
+        format!("{out}return{value};\n")
+    }
+
+    /// The value of a `return`. The plan has an open question: `return x;` without
+    /// `take`. The word is not marked as needed here, so an answer changes only this.
+    fn returned(&mut self) -> String {
+        let value = self.give(self.ret, 2);
+        value.strip_prefix(NEEDED).unwrap_or(&value).to_string()
+    }
+
+    // ------------------------------------------------------------ functions
+
+    fn function(&mut self, number: usize) -> String {
+        let name = format!("f{number}");
+        self.vars.clear();
+        self.ways = Ways::default();
+        self.ret = self.pick(&[TEXT, TEXT, INT, UNIT]);
+        self.can_fail = !self.one_in(3);
+        (self.fails, self.prints) = (false, false);
+        let mut params = vec!["n: Int".to_string()];
+        self.vars.push(Var { name: "n".to_string(), ty: INT, can_take: false, can_change: false });
+        for name in ["a", "b", "c"].into_iter().take(1 + self.rng.below(3) as usize) {
+            let looks = self.one_in(3);
+            params.push(format!("{} {name}: Text", if looks { "read" } else { "take" }));
+            self.vars.push(Var { name: name.to_string(), ty: TEXT, can_take: !looks, can_change: false });
+        }
+        let clauses = if self.one_in(3) { self.clauses() } else { String::new() };
+        let mut body: String = (0..2).map(|_| self.declare(0).expect("it always fits")).collect();
+        while !self.ways.dead && body.lines().count() < 12 {
+            body.push_str(&self.statement(BLOCKS));
+        }
+        if !self.ways.dead {
+            self.near.clear();
+            body.push_str(&self.leave_function());
+        } else if self.ret != UNIT && !self.ends(&body) {
+            body.push_str(&self.leave_function());
+        }
+        let public = if clauses.is_empty() { "" } else { "pub " };
+        let ret = match self.ret {
+            TEXT => " -> Text",
+            INT => " -> Int",
+            _ => "",
+        };
+        let effects = if self.prints { "  effects Console\n" } else { "" };
+        let errors = if self.fails { "  errors E\n" } else { "" };
+        let types = params.iter().map(|p| (if p.starts_with("n:") { INT } else { TEXT }, p.starts_with("read"))).collect();
+        self.sigs.push(Sig { name: name.clone(), params: types, ret: self.ret, fails: self.fails, prints: self.prints });
+        format!("{public}fn {name}({}){ret}\n{effects}{errors}{clauses}{{\n{body}}}\n", params.join(", "))
+    }
+
+    /// Whether the last statement leaves, so that nothing must follow it.
+    fn ends(&self, body: &str) -> bool {
+        body.lines().last().is_some_and(|l| l.starts_with("return") || l.starts_with("fail"))
+    }
+
+    /// Contracts that hold and make texts. Native programs check them, also on each way
+    /// out. A `take` parameter is gone in `ensures`.
+    fn clauses(&mut self) -> String {
+        let looked = self.vars.iter().find(|v| v.ty == TEXT && !v.can_take).map(|v| v.name.clone());
+        let mut out = "  requires len(make_text(n)) > 0 && to_text(n) != \"x\"\n".to_string();
+        if let Some(name) = looked {
+            out.push_str(&format!("  ensures {name} == again({name}) || len(copy({name})) < 0\n"));
+        }
+        out.push_str(match self.ret {
+            TEXT => "  ensures len(result) < 0 || again(result) == result\n",
+            INT => "  ensures to_text(result) == make_text(result)\n",
+            _ => "  ensures eat(to_text(n)) > 0\n",
+        });
+        out
+    }
+
+    /// Calls each function with four numbers, and prints the results.
+    fn main(&mut self) -> String {
+        let mut body = "let t = make_text(1234);\nfor k in 0..4 {\n".to_string();
+        for sig in self.sigs.iter().filter(|s| s.name.starts_with('f')) {
+            let args: Vec<&str> = sig.params.iter().enumerate().map(|(i, p)| match (*p, i % 2) {
+                ((INT, _), _) => "k",
+                ((_, true), 0) => "t",
+                ((_, true), _) => "make_text(k * 7)",
+                (_, 0) => "to_text(k)",
+                _ => "copy(\"abcd\")",
+            }).collect();
+            let other = match sig.ret {
+                TEXT => "make_text(77)",
+                INT => "-1",
+                _ => "drop_it(make_text(7))",
+            };
+            let catch = if sig.fails { format!(" catch {{ _ => {other}, }}") } else { String::new() };
+            let call = format!("{}({}){catch}", sig.name, args.join(", "));
+            body.push_str(&if sig.ret == UNIT { format!("{call};\n") } else { format!("print({call});\n") });
+        }
+        format!("fn main()\n  effects Console\n{{\n{body}}}\nprint(t);\n}}\n")
+    }
+}
+
+// ---------------------------------------------------------------- random programs: the tests
+
+/// Programs in one native program. A build costs much more than a run.
+const BATCH: usize = 50;
+
+/// `None` if the checker refuses the program. A panic names the program.
+fn accepted(text: &str) -> Option<Program> {
+    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
+    let checked = catch_unwind(AssertUnwindSafe(|| check_types(&ast))).unwrap_or_else(|_| panic!("the checker panics for\n{text}"));
+    match checked {
+        Ok(p) => Some(p),
+        Err(reports) => {
+            let other = reports.iter().find(|r| !matches!(r.code, "C016" | "C017" | "C018" | "C021"));
+            assert!(other.is_none(), "the generator broke a rule that is not about ownership: {other:?}\n{text}");
+            None
+        }
+    }
+}
+
+/// The number in a variable of the environment.
+fn setting(name: &str, normal: u64) -> u64 {
+    std::env::var(name).map_or(normal, |n| n.parse().unwrap_or_else(|_| panic!("{name} is not a number")))
+}
+
+/// `text` with other names for its functions, so that many programs fit into one.
+/// Without `TOOLS`, which they share.
+fn renamed(text: &str, number: usize) -> String {
+    let mut own = text.strip_prefix(TOOLS).expect("each program starts with the tools").to_string();
+    for name in ["f0", "f1", "f2", "f3", "main"] {
+        own = own.replace(&format!("{name}("), &format!("p{number}_{name}("));
+    }
+    own
+}
+
+/// Writes `BATCH` accepted programs and runs them in both engines. Returns how many
+/// programs it wrote for that.
+fn random_batch(seed: u64) -> usize {
+    let mut rng = Rng::new(seed);
+    let (mut texts, mut outputs, mut written) = (vec![], vec![], 0);
+    while texts.len() < BATCH {
+        written += 1;
+        assert!(written < 100 * BATCH, "only {} of {written} programs are accepted", texts.len());
+        let text = random_program(&mut rng, &FORMS);
+        let Some(p) = accepted(&text) else { continue };
+        let src = Source::new("t.vet", &text);
+        let run = || expected(&strip(&p), &src, index_of(&p, "main"), vec![], 300_000);
+        let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| panic!("the interpreter panics for\n{text}"));
+        // Calls inside loops inside calls can take too many steps.
+        let Some((out, err, status)) = end else { continue };
+        assert_eq!((err.as_str(), status), ("", 0), "a random program ends with a bug, so nothing shows its other mistakes\n{text}");
+        texts.push(text);
+        outputs.push(out);
+    }
+    let all: String = texts.iter().enumerate().map(|(i, t)| renamed(t, i)).collect();
+    let src = Source::new("t.vet", &format!("{TOOLS}{all}fn main() {{\n}}\n"));
+    let names: Vec<String> = (0..BATCH).map(|i| format!("p{i}_main")).collect();
+    let dir = folder(&format!("random-{seed}"));
+    let exe = dir.join("t");
+    build_cases(&src, &names, &(0..BATCH).collect::<Vec<_>>(), &exe).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let run = |args: &[String]| {
+        let got = Command::new(&exe).args(args).output().expect("the program starts");
+        // Freed memory can hold bytes that are no UTF-8.
+        (String::from_utf8_lossy(&got.stdout).into_owned(), String::from_utf8_lossy(&got.stderr).into_owned(), got.status.code())
+    };
+    let good = |out: String| (out, String::new(), Some(0));
+    let want = outputs.iter().enumerate().map(|(i, out)| format!("{i}\n{out}")).collect();
+    let got = run(&[]);
+    if got != good(want) {
+        for (i, out) in outputs.iter().enumerate() {
+            assert_eq!(run(&[i.to_string()]), good(out.clone()), "seed {seed}, program {i} after {written}: native code (left) and the interpreter differ\n{}", texts[i]);
+        }
+        panic!("seed {seed}: the programs are right alone, but not together: {got:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    written
+}
+
+/// The checker must refuse each program that breaks a rule, and what it accepts must
+/// neither lose nor reuse memory. `VET_ROUNDS` sets how many batches of 50 programs run,
+/// and `VET_SEED` where they start. Long runs by hand use both, and the sanitizers:
+///
+///   VET_SEED=1000 VET_ROUNDS=40 VET_CFLAGS=".." cargo test --test ownership random_programs
+#[test]
+fn random_programs_agree_and_free_everything() {
+    let start = setting("VET_SEED", 0);
+    let seeds: Vec<u64> = (start..start + setting("VET_ROUNDS", 10)).collect();
+    let written = AtomicUsize::new(0);
+    for_all(&seeds, |seed| {
+        let _core = Core::take();
+        let n = on_big_stack(|| random_batch(*seed)).expect("a thread");
+        written.fetch_add(n, Ordering::Relaxed);
+    });
+    let (ran, written) = (seeds.len() * BATCH, written.into_inner());
+    println!("{ran} programs ran, {}% of {written}", 100 * ran / written);
+    assert!(5 * ran >= written, "less than 20% are accepted: {ran} of {written}");
+}
+
+/// Each word that the writer calls needed must be needed. Also counts the shapes, so a
+/// change of the generator cannot lose one without notice.
+#[test]
+fn wrong_programs_are_refused_for_a_reason() {
+    const PROGRAMS: usize = 200;
+    on_big_stack(|| {
+        let mut rng = Rng::new(7);
+        let mut shapes: BTreeMap<&str, usize> = SHAPES.iter().map(|s| (*s, 0)).collect();
+        let (mut found, mut changed) = (0, 0);
+        while found < PROGRAMS {
+            let w = written(&mut rng, &FORMS);
+            if accepted(&w.text).is_none() {
+                continue;
+            }
+            found += 1;
+            for shape in &w.shapes {
+                *shapes.get_mut(shape).expect("a shape of the list") += 1;
+            }
+            for (range, rest) in &w.needed {
+                let mut text = w.text.clone();
+                text.replace_range(range.clone(), rest);
+                let ast = parse(&Source::new("t.vet", &text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
+                let reports = check_types(&ast).err().unwrap_or_default();
+                let near = &w.text[range.start - 20..range.end + 20];
+                assert!(reports.iter().any(|r| matches!(r.code, "C016" | "C021")), "accepted without the word in `{near}`: {reports:?}\n{}", w.text);
+                changed += 1;
+            }
+        }
+        println!("{changed} changed programs are refused. Of {PROGRAMS} programs have: {shapes:#?}");
+        for (shape, count) in shapes {
+            assert!(20 * count >= PROGRAMS, "only {count} of {PROGRAMS} programs have {shape}");
+        }
+    })
+    .expect("a thread");
 }
