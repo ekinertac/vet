@@ -86,7 +86,7 @@ Rules:
 - Contracts can only call functions that have no effects.
 - A contract marked `debug` runs only in `check` and tests.
 
-Ownership arrives in milestone 2 with three words: `read`, `edit` and `take`. The compiler infers which value a borrow comes from, so there is no lifetime syntax.
+Ownership arrives in milestone 2 with three words: `read`, `edit` and `take`. A borrow exists only during a call, so there is no lifetime syntax. The rules are in [milestone-2.md](milestone-2.md).
 
 ## Errors and bugs
 
