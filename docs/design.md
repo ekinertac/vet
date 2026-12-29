@@ -168,7 +168,7 @@ Added on 2026-12-29:
 Agreed on 2026-12-29. Agents run `vet check` after almost every change, so its time matters most. First measurement on an Apple M4 that was busy with other work, 1,000 small functions with 16,000 lines: `vet check` 5.9 s, `vet build` 1.1 s, of which Clang needs about 1.0 s.
 
 1. **Check only what changed.** `vet check` remembers the result of each function under a hash of its code, everything that it uses, the seed and the version of Vet. A function runs again only if one of these changed. A remembered report is printed again, never left out.
-2. **Use all cores.** Functions are checked in parallel, by default on every core. The output is the same, byte for byte, with any number of cores. A `--jobs` option limits the number. Memory must not grow without a limit on a computer with many cores.
+2. **Use all cores.** Functions are checked in parallel, by default on every core. The output is the same, byte for byte, with any number of cores. A `--jobs` option limits the number. Memory has a limit for each job, not for the whole run, because a computer with more cores must be faster. `--jobs` lowers it.
 3. **Build in parallel.** For large programs, the C code is split into several files that Clang compiles at the same time. An optimized build must not become slower code because of the split, so this starts with quick builds.
 4. **A quick build** without optimization for daily work, with the same safety checks. It is not used for speed comparisons.
 
@@ -184,7 +184,9 @@ Point 2 was measured on 2026-12-29 on an Apple M4 with 4 fast and 6 efficient co
 | `--jobs 4` | 0.28 s, 3.3 times faster | 1.51 s, 3.4 times faster |
 | All 10 cores | 0.17 s, 5.4 times faster | 0.96 s, 5.3 times faster |
 
-The most memory was 18 MB with 10 jobs. Functions made to use as much as the limits allow, with arrays of 130,000 numbers and endless recursion, need about 70 MB for each job: 4.0 GB with 64 jobs. macOS shows more, because it also counts freed memory that it can take back. The inputs of one function are not split: the slowest function that we could write takes about 0.15 s. Its inputs come from one row of random numbers and share a work limit, so a split would change which inputs are tried.
+These two programs needed at most 18 MB with 10 jobs. The worst case measured, with functions made to use as much memory as the limits allow, is about 180 MB for one job, 1.4 GB with 10 jobs and 5.6 GB with 64.
+
+One slow function can still dominate the total time. A recursive function with 90 nested additions takes 2.5 s, and one with 8 parameters and 180 additions takes 6 to 7 s. Splitting the inputs of one function is open: they come from one row of random numbers and share a work limit, so a split would change which inputs are tried.
 
 ## Packages (milestone 4)
 
