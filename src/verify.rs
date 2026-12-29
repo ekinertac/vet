@@ -5,7 +5,7 @@
 // Called by: `cli.rs`, and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
-// same time), `rules.rs` for `children`.
+// same time), `rules.rs` for `children`, `own.rs` for `changes`.
 //
 // Constraints:
 // - The number of threads never changes the result. The inputs of a function depend
@@ -34,6 +34,7 @@ use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
 use crate::lexer::{line_of, Span};
+use crate::own::changes;
 use crate::parallel;
 use crate::report::{target, Report, Severity};
 use crate::rules::children;
@@ -517,6 +518,15 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             format!("`requires` on lines {} and {last} allow {values}, but {but}: {correct}, or correct the `requires`", first.join(", "))
         })
     };
+    // To check an expression with a `take` first would take the variable twice, so its
+    // value needs a `let`. `all` are the operands in their order: one that reads the same
+    // variable must be stored too, or it comes after the `take`.
+    let to_store = |checked: &[ExprId], all: &[ExprId]| -> Vec<ExprId> {
+        let taken: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e)).map(|c| c.local).collect();
+        all.iter().copied().filter(|e| taken.iter().any(|l| uses_local(p, *e, *l))).collect()
+    };
+    let stored = |names: Vec<String>| format!("store {} in a `let`{}", names.join(" and "), if names.len() > 1 { " each" } else { "" });
+    let quoted = |ids: &[ExprId]| ids.iter().map(|e| format!("`{}`", text(*e))).collect::<Vec<_>>();
     match report.code {
         "R001" => {
             let operands: Vec<ExprId> = match at(|k| matches!(k, TExprKind::Binary { .. } | TExprKind::Unary { .. }))? {
@@ -534,6 +544,11 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&operands, "the result does not fit in an Int", "correct the calculation") {
                 return Some(text);
             }
+            let store = to_store(&operands, &operands);
+            if !store.is_empty() {
+                let whose = if store.len() > 1 { "their" } else { "its" };
+                return Some(format!("{}, and check {whose} size before this operation", stored(quoted(&store))));
+            }
             Some(match place {
                 Place::Body if is_input && may_help(&operands) => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
                 Place::Contract if is_input && may_help(&operands) => format!("add a `requires` above this clause that limits {names}"),
@@ -542,13 +557,18 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         "R002" => {
             let kind = at(|k| matches!(k, TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. }))?;
-            let TExprKind::Binary { rhs, .. } = kind else { return None };
+            let TExprKind::Binary { lhs, rhs, .. } = kind else { return None };
             let divisor = text(*rhs);
             if is_constant(p, *rhs) {
                 return None;
             }
             if let Some(text) = disagree(&[*rhs], "the divisor must not be 0", "correct the divisor") {
                 return Some(text);
+            }
+            let store = to_store(&[*rhs], &[*lhs, *rhs]);
+            if !store.is_empty() {
+                let what = if store.len() > 1 { "the divisor" } else { "it" };
+                return Some(format!("{}, and check {what} before the division", stored(quoted(&store))));
             }
             Some(match place {
                 Place::Body if from_params(p, func, *rhs) && may_help(&[*rhs]) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
@@ -567,6 +587,9 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&[index], &but, "correct the index") {
                 return Some(text);
             }
+            if !changes(p, index).is_empty() {
+                return Some(format!("{}, and correct it or check that it is from 0 to {last} before this access", stored(quoted(&[index]))));
+            }
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
             // a plain parameter gets the advice to limit it.
             Some(match place {
@@ -577,6 +600,9 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         "R004" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::ToInt, .. }))? else { return None };
+            if !changes(p, args[0]).is_empty() {
+                return Some(format!("{}, and check that it is a number inside the Int range before `to_int`", stored(quoted(args))));
+            }
             (!is_constant(p, args[0])).then(|| format!("check that `{}` is a number inside the Int range before `to_int`", text(args[0])))
         }
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
@@ -593,12 +619,20 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
             // Before the call, the argument `take x` is still `x`.
             let given = |a: ExprId| if let TExprKind::Take(x) = p.exprs[a as usize].kind { text(x) } else { text(a) };
+            let is_moved = |a: &ExprId| matches!(p.exprs[*a as usize].kind, TExprKind::Take(_));
+            let checked: Vec<ExprId> = used.iter().copied().filter(|a| !is_moved(a)).collect();
+            let store = to_store(&checked, args);
             let names: Vec<String> = callee.params.iter().zip(args)
-                .filter(|(l, a)| used.contains(a) && given(**a) != l.name)
+                .filter(|(l, a)| used.contains(a) && !store.contains(a) && given(**a) != l.name)
                 .map(|(l, a)| format!("`{}` is `{}`", l.name, given(*a)))
                 .collect();
             let meaning = if names.is_empty() { String::new() } else { format!(", where {}", names.join(" and ")) };
             Some(match place {
+                Place::Body if !store.is_empty() => {
+                    let params = callee.params.iter().zip(args).filter(|(_, a)| store.contains(a));
+                    let names = params.map(|(l, a)| format!("`{}` (`{}`)", text(*a), l.name)).collect();
+                    format!("{}, and check `{rule}` before the call{meaning}", stored(names))
+                }
                 Place::Body => format!("check `{rule}` before the call{meaning}"),
                 Place::Example => format!("call `{}` with arguments for which `{rule}` holds{meaning}", callee.name),
                 // A clause has no statement before the call.

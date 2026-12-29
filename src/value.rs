@@ -4,7 +4,8 @@
 // Used by: `interp.rs`, and by the input generator and `vet check` (Task 6),
 // which build arguments and print them. The C runtime (Task 8) must print
 // floats exactly as `float_text` does, and a text in a report as `quoted_text`.
-// Depends on: `lexer.rs` for `Span`, `typed.rs` for the names of types and fields.
+// Depends on: `lexer.rs` for `Span`, `typed.rs` for the names of types and fields,
+// `report.rs` for the form of control characters.
 //
 // Constraints:
 // - A copy keeps every origin. Only a literal or an operation makes a new one.
@@ -17,6 +18,7 @@
 use std::sync::Arc;
 
 use crate::lexer::Span;
+use crate::report::control_text;
 use crate::typed::{FieldDef, Program, Ty, TyId};
 
 /// The place that made a value: a literal or an operation in a function.
@@ -204,6 +206,7 @@ fn quoted_text(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             '\\' | '"' => out.extend(['\\', c]),
+            c if c.is_control() => out.push_str(&control_text(c)),
             _ => out.push(c),
         }
     }

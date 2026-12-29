@@ -102,6 +102,16 @@ fn text_is_freed_on_every_way_out() {
     assert_eq!(out, "6\n1000\n4\n3\n8\n6\n4\n");
 }
 
+/// The variable is gone before the loop, so a round that gave it a value frees it at
+/// its end, and also at a `continue`.
+#[test]
+fn a_value_from_a_round_ends_with_it() {
+    let start = "  var t = make_text(1);\n  print(eat(take t));\n  for i in 0..3 {\n    t = make_text(i);\n";
+    assert_eq!(prints("round-end", "", &format!("{start}    print(t);\n  }}")), "1\n0\n1\n2\n");
+    let body = format!("{start}    if i < 5 {{\n      continue;\n    }}\n    print(t);\n  }}");
+    assert_eq!(prints("round-continue", "", &body), "1\n");
+}
+
 #[test]
 fn text_is_freed_with_ensures() {
     let checked = "pub fn checked(take t: Text, way: Int) -> Text\n  errors E\n  ensures len(result) == len(to_text(way)) || result == copy(result)\n{\n  \
@@ -280,6 +290,10 @@ fn values_of_a_text_in_a_report() {
         ("report-empty", "\"\"".to_string(), "t = \"\"".to_string()),
         ("report-escapes", r#""a\n\t\"\\b""#.to_string(), r#"t = "a\n\t\"\\b""#.to_string()),
         ("report-slashes", "\"a // b\"".to_string(), "t = \"a // b\"".to_string()),
+        // Control characters would reach the terminal. C1 has two bytes in UTF-8, and
+        // `é` starts with a byte that is near.
+        ("report-control", "\"\u{0}\u{1b}[31m\u{7f}\u{80}\u{9b}\u{9f}\u{a0}é\"".to_string(), "t = \"\\u{0}\\u{1b}[31m\\u{7f}\\u{80}\\u{9b}\\u{9f}\u{a0}é\"".to_string()),
+        ("report-no-control", r#""\\u{1b}""#.to_string(), r#"t = "\\u{1b}""#.to_string()),
         ("report-60", format!("\"{}\"", "x".repeat(60)), format!("t = \"{}\"", "x".repeat(60))),
         ("report-wide-60", format!("\"{}😀\"", "x".repeat(59)), format!("t = \"{}😀\"", "x".repeat(59))),
     ] {
@@ -288,6 +302,21 @@ fn values_of_a_text_in_a_report() {
     // One character too many: the 60 that fit, also when the last has 4 bytes.
     for (name, start) in [("report-61", "x".repeat(60)), ("report-wide-61", format!("{}😀", "x".repeat(59)))] {
         assert_eq!(report_of(name, &format!("\"{start}é\"")), format!("t = \"{start}\" ... 2 more bytes"));
+    }
+}
+
+/// A report also shows source text, which can hold such a character in a literal.
+#[test]
+fn no_part_of_a_report_has_control_characters() {
+    let functions = "pub fn f(take t: Text) -> Int\n  requires t == \"\u{1b}[1m\"\n{\n  return 1;\n}\n";
+    let bodies = [
+        ("source-r012", "  print(f(copy(\"\u{9b}2J\")));"),
+        ("source-r002", "  print(1 / (len(\"\u{1b}\") - 1));"),
+        ("source-r003", "  let xs = [1, 2];\n  print(xs[len(\"\u{1b}\u{7f}\")]);"),
+    ];
+    for (name, body) in bodies {
+        let err = report(name, &format!("{functions}{}", main_with(body)));
+        assert!(!err.contains(|c: char| c.is_control() && c != '\n') && err.contains("\\u{"), "{err:?}");
     }
 }
 

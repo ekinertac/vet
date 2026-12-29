@@ -152,6 +152,31 @@ fn a_fix_names_a_text_without_take() {
     assert!(!r.out.contains("is `take word`"), "{}", r.out);
 }
 
+/// Advice to check `eat(take t)` first would take `t` twice. What reads `t` before the
+/// `take` must be stored too, or it comes too late.
+#[test]
+fn a_fix_repeats_no_take() {
+    let tools = "fn eat(take t: Text) -> Int {\n  return len(t);\n}\nfn big(take t: Text) -> Int {\n  return 9223372036854775807 - len(t);\n}\n\
+        fn huge(take t: Text) -> Float {\n  return 1.0e0;\n}\nfn less(n: Int, m: Int) -> Int\n  requires n < m\n{\n  return m;\n}\n"
+        .replace("1.0e0", "100000000000000000000.0 + to_float(len(t))");
+    for (i, (value, code, fix)) in [
+        ("7 / eat(take t)", "R002", "store `eat(take t)` in a `let`, and check it before the division"),
+        ("len(t) % eat(take t)", "R002", "store `len(t)` and `eat(take t)` in a `let` each, and check the divisor before the division"),
+        ("big(take t) + 9", "R001", "store `big(take t)` in a `let`, and check its size before this operation"),
+        ("(len(t) + 9) + big(take t)", "R001", "store `len(t) + 9` and `big(take t)` in a `let` each, and check their size before this operation"),
+        ("[1, 2][eat(take t)]", "R003", "store `eat(take t)` in a `let`, and correct it or check that it is from 0 to 1 before this access"),
+        ("to_int(huge(take t))", "R004", "store `huge(take t)` in a `let`, and check that it is a number inside the Int range before `to_int`"),
+        ("less(5, eat(take t))", "R012", "store `eat(take t)` (`m`) in a `let`, and check `n < m` before the call, where `n` is `5`"),
+        ("less(len(t), eat(take t))", "R012", "store `len(t)` (`n`) and `eat(take t)` (`m`) in a `let` each, and check `n < m` before the call"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("no-take-{i}"), &format!("{tools}fn f(take t: Text) -> Int {{\n  return {value};\n}}\n"), &["t.f"]);
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+    }
+}
+
 #[test]
 fn numbers_that_depend_on_each_other_shrink_together() {
     // One number alone cannot change without losing the bug.

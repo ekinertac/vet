@@ -218,6 +218,9 @@ fn look_and_take_in_one_call() {
     one(&body("  return mix(t, eat(take t));"), "C018", 2, overlap, "write `eat(copy(t))`");
     one(&body("  return mix(t,\n    n + give(take t, 1) * 2);"), "C018", 3, overlap, "write `give(copy(t), 1)`");
     one(&body("  return mix(t, match ok { true => eat(take t), false => 0 });"), "C018", 2, overlap, "write `eat(copy(t))`");
+    // A call over several lines: the fix has the layout of one line.
+    one(&body("  return mix(t, eat(\n    take t));"), "C018", 3, overlap, "write `eat(copy(t))`");
+    one(&body("  return mix(t, give( // why\n    take t,\n    len(\"( )\")\n      + 1,\n  ));"), "C018", 3, overlap, "write `give(copy(t), len(\"( )\") + 1)`");
     let both = "fn both(take a: Text, read b: Text) -> Int {\n  return len(a) + len(b);\n}\n";
     // In this order the value is gone, and the reason is the same.
     one(&format!("{}{both}", body("  return both(take t, t);")), "C018", 2, overlap, "write `both(copy(t), t)`");
@@ -286,7 +289,13 @@ fn contract_cannot_take() {
     one(&program("ensures eat(take t) > 0"), "C012", 2, message, "write `copy(t)`");
     ok(&program("requires eat(copy(t)) > 0"));
     let gone = "`t` is gone when `ensures` is checked, because the function takes it";
-    one(&program("ensures len(t) == result"), "C017", 2, gone, "write this check into `requires`");
+    one(&program("ensures len(t) > 0"), "C017", 2, gone, "write this check into `requires`");
+    // `requires` has no `result`, so that advice would lead to C002.
+    let compared = "declare `t` with `read`, or remove `t` from this `ensures`: a taken value cannot be compared with `result`";
+    one(&program("ensures len(t) == result"), "C017", 2, gone, compared);
+    one(&program("ensures len(t) > 0 && (true || result > 1)"), "C017", 2, gone, compared);
+    // Each clause for itself.
+    one(&program("ensures result > 0\n  ensures len(t) > 0"), "C017", 3, gone, "write this check into `requires`");
     ok("fn f(read t: Text) -> Int\n  ensures len(t) == result\n{\n  return len(t);\n}\n");
 }
 

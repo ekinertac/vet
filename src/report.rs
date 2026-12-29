@@ -100,6 +100,27 @@ fn origin_text(src: &Source, span: Span) -> String {
     t.strip_suffix(';').unwrap_or(t).trim().to_string()
 }
 
+/// A control character as text. Vet has no such escape, and a report shows a real
+/// backslash of a value as `\\`, so nobody takes one for the other.
+/// `vet_err_quoted` in the C runtime writes the same.
+pub(crate) fn control_text(c: char) -> String {
+    format!("\\u{{{:x}}}", c as u32)
+}
+
+/// The text without characters that a terminal obeys. A literal or comment in the
+/// source can hold them. Line ends and tabs stay.
+pub(crate) fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            out.push_str(&control_text(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn to_text(report: &Report, src: &Source) -> String {
     let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, report.message);
     let place_at = place(src, report.func.as_deref());
@@ -134,7 +155,7 @@ pub fn to_text(report: &Report, src: &Source) -> String {
             out.push_str(&format!("  {label:<10}{v}\n"));
         }
     }
-    out
+    visible(&out)
 }
 
 fn json_str(s: &str) -> String {
@@ -147,7 +168,8 @@ fn json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // JSON needs this only below 0x20. The others are for a terminal.
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }

@@ -97,6 +97,8 @@ struct Owner<'a> {
     p: &'a mut Program,
     func: usize,
     part: Part,
+    /// Whether the clause of this part reads `result`.
+    reads_result: bool,
     state: State,
     /// The variables in scope that the function owns.
     scope: Vec<LocalId>,
@@ -107,7 +109,7 @@ struct Owner<'a> {
 }
 
 pub fn check_owned(p: &mut Program) -> Vec<Report> {
-    let mut o = Owner { p, func: 0, part: Part::Body, state: State::default(), scope: vec![], loops: vec![], reported: HashSet::new(), reports: vec![] };
+    let mut o = Owner { p, func: 0, part: Part::Body, reads_result: false, state: State::default(), scope: vec![], loops: vec![], reported: HashSet::new(), reports: vec![] };
     for f in 0..o.p.funcs.len() {
         if !has_hole(o.p, &o.p.funcs[f]) {
             o.function(f);
@@ -154,6 +156,27 @@ fn owned_local(p: &Program, id: ExprId) -> Option<LocalId> {
         TExprKind::Local(l) if p.is_owned(e.ty) => Some(l),
         _ => None,
     }
+}
+
+fn reads_result(p: &Program, id: ExprId) -> bool {
+    matches!(p.exprs[id as usize].kind, TExprKind::Result) || children(p, id).into_iter().any(|c| reads_result(p, c))
+}
+
+/// A call as the formatter writes it on one line. `one_line` puts a space at each line
+/// end, which is wrong next to a parenthesis, and it keeps the last comma. Other reports
+/// use `one_line` alone, because they show the source and give no text to write.
+fn joined_call(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = one_line(line);
+        if line.starts_with([')', ']']) {
+            out.truncate(out.strip_suffix(',').unwrap_or(&out).len());
+        } else if !line.is_empty() && !out.is_empty() && !out.ends_with(['(', '[']) {
+            out.push(' ');
+        }
+        out.push_str(&line);
+    }
+    out
 }
 
 impl Owner<'_> {
@@ -229,6 +252,7 @@ impl Owner<'_> {
             self.part = part;
             for e in exprs {
                 self.state = State::default();
+                self.reads_result = reads_result(self.p, e);
                 self.walk(e);
             }
         }
@@ -453,7 +477,14 @@ impl Owner<'_> {
         let is_param = (l as usize) < self.p.funcs[self.func].params.len();
         if self.part == Part::Ensures && is_param && self.local(l).hold == Hold::Own {
             let message = format!("`{}` is gone when `ensures` is checked, because the function takes it", self.name(l));
-            self.report("C017", message, at, "write this check into `requires`".to_string());
+            // `requires` has no `result`.
+            let fix = if self.reads_result {
+                let name = self.name(l);
+                format!("declare `{name}` with `read`, or remove `{name}` from this `ensures`: a taken value cannot be compared with `result`")
+            } else {
+                "write this check into `requires`".to_string()
+            };
+            self.report("C017", message, at, fix);
             return true;
         }
         let Some(taken) = self.state.gone.remove(&l) else { return false };
@@ -498,7 +529,7 @@ impl Owner<'_> {
                 Some(s) => {
                     let text = &self.p.text;
                     let (before, after) = (&text[s.start as usize..c.at.start as usize], &text[c.at.end as usize..s.end as usize]);
-                    one_line(&format!("{before}copy({name}){after}"))
+                    joined_call(&format!("{before}copy({name}){after}"))
                 }
                 None => format!("copy({name})"),
             };

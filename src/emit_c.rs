@@ -48,7 +48,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::interp::{is_literal, source_text};
 use crate::lexer::{Source, Span};
-use crate::report::{to_text, Report};
+use crate::report::{to_text, visible, Report};
 use crate::rules::children;
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
@@ -57,8 +57,9 @@ use std::fmt::Write;
 const RUNTIME: &str = include_str!("../runtime/vet_rt.h");
 
 /// Stands for a number that is known only when the program runs. No message that
-/// has such a number holds source text, so the mark is never in the source.
-const NUMBER: char = '\u{1}';
+/// has such a number holds source text, so the first mark is never from the source. It
+/// is no control character, because `to_text` replaces those.
+const NUMBER: char = '\u{ffff}';
 
 /// The C text of a program that `check_types` returned. `src` is its source; the
 /// file name in it appears in bug reports. Without a `main` in the program, the C
@@ -489,7 +490,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn site(&mut self, head: &str, names: [&str; 2], end: &str) -> String {
         let name = format!("s{}", self.number());
         let (head, tail) = head.split_once(NUMBER).unwrap_or((head, ""));
-        let parts: Vec<String> = [head, tail, names[0], names[1], end].iter().map(|s| format!("{{{}}}", sized(s))).collect();
+        let parts: Vec<String> = [head, tail, names[0], names[1], end].iter().map(|s| format!("{{{}}}", sized(&visible(s)))).collect();
         let _ = writeln!(self.data, "static const vet_site {name} = {{{}}};", parts.join(", "));
         format!("&{name}")
     }
@@ -1168,6 +1169,9 @@ impl<'a> Emitter<'a> {
             self.line(&format!("{case}: failed.tag = {tag}; failed.u.e{} = {result}.u.e{i}; break;", tag - 1));
         }
         self.close("}");
+        // shortcut: each `?` frees every live variable itself, so the C text grows with
+        // variables times `?`. 200 variables with a `?` each give 682 KB, and Clang did
+        // not finish 800 in 2.5 minutes. Shared ways out with `goto` would fix it.
         self.frees(frees);
         self.free_above(0);
         self.line("return failed;");

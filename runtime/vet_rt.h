@@ -486,13 +486,28 @@ static __attribute__((cold)) void vet_err_quoted(vet_str s) {
   }
   vet_err("\"", 1);
   for (size_t i = 0; i < end; i++) {
-    switch (s.text[i]) {
+    uint8_t c = s.text[i];
+    // The control characters from 0x80 to 0x9F are C2 and then the number itself.
+    if (c == 0xC2 && s.text[i + 1] < 0xA0) c = s.text[++i];
+    else if (c >= 0x80) {
+      vet_err(s.text + i, 1);
+      continue;
+    }
+    switch (c) {
       case '\n': vet_err("\\n", 2); break;
       case '\t': vet_err("\\t", 2); break;
       case '\r': vet_err("\\r", 2); break;
       case '\\': vet_err("\\\\", 2); break;
       case '"': vet_err("\\\"", 2); break;
-      default: vet_err(s.text + i, 1);
+      default:
+        if (c >= ' ' && c < 0x7F) {
+          vet_err(s.text + i, 1);
+          break;
+        }
+        vet_err("\\u{", 3);
+        if (c >= 16) vet_err(&"0123456789abcdef"[c / 16], 1);
+        vet_err(&"0123456789abcdef"[c % 16], 1);
+        vet_err("}", 1);
     }
   }
   vet_err("\"", 1);

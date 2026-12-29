@@ -209,6 +209,16 @@ fn json_escapes_quotes() {
     assert_eq!(j.get("created").get("line"), &json::J::Num(11.0));
 }
 
+/// A terminal obeys these also when JSON permits them.
+#[test]
+fn no_output_has_control_characters() {
+    let (mut report, src) = r012();
+    report.message = "a\u{1b}b\u{7f}c\u{9b}d\té".into();
+    let (json, text) = (to_json(&report, &src), to_text(&report, &src));
+    assert!(json.contains("a\\u001bb\\u007fc\\u009bd\\té"), "{json:?}");
+    assert!(text.contains("a\\u{1b}b\\u{7f}c\\u{9b}d\té"), "{text:?}");
+}
+
 #[test]
 fn json_nulls_for_missing_fields() {
     let (mut report, src) = r012();

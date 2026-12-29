@@ -166,7 +166,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 
 `len(x)` of a list or text is a path in C (`x.len`), so it always goes into a temporary. The headers of `interp.rs` and `emit_c.rs` must say this rule.
 
-**O11. Contracts.** `requires` and `ensures` cannot contain `edit` or `take` (C012, "a contract cannot change a value"). `copy(..)` is allowed. In `ensures`, an `edit` parameter has its new value. A `take` parameter is gone: C017, in stage A with the fix "write this check into `requires`", in stage B "use `old(..)`".
+**O11. Contracts.** `requires` and `ensures` cannot contain `edit` or `take` (C012, "a contract cannot change a value"). `copy(..)` is allowed. In `ensures`, an `edit` parameter has its new value. A `take` parameter is gone: C017. In stage A the fix is "write this check into `requires`". A clause with `result` cannot move there, so its fix is "declare `t` with `read`, or remove `t` from this `ensures`: a taken value cannot be compared with `result`". In stage B the fix is "use `old(..)`".
 
 (B) `old(e)`:
 
@@ -269,7 +269,7 @@ T2 belongs to stage A, for `List` and `Option`. All other rules are **(B)**.
 - **I3. No hidden second owner.** `Free` statements (S2) also run here and set the slot to `Unit`. Names that look into a value are cleared when their block ends. Otherwise the next `push` would copy the whole list, and a loop would become quadratic.
 - **I4. Steps** stay the only limit, and they also limit memory. Each built-in costs 1 step. Making, copying and comparing cost 1 more for each 16 elements or 64 bytes, counted before the memory is used. `insert` and `remove` cost the same for the elements that they move. So one run of 100,000 steps can never hold more than 1.6 million values, about 100 MB with spare room. A run over the limit is N001, as the spec asks. The step costs of plain arrays do not change.
 - **I5. Origins.** Every element keeps its own origin. A `Text` and a `List` also have one: the literal or call that made it, or the last built-in that changed its length. `created` for R003 names the origin of the index, and of the list if the index is a literal. For R007 it names the origin of the position.
-- **I6. Text of values in reports.** `list [1, 2, ... 9 more]` with the limits of arrays. A text is quoted with escapes and stops after 60 characters: `"abc" ... 40 more bytes`. A report shows the value that an operand had when it was read, not what its variable holds now. Two operands with the same text are listed once today; if the text contains `edit`, both are listed, because `next(edit s) / next(edit s)` has two values. `source_text` must skip text and character literals when it removes `//` comments.
+- **I6. Text of values in reports.** `list [1, 2, ... 9 more]` with the limits of arrays. A text is quoted with escapes and stops after 60 characters: `"abc" ... 40 more bytes`. Other control characters are shown as `\u{1b}`, in values and in source text. Vet has no such escape, and a real backslash is shown as `\\`, so the two stay apart. A report shows the value that an operand had when it was read, not what its variable holds now. Two operands with the same text are listed once today; if the text contains `edit`, both are listed, because `next(edit s) / next(edit s)` has two values. `source_text` must skip text and character literals when it removes `//` comments.
 
 ## C output
 
