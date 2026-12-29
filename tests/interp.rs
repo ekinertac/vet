@@ -596,6 +596,24 @@ fn work_on_texts_costs_steps() {
     assert!(matches!(run("let v = len(t);"), Outcome::Done(Value::Unit)));
 }
 
+/// Each case with a text of the same length is one comparison. Another length costs nothing.
+#[test]
+fn a_match_on_a_text_costs_steps() {
+    let run = |cases: &[&str], is_value: bool| {
+        let texts = cases.iter().map(|end| "x".repeat(200_000 - 1) + end);
+        let (open, close, body, rest) = if is_value { ("let v = match t", ";", "1,", "0,") } else { ("match t", "", "{\n      }", "{\n      }") };
+        let cases: String = texts.map(|text| format!("      \"{text}\" => {body}\n")).collect();
+        let text = format!("fn f() {{\n  let t = \"{}\";\n  for i in 0..20 {{\n    {open} {{\n{cases}      _ => {rest}\n    }}{close}\n  }}\n}}\n", "x".repeat(200_000));
+        run_with(&text, "f", vec![], 100_000).0
+    };
+    for is_value in [false, true] {
+        // 20 rounds of 3,125 steps for each comparison.
+        assert!(matches!(run(&["a"], is_value), Outcome::Done(Value::Unit)));
+        assert!(matches!(run(&["a", "b"], is_value), Outcome::NotFinished));
+        assert!(matches!(run(&["ab", "bc", "cd", "de"], is_value), Outcome::Done(Value::Unit)));
+    }
+}
+
 /// `append` usually adds to the bytes in place. After a `match` that looked at the text,
 /// the name of the pattern still has them, so they are copied, and that costs steps.
 #[test]
