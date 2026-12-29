@@ -553,16 +553,40 @@ fn edit_does_not_copy() {
     }
     assert!(ends(40_000, 2 * enough + 100) && !ends(40_000, 2 * enough - 100), "20,000 rounds need {enough} steps");
     if !cfg!(debug_assertions) {
-        let time = |rounds: i64| {
-            (0..5).map(|_| {
-                let start = std::time::Instant::now();
-                assert!(ends(rounds, LIMIT));
-                start.elapsed()
-            }).min().expect("five times")
-        };
-        let (one, two) = (time(20_000), time(40_000));
-        assert!(two < 3 * one, "{one:?} and {two:?}");
+        assert_not_quadratic(|rounds| assert!(ends(rounds, LIMIT)));
     }
+}
+
+/// The time that this thread had a core. Other programs do not count, so a computer with a
+/// high load gives nearly the same time.
+fn cpu_time() -> std::time::Duration {
+    // A `timespec` of a 64-bit system.
+    #[repr(C)]
+    struct Time {
+        seconds: i64,
+        nanos: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Time) -> i32;
+    }
+    const THREAD: i32 = if cfg!(target_os = "macos") { 16 } else { 3 };
+    let mut t = Time { seconds: 0, nanos: 0 };
+    // SAFETY: `t` has the layout that the function fills.
+    assert_eq!(unsafe { clock_gettime(THREAD, &mut t) }, 0);
+    std::time::Duration::new(t.seconds as u64, t.nanos as u32)
+}
+
+/// 40,000 rounds need less than 3 times the work of 20,000. Quadratic work needs 4 times.
+fn assert_not_quadratic(run: impl Fn(i64)) {
+    let time = |rounds: i64| {
+        let start = cpu_time();
+        run(rounds);
+        cpu_time() - start
+    };
+    // Both in turns, because a loaded computer can move the thread to a slower core.
+    let pairs: Vec<_> = (0..7).map(|_| (time(20_000), time(40_000))).collect();
+    let (one, two) = (pairs.iter().map(|p| p.0).min().expect("seven"), pairs.iter().map(|p| p.1).min().expect("seven"));
+    assert!(two < 3 * one, "{one:?} and {two:?}: {pairs:?}");
 }
 
 /// Nothing keeps a second owner of a list, so no operation copies all elements. Row by row:
@@ -583,18 +607,30 @@ fn lists_are_not_quadratic() {
     let p = program(text);
     let index = p.funcs.iter().position(|f| f.name == "f").expect("`f`") as u32;
     let run = |rounds: i64| {
-        let start = std::time::Instant::now();
         let run = vet::interp::call_counted(&p, index, vec![input(rounds)], &Limits { steps: LIMIT, depth: MAX_DEPTH }, &mut String::new());
         assert!(matches!(run.outcome, Outcome::Done(Value::Int(n, _)) if n == rounds), "{:?}", run.outcome);
-        (run.steps, start.elapsed())
+        run.steps
     };
-    let ((one, _), (two, _)) = (run(2_000), run(4_000));
+    let (one, two) = (run(2_000), run(4_000));
     assert!(two < one * 2 + 100, "{one} and {two} steps");
     if !cfg!(debug_assertions) {
-        let time = |rounds: i64| (0..5).map(|_| run(rounds).1).min().expect("five times");
-        let (one, two) = (time(20_000), time(40_000));
-        assert!(two < 3 * one, "{one:?} and {two:?}");
+        assert_not_quadratic(|rounds| {
+            run(rounds);
+        });
     }
+}
+
+/// `vet check` keeps the arguments of a run to show them, so the first change of a list from
+/// outside copies all elements. That one costs steps, and the next one does not.
+#[test]
+fn a_change_of_a_shared_list_costs_steps() {
+    let p = program("fn f(take xs: List<Int>, rounds: Int) {\n  var all = take xs;\n  for i in 0..rounds {\n    push(edit all, i);\n  }\n}\n");
+    let steps = |list: Value, rounds: i64| vet::interp::call_counted(&p, 0, vec![list, input(rounds)], &Limits { steps: 1_000_000, depth: MAX_DEPTH }, &mut String::new()).steps;
+    let list = || Value::List(vet::value::Items::new(vec![input(1); 100_000]), Origin { func: INPUT, span: Span { start: 0, end: 0 } });
+    let kept = list();
+    let more = |rounds: i64| steps(kept.clone(), rounds) - steps(list(), rounds);
+    assert!(more(1) > 5_000, "{} steps", more(1));
+    assert_eq!((more(0), more(10)), (0, more(1)));
 }
 
 /// `insert` and `remove` pay for the elements that they move, and `copy` and `==` for all.
