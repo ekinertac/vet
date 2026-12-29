@@ -214,7 +214,7 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
         }
     }
     for (i, at, what) in o.lets {
-        o.reports[i].fix = Some(advice::store(advice::spot(o.p, at), &[what], ""));
+        o.reports[i].fix = Some(advice::store_in_order(o.p, at, what));
     }
     o.reports
 }
@@ -448,7 +448,7 @@ impl Owner<'_> {
             self.one_edit(&change.place, looked)
         } else {
             // The inner result before a first look would change what that look sees.
-            let part = if is_direct || is_first { (looked.span, format!("`copy({shown})`")) } else { (change.at, "the inner result".to_string()) };
+            let part = if is_direct || is_first { (looked.span, format!("`copy({shown})`")) } else { (change.call.unwrap_or(change.at), "the inner result".to_string()) };
             self.lets.push((self.reports.len(), part.0, part.1));
             String::new()
         };

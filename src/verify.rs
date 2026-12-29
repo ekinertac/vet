@@ -33,13 +33,13 @@
 //   the source are never followed, because a branch, an assignment or a call can
 //   cut the link. The same test limits advice to add a new `requires` (P25).
 
-use crate::advice;
+use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::BinOp;
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
 use crate::lexer::{line_of, one_line, Span};
-use crate::own::{changes, has_path};
+use crate::own::changes;
 use crate::parallel;
 use crate::report::{target, Report, Severity};
 use crate::rules::{children, parts, uses_local};
@@ -846,41 +846,6 @@ fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
     let skips = |e: &ExprId| advice::spot(p, p.exprs[*e as usize].span).skips;
     let most = stored.iter().map(skips).max();
     stored.into_iter().filter(|e| Some(skips(e)) == most).collect()
-}
-
-/// Whether running the expression can print or pass on an error, so that its place among
-/// others can be seen.
-fn is_seen(p: &Program, e: ExprId) -> bool {
-    let is_it = match &p.exprs[e as usize].kind {
-        TExprKind::Call { func, .. } => p.funcs[*func as usize].uses_console,
-        TExprKind::Try { .. } => true,
-        _ => false,
-    };
-    is_it || children(p, e).into_iter().any(|c| is_seen(p, c))
-}
-
-/// Whether this is an argument `edit x` or `edit x.name`, without an index that runs in its
-/// turn.
-fn gets_whole(p: &Program, e: ExprId) -> bool {
-    matches!(&p.exprs[e as usize].kind, TExprKind::Edit { place, init: None } if has_path(place))
-}
-
-/// Finds `id` in these expressions, at any depth, and adds what surely runs before it. With
-/// `is_choice`, the expressions after the first one are cases, and only one of them runs.
-fn runs_before(p: &Program, exprs: &[ExprId], is_choice: bool, id: ExprId, out: &mut Vec<ExprId>) -> bool {
-    for (i, e) in exprs.iter().enumerate() {
-        let mark = out.len();
-        out.extend(&exprs[..if is_choice { i.min(1) } else { i }]);
-        let has_cases = matches!(p.exprs[*e as usize].kind, TExprKind::Match { .. } | TExprKind::Catch { .. });
-        let mut inside = children(p, *e);
-        // A call gets the variable of an `edit` after all other arguments (O8.1).
-        inside.sort_by_key(|c| gets_whole(p, *c));
-        if *e == id || runs_before(p, &inside, has_cases, id, out) {
-            return true;
-        }
-        out.truncate(mark);
-    }
-    false
 }
 
 /// Which part of a function holds a position.

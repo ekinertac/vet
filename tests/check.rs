@@ -555,6 +555,33 @@ fn a_fix_for_an_overlap_keeps_when_a_part_runs() {
     }
 }
 
+/// The refused program cannot run, so each example has the result that the order of the
+/// language gives: from left to right. `cut` makes `m[1]` 0 and gives 5.
+#[test]
+fn a_fix_for_an_overlap_keeps_the_order() {
+    let tools = "fn cut(edit m: List<Int>) -> Int\n  requires len(m) > 1\n{\n  m[1] = 0;\n  return 5;\n}\n";
+    let two = "store `m[1]` and the inner result in a `let` each, in this order";
+    for (i, (wrong, fix, right, result)) in [
+        ("m[0] = m[1] + cut(edit m);", two, "let a = m[1];\n  let b = cut(edit m);\n  m[0] = a + b;", 7),
+        ("m[0] = cut(edit m) + m[1];", "store the inner result in a `let` first", "let b = cut(edit m);\n  m[0] = b + m[1];", 5),
+        ("m[0] = m[1] + m[cut(edit m) - 4];", two, "let a = m[1];\n  let b = cut(edit m);\n  m[0] = a + m[b - 4];", 2),
+        ("m[m[1] - 2] = cut(edit m) + 1;", "store `m[1] - 2` and the inner result in a `let` each, in this order", "let a = m[1] - 2;\n  let b = cut(edit m);\n  m[a] = b + 1;", 6),
+        (
+            "m[0] = m[1] + match m[1] { 2 => cut(edit m), _ => 0 };",
+            "store `m[1]` in a `let` first, then the inner result in a `let` inside an `if`, so that it runs only when it runs now",
+            "let a = m[1];\n  var b = 0;\n  if m[1] == 2 {\n    let c = cut(edit m);\n    b = c;\n  }\n  m[0] = a + b;",
+            7,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = |body: &str| format!("{tools}fn f() -> Int\n  example f() == {result}\n{{\n  var m = list [1, 2, 3];\n  {body}\n  return m[0];\n}}\n");
+        assert_has(&check(&format!("order-{i}"), &program(wrong)), 1, &["error C018", &format!("  fix       {fix}\n")]);
+        assert_has(&check(&format!("order-fixed-{i}"), &program(right)), 0, &["no problems"]);
+    }
+}
+
 /// `append` reads the text that it changes, so a right side with the same variable needs
 /// a new one. Each chain gets one report, also with parentheses.
 #[test]

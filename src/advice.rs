@@ -10,10 +10,120 @@
 // each case, but a part of a `while` condition runs in each round, and one behind `else
 // if`, `&&`, `||` or a case may not run at all. So the text says where the `let` goes.
 
+// A `let` also runs before all other parts of the statement. `before` finds the earlier parts
+// whose order with the stored one matters, because they need a `let` too.
+
 use crate::ast::BinOp;
-use crate::lexer::Span;
-use crate::rules::{children, parts};
+use crate::lexer::{one_line, Span};
+use crate::own::{changes, has_path, place_of};
+use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
+
+/// The fix for a C018: store the expression at `at` in a `let`, and before it each earlier
+/// part of the statement that must keep its place. `what` is the text for the expression.
+pub(crate) fn store_in_order(p: &Program, at: Span, what: String) -> String {
+    let at_span = |e: &TExpr| e.span == at;
+    let Some(part) = p.exprs.iter().position(at_span) else { return store(spot(p, at), &[what], "") };
+    // The result of a call with `?` is what is behind the `?`.
+    let is_way = |e: &TExpr| matches!(e.kind, TExprKind::Try { call, .. } if call as usize == part);
+    let part = p.exprs.iter().position(is_way).unwrap_or(part) as ExprId;
+    let spot_of = |e: ExprId| spot(p, p.exprs[e as usize].span);
+    let text = |e: ExprId| {
+        let source = one_line(&p.text[p.exprs[e as usize].span.start as usize..p.exprs[e as usize].span.end as usize]);
+        let is_place = place_of(p, e).is_some() && p.is_owned(p.exprs[e as usize].ty);
+        if is_place { format!("`copy({source})`") } else { format!("`{source}`") }
+    };
+    let spot = spot_of(part);
+    // What decides whether the part runs is the condition of the `if` around the `let`.
+    let decides = |id: ExprId| p.exprs.iter().any(|e| match e.kind {
+        TExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, .. } => lhs == id,
+        TExprKind::Match { scrutinee: first, .. } | TExprKind::Catch { call: first, .. } => first == id,
+        _ => false,
+    });
+    let earlier: Vec<ExprId> = before(p, part).into_iter().filter(|e| !decides(*e)).collect();
+    let (outer, inner): (Vec<ExprId>, Vec<ExprId>) = earlier.into_iter().partition(|e| spot_of(*e).skips < spot.skips);
+    let names: Vec<String> = inner.into_iter().map(text).chain([what]).collect();
+    if outer.is_empty() {
+        return store(spot, &names, "");
+    }
+    let (start, place, end) = around(Spot { header: spot.header, skips: 0 });
+    let place = if start.is_empty() { " first" } else { place };
+    let outer: Vec<String> = outer.into_iter().map(text).collect();
+    let each = |names: &[String]| if names.len() > 1 { " each, in this order," } else { "" };
+    let runs = if names.len() > 1 { "they run only when they run now" } else { "it runs only when it runs now" };
+    format!("{start}store {} in a `let`{}{place}, then {} in a `let`{} inside an `if`, so that {runs}{end}", outer.join(" and "), each(&outer), names.join(" and "), each(&names))
+}
+
+/// The earlier parts of the statement that must run before `part`, in their order: they
+/// change what it reads, read what it changes, or both can be seen from outside.
+fn before(p: &Program, part: ExprId) -> Vec<ExprId> {
+    let mut all = vec![];
+    let _ = (0..p.stmts.len() as StmtId).any(|s| runs_before(p, &parts(p, s).0, false, part, &mut all));
+    // The start of a path is no value that runs, and an argument `edit x` or `take x` stays
+    // where it is. Their indexes run in their turn.
+    let is_base = |id: ExprId| p.exprs.iter().any(|e| matches!(e.kind, TExprKind::Index { base, .. } | TExprKind::Part { base, .. } | TExprKind::Field { base, .. } if base == id));
+    let all = all.into_iter().flat_map(|e| match p.exprs[e as usize].kind {
+        TExprKind::Edit { .. } => children(p, e),
+        TExprKind::Take(x) if place_of(p, x).is_some() => vec![],
+        _ if is_base(e) && place_of(p, e).is_some() => indexes(p, e),
+        _ => vec![e],
+    });
+    let changes_in = |by: ExprId, e: ExprId| changes(p, by, false).iter().any(|c| uses_local(p, e, c.place.local));
+    let must_stay = |a: ExprId, b: ExprId| changes_in(a, b) || changes_in(b, a) || is_seen(p, a) && is_seen(p, b);
+    let mut stored = vec![part];
+    for e in all.collect::<Vec<_>>().into_iter().rev() {
+        if stored.iter().any(|later| must_stay(e, *later)) {
+            stored.insert(0, e);
+        }
+    }
+    stored.pop();
+    stored
+}
+
+/// The indexes in a path, from left to right.
+fn indexes(p: &Program, id: ExprId) -> Vec<ExprId> {
+    match p.exprs[id as usize].kind {
+        TExprKind::Field { base, .. } => indexes(p, base),
+        TExprKind::Index { base, index } => [indexes(p, base), vec![index]].concat(),
+        TExprKind::Part { base, from, to } => [indexes(p, base), vec![from, to]].concat(),
+        _ => vec![],
+    }
+}
+
+/// Whether running the expression can print or pass on an error, so that its place among
+/// others can be seen.
+pub(crate) fn is_seen(p: &Program, e: ExprId) -> bool {
+    let is_it = match &p.exprs[e as usize].kind {
+        TExprKind::Call { func, .. } => p.funcs[*func as usize].uses_console,
+        TExprKind::Try { .. } => true,
+        _ => false,
+    };
+    is_it || children(p, e).into_iter().any(|c| is_seen(p, c))
+}
+
+/// Whether this is an argument `edit x` or `edit x.name`, without an index that runs in its
+/// turn.
+pub(crate) fn gets_whole(p: &Program, e: ExprId) -> bool {
+    matches!(&p.exprs[e as usize].kind, TExprKind::Edit { place, init: None } if has_path(place))
+}
+
+/// Finds `id` in these expressions, at any depth, and adds what surely runs before it. With
+/// `is_choice`, the expressions after the first one are cases, and only one of them runs.
+pub(crate) fn runs_before(p: &Program, exprs: &[ExprId], is_choice: bool, id: ExprId, out: &mut Vec<ExprId>) -> bool {
+    for (i, e) in exprs.iter().enumerate() {
+        let mark = out.len();
+        out.extend(&exprs[..if is_choice { i.min(1) } else { i }]);
+        let has_cases = matches!(p.exprs[*e as usize].kind, TExprKind::Match { .. } | TExprKind::Catch { .. });
+        let mut inside = children(p, *e);
+        // A call gets the variable of an `edit` after all other arguments (O8.1).
+        inside.sort_by_key(|c| gets_whole(p, *c));
+        if *e == id || runs_before(p, &inside, has_cases, id, out) {
+            return true;
+        }
+        out.truncate(mark);
+    }
+    false
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Header {
