@@ -665,6 +665,12 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     None => "correct the ends: the start must not be after the end".to_string(),
                 });
             };
+            // The length of an array never changes, so a check of this end would never hold.
+            if let (Ty::Array { len: n, .. }, Some(TExprKind::Int(end))) = (&p.types[p.exprs[base as usize].ty as usize], ends.last().map(|e| &p.exprs[*e as usize].kind)) {
+                if *end > *n as i64 {
+                    return Some(format!("a part ends at `{len}` or before it"));
+                }
+            }
             let found: Vec<ExprId> = ends.iter().copied().filter(|e| !is_constant(p, *e) && text(*e) != len).collect();
             if let Some(text) = disagree(&found, &format!("`{limits}` must hold here"), "correct the calculation") {
                 return Some(text);

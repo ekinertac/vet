@@ -2106,6 +2106,13 @@ fn a_fix_for_a_list_works() {
         ("return head(edit xs);", "R012", "check `len(xs) > 0` before the call", "if len(xs) > 0 { return head(edit xs); } return 0;"),
         // The index is found once, because it changes a list.
         ("var ys = list [7]; return xs[remove(edit ys, 0)];", "R003", "store `remove(edit ys, 0)` in a `let`, and check that the index is from 0 to `len(xs) - 1`", "var ys = list [7]; let k = remove(edit ys, 0); if k >= 0 && k < len(xs) { return xs[k]; } return 0;"),
+        // Parts of lists and arrays.
+        ("pub fn f(read xs: List<Int>) -> Int {\n  return len(xs[0..3]);\n}\n", "R003", "add `requires 3 <= len(xs)` to `f`, or check it before this access", "pub fn f(read xs: List<Int>) -> Int\n  requires 3 <= len(xs)\n{\n  return len(xs[0..3]);\n}\n"),
+        ("pub fn f(a: [Int; 4], i: Int, j: Int) -> Int {\n  return len(a[i..j]);\n}\n", "R003", "add `requires i >= 0 && i <= j && j <= len(a)` to `f`, or check it before this access", "pub fn f(a: [Int; 4], i: Int, j: Int) -> Int\n  requires i >= 0 && i <= j && j <= len(a)\n{\n  return len(a[i..j]);\n}\n"),
+        ("pub fn f(a: [Int; 4]) -> Int {\n  return len(a[0..5]);\n}\n", "R003", "a part ends at `len(a)` or before it", "pub fn f(a: [Int; 4]) -> Int {\n  return len(a[0..len(a)]);\n}\n"),
+        ("return len([i, 2][0..i]);", "R003", "store `[i, 2]` in a `let` first, then check the length of that array", "let ys = [i, 2]; if i >= 0 && i <= len(ys) { return len(ys[0..i]); } return 0;"),
+        ("var n = 0; for x in xs[1..len(xs)] { n = x; } return n;", "R003", "check `1 <= len(xs)` before this access", "var n = 0; if 1 <= len(xs) { for x in xs[1..len(xs)] { n = x; } } return n;"),
+        ("var n = 0; for x in xs { n = 9 / x; } return n;", "R002", "check `x != 0` before the division", "var n = 0; for x in xs { if x != 0 { n = 9 / x; } } return n;"),
     ]
     .into_iter()
     .enumerate()
