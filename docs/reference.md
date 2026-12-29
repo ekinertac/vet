@@ -215,6 +215,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 | `byte_at(t, i)` | `Int`: the byte at position `i` of a text |
 | `copy(x)` | A new owned value with the same content |
 | `append(edit a, b)` | No result. Adds the text `b` to the end of the text `a`. |
+| `push(edit t, c)` | No result. Adds the character with the number `c`. |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as `print` shows it |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
@@ -341,6 +342,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | R006 | Calls nested too deeply |
 | R007 | A part cuts a character |
 | R008 | No more memory, only in a native program |
+| R010 | `push` of a number that is no character |
 | R012 | `requires` broken |
 | R013 | `ensures` broken |
 | R014 | `example` broken |

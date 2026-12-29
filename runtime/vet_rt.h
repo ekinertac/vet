@@ -492,6 +492,33 @@ static void vet_append(vet_text *restrict t, vet_str more, const vet_site *site)
   t->len = need;
 }
 
+// `push`: the UTF-8 form of the character `c`. The numbers from 0xD800 to 0xDFFF are none.
+static void vet_push(vet_text *restrict t, int64_t c, const vet_site *site, const vet_site *memory) {
+  if (VET_RARE(c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))) vet_bug_index(site, c);
+  uint8_t text[4];
+  size_t size;
+  if (c < 0x80) {
+    text[0] = (uint8_t)c;
+    size = 1;
+  } else if (c < 0x800) {
+    text[0] = (uint8_t)(0xC0 | c >> 6);
+    text[1] = (uint8_t)(0x80 | (c & 0x3F));
+    size = 2;
+  } else if (c < 0x10000) {
+    text[0] = (uint8_t)(0xE0 | c >> 12);
+    text[1] = (uint8_t)(0x80 | (c >> 6 & 0x3F));
+    text[2] = (uint8_t)(0x80 | (c & 0x3F));
+    size = 3;
+  } else {
+    text[0] = (uint8_t)(0xF0 | c >> 18);
+    text[1] = (uint8_t)(0x80 | (c >> 12 & 0x3F));
+    text[2] = (uint8_t)(0x80 | (c >> 6 & 0x3F));
+    text[3] = (uint8_t)(0x80 | (c & 0x3F));
+    size = 4;
+  }
+  vet_append(t, (vet_str){text, size}, memory);
+}
+
 static vet_text vet_int_to_text(int64_t n, const vet_site *site) {
   char text[VET_INT_TEXT];
   return vet_copy_text(vet_int_text(n, text), site);

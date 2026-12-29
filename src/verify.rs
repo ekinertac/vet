@@ -691,6 +691,17 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             }
             (!is_constant(p, args[0])).then_some(after)
         }
+        "R010" => {
+            let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::Push, .. }))? else { return None };
+            let c = &args[1..];
+            let store = to_store(p, c);
+            if !store.is_empty() {
+                let after = format!("check `{}` before `push`", text(c[0]));
+                let with = if store.len() > 1 { after.clone() } else { "check it before `push`".to_string() };
+                return Some(advise(&store, c, quoted(&store), with, after));
+            }
+            (!is_constant(p, c[0])).then(|| format!("check `{}` before `push`", text(c[0])))
+        }
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
         "R012" => {
             let rule = report.message.strip_prefix("contract broken: ")?;

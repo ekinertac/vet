@@ -983,6 +983,14 @@ impl<'a> Machine<'a, '_> {
                     self.append(args[0], more.as_str(), origin)?;
                     Value::Unit
                 }
+                (Builtin::Push, Value::Int(n, made)) => {
+                    let Some(c) = u32::try_from(n).ok().and_then(char::from_u32) else {
+                        let (values, made) = self.operands(&[(args[1], Value::Int(n, made))]);
+                        return Err(self.bug("R010", format!("{n} is not the number of a character"), e.span, values, made));
+                    };
+                    self.append(args[0], c.encode_utf8(&mut [0; 4]), origin)?;
+                    Value::Unit
+                }
                 (Builtin::Print, value) => {
                     match value {
                         // Costs the same as a literal.
@@ -1071,7 +1079,7 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// `append`: the indexes of the place that the first argument edits are the last values.
+    /// `append` and `push`: the indexes of the place that the first argument edits are the last values.
     fn append(&mut self, edit: ExprId, more: &str, origin: Origin) -> Step {
         let TExprKind::Edit { place, .. } = &self.expr(edit).kind else { unreachable!("the first argument is an `edit`") };
         let indexes = self.pop_indexes(place);

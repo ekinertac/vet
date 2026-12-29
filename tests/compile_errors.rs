@@ -721,7 +721,7 @@ fn new_forms_are_refused() {
         ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
         ("fn f(a: List) {\n}\n", 1, "lists"),
         ("fn f(a: Option<List<Int>>) {\n}\n", 1, "lists"),
-        ("fn f(edit n: Int) {\n  var m = n;\n  push(edit m, 1);\n}\n", 3, "function `push`"),
+        ("fn f(edit n: Int) {\n  var m = n;\n  pop(edit m);\n}\n", 3, "function `pop`"),
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
         ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
@@ -729,7 +729,7 @@ fn new_forms_are_refused() {
         ("fn f(read t: Text) -> Int {\n  return match t {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 2, "`match` on a text"),
         ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
-        ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
+        ("fn f(n: Int) {\n  insert(n, 1);\n}\n", 2, "function `insert`"),
         ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0);\n}\n", 2, "function `pop`"),
     ] {
         let r = errs(text);
@@ -1141,7 +1141,7 @@ fn new_names_are_reserved() {
     one("fn f(old: Int) {\n}\n", "C010", 1);
     ok("enum E { A { old: Int } }\nfn f(e: E) -> Int {\n  let old = 1;\n  return old;\n}\nfn g(e: E) -> Int {\n  return match e {\n    E.A { old } => old,\n  };\n}\n");
     // No advice to use a function that does not exist yet.
-    assert_eq!(one(&body("  pusj(n);"), "C002", 2).fix, None);
+    assert_eq!(one(&body("  insetr(n);"), "C002", 2).fix, None);
 }
 
 /// The question whether a name is a byte must end, also when a `let` names itself.
@@ -1167,7 +1167,7 @@ const PARTS: &str = "struct S { name: Text } fn g(edit out: Text, read s: S, tak
 const FIELDS: &str = "struct S { a: Text, b: Text } error E { Named { name: Text } } \
     fn f(take s: S, take u: Text, edit n: Int) -> Text errors E { \
     let problem = E.Named { name: take u }; if n > 2 { fail problem; } \
-    var whole = take s; if n == 1 { return take whole.a; } \
+    var whole = take s; for c in whole.b { push(edit whole.a, c); } push(edit whole.b, 'é' + n); if n == 1 { return take whole.a; } \
     let a = take whole.a; whole.a = take a; \
     let out = take whole.b; return out; }";
 

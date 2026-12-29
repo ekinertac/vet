@@ -8,7 +8,7 @@
 // - Variables: `own.rs` has decided it, and the tree holds the lists. `frees` writes one.
 //   After `take s.a`, the list has the other owned fields of `s` one by one.
 //   An `edit` parameter is freed only before it gets a new value: the rest belongs to
-//   the caller. `append` can move its text to larger memory.
+//   the caller. `append` and `push` can move its text to larger memory.
 // - Temporaries: `Emitter::alive` holds each owned one that has a value, in the order
 //   in which they were made. `value` adds a value that a call or an operation made, or
 //   that `take` moved out of a variable. A position that keeps the value removes it
@@ -170,6 +170,12 @@ impl Emitter<'_> {
     pub(crate) fn append(&mut self, place: &str, more: &str, at: Span) -> String {
         let site = self.memory_site(at);
         format!("vet_append(&{place}, {more}, {site});")
+    }
+
+    /// The same for `push`. `site` has the report for a number without a character.
+    pub(crate) fn push(&mut self, place: &str, c: &str, site: &str, at: Span) -> String {
+        let memory = self.memory_site(at);
+        format!("vet_push(&{place}, {c}, {site}, {memory});")
     }
 
     /// Only native programs can have this bug: the interpreter stops at its step limit

@@ -1576,6 +1576,11 @@ impl<'a> Checker<'a> {
             return;
         }
         let fix = self.convert(id, got, want);
+        self.expect_with(id, got, want, fix);
+    }
+
+    /// `expect` for two types that are different, with the fix for this place.
+    pub(crate) fn expect_with(&mut self, id: typed::ExprId, got: TyId, want: TyId, fix: Option<String>) {
         let message = if got == UNIT {
             format!("expected `{}`, but this gives no value", self.p.type_name(want))
         } else if want == UNIT {
@@ -1598,12 +1603,15 @@ impl<'a> Checker<'a> {
     /// Whether the Int is a character or a byte: a literal, the name of a loop over a text,
     /// or a byte. Only used for reports, so a search is fast enough.
     fn is_character(&self, id: typed::ExprId) -> bool {
-        let is_loop = |span| self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span));
-        match &self.ast.exprs[id as usize].kind {
-            ExprKind::Char(_) => true,
-            ExprKind::Name(n) if self.lookup(n).is_some_and(|l| is_loop(self.locals[l as usize].span)) => true,
-            _ => self.byte_of(id).is_some(),
-        }
+        matches!(self.ast.exprs[id as usize].kind, ExprKind::Char(_)) || self.is_character_in_a_loop(id) || self.byte_of(id).is_some()
+    }
+
+    /// Whether this is the name of a loop over a text, so that it has only whole characters.
+    pub(crate) fn is_character_in_a_loop(&self, id: typed::ExprId) -> bool {
+        let ExprKind::Name(n) = &self.ast.exprs[id as usize].kind else { return false };
+        let Some(l) = self.lookup(n) else { return false };
+        let span = self.locals[l as usize].span;
+        self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span))
     }
 
     /// The text of a `byte_at`. The Int is this call, or the name of a `let` with it.
@@ -1678,15 +1686,20 @@ impl<'a> Checker<'a> {
 
     /// How to turn the number `id` into the other number type or into a text, or a text of
     /// one character into its number.
-    fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
+    pub(crate) fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
             // The function must change a place of the right type.
             (_, _, ExprKind::Edit(_)) => None,
             (TEXT, INT, ExprKind::Text(t)) => one_char(t).map(|c| format!("write `{}`", char_lit(c as u32))),
             (INT, TEXT, ExprKind::Char(n)) => char::from_u32(*n).map(|c| format!("write `{}`", text_lit(&c.to_string()))),
             // `to_text` would give the text of the number.
-            (INT, TEXT, _) if self.is_character(id) => {
-                Some(format!("`{}` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`", self.source(id)))
+            (INT, TEXT, _) if self.is_character_in_a_loop(id) => {
+                let c = self.source(id);
+                Some(format!("`{c}` is the number of a character. For its text, write `var text = \"\"; push(edit text, {c});` and use `text`"))
+            }
+            // `push` would take a part of a character for a whole one.
+            (INT, TEXT, _) if self.byte_of(id).is_some() => {
+                Some(format!("`{}` is a byte. For the text of a character, count the bytes in `at` and copy the part `[at..next]`", self.source(id)))
             }
             (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
             (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),

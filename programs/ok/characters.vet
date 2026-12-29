@@ -133,21 +133,13 @@ fn plain(read t: Text) -> Text
   example plain("é, \n") == "e, /"
 {
   var out = "";
-  var at = 0;
   for c in t {
-    let next = at + width(c);
-    match c {
-      'é' => {
-        append(edit out, "e");
-      }
-      '\n' => {
-        append(edit out, "/");
-      }
-      _ => {
-        append(edit out, t[at..next]);
-      }
-    }
-    at = next;
+    let other = match c {
+      'é' => 'e',
+      '\n' => '/',
+      _ => c,
+    };
+    push(edit out, other);
   }
   return out;
 }

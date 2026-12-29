@@ -180,7 +180,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, the same as `print` shows | A2 |
 | `print(x)` | Now also any `Text` | A2 |
 | `append(edit text, other)` | Adds a text or a part. Not for lists | A5 |
-| `push(edit text, c)` **(Q)** | Adds the character with number `c`. R010 if there is none | A5 |
+| `push(edit text, c)` | Adds the character with number `c`. R010 if there is none | A5 |
 | `byte_at(text, i)` | `Int` from 0 to 255. A bad `i` is R003 | A6 |
 | `push(edit items, value)` | Adds at the end | A8 |
 | `pop(edit items)` | `Option<T>`: the last element, `Option.None` if empty | A8 |
@@ -210,7 +210,7 @@ New rows, with the message and the `fix`. Names in the texts are examples.
 | R007 | A6 | Cut inside a character | "byte 2 is inside a character, so the text cannot be cut there" | "move `i` to the start of a character" |
 | R008 | A2 | No memory | "the program needs more memory than it can get" | none, native only |
 | R009 | B6 | Length below 0 | "a list cannot have the length -1" | "check `n >= 0` before this list" |
-| R010 | A5 **(Q)** | Number is not a character | "55296 is not the number of a character" | "check `c` before `push`" |
+| R010 | A5 | Number is not a character | "55296 is not the number of a character" | "check `c` before `push`" |
 
 Fixes for C018. The first row that fits is used:
 
@@ -453,7 +453,7 @@ What later tasks add to the generator: A4 structs with two owned fields and one 
 - [ ] **Step 4:** Run them. Expected: fail. Implement. Correct the headers of `interp.rs` and `emit_c.rs`, and the comment in `Emitter::assign` about the half-built target. An `edit` parameter can change in the body, so `from_params` in `verify.rs` must answer false for it, and no `fix` may suggest a `requires` from its changed value.
 - [ ] **Step 5:** Write `edit_does_not_copy`: a loop calls a user function that does `append(edit s.out, "x")`, with a limit of 10 million steps. 40,000 rounds take less than 3 times as long in the interpreter as 20,000, and exactly 2 times the steps, plus or minus 100. The time is compared only in `cargo test --release`, the steps always.
 - [ ] **Step 6:** Extend the random programs with `edit`. Run 500 accepted programs in the test and 50,000 by hand. As in step 4 of A3, switch off the temporary of O10 once: the test must fail. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
-- [ ] **Step 7 (Q):** `push(edit text, c)` with R010. Tests `push_adds_a_character` (1 to 4 bytes) and `push_refuses_a_number_without_a_character` (55296, 1114112 and -1). Commit.
+- [x] **Step 7:** `push(edit text, c)` with R010. Tests `push_adds_a_character` (1 to 4 bytes) and `push_refuses_a_number_without_a_character` (55296, 1114112 and -1). Commit.
 
 ### Task A6: Parts of a text and characters
 

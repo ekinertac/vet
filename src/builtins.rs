@@ -7,8 +7,8 @@
 //
 // Constraints:
 // - C012 for `print` is found here and not in `rules.rs`, see `types.rs`.
-// - No function here keeps an argument: each looks at it, and `append` changes its first
-//   one. `own.rs` checks the words with `Builtin::holds`.
+// - No function here keeps an argument: each looks at it, and `append` and `push` change
+//   their first one. `own.rs` checks the words with `Builtin::holds`.
 
 use crate::ast::ExprKind;
 use crate::lexer::Span;
@@ -24,7 +24,7 @@ pub(crate) const FUNC_NAMES: [&str; 14] = [
 /// Name, function, result type, and what the argument can be, for messages. The
 /// result of `copy` has the type of its argument, so its entry here is not used.
 /// `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 9] = [
+const TABLE: [(&str, Builtin, TyId, &str); 10] = [
     ("print", Builtin::Print, UNIT, "an `Int`, a `Float`, a `Bool` or a text"),
     ("len", Builtin::Len, INT, "an array or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
@@ -33,6 +33,7 @@ const TABLE: [(&str, Builtin, TyId, &str); 9] = [
     ("copy", Builtin::Copy, UNKNOWN, "a text, or a value with a text inside"),
     ("to_text", Builtin::ToText, TEXT, "an `Int`, a `Float` or a `Bool`"),
     ("append", Builtin::Append, UNIT, "two texts"),
+    ("push", Builtin::Push, UNIT, "a text first"),
     ("byte_at", Builtin::ByteAt, INT, "a text first"),
 ];
 
@@ -54,6 +55,7 @@ impl Checker<'_> {
             let inside = self.values_of_mistake(args.iter().copied());
             let fix = match func {
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
+                Builtin::Push => Some("write `push(edit text, c)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
                 _ => None,
             };
@@ -62,6 +64,9 @@ impl Checker<'_> {
         }
         if func == Builtin::Append {
             return self.append_call(args, at);
+        }
+        if func == Builtin::Push {
+            return self.push_call(args, at);
         }
         if func == Builtin::ByteAt {
             let (text, ty) = self.value(args[0], Some(TEXT));
@@ -121,7 +126,7 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
-            Builtin::Append | Builtin::ByteAt => unreachable!("they have two arguments"),
+            Builtin::Append | Builtin::Push | Builtin::ByteAt => unreachable!("they have two arguments"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
@@ -130,15 +135,45 @@ impl Checker<'_> {
     }
 
     fn append_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
-        let mut values = vec![];
-        for a in args {
-            values.push(self.wanted(*a, TEXT));
+        let text = self.wanted(args[0], TEXT);
+        let (more, ty) = self.value(args[1], Some(TEXT));
+        if ty == INT && self.is_character_in_a_loop(args[1]) {
+            let fix = format!("write `push({}, {})`", self.source(args[0]), self.source(args[1]));
+            self.expect_with(args[1], ty, TEXT, Some(fix));
+        } else {
+            self.expect(args[1], ty, TEXT);
         }
+        self.change_call(Builtin::Append, args, vec![text, more], at)
+    }
+
+    /// `push(edit text, c)`. Whether `c` is the number of a character is known only when the
+    /// program runs (R010).
+    fn push_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let (text, ty) = self.value(args[0], Some(TEXT));
+        if !matches!(ty, TEXT | UNKNOWN) {
+            self.wrong_argument("push", "a text first", args[0], ty);
+        }
+        let (c, got) = self.value(args[1], Some(INT));
+        match self.convert(args[1], got, INT) {
+            // A text that is no literal of one character.
+            None if got == TEXT && ty == TEXT => {
+                let fix = format!("write `append({}, {})`", self.source(args[0]), self.source(args[1]));
+                self.expect_with(args[1], got, INT, Some(fix));
+                // `append` only looks at the text, so a report about its owner would be wrong.
+                return self.hole(UNKNOWN, at, vec![text, c]);
+            }
+            _ => self.expect(args[1], got, INT),
+        }
+        self.change_call(Builtin::Push, args, vec![text, c], at)
+    }
+
+    /// The call of a function that changes its first argument and gives no value.
+    fn change_call(&mut self, func: Builtin, args: &[typed::ExprId], values: Vec<typed::ExprId>, at: Span) -> typed::ExprId {
         if matches!(self.part, Part::Requires | Part::Ensures) {
-            self.no_change("append", args[0], at);
+            self.no_change(builtin_name(func), args[0], at);
             return self.hole(UNKNOWN, at, values);
         }
-        self.add(TExprKind::Builtin { func: Builtin::Append, args: values }, UNIT, at)
+        self.add(TExprKind::Builtin { func, args: values }, UNIT, at)
     }
 
     /// C012 for a call in a contract that changes the argument `arg`. An argument with
@@ -154,6 +189,8 @@ impl Checker<'_> {
         let fix = self.inside_option(ty).filter(|inner| match name {
             "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. }),
             "byte_at" => *inner == TEXT,
+            // The text inside a value that `match` took apart is no longer in the variable.
+            "push" => false,
             "to_text" => matches!(*inner, INT | FLOAT | BOOL),
             _ => matches!(*inner, INT | FLOAT | BOOL | TEXT),
         });

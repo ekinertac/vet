@@ -1638,6 +1638,8 @@ impl<'a> Parser<'a> {
             ("chars", []) => format!("write `for c in {x}`: a loop over a text gives its characters"),
             ("bytes" | "as_bytes", []) => format!("loop over `0..len({x})` and use `byte_at({x}, i)`"),
             ("push_str", [more]) => format!("write `append(edit {x}, {})`", self.expr_text(*more)),
+            // With another argument it can be a list.
+            ("push", [c]) if matches!(self.ast.exprs[*c as usize].kind, ExprKind::Char(_)) => format!("write `push(edit {x}, {})`", self.expr_text(*c)),
             _ => return None,
         })
     }

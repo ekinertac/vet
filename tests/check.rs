@@ -228,6 +228,29 @@ fn a_fix_repeats_no_take() {
     }
 }
 
+/// R010 for a parameter, a value from a call and a literal, and the program with the fix.
+#[test]
+fn a_number_without_a_character() {
+    let tools = "fn next(edit n: Int) -> Int\n  requires n < 1000\n{\n  n = n + 1;\n  return n;\n}\n";
+    let program = |line: &str| format!("{tools}fn f(n: Int) -> Text\n  requires n < 1000\n{{\n  var m = n;\n  var t = \"\";\n  {line}\n  return t;\n}}\n");
+    for (i, (line, fix)) in [
+        ("push(edit t, m);", "  fix       check `m` before `push`\n"),
+        ("push(edit t, next(edit m));", "  fix       store `next(edit m)` in a `let`, and check it before `push`\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("no-character-{i}"), &program(line), &["t.f"]);
+        assert_has(&r, 1, &["error R010: ", " is not the number of a character\n", fix]);
+    }
+    let r = check("no-character-literal", "fn f() -> Text\n  example f() == \"\"\n{\n  var t = \"\";\n  push(edit t, 55296);\n  return t;\n}\n");
+    assert_has(&r, 1, &["error R010: 55296 is not the number of a character, in the example"]);
+    assert!(!r.out.contains("  fix ") && !r.out.contains("  created "), "{}", r.out);
+    for (i, line) in ["if m >= 0 { push(edit t, m); }", "let k = next(edit m); if k >= 0 { push(edit t, k); }"].into_iter().enumerate() {
+        assert_has(&check_with(&format!("no-character-right-{i}"), &program(line), &["t.f"]), 0, &["no problems"]);
+    }
+}
+
 /// The value of an `edit` parameter can have changed, so a `requires` about the value at
 /// the start could be wrong advice, and running an `edit` twice too.
 #[test]
@@ -801,12 +824,12 @@ fn a_fix_for_a_character_keeps_the_meaning() {
     let whole = "fn f(read t: Text) -> Bool\n  example f(\"aé\")\n  example f(\"a€\") == false\n{\n  for c in t {\n    if c == 'é' {\n      return true;\n    }\n  }\n  return false;\n}\n";
     assert_has(&check("char-loop", whole), 0, &["no problems"]);
     // `+` joins here, so it never becomes an addition of numbers.
-    let number = "`c` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`";
+    let number = "`c` is the number of a character. For its text, write `var text = \"\"; push(edit text, c);` and use `text`";
     for (i, (expression, fix)) in [("\"-\" + c", number), ("c + \"-\"", number), ("\"-\" + 'b'", "write `\"b\"`"), ("'b' + \"-\"", "write `\"b\"`"), ("\"-\" + n", "write `to_text(n)`")].into_iter().enumerate() {
         let r = check(&format!("char-plus-{i}"), &format!("fn f(read t: Text, n: Int) -> Text {{\n  for c in t {{\n    return {expression};\n  }}\n  return \"\";\n}}\n"));
         assert_has(&r, 1, &["error C003: `+` needs the same type", &format!("  fix       {fix}\n")]);
     }
-    let right = format!("fn f(read t: Text, n: Int) -> Text\n  {joined}\n{{\n  var at = 0;\n  for c in t {{\n    var next = at + 1;\n    while next < len(t) && byte_at(t, next) / 64 == 2 {{\n      next = next + 1;\n    }}\n    var joined = \"-\";\n    append(edit joined, t[at..next]);\n    return joined;\n  }}\n  return \"\";\n}}\n");
+    let right = format!("fn f(read t: Text, n: Int) -> Text\n  {joined}\n{{\n  for c in t {{\n    var text = \"\"; push(edit text, c);\n    var joined = \"-\"; append(edit joined, text);\n    return joined;\n  }}\n  return \"\";\n}}\n");
     assert_has(&check("char-plus-right", &right), 0, &["no problems"]);
 }
 

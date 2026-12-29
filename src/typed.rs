@@ -327,6 +327,9 @@ pub enum Builtin {
     ToText,
     /// Puts the second text after the first one, which is an `Edit`. Gives no value.
     Append,
+    /// Puts the character with this number after the text, which is an `Edit`. Gives no
+    /// value. R010 if no character has the number.
+    Push,
     /// One byte of a text, as an `Int` from 0 to 255. The second argument is its index.
     ByteAt,
 }
@@ -336,6 +339,7 @@ impl Builtin {
     pub fn holds(self) -> &'static [Hold] {
         match self {
             Builtin::Append => &[Hold::Edit, Hold::Look],
+            Builtin::Push => &[Hold::Edit, Hold::Own],
             Builtin::ByteAt => &[Hold::Look, Hold::Own],
             _ => &[Hold::Look],
         }

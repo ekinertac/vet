@@ -1424,15 +1424,23 @@ impl<'a> Emitter<'a> {
                 }
                 if let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind {
                     let place = self.place(place).0;
-                    let more = self.look(args[1]);
-                    let append = self.append(&place, &more, e.span);
-                    self.line(&append);
+                    let line = if *func == Builtin::Push {
+                        let c = self.value(args[1]);
+                        let head = self.head("R010", format!("{NUMBER} is not the number of a character"), e.span);
+                        let (line, blame) = (self.operand_line(args[1]), self.blame());
+                        let site = self.site(&head, [&line, ""], &blame);
+                        self.push(&place, &c, &site, e.span)
+                    } else {
+                        let more = self.look(args[1]);
+                        self.append(&place, &more, e.span)
+                    };
+                    self.line(&line);
                     return String::new();
                 }
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Append => unreachable!("its first argument is an `edit`"),
+                    Builtin::Append | Builtin::Push => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
                         let site = self.text_site(id, args[0], &args[1..]);

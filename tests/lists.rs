@@ -957,6 +957,47 @@ fn append_to_a_literal() {
     assert_eq!(out, format!("{round}{round}abc\n"));
 }
 
+/// The first and the last character of each width, and those around the gap in the middle.
+#[test]
+fn push_adds_a_character() {
+    let numbers = [0, 9, 'a' as u32, 0x7f, 0x80, 'é' as u32, 0x7ff, 0x800, '€' as u32, 0xd7ff, 0xe000, 0xffff, 0x10000, '😀' as u32, 0x10ffff];
+    let body: String = numbers.iter().map(|n| format!("  one({n});\n")).collect();
+    let out = edits(
+        "push",
+        "fn one(c: Int)\n  effects Console\n{\n  var t = \"\";\n  push(edit t, c);\n  print(t);\n  print(len(t));\n  for d in t {\n    print(d == c);\n  }\n}\n\
+         fn copied(read t: Text) -> Text\n  ensures result == t\n{\n  var out = \"\";\n  for c in t {\n    push(edit out, c);\n  }\n  return out;\n}\n\
+         fn pushed(edit t: Text, n: Int) -> Int\n  errors E\n{\n  push(edit t, 'a' + risky_number(n)?);\n  return len(t);\n}\n\
+         fn risky_number(n: Int) -> Int\n  errors E\n{\n  return len(risky(n)?);\n}\n",
+        &format!(
+            "{body}  var t = \"abc\";\n  let old = copy(t);\n  push(edit t, 'd');\n  print(t);\n  print(old);\n  print(copied(\"aé€😀\"));\n  \
+             var ts = [\"\", \"x\"];\n  var i = 0;\n  push(edit ts[bump(edit i)], 'a' + bump(edit i));\n  print(ts[1]);\n  push(edit ts[0], '0' + len(ts[0]));\n  print(ts[0]);\n  \
+             print(pushed(edit t, 0) catch {{ _ => -1, }});\n  print(pushed(edit t, 5) catch {{ _ => -1, }});\n  print(t);\n  \
+             push(edit t, 'a' + len(\"xyz\"));\n  print(t);\n  print(\"abc\");"
+        ),
+    );
+    let ones: String = numbers.iter().map(|n| char::from_u32(*n).expect("a character")).map(|c| format!("{c}\n{}\ntrue\n", c.len_utf8())).collect();
+    assert_eq!(out, format!("{ones}abcd\nabc\naé€😀\nxc\n0\n5\n-1\nabcdb\nabcdbd\nabc\n"));
+}
+
+/// The text does not change, and the number is checked after the indexes of the place.
+#[test]
+fn push_refuses_a_number_without_a_character() {
+    let numbers = [-1, 0xd800, 0xdfff, 0x110000, 0x1_0000_0061, i64::MIN, i64::MAX];
+    let mut cases: Vec<String> = numbers.iter().map(|n| format!("  var t = \"ab\";\n  let c = {n};\n  push(edit t, c);")).collect();
+    cases.push("  var t = \"\";\n  push(edit t, 55296);".to_string());
+    cases.push("  var t = \"\";\n  var c = 55295;\n  push(edit t, bump(edit c));".to_string());
+    cases.push("  var ts = [\"\", \"\"];\n  var c = 2;\n  push(edit ts[c], -1);\n  let t = 0;".to_string());
+    cases.iter_mut().for_each(|c| c.push_str("\n  print(t);"));
+    let all = bugs("push-bug", "", &cases);
+    for (r, n) in all.iter().zip(numbers) {
+        assert!(r.starts_with(&format!("error R010: {n} is not the number of a character\n  at ")), "{r}");
+        assert!(r.contains(&format!("  value     c = {n}\n  blame")), "{r}");
+    }
+    assert!(all[7].starts_with("error R010: 55296 ") && !all[7].contains("  value "), "{}", all[7]);
+    assert!(all[8].contains("  value     bump(edit c) = 55296\n"), "{}", all[8]);
+    assert!(all[9].starts_with("error R003"), "{}", all[9]);
+}
+
 #[test]
 fn rows_of_the_plan_with_edit() {
     let run = |name: &str, functions: &str, body: &str, want: &str| assert_eq!(edits(name, functions, body), want, "{name}");

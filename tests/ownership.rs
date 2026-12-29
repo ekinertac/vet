@@ -1262,10 +1262,17 @@ fn text_has_no_index() {
     one(&body("  let x = n - \"0\";\n  return x;"), "C003", 2, minus, "write `'0'` if `n` is the number of a character");
     one(&body("  let x = byte_at(t, 0) - \"0\";\n  return x;"), "C003", 2, minus, "write `'0'`");
     ok(&body("  let x = byte_at(t, 0) - '0';\n  return x;"));
-    // A text gets a character only through a part, because `to_text` gives its number.
+    // `to_text` gives the number of a character, so it is no fix.
     one(&body("  append(edit t, 'a');\n  return 1;"), "C003", 2, "expected `Text`, found `Int`", "write `\"a\"`");
-    let number = "`c` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`";
-    one(&body("  var u = \"\";\n  for c in t {\n    append(edit u, c);\n  }\n  return 1;"), "C003", 4, "expected `Text`, found `Int`", number);
+    let each = |line: &str| body(&format!("  var u = \"\";\n  for c in t {{\n    {line}\n  }}\n  return 1;"));
+    one(&each("append(edit u, c);"), "C003", 4, "expected `Text`, found `Int`", "write `push(edit u, c)`");
+    ok(&each("push(edit u, c);"));
+    let number = "`c` is the number of a character. For its text, write `var text = \"\"; push(edit text, c);` and use `text`";
+    one(&each("u = c;"), "C003", 4, "expected `Text`, found `Int`", number);
+    ok(&each("var text = \"\"; push(edit text, c); u = take text;"));
+    // A byte is not always a character.
+    let byte = "`b` is a byte. For the text of a character, count the bytes in `at` and copy the part `[at..next]`";
+    one(&body("  let b = byte_at(t, 0);\n  append(edit t, b);\n  return 1;"), "C003", 3, "expected `Text`, found `Int`", byte);
     one(&body("  append(edit t, n);\n  return 1;"), "C003", 2, "expected `Text`, found `Int`", "write `to_text(n)`");
     // As a target.
     let target = "a text changes only as a whole: build the new one with `append` and parts, and assign that";
@@ -1288,6 +1295,29 @@ fn text_part_cannot_be_edited() {
     }
     one(&body("  append(t[0..1], \"a\");\n  return 1;"), "C021", 2, "`append` changes `t[0..1]`", fix);
     ok(&body("  var part = copy(t[0..1]); append(edit part, \"a\");\n  return 1;"));
+}
+
+#[test]
+fn push_checks_its_arguments() {
+    let line = |line: &str| body(&format!("  {line}\n  return 1;"));
+    ok(&line("push(edit t, 'a'); push(edit t, n); push(edit t, len(t)); push(edit t, byte_at(t, 0));"));
+    one(&line("push(edit t);"), "C003", 2, "`push` takes 2 arguments, found 1", "write `push(edit text, c)`");
+    one(&line("push(edit n2, 'a');").replace("  push", "  var n2 = 1; push"), "C003", 2, "`push` takes a text first, not `Int`", "");
+    one(&line("push(edit xs, 5);").replace("  push", "  var xs = [1, 2]; push"), "C003", 2, "`push` takes a text first, not `[Int; 2]`", "");
+    one(&line("push(edit t, \"é\");"), "C003", 2, "expected `Int`, found `Text`", "write `'é'`");
+    ok(&line("push(edit t, 'é');"));
+    // A text of another length is no character.
+    one(&line("push(edit t, \"ab\");"), "C003", 2, "expected `Int`, found `Text`", "write `append(edit t, \"ab\")`");
+    ok(&line("append(edit t, \"ab\");"));
+    one(&line("push(edit t, u);").replace("  push", "  let u = to_text(n); push"), "C003", 2, "expected `Int`, found `Text`", "write `append(edit t, u)`");
+    ok(&line("append(edit t, u);").replace("  append", "  let u = to_text(n); append"));
+    one(&line("push(edit t, true);"), "C003", 2, "expected `Int`, found `Bool`", "");
+    one(&line("push(t, 'a');"), "C021", 2, "`push` changes `t`", "write `edit t`");
+    one(&line("push(edit t[0..1], 'a');"), "C021", 2, "`t[0..1]` is a part of a text, so it cannot change", "store `copy(t[0..1])` in a `var` first, and pass that with `edit`");
+    one(&line("push(edit t, eat(take t));"), "C018", 2, "`take t` and `edit t` overlap in this call", "write `eat(copy(t))`");
+    ok(&line("push(edit t, eat(copy(t)));"));
+    one(&line("let x = push(edit t, 'a');"), "C003", 2, "this gives no value, because the function has no result type", "");
+    one("fn f(edit t: Text)\n  requires push(t, 'a')\n{\n}\n", "C012", 2, "a contract cannot call `push`, because it changes `t`", "");
 }
 
 /// O8.3, and rows H1h and H1g: a part is a look at its text, wherever it stands.
@@ -1344,6 +1374,7 @@ fn methods_and_references_get_a_vet_form() {
         ("for c in t.bytes() { }", "loop over `0..len(t)` and use `byte_at(t, i)`", "for i in 0..len(t) { let c = byte_at(t, i); }"),
         ("let x = copy(t.clone());", "write `copy(t)`", "let x = copy(t);"),
         ("t.push_str(\"a\");", "write `append(edit t, \"a\")`", "append(edit t, \"a\");"),
+        ("t.push('a');", "write `push(edit t, 'a')`", "push(edit t, 'a');"),
         ("if t.is_empty() { }", "write `len(t) == 0`", "if len(t) == 0 { }"),
         ("let x = t.find('a');", "", ""),
         ("let x = show(&t[0..1]);", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let x = show(t[0..1]);"),
@@ -1977,6 +2008,14 @@ fn make_mixed(n: Int) -> Text {
   append(edit t, to_text(n));
   return t;
 }
+fn letter(n: Int) -> Int {
+  return match n % 4 {
+    0 => 'a',
+    1 => 'é',
+    2 => '€',
+    _ => '😀',
+  };
+}
 fn border(read t: Text, n: Int) -> Int {
   var at = n % 8;
   if at < 0 {
@@ -2212,10 +2251,11 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 34] = [
+const SHAPES: [&str; 35] = [
     "a new `Option` from the inside of the old one",
     "an `Option.None` that gets its type from its position",
     "a case that owns the value of an `Option`",
+    "a `push`",
     "a `take` of a field",
     "a `match` on a field that it takes",
     "a look at what a `take` of a field left",
@@ -3036,6 +3076,12 @@ impl Writer {
         }
         let held = self.held.len();
         let place = self.edited(TEXT);
+        if self.one_in(3) {
+            let number = self.give(INT, 2);
+            self.held.truncate(held);
+            self.shapes.insert("a `push`");
+            return Some(format!("push({place}, letter({number}));\n"));
+        }
         let more = self.look(TEXT, 2);
         self.held.truncate(held);
         Some(format!("append({place}, {more});\n"))
@@ -3091,6 +3137,7 @@ impl Writer {
             (TEXT, 1) => format!("print(cut({x}, edit {x}));\n"),
             (TEXT, 2) => format!("two(edit {x}, edit {x});\n"),
             (TEXT, 3) => format!("print(show({x}) + mixed({x}, renewed(edit {x})));\n"),
+            (TEXT, 4) => format!("push(edit {x}, letter(eat(take {x})));\n{x} = \"\";\n"),
             (TEXT, _) => format!("print({x} == renewed(edit {x}));\n"),
             (MAYBE, _) => format!("print({x} == emptied(edit {x}));\n"),
             (USER, 0) => format!("print(age_up(edit {x}, {x}.nick));\n"),
@@ -3101,7 +3148,7 @@ impl Writer {
             (_, 3 | 4) => format!("{x}[0] = renewed(edit {x}[1]);\n"),
             _ => format!("print({x} == renewed_names(edit {x}));\n"),
         };
-        self.prints |= !text.contains(" = ");
+        self.prints |= text.contains("print(");
         self.broken.push(text.clone());
         Some(text)
     }
