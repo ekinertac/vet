@@ -9,16 +9,17 @@
 // `builtins.rs` for names, `advice.rs` for fixes with a `let`, `lexer.rs`.
 //
 // How it works: one walk over the statements in the order in which they run, with a
-// list of the variables that are gone. Each way through an `if`, `match`, `catch`,
-// `&&`, `||` or loop starts with its own copy of the list. Where the ways meet, a
-// variable that is gone on one way is gone on all, and the other ways free it just
-// before. So no program needs a hidden flag at run time.
+// list of the variables and fields that are gone. Each way through an `if`, `match`,
+// `catch`, `&&`, `||` or loop starts with its own copy of the list. Where the ways meet,
+// what is gone on one way is gone on all, and the other ways free it just before. So no
+// program needs a hidden flag at run time.
 //
-// Values with parts: a variable is there or gone as a whole, because `take` does not work
-// on a field or an element. A `Place` names a part, and `overlaps` compares two. The
-// names of a `match` own the parts of a made value, and look into any other: then
-// `readings` holds the place, which cannot change until the case ends. The same is true
-// for a `for` over a text until its last round.
+// Values with parts: after `take s.a`, the variable `s` is partly gone. Its other fields
+// can be used, `s` cannot, and each end of `s` frees only what is left (`rest`). An element
+// cannot be taken, because an index is not known here. A `Place` names a part, and
+// `overlaps` compares two. The names of a `match` own the parts of a made value, and look
+// into any other: then `readings` holds the place, which cannot change until the case
+// ends. The same is true for a `for` over a text until its last round.
 //
 // A part `t[a..b]` is a view into a text that something else owns, and it makes no value.
 // So a position that keeps a value refuses it, and it ends with its statement. Until then
@@ -53,8 +54,9 @@ use crate::rules::{children, has_hole, parts, uses_local};
 use crate::typed::*;
 use std::collections::{BTreeMap, HashSet};
 
-/// Each variable without a value, with the `take` that moved it out.
-type Gone = BTreeMap<LocalId, Span>;
+/// Each variable or field without a value, with the `take` that moved it out. No path is a
+/// part of another one: after `take s`, nothing says more about `s.a`.
+type Gone = BTreeMap<OwnPath, Span>;
 
 /// What is known at one point of the function. `gone` is empty on a dead way.
 #[derive(Clone, Default)]
@@ -73,24 +75,36 @@ impl State {
         let mut out = State::dead();
         for w in ways.iter().filter(|w| !w.dead) {
             out.dead = false;
-            for (l, at) in &w.gone {
-                out.gone.entry(*l).or_insert(*at);
+            for (path, at) in &w.gone {
+                out.gone.entry(path.clone()).or_insert(*at);
             }
         }
+        // One way can take `s` and another one only `s.a`.
+        let all: Vec<OwnPath> = out.gone.keys().cloned().collect();
+        out.gone.retain(|path, _| path.fields.is_empty() || !all.iter().any(|g| g != path && g.holds(path)));
         out
     }
 
-    /// What a way with this state must free to arrive at `joined`.
-    fn missing(&self, joined: &State) -> Vec<OwnPath> {
-        if self.dead {
-            return vec![];
-        }
-        joined.gone.keys().filter(|l| !self.gone.contains_key(l)).map(|l| whole(*l)).collect()
+    /// Forgets what is gone of this variable or field.
+    fn restore(&mut self, path: &OwnPath) {
+        self.gone.retain(|g, _| !path.holds(g));
     }
 }
 
 fn whole(local: LocalId) -> OwnPath {
     OwnPath { local, fields: vec![] }
+}
+
+/// The variable of a place and the fields that follow directly. `take` can move them out,
+/// and an element after them is there exactly if they are.
+fn path_of(place: &Place) -> OwnPath {
+    let fields = place.steps.iter().map_while(|s| if let StepKind::Field(f) = s.kind { Some(f) } else { None });
+    OwnPath { local: place.local, fields: fields.collect() }
+}
+
+/// Whether the place is a variable or a field of one, so that `take` can move it.
+fn has_path(place: &Place) -> bool {
+    place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_)))
 }
 
 struct Loop {
@@ -162,7 +176,7 @@ struct Owner<'a> {
     /// of one.
     brief: Vec<LocalId>,
     /// Each `take` that a C017 has named.
-    reported: HashSet<(LocalId, Span)>,
+    reported: HashSet<(OwnPath, Span)>,
     reports: Vec<Report>,
     /// Reports whose fix is a `let` for a part of a statement: the index, the part and
     /// its text. The fix is written at the end, because it depends on what is around the
@@ -262,8 +276,7 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
     let e = &p.exprs[id as usize];
     match &e.kind {
         TExprKind::Take(x) => {
-            // `take` of a part has its own report.
-            out.extend(owned_place(p, *x).filter(|place| place.steps.is_empty()).map(|place| Change { place, is_edit: false, at: e.span, call }));
+            out.extend(owned_place(p, *x).map(|place| Change { place, is_edit: false, at: e.span, call }));
             return;
         }
         TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call }),
@@ -452,12 +465,12 @@ impl Owner<'_> {
 
     /// C017 for a value that the `take` at `taken` moved away. `fix` is for a mistake that
     /// has a better one than the usual.
-    fn gone(&mut self, l: LocalId, taken: Span, at: Span, message: String, fix: Option<String>) {
-        if !self.reported.insert((l, taken)) {
+    fn gone(&mut self, path: &OwnPath, taken: Span, at: Span, message: String, fix: Option<String>) {
+        if !self.reported.insert((path.clone(), taken)) {
             return;
         }
-        let name = self.name(l);
-        let again = if self.local(l).can_change() { format!(", or give `{name}` a new value first") } else { String::new() };
+        let name = self.path_text(path);
+        let again = if self.local(path.local).can_change() { format!(", or give `{name}` a new value first") } else { String::new() };
         let fix = fix.unwrap_or_else(|| format!("write `copy({name})` on line {}{again}", self.line(taken)));
         self.report("C017", message, at, fix);
     }
@@ -465,34 +478,77 @@ impl Owner<'_> {
     /// C017 for each `edit` parameter without a value at a way out of the function: the
     /// caller gets the variable back there. `call` is the call before a `?`.
     fn way_out(&mut self, way: &str, at: Option<Span>, call: Option<ExprId>) {
-        for l in self.edits.clone() {
-            let Some(taken) = self.state.gone.remove(&l) else { continue };
+        let all: Vec<(OwnPath, Span)> = self.state.gone.iter().filter(|(path, _)| self.edits.contains(&path.local)).map(|(path, taken)| (path.clone(), *taken)).collect();
+        for (path, taken) in all {
+            self.state.gone.remove(&path);
+            let name = self.path_text(&path);
             let is_inside = |outer: Span| outer.start <= taken.start && taken.end <= outer.end;
             let fix = match (call, at) {
-                (Some(call), _) if self.is_taken_by(call, l) => Some(format!("pass `edit {}`, so that it keeps a value after an error", self.name(l))),
+                (Some(call), _) if self.is_taken_by(call, &path) => Some(format!("pass `edit {name}`, so that it keeps a value after an error")),
                 // Another argument of a call around the `?`, or a field of a literal.
                 (Some(_), Some(at)) if is_inside(self.stmt_at) && !is_inside(at) => Some(format!("calculate `{}` in a `let` before the `take`", self.source(at))),
                 _ => None,
             };
-            let message = format!("`{}` has no value at {way}", self.name(l));
-            self.gone(l, taken, at.unwrap_or(taken), message, fix);
+            self.gone(&path, taken, at.unwrap_or(taken), format!("`{name}` has no value at {way}"), fix);
         }
     }
 
-    /// Whether the variable goes into this call as `take l`.
-    fn is_taken_by(&self, call: ExprId, l: LocalId) -> bool {
+    /// Whether the variable or field goes into this call with `take`.
+    fn is_taken_by(&self, call: ExprId, path: &OwnPath) -> bool {
         let TExprKind::Call { args, .. } = &self.p.exprs[call as usize].kind else { return false };
-        args.iter().any(|a| matches!(self.p.exprs[*a as usize].kind, TExprKind::Take(x) if matches!(self.p.exprs[x as usize].kind, TExprKind::Local(m) if m == l)))
+        args.iter().any(|a| matches!(self.p.exprs[*a as usize].kind, TExprKind::Take(x) if place_of(self.p, x).is_some_and(|place| path_of(&place) == *path)))
     }
 
     // ------------------------------------------------------------ states
 
-    /// The variables from `scope[base..]` that have a value here.
+    fn path_text(&self, path: &OwnPath) -> String {
+        let (mut text, mut ty) = (self.name(path.local), self.local(path.local).ty);
+        for f in &path.fields {
+            let field = self.p.field(ty, *f);
+            text.push_str(&format!(".{}", field.name));
+            ty = field.ty;
+        }
+        text
+    }
+
+    /// What is left of this variable or field when `gone` is gone: the path itself, or the
+    /// owned fields inside it that still have a value. A plain field never ends.
+    fn rest(&self, path: OwnPath, gone: &Gone) -> Vec<OwnPath> {
+        let ty = path.fields.iter().fold(self.local(path.local).ty, |ty, f| self.p.field(ty, *f).ty);
+        let mut out = vec![];
+        self.add_rest(path, ty, gone, &mut out);
+        out
+    }
+
+    fn add_rest(&self, path: OwnPath, ty: TyId, gone: &Gone, out: &mut Vec<OwnPath>) {
+        if gone.keys().any(|g| g.holds(&path)) {
+            return;
+        }
+        if !gone.keys().any(|g| path.holds(g)) {
+            return out.push(path);
+        }
+        let Ty::Struct(s) = self.p.types[ty as usize] else { unreachable!("only a field can be gone without the rest") };
+        for (i, field) in self.p.structs[s as usize].fields.iter().enumerate().filter(|(_, f)| self.p.is_owned(f.ty)) {
+            let mut inner = path.clone();
+            inner.fields.push(i as u32);
+            self.add_rest(inner, field.ty, gone, out);
+        }
+    }
+
+    /// What a way with this state must free to arrive at `joined`.
+    fn missing(&self, way: &State, joined: &State) -> Vec<OwnPath> {
+        if way.dead {
+            return vec![];
+        }
+        joined.gone.keys().flat_map(|path| self.rest(path.clone(), &way.gone)).collect()
+    }
+
+    /// The variables from `scope[base..]` that have a value here, or what is left of them.
     fn alive(&self, base: usize) -> Vec<OwnPath> {
         if self.state.dead {
             return vec![];
         }
-        self.scope[base..].iter().filter(|l| !self.state.gone.contains_key(l)).map(|l| whole(*l)).collect()
+        self.scope[base..].iter().flat_map(|l| self.rest(whole(*l), &self.state.gone)).collect()
     }
 
     fn add_free(&mut self, stmts: &mut Vec<StmtId>, frees: Vec<OwnPath>) {
@@ -562,7 +618,7 @@ impl Owner<'_> {
         let frees = self.alive(base);
         self.add_free(stmts, frees);
         for l in self.scope.drain(base..) {
-            self.state.gone.remove(&l);
+            self.state.restore(&whole(l));
         }
     }
 
@@ -571,9 +627,7 @@ impl Owner<'_> {
         if let Some(height) = self.loops.last().map(|l| l.height) {
             let frees = self.alive(height);
             let mut state = self.state.clone();
-            self.scope[height..].iter().for_each(|l| {
-                state.gone.remove(l);
-            });
+            self.scope[height..].iter().for_each(|l| state.restore(&whole(*l)));
             // What the other exits need is known only after the loop.
             let free = (!(self.scope.is_empty() && self.edits.is_empty()) && !state.dead).then(|| self.free(frees));
             stmts.extend(free);
@@ -585,9 +639,7 @@ impl Owner<'_> {
     fn next_round(&mut self, stmts: &mut Vec<StmtId>, at: Span) {
         if let Some(height) = self.loops.last().map(|l| l.height) {
             let mut frees = self.alive(height);
-            for l in self.scope[height..].to_vec() {
-                self.state.gone.remove(&l);
-            }
+            self.scope[height..].iter().for_each(|l| self.state.restore(&whole(*l)));
             frees.extend(self.back(Some(at)));
             self.add_free(stmts, frees);
         }
@@ -600,13 +652,13 @@ impl Owner<'_> {
         // Often the body does give a new value, but behind the `continue`.
         let way = jump.map_or(String::new(), |at| format!(", and the `continue` on line {} starts the next round without a new value", self.line(at)));
         let entry = self.loops.last().expect("a loop is open").entry.clone();
-        for (l, taken) in self.state.gone.clone() {
-            if !entry.gone.contains_key(&l) {
-                let message = format!("`{}` may be gone: an earlier round of this loop takes it on line {}{way}", self.name(l), self.line(taken));
-                self.gone(l, taken, taken, message, None);
+        for (path, taken) in self.state.gone.clone() {
+            if !entry.gone.keys().any(|g| g.holds(&path)) {
+                let message = format!("`{}` may be gone: an earlier round of this loop takes it on line {}{way}", self.path_text(&path), self.line(taken));
+                self.gone(&path, taken, taken, message, None);
             }
         }
-        self.state.missing(&entry)
+        self.missing(&self.state, &entry)
     }
 
     /// The body of a loop. `normal` is the state at the normal end. Returns what that
@@ -619,12 +671,12 @@ impl Owner<'_> {
         let ways: Vec<State> = std::iter::once(&normal).chain(breaks.iter().map(|b| &b.1)).cloned().collect();
         let joined = State::join(&ways);
         for (free, state) in &breaks {
-            let more = state.missing(&joined);
+            let more = self.missing(state, &joined);
             if let Some(TStmtKind::Free(frees)) = free.map(|s| &mut self.p.stmts[s as usize].kind) {
                 frees.extend(more);
             }
         }
-        let exit_frees = normal.missing(&joined);
+        let exit_frees = self.missing(&normal, &joined);
         self.state = joined;
         exit_frees
     }
@@ -650,7 +702,8 @@ impl Owner<'_> {
         }
         let joined = State::join(&ways);
         for ((_, b), way) in blocks.into_iter().zip(&ways) {
-            self.add_free(b, way.missing(&joined));
+            let frees = self.missing(way, &joined);
+            self.add_free(b, frees);
         }
         self.state = joined;
     }
@@ -751,18 +804,21 @@ impl Owner<'_> {
                 if has_index && self.reports.len() == reports {
                     self.taken_inside(*value, true, place, "assignment");
                 }
+                let path = path_of(place);
                 if !self.p.is_owned(self.local(place.local).ty) {
                     // Nothing here can be gone.
-                } else if place.steps.is_empty() {
-                    // A value that was taken, maybe by the new value itself, is gone.
-                    if self.state.gone.remove(&place.local).is_none() && !self.state.dead {
-                        frees.push(whole(place.local));
-                    }
-                } else if self.reports.len() > reports {
+                } else if !place.steps.is_empty() && self.reports.len() > reports {
                     // The fix for the new value or an index can correct this too.
                     self.forget(&[place.local]);
-                } else {
-                    self.is_gone(place.local, place.span);
+                } else if !has_path(place) || self.state.gone.keys().any(|g| *g != path && g.holds(&path)) {
+                    // An element, or a field of something that is gone as a whole.
+                    self.is_gone(place, place.span);
+                } else if self.p.is_owned(place.steps.last().map_or(self.local(place.local).ty, |s| s.ty)) {
+                    // What was taken, maybe by the new value itself, is gone. The rest ends.
+                    if !self.state.dead || !path.fields.is_empty() {
+                        frees.extend(self.rest(path.clone(), &self.state.gone));
+                    }
+                    self.state.restore(&path);
                 }
             }
             TStmtKind::Expr(e) => self.walk(*e),
@@ -836,9 +892,8 @@ impl Owner<'_> {
         let start = root(self.p, id);
         let TExpr { kind, span, .. } = self.p.exprs[start as usize].clone();
         // The fix for a part of `take x` copies it from `x`, so here `x` keeps its value.
-        let taken = if let TExprKind::Take(x) = kind { place_of(self.p, x).filter(|place| place.steps.is_empty()) } else { None };
-        let first = if let TExprKind::Local(l) = kind { Some(l) } else { taken.as_ref().map(|place| place.local) };
-        let is_gone = first.is_some_and(|l| self.is_gone(l, span));
+        let taken = if let TExprKind::Take(x) = kind { place_of(self.p, x) } else { None };
+        let is_gone = place_of(self.p, id).or(taken.clone()).is_some_and(|place| self.is_path_gone(&place, span));
         let before = self.reports.len();
         // One mistake gives one report, and a mistake inside comes first.
         self.walk_inside(id);
@@ -849,7 +904,7 @@ impl Owner<'_> {
         // A part of a made value needs the copy also after a `let`, so the fix names no `let`.
         let fix = match (kind, taken) {
             (TExprKind::Local(l), _) if start == id && self.part == Part::Body && self.local(l).hold == Hold::Own => format!("write `take {text}` to give it away, or `copy({text})`"),
-            (_, Some(place)) => format!("write `copy({})`", self.without_take(at, span, place.local)),
+            (_, Some(place)) => format!("write `copy({})`", self.without_take(at, span, &place)),
             _ => format!("write `copy({text})`"),
         };
         self.report("C016", format!("`{text}` is owned, so it is not copied here"), at, fix);
@@ -887,15 +942,15 @@ impl Owner<'_> {
         (local.hold == Hold::Own && self.p.is_owned(local.ty)).then_some(l)
     }
 
-    /// The text of a path that begins with `take l`, but with `l` there.
-    fn without_take(&self, path: Span, take: Span, l: LocalId) -> String {
+    /// The text of a path that begins with `take` of this place, but without the word.
+    fn without_take(&self, path: Span, take: Span, place: &Place) -> String {
         let text = &self.p.text;
         let (before, after) = (&text[path.start as usize..take.start as usize], &text[take.end as usize..path.end as usize]);
         let (before, after) = match (before.strip_suffix('('), after.strip_prefix(')')) {
             (Some(b), Some(a)) => (b, a),
             _ => (before, after),
         };
-        one_line(&format!("{before}{}{after}", self.name(l)))
+        one_line(&format!("{before}{}{after}", self.place_text(place)))
     }
 
     /// Walks a path, but without the variable at its start, also after `take`. `give`
@@ -914,7 +969,7 @@ impl Owner<'_> {
                 self.index(base, to, "part");
             }
             TExprKind::Local(_) => {}
-            TExprKind::Take(x) if matches!(self.p.exprs[x as usize].kind, TExprKind::Local(_)) => {}
+            TExprKind::Take(x) if place_of(self.p, x).is_some() => {}
             TExprKind::Edit { ref place, .. } => {
                 let place = place.clone();
                 self.indexes(&place);
@@ -949,15 +1004,24 @@ impl Owner<'_> {
             if let Some(place) = owned_place(self.p, x) {
                 let name = self.place_text(&place);
                 self.report("C021", format!("`{who}` only looks at `{name}`, so `take` would throw it away"), at, "remove `take`".to_string());
-                self.is_gone(place.local, at);
+                self.is_gone(&place, at);
                 return;
             }
         }
         self.walk(id);
     }
 
-    /// Whether an owned variable has no value here. Then it has its report.
-    fn is_gone(&mut self, l: LocalId, at: Span) -> bool {
+    /// `is_gone` for a path in an expression. If the whole variable is gone, the report
+    /// points to its name at `name_at`.
+    fn is_path_gone(&mut self, place: &Place, name_at: Span) -> bool {
+        let is_partly = self.state.gone.keys().any(|g| g.local == place.local && !g.fields.is_empty());
+        self.is_gone(place, if is_partly { place.span } else { name_at })
+    }
+
+    /// Whether a place in an owned variable, or a part of it, has no value here. Then it has
+    /// its report.
+    fn is_gone(&mut self, place: &Place, at: Span) -> bool {
+        let l = place.local;
         let is_param = (l as usize) < self.p.funcs[self.func].params.len();
         if self.part == Part::Ensures && is_param && self.local(l).hold == Hold::Own {
             let message = format!("`{}` is gone when `ensures` is checked, because the function takes it", self.name(l));
@@ -971,9 +1035,15 @@ impl Owner<'_> {
             self.report("C017", message, at, fix);
             return true;
         }
-        let Some(taken) = self.state.gone.remove(&l) else { return false };
-        let message = format!("`{}` was taken on line {}", self.name(l), self.line(taken));
-        self.gone(l, taken, at, message, None);
+        let path = path_of(place);
+        let Some((gone, taken)) = self.state.gone.iter().find(|(g, _)| g.holds(&path) || path.holds(g)).map(|(g, taken)| (g.clone(), *taken)) else { return false };
+        let mut message = format!("`{}` was taken on line {}", self.path_text(&gone), self.line(taken));
+        if !gone.holds(&path) {
+            message = format!("`{}` is not whole: {message}", self.path_text(&path));
+        }
+        self.gone(&gone, taken, at, message, None);
+        self.state.restore(&path);
+        self.state.gone.remove(&gone);
         true
     }
 
@@ -989,16 +1059,13 @@ impl Owner<'_> {
         };
         let l = place.local;
         let name = self.name(l);
-        if !place.steps.is_empty() {
-            let message = format!("`{text}` is a part of `{name}`, and `take` moves only a whole variable");
-            return self.report("C021", message, at, format!("write `copy({text})`"));
-        }
         if self.local(l).hold == Hold::Look {
             let is_param = (l as usize) < self.p.funcs[self.func].params.len();
             let (why, more) = if is_param {
                 ("belongs to the caller", ", or declare the parameter with `take`".to_string())
             } else {
-                // The `match` can take the value only from a whole variable that the function owns.
+                // The `match` can take the value only from a variable that the function owns. For a
+                // field of one, the fix has only `copy`, as the fixes for C016 and C018 do.
                 let of = self.readings.iter().find(|r| r.names.contains(&l));
                 let of = of.filter(|r| r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own);
                 let more = of.map_or(String::new(), |r| {
@@ -1007,13 +1074,13 @@ impl Owner<'_> {
                 });
                 ("looks into another value, so it cannot be given away", more)
             };
-            return self.report("C021", format!("`{name}` {why}"), at, format!("write `copy({name})`{more}"));
+            return self.report("C021", format!("`{name}` {why}"), at, format!("write `copy({text})`{more}"));
         }
         if !leaves && self.is_read(&place, at, By::Take) {
             return;
         }
-        if !self.is_gone(l, at) && !self.state.dead {
-            self.state.gone.insert(l, at);
+        if !self.is_gone(&place, at) && !self.state.dead {
+            self.state.gone.insert(path_of(&place), at);
         }
     }
 
@@ -1122,7 +1189,7 @@ impl Owner<'_> {
             // The names of the pattern end with the case.
             a.frees = self.alive(scope);
             for l in self.scope.drain(scope..) {
-                self.state.gone.remove(&l);
+                self.state.restore(&whole(l));
             }
             self.readings.truncate(readings);
             for l in self.brief.split_off(brief) {
@@ -1137,9 +1204,9 @@ impl Owner<'_> {
         }
         let joined = State::join(&ways);
         for (a, way) in arms.iter_mut().zip(&ways) {
-            a.frees.extend(way.missing(&joined));
+            a.frees.extend(self.missing(way, &joined));
         }
-        let ok_frees = if ok { before.missing(&joined) } else { vec![] };
+        let ok_frees = if ok { self.missing(&before, &joined) } else { vec![] };
         self.state = joined;
         ok_frees
     }
@@ -1147,15 +1214,17 @@ impl Owner<'_> {
     /// An expression in the order in which it runs. The caller has looked at a variable
     /// that stands alone, so here it is only used.
     fn walk(&mut self, id: ExprId) {
+        if let Some(place) = place_of(self.p, id) {
+            if self.p.is_owned(self.local(place.local).ty) {
+                self.is_path_gone(&place, self.p.exprs[root(self.p, id) as usize].span);
+            }
+            return self.walk_inside(id);
+        }
         let mut kind = std::mem::replace(&mut self.p.exprs[id as usize].kind, TExprKind::Hole(vec![]));
         let at = self.p.exprs[id as usize].span;
         match &mut kind {
             TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Result => {}
-            TExprKind::Local(l) => {
-                if self.p.is_owned(self.local(*l).ty) {
-                    self.is_gone(*l, at);
-                }
-            }
+            TExprKind::Local(_) => unreachable!("a variable is a place"),
             TExprKind::Array(items) => items.iter().for_each(|i| self.give(*i)),
             TExprKind::Repeat { elem, .. } => self.give(*elem),
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().for_each(|f| self.give(f.value)),
@@ -1165,7 +1234,7 @@ impl Owner<'_> {
                 let skips = self.state.clone();
                 self.walk(*rhs);
                 let joined = State::join(&[skips.clone(), self.state.clone()]);
-                *frees = skips.missing(&joined);
+                *frees = self.missing(&skips, &joined);
                 self.state = joined;
             }
             TExprKind::Binary { op, lhs, rhs, .. } => {
@@ -1205,7 +1274,7 @@ impl Owner<'_> {
                 } else {
                     self.indexes(place);
                     if !self.is_read(place, at, By::Edit) && self.p.is_owned(self.local(place.local).ty) {
-                        self.is_gone(place.local, place.span);
+                        self.is_gone(place, place.span);
                     }
                 }
             }
@@ -1231,7 +1300,7 @@ impl Owner<'_> {
     /// After a C018, the variable counts as present: the fix copies it.
     fn forget(&mut self, found: &[LocalId]) {
         for l in found {
-            self.state.gone.remove(l);
+            self.state.restore(&whole(*l));
         }
     }
 }

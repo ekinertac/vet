@@ -573,6 +573,123 @@ fn part_of_a_taken_variable() {
     assert_eq!(out, "12345\n5\n30\n300\n22\n42\n0\n5\n");
 }
 
+/// Functions for `take` of one field: two owned fields and a plain one, and a struct with
+/// that inside. `H7b`, `N4`, `F5` and `N10` are rows of the plan.
+const FIELDS: &str = "\
+struct Two {
+  a: Text,
+  b: Text,
+  n: Int,
+}
+struct Deep {
+  two: Two,
+  state: State,
+  note: Text,
+}
+fn two(n: Int) -> Two {
+  return Two { a: to_text(n), b: to_text(n * 11), n: n };
+}
+fn deep(n: Int) -> Deep {
+  return Deep { two: two(n), state: make_state(n), note: to_text(n * 1000) };
+}
+fn eat_two(take t: Two) -> Int {
+  return len(t.a) * 100 + len(t.b) * 10 + t.n;
+}
+";
+
+fn fields(name: &str, functions: &str, body: &str) -> String {
+    typed(name, &format!("{FIELDS}{functions}"), body)
+}
+
+/// Rows H7b and N4, and each way to give the field a value again.
+#[test]
+fn one_field_leaves_and_the_others_stay() {
+    let out = fields(
+        "H7b",
+        "",
+        "  var s = two(12);\n  let old = take s.a;\n  s.a = \"\";\n  print(old);\n  print(len(s.a));\n  print(eat_two(take s));\n  \
+         s = two(3);\n  s = Two { a: take s.a, b: \"\", n: s.n + 1 };\n  print(s.a);\n  print(eat_two(take s));\n  \
+         s = two(4);\n  s.a = take s.b;\n  s.b = take s.a;\n  s.a = same(take s.b);\n  s.a = take s.a;\n  print(s.a);\n  s.b = \"x\";\n  print(s.b);\n  \
+         let texts = [take s.a, take s.b];\n  print(texts[0]);\n  print(s.n);\n  s = two(5);\n  print(s.b);",
+    );
+    assert_eq!(out, "12\n0\n42\n3\n104\n44\nx\n44\n4\n55\n");
+    let out = fields(
+        "field-levels",
+        "",
+        "  var d = deep(2);\n  let x = take d.two.b;\n  print(x);\n  d.two.n = 9;\n  d.note = take d.two.a;\n  print(d.note);\n  d.two = two(6);\n  print(d.two.b);\n  \
+         let y = take d.two;\n  print(y.a);\n  d = deep(1);\n  print(d.two.b);\n  let z = take d.two.b;\n  let w = take d.state;\n  d = Deep { two: two(8), state: State.Empty, note: take d.note };\n  print(d.note);\n  print(z);\n  print(state_text(w));",
+    );
+    assert_eq!(out, "22\n2\n66\n6\n11\n1000\n11\n11\n");
+}
+
+/// Each way out frees what is left of the struct, and only that.
+#[test]
+fn what_is_left_is_freed_on_every_way_out() {
+    let ways = "fn ways(take d: Deep, way: Int) -> Text\n  errors E\n{\n  var kept = deep(3);\n  if way == 0 {\n    return take d.two.a;\n  }\n  let x = take d.two.b;\n  \
+        if way == 1 {\n    return take kept.note;\n  }\n  if way == 2 {\n    return pair_up(take d.two.a, risky(5)?);\n  }\n  \
+        var n = 0;\n  while n < 3 {\n    n = n + 1;\n    if way == 3 {\n      let y = take kept.two.a;\n      break;\n    }\n    if way == 4 {\n      let y = take kept.two;\n      kept.two = two(n);\n      continue;\n    }\n    \
+        if way == 5 && eat(take kept.two.b) > 0 {\n      return to_text(n);\n    }\n    kept.two.b = to_text(n);\n  }\n  \
+        if way == 6 && eat(take kept.note) > 0 {\n    let z = take kept.two.b;\n    let y = take kept.state;\n  } else {\n    let z = take kept.state;\n  }\n  \
+        let t = risky(way - 5) catch {\n    E.Stop { at } => take d.note,\n  };\n  return pair_up(take x, take t);\n}\n\
+        fn pair_up(take a: Text, take b: Text) -> Text {\n  var out = take a;\n  append(edit out, \" \");\n  append(edit out, b);\n  return out;\n}\n";
+    let out = fields(
+        "field-ways",
+        ways,
+        "  for way in 0..9 {\n    let t = ways(deep(way + 10), way) catch {\n      E.Stop { at } => to_text(at),\n    };\n    print(t);\n  }",
+    );
+    assert_eq!(out, "10\n3000\n5\n143 -200\n154 -100\n1\n176 100\n187 200\n198 18000\n");
+}
+
+/// The case owns the enum, and the rest of the struct stays where it is.
+#[test]
+fn match_on_a_taken_field() {
+    let functions = "fn turn(edit d: Deep) -> Int {\n  match take d.state {\n    State.Named { name } => {\n      d.state = State.Both { first: take name, size: 5, second: copy(d.note) };\n    }\n    State.Both { first } => {\n      append(edit d.note, first);\n      d.state = State.Named { name: take first };\n    }\n    _ => {\n      d.state = State.Named { name: \"n\" };\n    }\n  }\n  return len(d.note);\n}\n\
+        fn inner(take d: Deep) -> Text {\n  return match take d.state { State.Named { name } => take name, State.Both { second } => take second, _ => take d.note };\n}\n";
+    let out = fields(
+        "field-match",
+        functions,
+        "  var d = deep(2);\n  print(turn(edit d));\n  print(state_text(d.state));\n  print(turn(edit d));\n  print(state_text(d.state));\n  d.state = State.Empty;\n  print(turn(edit d));\n  print(d.note);\n  \
+         print(state_text(d.state));\n  for n in 0..4 {\n    print(inner(deep(n)));\n  }",
+    );
+    assert_eq!(out, "4\n2000\n6\n22\n6\n200022\nn\n0\n1000\n22\n300\n");
+}
+
+/// `take` of a field that is an `Option`, and of a field of a value inside an `Option`,
+/// which is then partly gone when the case ends.
+#[test]
+fn a_field_and_an_option() {
+    let functions = "struct Node {\n  text: Text,\n  next: Option<Text>,\n  two: Option<Two>,\n}\n\
+        fn node(n: Int) -> Node {\n  return Node { text: to_text(n), next: Option.Some { value: to_text(n * 2) }, two: Option.Some { value: two(n * 3) } };\n}\n\
+        fn best(take t: Text, take u: Text) -> Option<Text> {\n  if len(t) == 0 {\n    return Option.None;\n  }\n  var long = take t;\n  if len(u) > len(long) {\n    long = take u;\n  }\n  return Option.Some { value: take long };\n}\n\
+        fn or_none(take o: Option<Text>) -> Text {\n  return match take o { Option.Some { value } => take value, Option.None => \"none\" };\n}\n\
+        fn one_text(take o: Option<Two>, first: Bool) -> Text {\n  match take o {\n    Option.Some { value } => {\n      if first {\n        return take value.a;\n      }\n      let gone = take value.a;\n      return take value.b;\n    }\n    Option.None => {\n    }\n  }\n  return \"no two\";\n}\n";
+    let out = fields(
+        "field-option",
+        functions,
+        "  print(or_none(best(\"\", \"x\")));\n  print(or_none(best(to_text(1), to_text(23))));\n  print(or_none(best(to_text(12), to_text(3))));\n  \
+         var s = node(4);\n  let next = take s.next;\n  print(s.text);\n  s.next = Option.None;\n  print(or_none(take s.next));\n  print(or_none(take next));\n  s.next = Option.Some { value: take s.text };\n  s.text = \"new\";\n  \
+         print(or_none(copy(s.next)));\n  print(one_text(copy(s.two), true));\n  print(one_text(take s.two, false));\n  s.two = Option.None;\n  print(one_text(take s.two, true));\n  \
+         let last = node(6);\n  match take last.two {\n    Option.Some { value } => {\n      let b = take value.b;\n      print(b);\n      print(value.n);\n    }\n    _ => {\n    }\n  }\n  print(last.text);",
+    );
+    assert_eq!(out, "none\n23\n12\n4\nnone\n8\n4\n12\n132\nno two\n198\n18\n6\n");
+}
+
+/// Rows F5 and N10 in the forms that are right, and an `edit` of the other fields.
+#[test]
+fn a_field_of_an_edit_parameter() {
+    let functions = "fn longer_text(take t: Text, n: Int) -> Text\n  errors E\n{\n  if n == 0 {\n    fail E.Stop { at: len(t) };\n  }\n  var out = take t;\n  append(edit out, to_text(n));\n  return out;\n}\n\
+        fn renew(edit s: Two, n: Int) -> Int\n  errors E\n{\n  let more = risky(n)?;\n  s.a = same(take s.a);\n  let old = take s.b;\n  s.b = to_text(both(copy(old), take s.a));\n  s.a = take old;\n  append(edit s.a, more);\n  s.a = longer_text(take s.a, n) catch {\n    E.Stop { at } => to_text(at),\n  };\n  return len(s.a) + cut(edit s.b, take more);\n}\n\
+        fn cut(edit t: Text, take by: Text) -> Int {\n  t = take by;\n  return 1;\n}\n\
+        fn local(n: Int) -> Text\n  errors E\n{\n  var s = two(n);\n  s.a = longer_text(take s.a, n)?;\n  return pick(take s.a, take s.b, risky(n)?);\n}\nfn pick(take a: Text, take b: Text, take c: Text) -> Text {\n  if len(a) > len(b) {\n    return a;\n  }\n  return b;\n}\n";
+    let out = fields(
+        "field-edit",
+        functions,
+        "  var s = two(7);\n  for n in 0..4 {\n    print(renew(edit s, n) catch {\n      E.Stop { at } => at * 1000,\n    });\n    print(s.a);\n    print(s.b);\n  }\n  \
+         for n in 0..4 {\n    print(local(n) catch {\n      E.Stop { at } => to_text(at),\n    });\n  }",
+    );
+    assert_eq!(out, "2\n3\n0\n6\n01001\n100\n8\n1002002\n200\n3000\n1002002\n200\n1\n11\n22\n3\n");
+}
+
 /// Element by element, also with the ways through `&&`, and as temporaries.
 #[test]
 fn parts_as_temporaries() {

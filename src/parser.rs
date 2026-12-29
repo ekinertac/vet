@@ -413,7 +413,8 @@ impl<'a> Parser<'a> {
     fn for_owned(&self, of: ExprId) -> String {
         match &self.ast.exprs[of as usize].kind {
             ExprKind::Name(n) => format!("`match take {n}` and `take value`"),
-            // `take` moves only a whole variable.
+            // `take` works for a field only if the function owns the variable, and never for
+            // an element. The parser does not know who owns it.
             ExprKind::Field { .. } | ExprKind::Index { .. } => "`copy(value)`".to_string(),
             _ => "`take value`".to_string(),
         }

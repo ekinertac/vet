@@ -153,6 +153,11 @@ impl Value {
         }
     }
 
+    /// Whether nothing has moved out of this value. Only the debug build asks.
+    pub fn is_whole(&self) -> bool {
+        !matches!(self, Value::Unit) && self.parts().iter().all(Value::is_whole)
+    }
+
     /// The origin of a number, Bool or Text.
     pub fn origin(&self) -> Option<Origin> {
         match self {

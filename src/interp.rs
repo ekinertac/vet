@@ -34,8 +34,9 @@
 //   starts, and back when it ends (`Loan`). Nothing reads the caller's place in between:
 //   the caller waits, and rule O8 refuses every other way to the value.
 // - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
-//   the slot, and nothing reads it again. The debug build checks both. A name of a
-//   pattern has a part of the value or of a clone of it; to Rust both are the same.
+//   the slot, or in the field of the struct there, and nothing reads it again. The debug
+//   build checks both. A name of a pattern has a part of the value or of a clone of it; to
+//   Rust both are the same.
 // - `print` writes one line: the value and `\n`.
 
 use crate::ast::{BinOp, UnOp};
@@ -319,18 +320,23 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// Moves the value out of a variable.
-    fn take(&mut self, local: LocalId) -> Value {
+    /// Moves the value out of a variable, or out of one field of it.
+    fn take(&mut self, local: LocalId, fields: &[u32]) -> Value {
         let slot = self.slot(local);
-        let value = std::mem::replace(&mut self.slots[slot], Value::Unit);
-        debug_assert!(!matches!(value, Value::Unit), "`{}` has no value to take or free", self.func().locals[local as usize].name);
+        let mut from = &mut self.slots[slot];
+        for f in fields {
+            let Value::Struct(parts) = from else { unreachable!("`own.rs` allows only a field that is there: {from:?}") };
+            from = &mut parts[*f as usize];
+        }
+        let value = std::mem::replace(from, Value::Unit);
+        debug_assert!(value.is_whole(), "`{}` {fields:?} has no value to take or free", self.func().locals[local as usize].name);
         value
     }
 
-    /// Ends the life of these variables. Costs no step.
+    /// Ends the life of these variables and fields. Costs no step.
     fn free(&mut self, paths: &[OwnPath]) {
         for path in paths {
-            self.take(path.local);
+            self.take(path.local, &path.fields);
         }
     }
 
@@ -848,8 +854,14 @@ impl<'a> Machine<'a, '_> {
                 self.values.push(Value::Text(Chars::new(text.clone()), self.origin(e.span)));
             }
             TExprKind::Take(x) => {
-                let TExprKind::Local(l) = self.expr(*x).kind else { unreachable!("only a variable can be taken") };
-                let value = self.take(l);
+                let mut fields = vec![];
+                let mut x = *x;
+                while let TExprKind::Field { base, field } = self.expr(x).kind {
+                    fields.insert(0, field);
+                    x = base;
+                }
+                let TExprKind::Local(l) = self.expr(x).kind else { unreachable!("only a variable or a field of one can be taken") };
+                let value = self.take(l, &fields);
                 self.values.push(value);
             }
             TExprKind::Edit { place, init: None } => self.eval_indexes(place),
@@ -1288,10 +1300,9 @@ impl<'a> Machine<'a, '_> {
             TExprKind::Result => Some(("result".to_string(), &self.slots[self.result_slot()])),
             TExprKind::Field { base, field } => {
                 let (name, value) = self.field_path(base)?;
-                let Ty::Struct(s) = self.p.types[self.expr(base).ty as usize] else { unreachable!("only a struct has fields") };
-                let field = field as usize;
+                let def = self.p.field(self.expr(base).ty, field);
                 // An empty base has no parts, see `find_paths`.
-                Some((format!("{name}.{}", self.p.structs[s as usize].fields[field].name), value.parts().get(field).unwrap_or(value)))
+                Some((format!("{name}.{}", def.name), value.parts().get(field as usize).unwrap_or(value)))
             }
             _ => None,
         }

@@ -471,12 +471,99 @@ fn element_of_an_array_can_only_be_copied() {
     ok(&typed("  let x = copy(a[n]);\n  a[n] = take x;\n  let b = take a;\n  return len(b) + len(b[1]);"));
 }
 
-/// Until `take` of one field exists.
+/// Rows H7b and N4, and the other ways to take a field and to give it a value again.
 #[test]
-fn a_part_cannot_be_taken() {
-    let part = |place: &str, of: &str| format!("`{place}` is a part of `{of}`, and `take` moves only a whole variable");
-    one(&typed("  let x = take u.name;\n  return 1;"), "C021", 2, &part("u.name", "u"), "write `copy(u.name)`");
-    one(&typed("  match take l.state {\n    _ => {\n    }\n  }\n  return 1;"), "C021", 2, &part("l.state", "l"), "write `copy(l.state)`");
+fn one_field_can_be_taken() {
+    ok(&typed("  let old = take u.name;\n  u.name = \"\";\n  return u.age + eat_user(take u);"));
+    ok(&typed("  l = Load { state: take l.state, note: \"\", sizes: l.sizes };\n  return eat_load(take l);"));
+    ok(&typed("  l.note = take u.name;\n  u.name = take l.note;\n  l.note = same(take u.name);\n  l.note = take l.note;\n  return len(l.note) + u.age;"));
+    // The other fields stay, also plain ones, and the whole gets a value again too.
+    ok(&typed("  let old = take l.state;\n  l.note = same(take l.note);\n  l.sizes[0] = l.sizes[1] + len(l.note);\n  append(edit l.note, \"a\");\n  u.age = 3;\n  l = make_load();\n  return eat_state(take l.state) + eat(take l.note);"));
+    ok(&typed("  match take l.state {\n    State.Named { name } => {\n      l.state = State.Named { name: take name };\n    }\n    _ => {\n      l.state = State.Empty;\n    }\n  }\n  return eat_load(take l);"));
+    ok(&typed("  let x = match take l.state { State.Named { name } => take name, _ => take l.note };\n  return len(x) + l.sizes[0];"));
+    ok(&typed("  while eat(take l.note) > 0 {\n    if ok {\n      return 0;\n    }\n    l.note = \"\";\n  }\n  l.note = \"\";\n  return eat_load(take l);"));
+    ok(&typed("  if ok && eat(take u.name) > 0 {\n    u.name = \"\";\n  }\n  return u.age;"));
+    ok(&typed("  let x = risky(n) catch { E.A => take u.name, _ => take l.note };\n  return len(x);"));
+    ok(&format!("fn f(take l: Load) -> Text {{\n  match l.state {{\n    State.Named {{ name }} => {{\n      if len(name) > 1 {{\n        return take l.note;\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return take l.note;\n}}\n{TYPES}"));
+    // A plain field needs no word, and a look needs none either.
+    one(&typed("  let x = take u.age;\n  return 1;"), "C021", 2, "`u.age` is plain, so it is copied", "remove `take`");
+    // The path stays whole in each message.
+    let gone = "`l.state` was taken on line 2";
+    let fix = "write `copy(l.state)` on line 2, or give `l.state` a new value first";
+    for use_it in ["let x = copy(l.state);", "let x = take l.state;", "match l.state { _ => { } }", "let x = l.state;", "let x = l.state == s;"] {
+        one(&typed(&format!("  let old = take l.state;\n  {use_it}\n  return 1;")), "C017", 3, gone, fix);
+    }
+    one(&typed("  l.note = \"\";\n  for i in 0..n {\n    let x = eat(take l.note);\n  }\n  return 1;"), "C017", 4, "`l.note` may be gone: an earlier round of this loop takes it on line 4", "write `copy(l.note)` on line 4, or give `l.note` a new value first");
+    ok(&typed("  for i in 0..n {\n    let x = eat(take l.note);\n    l.note = \"\";\n  }\n  return 1;"));
+    // A parameter can give a field away, but it cannot get a new one.
+    ok(&format!("fn f(take l: Load) -> Text {{\n  let x = take l.state;\n  return take l.note;\n}}\n{TYPES}"));
+    one(&format!("fn f(take l: Load) -> Int {{\n  let x = take l.note;\n  return len(l.note);\n}}\n{TYPES}"), "C017", 3, "`l.note` was taken on line 2", "write `copy(l.note)` on line 2");
+}
+
+/// O3: after `take l.state`, only the other fields can be used.
+#[test]
+fn a_whole_struct_needs_all_fields() {
+    let partly = "`l` is not whole: `l.state` was taken on line 2";
+    let fix = "write `copy(l.state)` on line 2, or give `l.state` a new value first";
+    for use_it in ["let x = take l;", "let x = copy(l);", "let x = eat_load(take l);", "let x = l == make_load();", "let x = [take l];"] {
+        one(&typed(&format!("  let old = take l.state;\n  {use_it}\n  return 1;")), "C017", 3, partly, fix);
+        ok(&typed(&format!("  let old = take l.state;\n  l.state = State.Empty;\n  {use_it}\n  return 1;")));
+        ok(&typed(&format!("  let old = take l.state;\n  l = make_load();\n  {use_it}\n  return 1;")));
+    }
+    one(&edits("  let old = take l.state;\n  let x = change_load(edit l);"), "C017", 4, "`l` is not whole: `l.state` was taken on line 3", "write `copy(l.state)` on line 3, or give `l.state` a new value first");
+    // On one way only.
+    one(&typed("  if ok { let old = take l.state; }\n  return eat_load(take l);"), "C017", 3, partly, fix);
+    // Two levels.
+    let nest = |text: &str| typed(&format!("  var h = House {{ first: make_user(), load: make_load() }};\n{text}\n  return 1;")) + "struct House { first: User, load: Load }\nfn eat_house(take h: House) {\n}\n";
+    ok(&nest("  let a1 = take h.load.note;\n  let a2 = take h.first; let a3 = take h.load.state;\n  h.load = make_load(); h.first = make_user(); eat_house(take h);"));
+    ok(&nest("  let a1 = take h.load.note; h.load.note = \"\"; let a2 = take h.load; let y = h.first.age;"));
+    one(&nest("  let a1 = take h.load.note;\n  let a2 = take h.load;"), "C017", 4, "`h.load` is not whole: `h.load.note` was taken on line 3", "write `copy(h.load.note)` on line 3, or give `h.load.note` a new value first");
+    let below = ("`h.load` was taken on line 3", "write `copy(h.load)` on line 3, or give `h.load` a new value first");
+    one(&nest("  let a1 = take h.load;\n  h.load.note = \"\";"), "C017", 4, below.0, below.1);
+    one(&nest("  let a1 = take h.load;\n  h.load.sizes[0] = 1;"), "C017", 4, below.0, below.1);
+    one(&nest("  let a1 = take h.load;\n  let y = h.load.sizes[0];"), "C017", 4, below.0, below.1);
+    // One way takes a field of what the other way takes.
+    one(&nest("  if ok { let a1 = take h.load; } else { let a2 = take h.load.note; }\n  h.load.note = \"\";"), "C017", 4, below.0, below.1);
+    // The value of an assignment takes what is around its target.
+    one(&nest("  let y = 1;\n  h.load.note = to_text(eat_load(take h.load));"), "C017", 4, "`h.load` was taken on line 4", "write `copy(h.load)` on line 4, or give `h.load` a new value first");
+}
+
+/// Only a whole variable leaves without `take`, so a value inside an `Option` needs it.
+#[test]
+fn take_goes_into_an_option() {
+    let program = |body: &str| format!("fn f(take t: Text, take l: Load) -> Option<Text> {{\n{body}\n}}\nfn g(take l: Load, take o: Option<Load>) -> Option<Load> {{\n  let x = take l.note;\n  return Option.Some {{ value: take l }};\n}}\n{TYPES}");
+    let only = |body: &str| program(body).replace("  let x = take l.note;\n", "");
+    one(&only("  return Option.Some { value: t };"), "C016", 2, NOT_COPIED, TAKE_OR_COPY);
+    ok(&only("  return Option.Some { value: take t };"));
+    ok(&only("  let some = Option.Some { value: take l.note }; return some;"));
+    one(&program("  return Option.None;"), "C017", 6, "`l` is not whole: `l.note` was taken on line 5", "write `copy(l.note)` on line 5");
+    // A case that only looks cannot give a field away.
+    let case = |on: &str, word: &str| format!("fn f(take o: Option<Load>) -> Text {{\n  return match {on} {{ Option.Some {{ value }} => {word}, Option.None => \"\" }};\n}}\n{TYPES}");
+    ok(&case("take o", "take value.note"));
+    ok(&case("o", "copy(value.note)"));
+    one(&case("o", "take value.note"), "C021", 2, "`value` looks into another value, so it cannot be given away", "write `copy(value.note)`, or `match take o` on line 2 if nothing uses `o` after it");
+}
+
+/// O8 with a field that leaves.
+#[test]
+fn a_taken_field_overlaps() {
+    one(&typed("  return mix(u.name, eat(take u.name));"), "C018", 2, "`take u.name` and `u.name` overlap in this call", "write `eat(copy(u.name))`");
+    ok(&typed("  return mix(u.name, eat(copy(u.name)));"));
+    one(&edits("  let x = pair_up(l, eat(take l.note));").replace("pair_up", "mix_load").replace("fn bump(", "fn mix_load(read l: Load, n: Int) -> Int {\n  return n;\n}\nfn bump("), "C018", 3, "`take l.note` and `l` overlap in this call", "write `eat(copy(l.note))`");
+    one(&edits("  grow(edit l.note, same(take l.note));"), "C018", 3, "`take l.note` and `edit l.note` overlap in this call", "write `same(copy(l.note))`");
+    ok(&edits("  grow(edit l.note, same(take u.name)); let x = mix(l.note, eat_state(take l.state)) + l.sizes[eat_user(make_user())];"));
+    one(&case("l.state", "Named { name }", "let x = take l.state;"), "C018", 4, "`l.state` cannot change while the `match` on line 2 reads it", "write `copy(l.state)`");
+    ok(&case("l.state", "Named { name }", "let x = take l.note;"));
+}
+
+/// The parser refuses `take` of an element.
+#[test]
+fn a_field_of_another_owner_cannot_be_taken() {
+    one(&format!("fn f(read u: User) -> Text {{\n  return take u.name;\n}}\n{TYPES}"), "C021", 2, "`u` belongs to the caller", "write `copy(u.name)`, or declare the parameter with `take`");
+    let inner = "enum Deep {\n  Some { user: User },\n  None,\n}\n";
+    let deep = |word: &str| format!("{inner}fn f(take d: Deep) -> Text {{\n  match {word}d {{\n    Deep.Some {{ user }} => {{\n      return take user.name;\n    }}\n    _ => {{\n    }}\n  }}\n  return \"\";\n}}\n{TYPES}");
+    ok(&deep("take "));
+    one(&deep(""), "C021", 8, "`user` looks into another value, so it cannot be given away", "write `copy(user.name)`, or `match take d` on line 6 if nothing uses `d` after it");
     one(&typed("  return len(take u.name);"), "C021", 2, "`len` only looks at `u.name`, so `take` would throw it away", "remove `take`");
     one(&typed("  let x = take State.Empty;\n  return 1;"), "C021", 2, "`State.Empty` is a new value, so it needs no `take`", "remove `take`");
     one(&typed("  return take u.age;"), "C021", 2, "`u.age` is plain, so it is copied", "remove `take`");
@@ -988,6 +1075,14 @@ fn edit_parameter_is_complete_at_each_way_out() {
     ok(&program("let y = next(n)?;\n  let x = give(take t, y);\n  t = \"\";\n  return x;"));
     ok(&program("t = add(take t) catch {\n    _ => \"\",\n  };\n  return 1;"));
     ok(&program("t = same(take t);\n  t = same(same(take t));\n  let old = take t;\n  t = \"\";\n  if n > 0 {\n    let more = take t;\n    t = take old;\n    return eat(take more);\n  }\n  return 1;"));
+    // The same with a field: O4 names the path.
+    let program = |rest: &str| with_edits(&format!("fn f(edit l: Load, n: Int) -> Int\n  errors E\n{{\n  {rest}\n}}\n"));
+    one(&program("l.note = add(take l.note)?;\n  return 1;"), "C017", 4, "`l.note` has no value at this `?`", "pass `edit l.note`, so that it keeps a value after an error");
+    one(&program("let x = give(take l.note, next(n)?);\n  l.note = \"\";\n  return x;"), "C017", 4, "`l.note` has no value at this `?`", "calculate `next(n)?` in a `let` before the `take`");
+    ok(&program("let y = next(n)?;\n  let x = give(take l.note, y);\n  l.note = \"\";\n  return x;"));
+    ok(&program("let x = give(take l.note, n);\n  l = make_load();\n  return x + next(n)?;"));
+    one(&program("let x = eat(take l.note);\n  return next(x)?;"), "C017", 5, "`l.note` has no value at this `?`", "write `copy(l.note)` on line 4, or give `l.note` a new value first");
+    ok(&with_edits("fn f(take first: Load) -> Int\n  errors E\n{\n  var l = take first;\n  l.note = add(take l.note)?;\n  return give(take l.note, next(1)?);\n}\n"));
     // The end of the body, and a way that never arrives there.
     one(&with_edits("fn f(edit t: Text) {\n  let x = eat(take t);\n}\n"), "C017", 2, "`t` has no value at the end of `f`", &fix(2));
     ok(&with_edits("fn f(edit t: Text, ok: Bool) {\n  while true {\n    let x = eat(take t);\n    t = make();\n    if ok {\n      return;\n    }\n  }\n}\n"));
@@ -995,7 +1090,7 @@ fn edit_parameter_is_complete_at_each_way_out() {
     one(&with_edits("fn f(edit t: Text, ok: Bool) {\n  if ok {\n    let x = eat(take t);\n  }\n}\n"), "C017", 3, "`t` has no value at the end of `f`", &fix(3));
     // A variable of the function can stay without a value.
     ok(&with_edits("fn f(take first: Text) -> Int\n  errors E\n{\n  var t = take first;\n  t = add(take t)?;\n  return give(take t, next(1)?);\n}\n"));
-    one(&with_edits("fn f(edit l: Load) {\n  let x = take l.note;\n}\n"), "C021", 2, "`l.note` is a part of `l`, and `take` moves only a whole variable", "write `copy(l.note)`");
+    one(&with_edits("fn f(edit l: Load) {\n  let x = take l.note;\n}\n"), "C017", 2, "`l.note` has no value at the end of `f`", "write `copy(l.note)` on line 2, or give `l.note` a new value first");
     one(&with_edits("fn f(edit t: Text) -> Text {\n  return t;\n}\n"), "C016", 2, NOT_COPIED, "write `copy(t)`");
 }
 
@@ -1358,7 +1453,7 @@ const NAMES: TyId = 15;
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
     is_on: |f| f.fields,
-    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (2, 0, Writer::change_and_read)],
+    statements: &[(6, 0, Writer::assign_part), (1, 0, Writer::renew_from_part),(3, 1, Writer::match_state), (1, 0, Writer::part_and_take), (1, 0, Writer::take_and_use), (2, 0, Writer::change_and_read)],
     gives: &[
         (USER, 2, 0, |w, _| Some(w.made(USER))),
         (USER, 6, 0, |w, _| w.take(USER)),
@@ -1431,7 +1526,7 @@ const EDIT: Group = Group {
         (PACK, 2, 0, |w, _| Some(w.made(PACK))),
         (PACK, 6, 0, |w, _| w.take(PACK)),
         (PACK, 1, 0, |w, depth| Some(w.copy(PACK, depth))),
-        (PACK, 3, 1, |w, depth| Some(w.literal("Pack", &[("note", TEXT), ("big", BIG)], depth))),
+        (PACK, 3, 1, |w, depth| Some(w.literal("Pack", &[("note", TEXT), ("big", BIG), ("mood", STATE)], depth))),
         (PACK, 3, 1, |w, depth| w.call(PACK, depth, false)),
         (BOOL, 1, 0, |w, depth| Some(w.operator(BIG, &["==", "!="], depth))),
         (BOOL, 1, 0, |w, depth| Some(w.operator(PACK, &["==", "!="], depth))),
@@ -1505,7 +1600,7 @@ const OPTIONS: Group = Group {
 
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
 /// an index.
-const PARTS: [(TyId, TyId, &str); 18] = [
+const PARTS: [(TyId, TyId, &str); 19] = [
     (CARD, MAYBE, ".title"),
     (CARD, MAYBE, ".title"),
     (CARD, COUNT, ".size"),
@@ -1513,6 +1608,7 @@ const PARTS: [(TyId, TyId, &str); 18] = [
     (BIG, INT, ".a"),
     (BIG, INT, ".e"),
     (PACK, TEXT, ".note"),
+    (PACK, STATE, ".mood"),
     (PACK, BIG, ".big"),
     (PACK, INT, ".big.c"),
     (USER, TEXT, ".name"),
@@ -1525,6 +1621,11 @@ const PARTS: [(TyId, TyId, &str); 18] = [
     (NAMES, TEXT, "[]"),
     (NAMES, TEXT, "[]"),
 ];
+
+/// The steps to each part of the type that `take` can move out of a variable.
+fn fields_to_take(ty: TyId) -> impl Iterator<Item = (TyId, &'static str)> {
+    PARTS.iter().filter(move |p| p.0 == ty && !is_plain(p.1) && !p.2.contains('[')).map(|p| (p.1, p.2))
+}
 
 /// What the writer needs for each type except Int: its name, a function that makes a
 /// value from an Int, and one that prints all its parts.
@@ -1703,12 +1804,13 @@ struct Big {
 struct Pack {
   note: Text,
   big: Big,
+  mood: State,
 }
 fn make_big(n: Int) -> Big {
   return Big { a: n % 100, b: 1, c: 2, d: n % 7, e: 5 };
 }
 fn make_pack(n: Int) -> Pack {
-  return Pack { note: to_text(n), big: make_big(n + 1) };
+  return Pack { note: to_text(n), big: make_big(n + 1), mood: make_state(n) };
 }
 fn show_big(b: Big) -> Int
   effects Console
@@ -1721,7 +1823,7 @@ fn show_pack(read p: Pack) -> Int
   effects Console
 {
   print(p.note);
-  return show_big(p.big);
+  return show_big(p.big) + show_state(p.mood);
 }
 fn bump(edit n: Int) -> Int {
   n = (n + 1) % 100;
@@ -2110,10 +2212,15 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 29] = [
+const SHAPES: [&str; 34] = [
     "a new `Option` from the inside of the old one",
     "an `Option.None` that gets its type from its position",
     "a case that owns the value of an `Option`",
+    "a `take` of a field",
+    "a `match` on a field that it takes",
+    "a look at what a `take` of a field left",
+    "a new value for a field that is gone",
+    "a new value for a variable that lost a field",
     "a part of a variable",
     "a part of a new text",
     "a new text from a part of the old one",
@@ -2201,11 +2308,12 @@ struct Var {
     is_edit: bool,
 }
 
-/// What the writer believes at one point: the variables without a value, as indexes
-/// into `Writer::vars`, and whether the point is never reached.
+/// What the writer believes at one point: the variables and fields without a value, and
+/// whether the point is never reached. A path is an index into `Writer::vars` and the
+/// steps to the field, which are empty for the whole variable. No path is inside another.
 #[derive(Clone, Default)]
 struct Ways {
-    gone: BTreeSet<usize>,
+    gone: BTreeSet<(usize, &'static str)>,
     dead: bool,
 }
 
@@ -2216,7 +2324,25 @@ impl Ways {
 
     fn join(ways: &[Ways]) -> Ways {
         let arrive: Vec<&Ways> = ways.iter().filter(|w| !w.dead).collect();
-        Ways { gone: arrive.iter().flat_map(|w| &w.gone).copied().collect(), dead: arrive.is_empty() }
+        let all: BTreeSet<(usize, &'static str)> = arrive.iter().flat_map(|w| &w.gone).copied().collect();
+        let is_inside = |g: &(usize, &str)| all.iter().any(|h| h != g && h.0 == g.0 && g.1.starts_with(h.1));
+        Ways { gone: all.iter().filter(|g| !is_inside(g)).copied().collect(), dead: arrive.is_empty() }
+    }
+
+    /// Whether this part of the variable is there. Without steps: the whole one.
+    fn has(&self, i: usize, steps: &str) -> bool {
+        !self.gone.iter().any(|g| g.0 == i && (g.1.starts_with(steps) || steps.starts_with(g.1)))
+    }
+
+    fn take(&mut self, i: usize, steps: &'static str) {
+        if !self.dead {
+            self.gone.insert((i, steps));
+        }
+    }
+
+    /// This part has a new value.
+    fn restore(&mut self, i: usize, steps: &str) {
+        self.gone.retain(|g| g.0 != i || !g.1.starts_with(steps));
     }
 }
 
@@ -2259,6 +2385,8 @@ struct Writer {
     /// Variables that get a new value for a field: their `edit` is right, and `take` not.
     /// All `edit` parameters, while the values of a way out are written.
     kept: Vec<usize>,
+    /// The field that gets a new value: a `take` of it is right.
+    target: Option<(usize, &'static str)>,
     /// How many arguments with an owned value wait for their call.
     waiting: usize,
     /// How many owned parts wait for the end of their literal.
@@ -2307,6 +2435,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         looked: vec![],
         held: vec![],
         kept: vec![],
+        target: None,
         waiting: 0,
         building: 0,
         locked: vec![],
@@ -2373,10 +2502,15 @@ impl Writer {
     /// A variable for a use. Half of the time it is one that the statement uses already,
     /// because most rules are about two uses at the same time.
     fn variable(&mut self, ty: TyId, to_take: bool) -> Option<usize> {
+        self.variable_with(ty, "", to_take)
+    }
+
+    /// The same for a use of the part that these steps lead to.
+    fn variable_with(&mut self, ty: TyId, steps: &str, to_take: bool) -> Option<usize> {
         let mistake = self.mistake();
         let mut fit: Vec<usize> = (0..self.vars.len())
             .filter(|i| self.vars[*i].ty == ty && (!to_take || self.vars[*i].can_take))
-            .filter(|i| mistake || !self.ways.gone.contains(i))
+            .filter(|i| mistake || self.ways.has(*i, steps))
             .collect();
         // The rule about overlap needs its own mistakes, or the test would miss its loss.
         if to_take && !self.one_in(10) {
@@ -2385,8 +2519,9 @@ impl Writer {
         if !is_plain(ty) && !self.held.is_empty() && !self.one_in(40) {
             fit.retain(|i| !self.held.contains(i));
         }
+        // `x.name = same(take x.name);` is right, and with `take x` it is not.
         if to_take && !self.one_in(20) {
-            fit.retain(|i| !self.kept.contains(i));
+            fit.retain(|i| !self.kept.contains(i) || self.target.is_some_and(|t| t.0 == *i && (steps.starts_with(t.1) || !t.1.starts_with(steps))));
         }
         if to_take && !self.one_in(20) {
             fit.retain(|i| !self.locked.contains(i));
@@ -2447,20 +2582,22 @@ impl Writer {
 
     // ------------------------------------------------------------ expressions
 
+    /// `take x`, or `take x.name`.
     fn take(&mut self, ty: TyId) -> Option<String> {
-        let i = self.variable(ty, true)?;
+        let fields: Vec<_> = PARTS.iter().filter(|p| p.1 == ty && fields_to_take(p.0).any(|f| f.1 == p.2)).map(|p| (p.0, p.2)).collect();
+        let (of, steps) = if self.forms.fields && !fields.is_empty() && self.one_in(3) { self.pick(&fields) } else { (ty, "") };
+        let i = self.variable_with(of, steps, true)?;
         // In a loop, only a way out can follow, so it is rare.
         let is_outer = self.loops.last().is_some_and(|l| i < l.height);
         if is_outer && !self.vars[i].can_change && !self.one_in(3) {
             return None;
         }
-        if !self.ways.dead {
-            self.ways.gone.insert(i);
+        if !steps.is_empty() {
+            self.shapes.insert("a `take` of a field");
         }
-        let name = &self.vars[i].name;
-        let word = format!("{NEEDED}take {name}");
-        let bare = name.clone();
-        Some(if self.mistake() { bare } else { word })
+        self.ways.take(i, steps);
+        let place = format!("{}{steps}", self.vars[i].name);
+        Some(if self.mistake() { place } else { format!("{NEEDED}take {place}") })
     }
 
     fn copy(&mut self, ty: TyId, depth: u32) -> String {
@@ -2475,7 +2612,7 @@ impl Writer {
     /// The variables that `edit` can stand before, each with the steps to a part of the
     /// type. Without `free`, also those that the rules forbid at this point.
     fn editable(&self, ty: TyId, free: bool) -> Vec<(usize, &'static str)> {
-        let is_free = |i: usize| !free || ![&self.ways.gone.iter().copied().collect(), &self.looked, &self.held, &self.locked].iter().any(|l: &&Vec<usize>| l.contains(&i));
+        let is_free = |i: usize| !free || ![&self.looked, &self.held, &self.locked].iter().any(|l: &&Vec<usize>| l.contains(&i));
         let mut fit = vec![];
         for (i, v) in self.vars.iter().enumerate().filter(|(i, v)| v.can_change && is_free(*i)) {
             if v.ty == ty {
@@ -2483,6 +2620,7 @@ impl Writer {
             }
             fit.extend(PARTS.iter().filter(|p| p.0 == v.ty && p.1 == ty).map(|p| (i, p.2)));
         }
+        fit.retain(|f| !free || self.ways.has(f.0, f.1));
         fit
     }
 
@@ -2576,7 +2714,7 @@ impl Writer {
 
     fn handled(&mut self, call: String, ty: TyId, depth: u32) -> String {
         // A `?` can leave, and then each `edit` parameter needs a value.
-        let owes = self.ways.gone.iter().any(|i| self.vars[*i].is_edit) && !self.one_in(20);
+        let owes = self.ways.gone.iter().any(|g| self.vars[g.0].is_edit) && !self.one_in(20);
         if self.can_fail && !owes && !self.one_in(3) {
             self.fails = true;
             if self.waiting > 0 {
@@ -2677,7 +2815,12 @@ impl Writer {
         let base = match self.rng.below(12) {
             0 if !is_plain(whole) => self.taken_base(whole),
             1 | 2 => self.call(whole, 1, false).map(|call| format!("({call})")),
-            _ => self.name_of(whole),
+            _ => self.variable_with(whole, steps, false).map(|i| {
+                if !self.ways.has(i, "") {
+                    self.shapes.insert("a look at what a `take` of a field left");
+                }
+                self.vars[i].name.clone()
+            }),
         };
         self.held = held;
         Some(self.path(&base?, steps))
@@ -2694,7 +2837,7 @@ impl Writer {
     fn renew_from_part(&mut self, _: u32) -> Option<String> {
         let fit: Vec<usize> = (0..self.vars.len())
             .filter(|i| matches!(self.vars[*i].ty, USER | NAMES) && self.vars[*i].can_change)
-            .filter(|i| !self.ways.gone.contains(i) && !self.locked.contains(i))
+            .filter(|i| self.ways.has(*i, "") && !self.locked.contains(i))
             .collect();
         if fit.is_empty() {
             return None;
@@ -2761,30 +2904,77 @@ impl Writer {
         format!("Box {{ user: {user}, states: {states} }}")
     }
 
-    /// `x.name = value;`. The value can read `x`, and edit it if the target has no index,
-    /// but not take it.
+    /// `x.name = value;`. The value can read `x`. If the target has no index, it can also
+    /// edit `x`, and take the target or another field, but not `x`.
     fn assign_part(&mut self, _: u32) -> Option<String> {
         let free = !self.one_in(20);
-        let fit: Vec<usize> = (0..self.vars.len())
-            .filter(|i| self.vars[*i].can_change && PARTS.iter().any(|p| p.0 == self.vars[*i].ty))
-            .filter(|i| !self.ways.gone.contains(i) && !(free && self.locked.contains(i)))
+        // The field itself can be gone, but nothing around it, and no element.
+        let can_get = |i: usize, steps: &str| !self.ways.gone.iter().any(|g| g.0 == i && steps.starts_with(g.1) && (g.1 != steps || steps.contains('[')));
+        let mut fit: Vec<_> = (0..self.vars.len())
+            .filter(|i| self.vars[*i].can_change && !(free && self.locked.contains(i)))
+            .flat_map(|i| PARTS.iter().map(move |p| (i, p)))
+            .filter(|(i, p)| p.0 == self.vars[*i].ty && can_get(*i, p.2))
+            .map(|(i, p)| (i, p.1, p.2))
+            .collect();
+        let gone: Vec<_> = fit.iter().copied().filter(|f| !self.ways.has(f.0, f.2)).collect();
+        if !gone.is_empty() && self.one_in(2) {
+            fit = gone;
+        }
+        if fit.is_empty() {
+            return None;
+        }
+        let (i, ty, steps) = self.pick(&fit);
+        self.near.push(i);
+        let name = self.vars[i].name.clone();
+        let place = self.path(&name, steps);
+        let has_index = place.contains('[');
+        let list = if has_index { &mut self.looked } else { &mut self.kept };
+        list.push(i);
+        self.target = (!has_index).then_some((i, steps));
+        let value = self.small_part(ty, 2);
+        self.target = None;
+        let list = if has_index { &mut self.looked } else { &mut self.kept };
+        list.pop();
+        if !self.ways.has(i, steps) {
+            self.shapes.insert("a new value for a field that is gone");
+        }
+        self.ways.restore(i, steps);
+        self.shapes.insert("a new value for a part");
+        Some(format!("{place} = {value};\n"))
+    }
+
+    /// Takes a field and then uses it, or the whole variable, or the field on one way. The
+    /// checker must always refuse it.
+    fn take_and_use(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(8) {
+            return None;
+        }
+        let height = self.loops.last().map_or(0, |l| l.height);
+        let fit: Vec<_> = (height..self.vars.len())
+            .filter(|i| self.vars[*i].can_take && !self.locked.contains(i))
+            .flat_map(|i| fields_to_take(self.vars[i].ty).map(move |f| (i, f.0, f.1)))
+            .filter(|f| self.ways.has(f.0, f.2))
             .collect();
         if fit.is_empty() {
             return None;
         }
-        let i = self.pick(&fit);
-        let parts: Vec<_> = PARTS.iter().filter(|p| p.0 == self.vars[i].ty).collect();
-        let (_, ty, steps) = *self.pick(&parts);
-        self.near.push(i);
-        let name = self.vars[i].name.clone();
-        let place = self.path(&name, steps);
-        let list = if place.contains('[') { &mut self.looked } else { &mut self.kept };
-        list.push(i);
-        let value = self.small_part(ty, 2);
-        let list = if place.contains('[') { &mut self.looked } else { &mut self.kept };
-        list.pop();
-        self.shapes.insert("a new value for a part");
-        Some(format!("{place} = {value};\n"))
+        let (i, ty, steps) = self.pick(&fit);
+        self.ways.take(i, steps);
+        self.names += 1;
+        self.prints = true;
+        let (x, taken) = (&self.vars[i].name, format!("x{}", self.names));
+        let (show, show_all) = (owned_type(ty).2, owned_type(self.vars[i].ty).2);
+        // The new texts of `both` use the memory that ends with the block.
+        let text = match self.rng.below(5) {
+            _ if ty == TEXT && self.names % 3 == 0 => format!("print({x}{steps} == fresh(take {x}{steps}));\n"),
+            0 => format!("if true {{\nlet {taken} = take {x}{steps};\n}}\nboth(to_text(98765), to_text(87654));\n{show}({x}{steps});\n"),
+            1 => format!("if true {{\nlet {taken} = take {x}{steps};\n}}\nboth(to_text(98765), to_text(87654));\n{show_all}({x});\n"),
+            2 => format!("let {taken} = take {x}{steps};\nlet y{taken} = take {x};\n"),
+            3 => format!("let {taken} = take {x};\nlet y{taken} = take {x}{steps};\n"),
+            _ => format!("if len(to_text({x} == copy({x}))) == 4 {{\nlet {taken} = take {x}{steps};\n}}\nlet y{taken} = take {x}{steps};\n"),
+        };
+        self.broken.push(text.clone());
+        Some(text)
     }
 
     /// `overlap` for a part: `x.name == fresh_name(take x)`. The function gives an equal
@@ -2796,7 +2986,7 @@ impl Writer {
         let height = self.loops.last().map_or(0, |l| l.height);
         let fit: Vec<usize> = (0..self.vars.len())
             .filter(|i| matches!(self.vars[*i].ty, USER | BOX | NAMES) && self.vars[*i].can_take)
-            .filter(|i| !self.ways.gone.contains(i) && !self.locked.contains(i) && (*i >= height || self.vars[*i].can_change))
+            .filter(|i| self.ways.has(*i, "") && !self.locked.contains(i) && (*i >= height || self.vars[*i].can_change))
             .collect();
         if fit.is_empty() {
             return None;
@@ -2809,9 +2999,7 @@ impl Writer {
             _ => ("[1]", "fresh_word"),
         };
         let takes_in_index = self.vars[i].ty == NAMES && self.one_in(2);
-        if !self.ways.dead {
-            self.ways.gone.insert(i);
-        }
+        self.ways.take(i, "");
         self.prints = true;
         if takes_in_index {
             return Some(format!("print({name}[eat_names(take {name})]);\n"));
@@ -2832,7 +3020,7 @@ impl Writer {
         let change = match variable.ty {
             STATE if self.forms.edit && self.rng.below(2) == 0 => format!("next_state(edit {});\n", variable.name),
             BOX if self.forms.edit && self.rng.below(2) == 0 => format!("change_box(edit {0}, 0);\nchange_box(edit {0}, 1);\n", variable.name),
-            _ => self.renew(i),
+            _ => self.renew(i, ""),
         };
         // The new texts of `both` use the memory that the change has freed.
         let text = format!("{change}both(to_text(98765), to_text(87654));\n{show}({});\n", self.vars[name].name);
@@ -3054,7 +3242,7 @@ impl Writer {
     /// caller of a function sees it if the variable is an `edit` parameter.
     fn fill_big(&mut self, _: u32) -> Option<String> {
         let fit: Vec<_> = self.editable(BIG, true).into_iter().filter(|f| self.vars[f.0].is_edit).collect();
-        let owes = self.ways.gone.iter().any(|i| self.vars[*i].is_edit);
+        let owes = self.ways.gone.iter().any(|g| self.vars[g.0].is_edit);
         if fit.is_empty() || !self.can_fail || owes {
             return None;
         }
@@ -3071,7 +3259,7 @@ impl Writer {
         self.vars.extend(names.iter().map(|(name, ty)| Var { name: name.to_string(), ty: *ty, can_take: owns && *ty != INT, can_change: false, is_edit: false }));
         let out = write(self);
         if owns && !self.ways.dead {
-            let is_gone = (height..self.vars.len()).any(|i| self.ways.gone.contains(&i));
+            let is_gone = self.ways.gone.iter().any(|g| g.0 >= height);
             self.shapes.insert(if is_gone { "a case that gives its name away" } else { "a case that keeps its name" });
         }
         self.close(height);
@@ -3122,6 +3310,9 @@ impl Writer {
         self.has_type = has_type;
         // Without the word, the `match` would only look, and that can be right too.
         let on = on?.trim_start_matches(NEEDED).to_string();
+        if on.starts_with("take ") && on.contains('.') {
+            self.shapes.insert("a `match` on a field that it takes");
+        }
         let locked = self.locked.len();
         if let (false, false, Some(i)) = (owns, is_plain(ty), self.root(&on)) {
             self.locked.push(i);
@@ -3204,7 +3395,7 @@ impl Writer {
         self.shapes.insert("a new `Option` from the inside of the old one");
         let (i, steps) = self.pick(&fit);
         let x = format!("{}{steps}", self.vars[i].name);
-        if !steps.is_empty() {
+        if self.one_in(5) {
             return Some(format!("{x} = match {x} {{ Option.Some {{ value }} => Option.Some {{ value: longer(\"inside\", value) }}, _ => Option.None, }};\n"));
         }
         // Not `give`: it can write a `?`, and not each form has a place for the number.
@@ -3252,7 +3443,7 @@ impl Writer {
             }
         }
         // What this way took, and what the next round has no value for.
-        let owes = self.loops.last().is_some_and(|l| self.ways.gone.iter().any(|i| *i < l.height && !l.entry.gone.contains(i)));
+        let owes = self.loops.last().is_some_and(|l| self.ways.gone.iter().any(|g| g.0 < l.height && !l.entry.gone.contains(g)));
         if owes && self.one_in(2) {
             out.push_str(&self.leave());
         }
@@ -3268,7 +3459,7 @@ impl Writer {
     fn close(&mut self, height: usize) {
         self.vars.truncate(height);
         self.near.retain(|i| *i < height);
-        self.ways.gone.retain(|i| *i < height);
+        self.ways.gone.retain(|g| g.0 < height);
     }
 
     fn block(&mut self, depth: u32) -> String {
@@ -3304,7 +3495,7 @@ impl Writer {
     fn assign(&mut self, _: u32) -> Option<String> {
         let free = !self.one_in(20);
         let mut fit: Vec<usize> = (0..self.vars.len()).filter(|i| self.vars[*i].can_change && !(free && self.locked.contains(i))).collect();
-        let gone: Vec<usize> = fit.iter().copied().filter(|i| self.ways.gone.contains(i)).collect();
+        let gone: Vec<usize> = fit.iter().copied().filter(|i| !self.ways.has(*i, "")).collect();
         if !gone.is_empty() && self.one_in(2) {
             fit = gone;
         }
@@ -3314,7 +3505,10 @@ impl Writer {
         let i = self.pick(&fit);
         self.near.push(i);
         let value = self.small(self.vars[i].ty);
-        self.ways.gone.remove(&i);
+        if self.ways.gone.iter().any(|g| g.0 == i && !g.1.is_empty()) {
+            self.shapes.insert("a new value for a variable that lost a field");
+        }
+        self.ways.restore(i, "");
         Some(format!("{} = {value};\n", self.vars[i].name))
     }
 
@@ -3341,15 +3535,13 @@ impl Writer {
     fn text_to_take(&mut self) -> Option<usize> {
         let inside = self.loops.last().map_or(0, |l| l.height);
         let fit: Vec<usize> = (inside..self.vars.len())
-            .filter(|i| self.vars[*i].ty == TEXT && self.vars[*i].can_take && !self.ways.gone.contains(i))
+            .filter(|i| self.vars[*i].ty == TEXT && self.vars[*i].can_take && self.ways.has(*i, ""))
             .collect();
         if fit.is_empty() {
             return None;
         }
         let i = self.pick(&fit);
-        if !self.ways.dead {
-            self.ways.gone.insert(i);
-        }
+        self.ways.take(i, "");
         Some(i)
     }
 
@@ -3436,25 +3628,29 @@ impl Writer {
             self.shapes.insert(shape);
         }
         let mut out = String::new();
-        for i in self.ways.gone.clone() {
+        for (i, steps) in self.ways.gone.clone() {
             // More mistakes than elsewhere: many of them are refused for another reason,
             // so the loss of C017 for an earlier round would be seen too rarely.
-            if i >= height || entry.contains(&i) || self.one_in(20) {
+            let is_known = entry.iter().any(|g| g.0 == i && steps.starts_with(g.1));
+            if i >= height || is_known || self.ways.has(i, steps) || self.one_in(20) {
                 continue;
             }
             if !self.vars[i].can_change {
                 return out + &self.leave();
             }
-            out.push_str(&self.renew(i));
+            out.push_str(&self.renew(i, steps));
         }
         out
     }
 
-    /// Gives a new value to a variable that has none.
-    fn renew(&mut self, i: usize) -> String {
+    /// Gives a new value to a variable or a field that has none. Sometimes the whole
+    /// variable gets one because of a field.
+    fn renew(&mut self, i: usize, steps: &'static str) -> String {
+        let steps = if self.one_in(3) { "" } else { steps };
         let number = self.give(INT, 0);
-        self.ways.gone.remove(&i);
-        format!("{} = {}({number});\n", self.vars[i].name, owned_type(self.vars[i].ty).1)
+        self.ways.restore(i, steps);
+        let ty = fields_to_take(self.vars[i].ty).find(|f| f.1 == steps).map_or(self.vars[i].ty, |f| f.0);
+        format!("{}{steps} = {}({number});\n", self.vars[i].name, owned_type(ty).1)
     }
 
     /// A way out of the loop or of the function.
@@ -3464,7 +3660,7 @@ impl Writer {
             return self.leave_function();
         }
         let mut now = std::mem::replace(&mut self.ways, Ways::dead());
-        now.gone.retain(|i| *i < height);
+        now.gone.retain(|g| g.0 < height);
         self.loops.last_mut().expect("checked").breaks.push(now);
         "break;\n".to_string()
     }
@@ -3498,9 +3694,9 @@ impl Writer {
         // A variable that was gone before the loop often gets a value just before.
         let gone = self.loops.last().expect("checked").entry.gone.clone();
         let mut out = String::new();
-        for i in gone {
-            if self.ways.gone.contains(&i) && self.vars[i].can_change && !self.one_in(3) {
-                out.push_str(&self.renew(i));
+        for (i, steps) in gone {
+            if self.ways.gone.contains(&(i, steps)) && self.vars[i].can_change && !self.one_in(3) {
+                out.push_str(&self.renew(i, steps));
             }
         }
         out.push_str(&self.repair("a value from a round before a `continue`"));
@@ -3517,8 +3713,10 @@ impl Writer {
         let mut out = String::new();
         for i in 0..self.vars.len() {
             if self.vars[i].is_edit {
-                if self.ways.gone.contains(&i) && !self.one_in(40) {
-                    out.push_str(&self.renew(i));
+                for (_, steps) in self.ways.gone.clone().into_iter().filter(|g| g.0 == i) {
+                    if !self.ways.has(i, steps) && !self.one_in(40) {
+                        out.push_str(&self.renew(i, steps));
+                    }
                 }
                 self.kept.push(i);
             }
@@ -3526,14 +3724,17 @@ impl Writer {
         out
     }
 
-    /// Prints all variables that have a value, so each of them must still be right.
+    /// Prints all variables that have a value, and what is left of the others, so each of
+    /// them must still be right.
     fn leave_function(&mut self) -> String {
         let mut out = self.ready_to_leave();
         for i in 0..self.vars.len() {
-            if !self.ways.gone.contains(&i) {
+            let parts = PARTS.iter().filter(|p| p.0 == self.vars[i].ty && !p.2.contains('[')).map(|p| (p.1, p.2));
+            let shown: Vec<_> = if self.ways.has(i, "") { vec![(self.vars[i].ty, "")] } else { parts.filter(|p| self.ways.has(i, p.1)).collect() };
+            for (ty, steps) in shown {
                 self.prints = true;
-                let show = if self.vars[i].ty == INT { "print" } else { owned_type(self.vars[i].ty).2 };
-                out.push_str(&format!("{show}({});\n", self.vars[i].name));
+                let show = if ty == INT { "print" } else { owned_type(ty).2 };
+                out.push_str(&format!("{show}({}{steps});\n", self.vars[i].name));
             }
         }
         let value = if self.ret == UNIT { String::new() } else { format!(" {}", self.returned()) };
@@ -3546,7 +3747,7 @@ impl Writer {
     /// if the function owns it, so that word is not marked as needed.
     fn returned(&mut self) -> String {
         // The whole variable can leave, also when a case looks into it.
-        let whole = self.locked.iter().copied().find(|i| self.vars[*i].ty == self.ret && self.vars[*i].can_take && !self.ways.gone.contains(i) && !self.kept.contains(i));
+        let whole = self.locked.iter().copied().find(|i| self.vars[*i].ty == self.ret && self.vars[*i].can_take && self.ways.has(*i, "") && !self.kept.contains(i));
         if let (Some(i), true) = (whole, self.one_in(2)) {
             return self.vars[i].name.clone();
         }
@@ -3554,6 +3755,8 @@ impl Writer {
         let word = value.strip_prefix(NEEDED).unwrap_or(&value);
         match word.strip_prefix("take ") {
             Some(name) if self.is_visible(name) && !self.mistake() => name.to_string(),
+            // A field needs the word.
+            Some(place) if place.contains('.') => value,
             _ => word.to_string(),
         }
     }

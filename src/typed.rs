@@ -169,11 +169,18 @@ impl Local {
 }
 
 /// A variable, or a part of it, that a function owns or has as `edit`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnPath {
     pub local: LocalId,
-    /// The fields after the variable. Always empty until `take` works on a field.
+    /// The fields after the variable, from the outside. Empty for the whole variable.
     pub fields: Vec<u32>,
+}
+
+impl OwnPath {
+    /// Whether the other path is this one or a part of it.
+    pub fn holds(&self, other: &OwnPath) -> bool {
+        self.local == other.local && other.fields.starts_with(&self.fields)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -234,9 +241,9 @@ pub struct TStmt {
 pub enum TStmtKind {
     /// `let` and `var`.
     Let { local: LocalId, init: ExprId },
-    /// `frees` is what is left of the old value. It goes after the new value is made
-    /// and before it is stored. For a field or an element it is empty: nothing can be
-    /// taken out of one, so its old value is always whole and ends at the same moment.
+    /// `frees` is what is left of the old value of a variable or a field. It goes after the
+    /// new value is made and before it is stored. For an element it is empty: nothing can
+    /// be taken out of one, so its old value is always whole and ends at the same moment.
     Assign { place: Place, value: ExprId, frees: Vec<OwnPath> },
     /// A call, maybe with `Try` or `Catch`. The result is dropped.
     Expr(ExprId),
@@ -365,7 +372,8 @@ pub enum TExprKind {
     Part { base: ExprId, from: ExprId, to: ExprId },
     Call { func: u32, args: Vec<ExprId> },
     Builtin { func: Builtin, args: Vec<ExprId> },
-    /// `take x`: the value moves out of the variable. The operand is a `Local`.
+    /// `take x` or `take x.a`: the value moves out of the variable, or out of one field of
+    /// it. The operand is a `Local` with only `Field`s around it.
     Take(ExprId),
     /// `edit x.y`, only as an argument for a parameter with `Hold::Edit`. The called
     /// function changes the place itself. With `init`, which exists only in an example,
@@ -439,6 +447,12 @@ impl Program {
     /// value do not. A `match` that looks at a made value owns its fields.
     pub fn makes_value(&self, id: ExprId) -> bool {
         !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
+    }
+
+    /// A field of a type that is a struct.
+    pub fn field(&self, ty: TyId, field: u32) -> &FieldDef {
+        let Ty::Struct(s) = self.types[ty as usize] else { unreachable!("only a struct has fields") };
+        &self.structs[s as usize].fields[field as usize]
     }
 
     /// The type as written in source, for messages.

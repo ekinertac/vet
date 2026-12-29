@@ -1167,8 +1167,9 @@ const PARTS: &str = "struct S { name: Text } fn g(edit out: Text, read s: S, tak
 const FIELDS: &str = "struct S { a: Text, b: Text } error E { Named { name: Text } } \
     fn f(take s: S, take u: Text, edit n: Int) -> Text errors E { \
     let problem = E.Named { name: take u }; if n > 2 { fail problem; } \
-    let whole = take s; if n == 1 { return copy(whole.a); } \
-    let out = copy(whole.b); return out; }";
+    var whole = take s; if n == 1 { return take whole.a; } \
+    let a = take whole.a; whole.a = take a; \
+    let out = take whole.b; return out; }";
 
 const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> } fn h(n: Int) -> Option<Int> { return Option.Some { value: n }; } \
     fn g(edit out: Option<Text>, read s: S, take u: Option<Text>, n: Int) -> Option<Text> { \

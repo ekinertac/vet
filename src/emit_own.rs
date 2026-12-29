@@ -6,6 +6,7 @@
 //
 // Who frees what:
 // - Variables: `own.rs` has decided it, and the tree holds the lists. `frees` writes one.
+//   After `take s.a`, the list has the other owned fields of `s` one by one.
 //   An `edit` parameter is freed only before it gets a new value: the rest belongs to
 //   the caller. `append` can move its text to larger memory.
 // - Temporaries: `Emitter::alive` holds each owned one that has a value, in the order
@@ -15,8 +16,8 @@
 // - A `match` or `catch` that owns its value takes it apart: the value is no temporary
 //   any more, and each case frees at its start what has no name there (`free_rest`).
 //   The names are variables, and `own.rs` frees them.
-// - The old value of a field or an element: `Emitter::assign`, because `OwnPath` cannot
-//   say which element.
+// - The old value of an element: `Emitter::assign`, because `OwnPath` cannot say which
+//   element.
 // - A way out of a function frees everything in `alive`, also what belongs to a `match`
 //   or `for` around it, and `break` and `continue` free what the loop body made. The
 //   list itself stays, because the code after it belongs to another way.
@@ -181,14 +182,19 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------ variables
 
-    /// Frees variables, as `own.rs` decided. In a contract, the report must not show a
+    /// Frees variables and fields, as `own.rs` decided. In a contract, the report must not show a
     /// name after its value has ended. There the list also has names that only look.
     pub(crate) fn frees(&mut self, paths: &[OwnPath]) {
         for path in paths {
             let local = &self.p.funcs[self.func as usize].locals[path.local as usize];
             if local.hold != Hold::Look {
-                let place = self.local(path.local);
-                self.free_value(local.ty, &place);
+                let (mut place, mut ty) = (self.local(path.local), local.ty);
+                for f in &path.fields {
+                    let field = self.p.field(ty, *f);
+                    place.push_str(&format!(".v_{}", field.name));
+                    ty = field.ty;
+                }
+                self.free_value(ty, &place);
             }
             if self.bound.contains(&path.local) {
                 self.line(&format!("h{} = false;", path.local));

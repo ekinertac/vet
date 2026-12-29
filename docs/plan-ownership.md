@@ -116,7 +116,7 @@ struct    = Name [ "<" types ">" ] "{" fields "}"
 - `[x; N]` and `list [x; n]` (B) with an owned `x`, also a made one, are C003: "an owned value cannot be repeated". The fix for an array is "write each element", and for a list a loop with `push`.
 - A made value that nobody keeps lives until the end of its statement (S3).
 
-**O3. `take`** works on a variable, or on a field path `s.a.b` of a variable **(Q)**, that the function owns or has as `edit`. It does not work on an element, a `read` parameter, or a name that looks into another value (O6, O7): C021, with the fix `copy(..)`, `remove(edit xs, i)`, "store it in a `let` first" for a made value, or "declare the parameter with `take`". After `take s.a`, the whole `s` and `s.a` cannot be used, and the other fields can.
+**O3. `take`** works on a variable, or on a field path `s.a.b` of a variable, that the function owns or has as `edit`. It does not work on an element, a `read` parameter, or a name that looks into another value (O6, O7): C021, with the fix `copy(..)`, `remove(edit xs, i)`, "store it in a `let` first" for a made value, or "declare the parameter with `take`". After `take s.a`, the whole `s` and `s.a` cannot be used, and the other fields can.
 
 - A path that was taken gets a value again only by an assignment to exactly this path or to a beginning of it: after `take s.a`, both `s.a = ..` and `s = ..` do it. After `take s`, only `s = ..` does it, and `s.a = ..` is C017, because the other fields of `s` have no value.
 - `take` or `copy` on a plain value is C021, because plain values are copied anyway.
@@ -318,7 +318,7 @@ Each program of the review and each program that I found was tested against the 
 | H6b | `xs[0] = remove(edit xs, 0);`, `names[0] = join(take names);` | C018 | O8.3 | A8, A4 (array) |
 | H6c | `s.out = shorten(edit s);` | Same: the target has only fields | O8.3 | A5 |
 | H7a | `let old = take s; s.items = "";` | C017: `s` has no value | O3 | A4 |
-| H7b | `let old = take s.items; s.items = "";` | Same **(Q)** | O3 | A4 |
+| H7b | `let old = take s.items; s.items = "";` | Same | O3 | A4 |
 | H8 | `while i < n { if i == k { print(eat(take t)); break; } i = i + 1; }` | Same: the normal end frees `t`, the `break` does not | O4, S2 | A2 |
 | H9a | `ensures len(result) > len(old(copy(t)))`, left by `return`, `fail` and `?` | Same | O11 | B7 |
 | H9b | the same in a private function in native code | Same: no old value and no free | O11 | B7 |
@@ -338,7 +338,7 @@ Each program of the review and each program that I found was tested against the 
 | N1 | `fn f(edit board: [Int; 3]) errors E { board = [1, next()?, 3]; }` that fails, then `print(board[0])` in the `catch` of the caller | Same: `board` did not change | O5 | A5 |
 | N2 | `for p in players { return p.score; }` with a local `players` | Same: the score is read before `players` is freed | S3 | A9 |
 | N3 | `match make_state() { State.Named { name } => use(take name), _ => .. }` | Same: one free in each case | O6, S3 | A4 |
-| N4 | `s = State { a: take s.a, b: "" };` | Same: only the old `s.b` is freed **(Q)** | O5 | A4 |
+| N4 | `s = State { a: take s.a, b: "" };` | Same: only the old `s.b` is freed | O5 | A4 |
 | N5 | `while eat(take t) > 0 { if stop { break; } t = make_text(); }` | Same: `t` is gone at both exits, so nothing frees it | O4 | A2 |
 | N6 | `while eat(take t) > 0 { t = make_text(); if stop { break; } }` | Same: `t` is gone at the normal end, so the `break` frees it | O4 | A2 |
 | N7 | `requires len(to_text(n)) < 5` | Same: the text of the contract is freed, also in the check of the caller | S3 | A2 |
@@ -439,7 +439,7 @@ What later tasks add to the generator: A4 structs with two owned fields and one 
 - [ ] **Step 3:** Run them. Expected: fail. Implement. Whole fields that are still there become separate paths in a `Free`. `fail problem;` with an owned error needs no `take` either. Test `fail_follows_return`.
 - [ ] **Step 4:** Extend the random programs with `fields`. Run 500 accepted programs in the test and 20,000 by hand.
 - [ ] **Step 5:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
-- [ ] **Step 6 (Q):** `take` of one field path. Tests `one_field_can_be_taken`, `a_whole_struct_needs_all_fields`, and the rows H7b and N4. Until this step, `take s.a` is C021 with the fix "write `copy(s.a)`". Add the form to the random programs. Commit.
+- [x] **Step 6:** `take` of one field path. Tests `one_field_can_be_taken`, `a_whole_struct_needs_all_fields`, and the rows H7b and N4. Add the form to the random programs. Commit.
 
 ### Task A5: `edit` and overlap
 

@@ -622,8 +622,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn field_name(&self, base: ExprId, field: u32) -> &'a str {
-        let Ty::Struct(s) = self.p.types[self.p.exprs[base as usize].ty as usize] else { unreachable!("only a struct has fields") };
-        &self.p.structs[s as usize].fields[field as usize].name
+        &self.p.field(self.p.exprs[base as usize].ty, field).name
     }
 
     /// Checks one contract. The report shows its values, so it gets its own cold
@@ -1056,8 +1055,7 @@ impl<'a> Emitter<'a> {
         for step in &place.steps {
             match step.kind {
                 StepKind::Field(f) => {
-                    let Ty::Struct(s) = self.p.types[ty as usize] else { unreachable!("only a struct has fields") };
-                    let _ = write!(target, ".v_{}", self.p.structs[s as usize].fields[f as usize].name);
+                    let _ = write!(target, ".v_{}", self.p.field(ty, f).name);
                 }
                 StepKind::Index(index) => {
                     let i = self.index(index, ty, &name, step.span);
@@ -1071,8 +1069,8 @@ impl<'a> Emitter<'a> {
         (target, ty)
     }
 
-    /// `frees` is what is left of the old value of a variable. A field or an element is
-    /// always whole, so its old value is freed here.
+    /// `frees` is what is left of the old value of a variable or a field. An element is
+    /// always whole, and `OwnPath` has no indexes, so its old value is freed here.
     fn assign(&mut self, place: &Place, value: ExprId, frees: &[OwnPath]) {
         let (target, ty) = self.place(place);
         // `a = [a[1], a[0]]` must read the old elements, and in `a = change(edit a)` the
@@ -1090,7 +1088,7 @@ impl<'a> Emitter<'a> {
         let value = self.value(value);
         self.given(&value);
         self.frees(frees);
-        if is_owned && !place.steps.is_empty() {
+        if is_owned && place.steps.iter().any(|s| matches!(s.kind, StepKind::Index(_))) {
             self.free_value(ty, &target);
         }
         // Clang warns about `x = x`.
