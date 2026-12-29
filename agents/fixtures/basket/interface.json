@@ -1,0 +1,12 @@
+{
+  "structs": [
+    {"name": "Line", "fields": [{"name": "kind", "type": "Kind"}, {"name": "cents", "type": "Int"}, {"name": "count", "type": "Int"}]},
+    {"name": "Basket", "fields": [{"name": "lines", "type": {"array": "Line", "length": 3}}, {"name": "used", "type": "Int"}]}
+  ],
+  "enums": [{"name": "Kind", "variants": ["Food", "Book"]}],
+  "functions": [
+    {"name": "total", "params": [{"name": "basket", "type": "Basket"}, {"name": "percent_off", "type": "Int"}], "result": "Int"},
+    {"name": "add", "params": [{"name": "basket", "type": "Basket"}, {"name": "line", "type": "Line"}], "result": "Basket"},
+    {"name": "has_kind", "params": [{"name": "basket", "type": "Basket"}, {"name": "kind", "type": "Kind"}], "result": "Bool"}
+  ]
+}

@@ -1,0 +1,80 @@
+// A correct solution of the test task, used by `agents/test_bugs.py`.
+enum Kind {
+  Food,
+  Book,
+}
+
+struct Line {
+  kind: Kind,
+  cents: Int,
+  count: Int,
+}
+
+struct Basket {
+  lines: [Line; 3],
+  used: Int,
+}
+
+fn is_line(line: Line) -> Bool {
+  return line.cents >= 0 && line.cents <= 1000000 && line.count >= 0 && line.count <= 1000;
+}
+
+fn is_basket(basket: Basket) -> Bool {
+  if basket.used < 0 || basket.used > len(basket.lines) {
+    return false;
+  }
+  for i in 0..basket.used {
+    if !is_line(basket.lines[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+pub fn total(basket: Basket, percent_off: Int) -> Int
+  requires is_basket(basket)
+  requires percent_off >= 0 && percent_off <= 100
+  ensures result >= 0
+  example total(Basket { lines: [Line { kind: Kind.Food, cents: 99, count: 1 }; 3], used: 1 }, 10) == 90
+{
+  var sum = 0;
+  for i in 0..basket.used {
+    let line = basket.lines[i];
+    let price = line.cents * line.count;
+    let percent = match line.kind {
+      Kind.Food => percent_off,
+      Kind.Book => 0,
+    };
+    sum = sum + price - price * percent / 100;
+  }
+  return sum;
+}
+
+pub fn add(basket: Basket, line: Line) -> Basket
+  requires is_basket(basket)
+  requires is_line(line)
+{
+  var out = basket;
+  for i in 0..basket.used {
+    if out.lines[i].kind == line.kind && out.lines[i].cents == line.cents {
+      out.lines[i].count = out.lines[i].count + line.count;
+      return out;
+    }
+  }
+  if out.used < len(out.lines) {
+    out.lines[out.used] = line;
+    out.used = out.used + 1;
+  }
+  return out;
+}
+
+pub fn has_kind(basket: Basket, kind: Kind) -> Bool
+  requires is_basket(basket)
+{
+  for i in 0..basket.used {
+    if basket.lines[i].kind == kind {
+      return true;
+    }
+  }
+  return false;
+}

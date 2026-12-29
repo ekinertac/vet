@@ -284,12 +284,13 @@ def compiler_environment():
     }
 
 
-def run_command(command, shown, folder, can_fork=False):
-    """Runs one command in the sandbox. `shown` is how the model sees the command."""
+def run_command(command, shown, folder, can_fork=False, limit=None, output_limit=None):
+    """Runs one command in the sandbox. `shown` is how the model sees the command. The
+    other benchmark sets its own limits for seconds and for bytes of output."""
     # A file and not a pipe holds the output: `ulimit` stops a program that floods it.
     # shortcut: no limit for memory, because macOS has none for one process. The time limit
     # is short, which is enough for these small tasks.
-    blocks = OUTPUT_LIMIT * 20 // 512
+    blocks = (output_limit or OUTPUT_LIMIT * 20) // 512
     limited = ["/bin/sh", "-c", f'ulimit -f {blocks}; exec "$@"', "sh", *command]
     env = compiler_environment() | {"HOME": str(folder), "TMPDIR": str(folder), "LANG": "en_US.UTF-8"}
     is_late = False
@@ -299,7 +300,7 @@ def run_command(command, shown, folder, can_fork=False):
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
         )
         try:
-            process.wait(COMMAND_LIMIT)
+            process.wait(limit or COMMAND_LIMIT)
         except subprocess.TimeoutExpired:
             is_late = True
         try:
@@ -311,9 +312,9 @@ def run_command(command, shown, folder, can_fork=False):
         texts = []
         is_large = False
         for file in (out, err):
-            is_large |= file.seek(0, os.SEEK_END) > OUTPUT_LIMIT
+            is_large |= file.seek(0, os.SEEK_END) > (output_limit or OUTPUT_LIMIT)
             file.seek(0)
-            texts.append(file.read(OUTPUT_LIMIT).decode("utf-8", "replace"))
+            texts.append(file.read(output_limit or OUTPUT_LIMIT).decode("utf-8", "replace"))
     return {
         "command": shown,
         "exit": process.returncode,
