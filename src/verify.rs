@@ -18,6 +18,8 @@
 //   replay of a token prints the same report as the run that made the token.
 // - Work is counted in steps and never in time, or the output would depend on the
 //   computer. `ROUNDS` has the limits that keep slow functions from taking minutes.
+// - The type gives the length of an array, but not of a text or a list. So a fix for one of
+//   these names `len(..)`, and it cannot be a constant (`access`, `list_place`).
 // - A `fix` is an instruction that an agent follows literally. It is read from the
 //   typed tree at the position of the bug, and left out when nothing true is known.
 //   It must never suggest a change that hides the bug (ruling P25): when a
