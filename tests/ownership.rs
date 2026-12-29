@@ -1233,7 +1233,7 @@ fn methods_and_references_get_a_vet_form() {
 /// The groups of forms that a random program can have. A later task switches its group
 /// on in `FORMS` and adds it to `GROUPS`.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The groups without forms are for tasks A7 to A9.
+#[allow(dead_code)] // The groups without forms are for tasks A8 and A9.
 struct Forms {
     texts: bool,
     fields: bool,
@@ -1244,7 +1244,7 @@ struct Forms {
     loops: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: false, lists: false, loops: false };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: false, loops: false };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -1262,7 +1262,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -1305,14 +1305,20 @@ const TEXTS: Group = Group {
     ],
 };
 
-// The types of `FIELD_TOOLS`. `written` checks the numbers.
+// The types of the tools: the declared ones, then those that they use, in the order of the
+// text. `written` checks the numbers.
 const USER: TyId = 6;
 const STATE: TyId = 7;
 const BOX: TyId = 8;
 const BIG: TyId = 9;
 const PACK: TyId = 10;
-/// After `[State; 2]`, which stands first.
-const NAMES: TyId = 12;
+const CARD: TyId = 11;
+// 12 is `[State; 2]`.
+/// `Option<Text>`
+const MAYBE: TyId = 13;
+/// `Option<Int>`, which is plain.
+const COUNT: TyId = 14;
+const NAMES: TyId = 15;
 
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
@@ -1418,9 +1424,57 @@ const CUTS: Group = Group {
     looks: &[(TEXT, 5, 0, Writer::cut)],
 };
 
+/// Values that can be missing. The fields of an `Option` go in and out only through a
+/// literal and a `match`.
+const OPTIONS: Group = Group {
+    is_on: |f| f.options,
+    statements: &[(3, 1, Writer::match_option), (2, 0, Writer::renew_from_inside)],
+    gives: &[
+        (MAYBE, 2, 0, |w, _| Some(w.made(MAYBE))),
+        (MAYBE, 2, 0, |w, _| Some(w.none("Text"))),
+        (MAYBE, 6, 0, |w, _| w.take(MAYBE)),
+        (MAYBE, 2, 0, |w, depth| Some(w.copy(MAYBE, depth))),
+        (MAYBE, 5, 1, |w, depth| Some(w.literal("Option.Some", &[("value", TEXT)], depth))),
+        (MAYBE, 4, 1, |w, depth| w.call(MAYBE, depth, false)),
+        (MAYBE, 1, 1, |w, depth| Some(w.match_value(MAYBE, depth))),
+        (MAYBE, 2, 1, |w, depth| w.option_value(MAYBE, depth)),
+        (COUNT, 2, 0, |w, _| Some(w.made(COUNT))),
+        (COUNT, 2, 0, |w, _| Some(w.none("Int"))),
+        (COUNT, 4, 0, |w, _| w.name_of(COUNT)),
+        (COUNT, 3, 0, |w, _| w.part(COUNT)),
+        (COUNT, 3, 1, |w, depth| Some(w.literal("Option.Some", &[("value", INT)], depth))),
+        (COUNT, 3, 1, |w, depth| w.call(COUNT, depth, false)),
+        (CARD, 2, 0, |w, _| Some(w.made(CARD))),
+        (CARD, 6, 0, |w, _| w.take(CARD)),
+        (CARD, 1, 0, |w, depth| Some(w.copy(CARD, depth))),
+        (CARD, 4, 1, |w, depth| Some(w.literal("Card", &[("title", MAYBE), ("size", COUNT), ("name", TEXT)], depth))),
+        (CARD, 3, 1, |w, depth| w.call(CARD, depth, false)),
+        (TEXT, 3, 1, |w, depth| w.option_value(TEXT, depth)),
+        (INT, 2, 1, |w, depth| w.option_value(INT, depth)),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(MAYBE, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(COUNT, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(CARD, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(format!("({}) != Option.None", w.look(MAYBE, depth.saturating_sub(1))))),
+    ],
+    looks: &[
+        (TEXT, 1, 1, |w, depth| w.option_value(TEXT, depth)),
+        (MAYBE, 6, 0, |w, _| w.name_of(MAYBE)),
+        (MAYBE, 3, 0, |w, _| w.part(MAYBE)),
+        (MAYBE, 1, 0, |w, _| Some(w.made(MAYBE))),
+        (MAYBE, 2, 1, |w, depth| Some(w.literal("Option.Some", &[("value", TEXT)], depth))),
+        (MAYBE, 1, 1, |w, depth| w.call(MAYBE, depth, false)),
+        (CARD, 6, 0, |w, _| w.name_of(CARD)),
+        (CARD, 1, 0, |w, _| Some(w.made(CARD))),
+    ],
+};
+
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
 /// an index.
-const PARTS: [(TyId, TyId, &str); 14] = [
+const PARTS: [(TyId, TyId, &str); 18] = [
+    (CARD, MAYBE, ".title"),
+    (CARD, MAYBE, ".title"),
+    (CARD, COUNT, ".size"),
+    (CARD, TEXT, ".name"),
     (BIG, INT, ".a"),
     (BIG, INT, ".e"),
     (PACK, TEXT, ".note"),
@@ -1448,13 +1502,16 @@ fn owned_type(ty: TyId) -> (&'static str, &'static str, &'static str) {
         NAMES => ("[Text; 2]", "make_names", "show_names"),
         BIG => ("Big", "make_big", "show_big"),
         PACK => ("Pack", "make_pack", "show_pack"),
+        CARD => ("Card", "make_card", "show_card"),
+        MAYBE => ("Option<Text>", "make_maybe", "show_maybe"),
+        COUNT => ("Option<Int>", "make_count", "show_count"),
         _ => unreachable!("a type without tools"),
     }
 }
 
 /// These have no `take`, `copy` or `read`.
 fn is_plain(ty: TyId) -> bool {
-    matches!(ty, INT | BIG)
+    matches!(ty, INT | BIG | COUNT)
 }
 
 /// Follows `TOOLS` in each program.
@@ -1823,9 +1880,114 @@ fn eat_start(take t: Text) -> Int {
 }
 ";
 
+/// Functions for values that can be missing, after `CUT_TOOLS`. `emptied` gives the old
+/// value in new memory, and `nested` moves its value through two levels.
+const OPTION_TOOLS: &str = "\
+struct Card {
+  title: Option<Text>,
+  size: Option<Int>,
+  name: Text,
+}
+fn make_maybe(n: Int) -> Option<Text> {
+  if n % 4 == 3 {
+    return Option.None;
+  }
+  return Option.Some { value: to_text(n) };
+}
+fn make_count(n: Int) -> Option<Int> {
+  return match n % 4 {
+    2 => Option.None,
+    _ => Option.Some { value: n % 100 },
+  };
+}
+fn make_card(n: Int) -> Card {
+  return Card { title: make_maybe(n), size: make_count(n), name: to_text(n + 1) };
+}
+fn show_maybe(read o: Option<Text>) -> Int
+  effects Console
+{
+  match o {
+    Option.Some { value } => {
+      print(value);
+      return len(value);
+    }
+    Option.None => {
+      print(\"none\");
+    }
+  }
+  return 0;
+}
+fn show_count(o: Option<Int>) -> Int
+  effects Console
+{
+  let n = match o {
+    Option.Some { value } => value,
+    Option.None => -7,
+  };
+  print(n);
+  return n;
+}
+fn show_card(read c: Card) -> Int
+  effects Console
+{
+  print(c.name);
+  return show_maybe(c.title) + show_count(c.size);
+}
+fn or_else(take o: Option<Text>, take other: Text) -> Text {
+  return match take o {
+    Option.Some { value } => take value,
+    Option.None => take other,
+  };
+}
+fn first_of(take a: Option<Text>, read b: Option<Text>) -> Option<Text> {
+  if a != Option.None {
+    return take a;
+  }
+  return copy(b);
+}
+fn nested(take o: Option<Text>) -> Option<Text> {
+  let twice = Option<Option<Text>>.Some { value: take o };
+  return match take twice {
+    Option.Some { value } => take value,
+    Option.None => Option.None,
+  };
+}
+fn emptied(edit o: Option<Text>) -> Option<Text> {
+  let was = copy(o);
+  o = Option.None;
+  return take was;
+}
+fn count_up(edit o: Option<Int>) -> Int {
+  match o {
+    Option.Some { value } => {
+      o = Option.Some { value: (value + 1) % 100 };
+      return value;
+    }
+    Option.None => {
+      o = Option.Some { value: 0 };
+    }
+  }
+  return -1;
+}
+fn retitled(edit c: Card, take t: Text) -> Option<Text> {
+  let was = copy(c.title);
+  c.title = Option.Some { value: take t };
+  count_up(edit c.size);
+  return take was;
+}
+fn risky_maybe(take o: Option<Text>, n: Int) -> Option<Text>
+  errors E
+{
+  if n % 4 == 1 {
+    fail E.Named { name: or_else(take o, \"gone\") };
+  }
+  return Option.Some { value: risky(n)? };
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -1913,7 +2075,10 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 26] = [
+const SHAPES: [&str; 29] = [
+    "a new `Option` from the inside of the old one",
+    "an `Option.None` that gets its type from its position",
+    "a case that owns the value of an `Option`",
     "a part of a variable",
     "a part of a new text",
     "a new text from a part of the old one",
@@ -2020,6 +2185,9 @@ impl Ways {
     }
 }
 
+/// What a `match` is on, each pattern with its case, and what is gone after each case.
+type Cases = (String, Vec<(String, String)>, Vec<Ways>);
+
 struct OpenLoop {
     /// Before the first round, and how many variables there were.
     entry: Ways,
@@ -2064,6 +2232,8 @@ struct Writer {
     locked: Vec<usize>,
     /// Each owned name that looks into a variable, and that variable.
     views: Vec<(usize, usize)>,
+    /// Whether the position gives an `Option.None` its type.
+    has_type: bool,
 }
 
 /// A program with four functions and `main`, after `all_tools`. It parses, its types are
@@ -2072,7 +2242,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
     static SIGS: OnceLock<Vec<Sig>> = OnceLock::new();
     let sigs = SIGS.get_or_init(|| {
         let tools = program(&Source::new("t.vet", &all_tools()));
-        for ty in [USER, STATE, BOX, NAMES, BIG, PACK] {
+        for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT] {
             assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
         }
         let sig = |f: &Func| Sig {
@@ -2106,6 +2276,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         building: 0,
         locked: vec![],
         views: vec![],
+        has_type: true,
     };
     let functions: String = (0..4).map(|i| w.function(i)).collect();
     let main = w.main();
@@ -2220,6 +2391,9 @@ impl Writer {
 
     /// The type of a new variable, parameter or result: mostly an owned one.
     fn any_type(&mut self) -> TyId {
+        if self.forms.options && self.one_in(4) {
+            return self.pick(&[MAYBE, MAYBE, COUNT, CARD]);
+        }
         let with_parts = self.forms.fields && self.one_in(2);
         match (with_parts, self.forms.edit) {
             (true, true) => self.pick(&[USER, STATE, BOX, NAMES, PACK]),
@@ -2322,6 +2496,7 @@ impl Writer {
         self.prints |= sig.prints;
         let (looked, held) = (self.looked.len(), self.held.len());
         let waiting = self.waiting;
+        let has_type = std::mem::replace(&mut self.has_type, true);
         let mut args = vec![];
         for (ty, hold) in &sig.params {
             if *hold == Hold::Edit {
@@ -2343,7 +2518,8 @@ impl Writer {
         self.looked.truncate(looked);
         self.held.truncate(held);
         self.waiting = waiting;
-        let call = format!("{}({})", sig.name, args.join(", "));
+        self.has_type = has_type;
+        let call =format!("{}({})", sig.name, args.join(", "));
         Some(if sig.fails { self.handled(call, ty, depth) } else { call })
     }
 
@@ -2428,13 +2604,17 @@ impl Writer {
         let below = depth.saturating_sub(1);
         let looked = self.looked.len();
         let mut sides = [String::new(), String::new()];
-        for side in &mut sides {
-            *side = if is_plain(ty) { self.give(ty, below) } else { self.look(ty, below) };
+        let has_type = self.has_type;
+        for (i, side) in sides.iter_mut().enumerate() {
+            // The type goes from the left side to the right one.
+            self.has_type = i == 1;
+            *side =if is_plain(ty) { self.give(ty, below) } else { self.look(ty, below) };
             if !is_plain(ty) {
                 self.looks_at(side);
             }
         }
         self.looked.truncate(looked);
+        self.has_type = has_type;
         format!("({}) {} ({})", sides[0], self.pick(signs), sides[1])
     }
 
@@ -2511,6 +2691,7 @@ impl Writer {
         let first = self.rng.below(fields.len() as u64) as usize;
         fields.rotate_left(first);
         let (waiting, building) = (self.waiting, self.building);
+        let has_type = std::mem::replace(&mut self.has_type, true);
         let mut out = vec![];
         for (field, ty) in fields {
             let value = self.small_part(ty, depth - 1);
@@ -2518,6 +2699,7 @@ impl Writer {
             self.building += usize::from(!is_plain(ty));
         }
         (self.waiting, self.building) = (waiting, building);
+        self.has_type = has_type;
         format!("{name} {{ {} }}", out.join(", "))
     }
 
@@ -2673,7 +2855,7 @@ impl Writer {
         if !self.one_in(18) {
             return None;
         }
-        let ty = self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]);
+        let ty = if self.forms.options && self.one_in(4) { MAYBE } else { self.pick(&[TEXT, TEXT, NAMES, NAMES, USER]) };
         let fit = self.editable(ty, true);
         let fit: Vec<_> = fit.into_iter().filter(|f| !f.1.contains('[')).collect();
         if fit.is_empty() {
@@ -2687,6 +2869,7 @@ impl Writer {
             (TEXT, 2) => format!("two(edit {x}, edit {x});\n"),
             (TEXT, 3) => format!("print(show({x}) + mixed({x}, renewed(edit {x})));\n"),
             (TEXT, _) => format!("print({x} == renewed(edit {x}));\n"),
+            (MAYBE, _) => format!("print({x} == emptied(edit {x}));\n"),
             (USER, 0) => format!("print(age_up(edit {x}, {x}.nick));\n"),
             (USER, _) => format!("print({x} == renewed_user(edit {x}));\n"),
             (_, 0) => format!("print({x}[change_names(edit {x})]);\n"),
@@ -2860,26 +3043,10 @@ impl Writer {
         out
     }
 
-    /// `match` on a state: what it is on, and its cases. The cases own the parts, or look
-    /// into a variable or a temporary.
-    fn on_state(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<(String, Vec<(String, String)>, Vec<Ways>)> {
+    /// `match` on a state: what it is on, and its cases.
+    fn on_state(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
         if ["name", "size", "user", "note"].iter().any(|n| self.is_visible(n)) {
             return None;
-        }
-        let owns = self.one_in(2);
-        let on = if owns {
-            self.give(STATE, 1)
-        } else if self.one_in(3) {
-            self.part(STATE)?
-        } else {
-            self.name_of(STATE)?
-        };
-        // Without the word, the `match` would only look, and that can be right too.
-        let on = on.strip_prefix(NEEDED).unwrap_or(&on).to_string();
-        let locked = self.locked.len();
-        if let (false, Some(i)) = (owns, self.root(&on)) {
-            self.locked.push(i);
-            self.shapes.insert("a `match` that looks into a variable");
         }
         let named: &[(&str, TyId)] = if self.one_in(3) { &[("size", INT), ("name", TEXT)] } else { &[("name", TEXT)] };
         let full: &[(&str, TyId)] = match self.rng.below(3) {
@@ -2887,12 +3054,50 @@ impl Writer {
             1 => &[("note", TEXT)],
             _ => &[("user", USER), ("note", TEXT)],
         };
+        self.on_variants(STATE, &[("State.Named", named), ("State.Full", full), ("_", &[])], write)
+    }
+
+    /// The same for an `Option`. Both have a field with the name `value`, so one `match`
+    /// cannot stand inside another.
+    fn on_option(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
+        if self.is_visible("value") {
+            return None;
+        }
+        let (ty, inside) = self.pick(&[(MAYBE, TEXT), (MAYBE, TEXT), (COUNT, INT)]);
+        let last = self.pick(&["Option.None", "_"]);
+        self.on_variants(ty, &[("Option.Some", &[("value", inside)]), (last, &[])], write)
+    }
+
+    /// The cases own the parts, or look into a variable or a temporary. The last variant
+    /// has no names.
+    fn on_variants(&mut self, ty: TyId, variants: &[(&str, &[(&str, TyId)])], write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
+        // The parts of a plain value are copies, so nothing is locked.
+        let owns = !is_plain(ty) && self.one_in(2);
+        let has_type = std::mem::replace(&mut self.has_type, false);
+        let on = if owns || is_plain(ty) {
+            Some(self.give(ty, 1))
+        } else if self.one_in(3) {
+            self.part(ty)
+        } else {
+            self.name_of(ty)
+        };
+        self.has_type = has_type;
+        // Without the word, the `match` would only look, and that can be right too.
+        let on = on?.trim_start_matches(NEEDED).to_string();
+        let locked = self.locked.len();
+        if let (false, false, Some(i)) = (owns, is_plain(ty), self.root(&on)) {
+            self.locked.push(i);
+            self.shapes.insert("a `match` that looks into a variable");
+        }
         let before = self.ways.clone();
         let (mut cases, mut ways) = (vec![], vec![]);
-        for (variant, names) in [("State.Named", named), ("State.Full", full), ("_", &[])] {
+        for (variant, names) in variants.iter().copied() {
             // `_` then stands for this one too.
-            if !names.is_empty() && self.one_in(5) {
+            if !names.is_empty() && variants.last().is_some_and(|v| v.0 == "_") && self.one_in(5) {
                 continue;
+            }
+            if owns && variant == "Option.Some" {
+                self.shapes.insert("a case that owns the value of an `Option`");
             }
             self.ways = before.clone();
             let views = self.views.len();
@@ -2910,17 +3115,75 @@ impl Writer {
     }
 
     fn match_state(&mut self, depth: u32) -> Option<String> {
-        let (on, cases, ways) = self.on_state(&|w| w.block(depth - 1))?;
-        self.ways = Ways::join(&ways);
-        let cases: String = cases.iter().map(|(pattern, body)| format!("{pattern} => {{\n{body}}}\n")).collect();
-        Some(format!("match ({on}) {{\n{cases}}}\n"))
+        let found = self.on_state(&|w| w.block(depth - 1))?;
+        Some(self.with_blocks(found))
     }
 
     fn state_value(&mut self, ty: TyId, depth: u32) -> Option<String> {
-        let (on, cases, ways) = self.on_state(&|w| w.give(ty, depth - 1))?;
+        let found = self.on_state(&|w| w.give(ty, depth - 1))?;
+        Some(self.with_values(found))
+    }
+
+    fn match_option(&mut self, depth: u32) -> Option<String> {
+        let found = self.on_option(&|w| w.block(depth - 1))?;
+        Some(self.with_blocks(found))
+    }
+
+    fn option_value(&mut self, ty: TyId, depth: u32) -> Option<String> {
+        let found = self.on_option(&|w| w.give(ty, depth - 1))?;
+        Some(self.with_values(found))
+    }
+
+    fn with_blocks(&mut self, (on, cases, ways): Cases) -> String {
+        self.ways = Ways::join(&ways);
+        let cases: String = cases.iter().map(|(pattern, body)| format!("{pattern} => {{\n{body}}}\n")).collect();
+        format!("match ({on}) {{\n{cases}}}\n")
+    }
+
+    fn with_values(&mut self, (on, cases, ways): Cases) -> String {
         self.meet(&ways);
         let cases: String = cases.iter().map(|(pattern, value)| format!("{pattern} => {value}, ")).collect();
-        Some(format!("match ({on}) {{ {cases}}}"))
+        format!("match ({on}) {{ {cases}}}")
+    }
+
+    fn none(&mut self, inside: &str) -> String {
+        if self.has_type && !self.one_in(4) {
+            self.shapes.insert("an `Option.None` that gets its type from its position");
+            return "Option.None".to_string();
+        }
+        format!("Option<{inside}>.None")
+    }
+
+    /// `x` gets a new value while a case owns or reads the inside of the old one.
+    fn renew_from_inside(&mut self, _: u32) -> Option<String> {
+        if self.is_visible("value") {
+            return None;
+        }
+        let fit: Vec<_> = self.editable(MAYBE, true).into_iter().filter(|f| self.vars[f.0].can_take).collect();
+        if fit.is_empty() {
+            return None;
+        }
+        self.shapes.insert("a new `Option` from the inside of the old one");
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        if !steps.is_empty() {
+            return Some(format!("{x} = match {x} {{ Option.Some {{ value }} => Option.Some {{ value: longer(\"inside\", value) }}, _ => Option.None, }};\n"));
+        }
+        // Not `give`: it can write a `?`, and not each form has a place for the number.
+        let number = self.rng.below(5);
+        Some(match self.rng.below(5) {
+            0 => format!("{x} = match take {x} {{ Option.Some {{ value }} => Option.Some {{ value: longer(take value, \"inside\") }}, _ => Option.None, }};\n"),
+            1 => format!("{x} = Option.Some {{ value: match take {x} {{ Option.Some {{ value }} => take value, Option.None => \"none\", }} }};\n"),
+            2 => format!("{x} = nested(first_of(take {x}, make_maybe({number})));\n"),
+            3 => {
+                self.prints = true;
+                format!("match take {x} {{\nOption.Some {{ value }} => {{\n{x} = make_maybe({number});\nprint(value);\n}}\n_ => {{\n{x} = Option.None;\n}}\n}}\n")
+            }
+            _ => {
+                self.prints = true;
+                format!("match take {x} {{\nOption.Some {{ value }} => {{\n{x} = Option.Some {{ value: take value }};\n}}\nOption.None => {{\n{x} = make_maybe({number});\n}}\n}}\nshow_maybe({x});\n")
+            }
+        })
     }
 
     /// A contract that looks at the parts of a value, for each type with parts.
@@ -2929,6 +3192,9 @@ impl Writer {
             USER => format!("copy({name}).nick == {name}.nick && {name} == copy({name})"),
             STATE => format!("match {name} {{ State.Named {{ name }} => name == copy(name), State.Full {{ user, note }} => user.name == copy(user).name || note == \"\", _ => {name} == State.Empty }}"),
             BOX => format!("match copy({name}.states[0]) {{ State.Full {{ user }} => len(user.name) > 0 || len({name}.user.nick) >= 0, _ => {name}.user == copy({name}.user) }}"),
+            MAYBE => format!("match {name} {{ Option.Some {{ value }} => value == copy(value), Option.None => copy({name}) == Option.None }}"),
+            COUNT => format!("match {name} {{ Option.Some {{ value }} => {name} == (Option.Some {{ value: value }}), Option.None => {name} == Option.None }}"),
+            CARD => format!("copy({name}).title == {name}.title && {name}.size == {name}.size"),
             BIG => format!("{name}.a == {name}.a && {name} == {name}"),
             PACK => format!("copy({name}).big == {name}.big && {name}.note == copy({name}.note)"),
             _ => format!("{name}[0] == copy({name})[0]"),
@@ -2983,7 +3249,9 @@ impl Writer {
 
     fn declare(&mut self, _: u32) -> Option<String> {
         let ty = self.any_type();
+        self.has_type = false;
         let value = self.small(ty);
+        self.has_type = true;
         let can_change = !self.one_in(3);
         let name = self.new_variable(ty, can_change);
         Some(format!("{} {name} = {value};\n", if can_change { "var" } else { "let" }))
@@ -3259,7 +3527,7 @@ impl Writer {
         for name in ["a", "b", "c"].into_iter().take(1 + self.rng.below(3) as usize) {
             let hold = if self.forms.edit && self.one_in(3) { Hold::Edit } else { self.pick(&[Hold::Look, Hold::Own, Hold::Own]) };
             let ty = Some(self.any_type()).filter(|ty| *ty != INT || hold == Hold::Edit).unwrap_or(TEXT);
-            let hold = if ty == BIG && hold == Hold::Look { Hold::Own } else { hold };
+            let hold = if is_plain(ty) && hold == Hold::Look { Hold::Own } else { hold };
             let word = match hold {
                 Hold::Edit => "edit ",
                 _ if is_plain(ty) => "",
