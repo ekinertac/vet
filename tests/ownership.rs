@@ -2016,7 +2016,7 @@ fn the_name_of_an_element_only_looks() {
         ("for x in copy(xs) { x = 1; }", "x", "copy it first: `var new_x = x;`", "for x in copy(xs) { var new_x = x; new_x = 1; }"),
         // In a list of lists, the first fix leads to the second report.
         ("var g = list [list [1]]; for row in g { for x in row { x = 0; } }", "x", "loop over `0..len(row)` and change `row[i]`", "var g = list [list [1]]; for row in g { for i in 0..len(row) { let k = row[i]; } }"),
-        ("var g = list [list [1]]; for row in g { for i in 0..len(row) { row[i] = 0; } }", "row", "loop over `0..len(g)` and change `g[j][i]`", "var g = list [list [1]]; for j in 0..len(g) { for i in 0..len(g[j]) { g[j][i] = 0; } }"),
+        ("var g = list [list [1]]; for row in g { for i in 0..len(row) { row[i] = 0; } }", "row", "loop over `0..len(g)` and change `g[x][i]`", "var g = list [list [1]]; for x in 0..len(g) { for i in 0..len(g[x]) { g[x][i] = 0; } }"),
     ] {
         let program = |line: &str| lists(&format!("  var a = [1, 2, 3]; {line}"));
         one(&program(wrong), "C009", 2, &set(name), fix);
@@ -2195,10 +2195,8 @@ fn a_taken_list_is_gone() {
 
 // ---------------------------------------------------------------- random programs: the forms
 
-/// The groups of forms that a random program can have. A later task switches its group
-/// on in `FORMS` and adds it to `GROUPS`.
+/// The groups of forms that a random program can have.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The group without forms is for task A9.
 struct Forms {
     texts: bool,
     fields: bool,
@@ -2209,7 +2207,7 @@ struct Forms {
     loops: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: false };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -2227,7 +2225,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS, LOOPS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -2496,6 +2494,24 @@ const LISTS: Group = Group {
         (PACK, 3, 0, |w, _| w.part(PACK)),
         (SHOP, 6, 0, |w, _| w.name_of(SHOP)),
         (SHOP, 1, 0, |w, _| Some(w.made(SHOP))),
+    ],
+};
+
+/// Parts of lists and arrays, and loops over elements. As for texts, nobody owns a part,
+/// and here the owner can also move the elements while somebody looks at them.
+const LOOPS: Group = Group {
+    is_on: |f| f.loops,
+    statements: &[
+        (4, 1, Writer::for_elements),
+        (2, 0, Writer::renew_from_slice),
+        (2, 0, Writer::loop_and_change),
+        (1, 0, Writer::loop_and_take),
+    ],
+    gives: &[(INT, 1, 0, |w, _| w.slice(BIGS, true).map(|s| format!("sum_bigs({s})")))],
+    looks: &[
+        (WORDS, 5, 0, |w, _| w.slice(WORDS, false)),
+        (BIGS, 4, 0, |w, _| w.slice(BIGS, false)),
+        (PACKS, 4, 0, |w, _| w.slice(PACKS, false)),
     ],
 };
 
@@ -3229,9 +3245,75 @@ fn sell(edit s: Shop, n: Int) -> Text {
 }
 ";
 
+/// Functions for parts of lists and loops over elements, after `GROWING_TOOLS`. The `pair_`
+/// ones end the list `all` and use its memory again, and then read `some`.
+const LOOP_TOOLS: &str = "\
+fn sum_bigs(read all: List<Big>) -> Int {
+  var sum = 0;
+  for b in all {
+    sum = (sum + b.a + b.e) % 1000;
+  }
+  return sum;
+}
+fn joined(read all: List<Text>) -> Text {
+  var out = \"\";
+  for t in all {
+    if len(out) + len(t) > 40 {
+      break;
+    }
+    append(edit out, t);
+  }
+  return out;
+}
+fn named_like(read all: List<Pack>, n: Int) -> Text
+  errors E
+{
+  for p in all {
+    if p.big.a % 4 == n {
+      return copy(p.note);
+    }
+    let t = risky(p.big.b)?;
+  }
+  return to_text(n);
+}
+fn pair_words(read some: List<Text>, edit all: List<Text>) -> Int
+  effects Console
+{
+  all = make_words(len(some) + 90);
+  return show_words(some);
+}
+fn pair_bigs(read some: List<Big>, edit all: List<Big>) -> Int
+  effects Console
+{
+  all = make_bigs(len(some) + 90);
+  return show_bigs(some);
+}
+fn pair_packs(read some: List<Pack>, edit all: List<Pack>) -> Int
+  effects Console
+{
+  all = make_packs(len(some) + 90);
+  return show_packs(some);
+}
+fn show_words_and(read some: List<Text>, n: Int) -> Int
+  effects Console
+{
+  return show_words(some) + n;
+}
+fn show_bigs_and(read some: List<Big>, n: Int) -> Int
+  effects Console
+{
+  return show_bigs(some) + n;
+}
+fn show_packs_and(read some: List<Pack>, n: Int) -> Int
+  effects Console
+{
+  return show_packs(some) + n;
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -3319,9 +3401,16 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 44] = [
+const SHAPES: [&str; 51] = [
     "a field with another name",
     "a field with another name inside a case with its own name",
+    "a part of a list",
+    "a part of an array",
+    "a part of a new list",
+    "a new list from a part of the old one",
+    "a loop over the elements of a variable",
+    "a loop over a new list",
+    "another way out of a loop over a new list",
     "a `push` to a list",
     "a list that a statement uses twice",
     "an element that is read before its list ends",
@@ -4412,6 +4501,177 @@ impl Writer {
                 (_, 6) => format!("print({x}[0] == pull_pack(edit {x}));\n"),
                 (_, _) => format!("print(change_pack(edit {x}[reset_packs(edit {x})]));\n"),
             }
+        };
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    // ------------------------------------------------------------ parts of a list, loops over elements
+
+    /// A part of a list or an array. With `any` it can have fewer than two elements, which a
+    /// copy or a function cannot get.
+    fn slice(&mut self, ty: TyId, any: bool) -> Option<String> {
+        let range = if any { self.pick(&["0..2", "1..2", "0..1", "1..1"]) } else { "0..2" };
+        if self.one_in(4) {
+            let base = match self.rng.below(5) {
+                0 => format!("({})", self.call(ty, 1, false)?),
+                1 => self.taken_base(ty)?,
+                2 if ty == WORDS => self.taken_base(NAMES)?,
+                3 if ty == WORDS => self.made(NAMES),
+                _ => self.made(ty),
+            };
+            self.shapes.insert("a part of a new list");
+            return Some(format!("{base}[{range}]"));
+        }
+        let base = match self.rng.below(3) {
+            0 if ty == WORDS => {
+                let array = self.name_of(NAMES)?;
+                self.shapes.insert("a part of an array");
+                array
+            }
+            1 if ty != BIGS => self.part(ty)?,
+            _ => self.name_of(ty)?,
+        };
+        // The ends name the list again, so it must be a place that does nothing.
+        let Some(root) = self.root(&base).filter(|_| !base.contains('(')) else { return Some(format!("{base}[{range}]")) };
+        self.shapes.insert("a part of a list");
+        Some(match self.rng.below(3) {
+            0 => format!("{base}[len({base}) - 2..len({base})]"),
+            1 if any => {
+                self.looked.push(root);
+                let start = format!("place({})", self.give(INT, 1));
+                self.looked.pop();
+                format!("{base}[{start}..len({base})]")
+            }
+            _ => format!("{base}[{range}]"),
+        })
+    }
+
+    /// The loop looks at a variable or a part of one, or owns a list that each way out must
+    /// free. An owned element only looks too, so nobody can take it.
+    fn for_elements(&mut self, depth: u32) -> Option<String> {
+        let (ty, elem) = self.pick(&[(WORDS, TEXT), (BIGS, BIG), (PACKS, PACK)]);
+        let on = if self.one_in(2) { self.slice(ty, true)? } else { self.look(ty, 1) };
+        let (locked, views) = (self.locked.len(), self.views.len());
+        let root = self.root(&on);
+        self.locked.extend(root);
+        let is_new = root.is_none() && (on.contains('(') || on.starts_with("list"));
+        if root.is_some() || is_new {
+            self.shapes.insert(if is_new { "a loop over a new list" } else { "a loop over the elements of a variable" });
+        }
+        let height = self.vars.len();
+        self.loops.push(OpenLoop { entry: self.ways.clone(), height, breaks: vec![] });
+        let x = self.new_variable(elem, false);
+        if !is_plain(elem) {
+            self.vars[height].can_take = false;
+            // `change_and_read` can change only the other list of a `Shop`, which is right.
+            self.views.extend(root.filter(|_| !on.contains(".words")).map(|r| (height, r)));
+        }
+        let shown = if self.one_in(3) { String::new() } else { format!("{}({x});\n", owned_type(elem).2) };
+        let body = self.rounds(depth, self.ways.clone());
+        self.close(height);
+        self.locked.truncate(locked);
+        self.views.truncate(views);
+        if is_new && ["break;", "continue;", "return", "?", "fail "].iter().any(|way| body.contains(way)) {
+            self.shapes.insert("another way out of a loop over a new list");
+        }
+        Some(format!("for {x} in ({on}) {{\n{shown}{body}}}\n"))
+    }
+
+    /// New elements for a list from a part or a copy of it, all accepted.
+    fn renew_from_slice(&mut self, _: u32) -> Option<String> {
+        let (i, steps, ty) = self.list_to_change()?;
+        self.shapes.insert("a new list from a part of the old one");
+        let x = format!("{}{steps}", self.vars[i].name);
+        self.names += 1;
+        let z = format!("x{}", self.names);
+        let item = |place: &str| if ty == BIGS { place.to_string() } else { format!("copy({place})") };
+        let less = format!("while len({x}) > 3 {{\npop(edit {x});\n}}\n");
+        Some(match self.rng.below(5) {
+            0 if steps.is_empty() => format!("{x} = copy((take {x})[0..2]);\n"),
+            1 => format!("{x} = copy({x}[len({x}) - 2..len({x})]);\n"),
+            2 => format!("for {z} in copy({x}) {{\npush(edit {x}, {});\n}}\n{less}", item(&z)),
+            3 => format!("for {z} in 0..len({x}) {{\npush(edit {x}, {});\n}}\n{less}", item(&format!("{x}[{z}]"))),
+            _ => format!("{x} = copy({x}[0..2]);\n"),
+        })
+    }
+
+    /// Always breaks O7, O8 or O9: a list moves or ends while a loop or a part looks at it,
+    /// the name of an element changes, or nobody owns what a variable keeps.
+    fn loop_and_change(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(4) {
+            return None;
+        }
+        if self.one_in(6) {
+            let fit: Vec<usize> = self.editable(NAMES, true).iter().filter(|f| f.1.is_empty()).map(|f| f.0).collect();
+            if fit.is_empty() {
+                return None;
+            }
+            let i = self.pick(&fit);
+            let x = &self.vars[i].name;
+            let text = match self.rng.below(3) {
+                0 => format!("for z in {x}[0..2] {{\n{x}[1] = to_text(5);\nprint(z);\n}}\n"),
+                1 => format!("for z in {x}[0..2] {{\n{x} = make_names(5);\nprint(z);\n}}\n"),
+                _ => format!("push(edit {x}[0..2], to_text(5));\n"),
+            };
+            self.broken.push(text.clone());
+            return Some(text);
+        }
+        let (i, steps, ty) = self.list_to_change()?;
+        let x = format!("{}{steps}", self.vars[i].name);
+        let (list, elem) = match ty {
+            WORDS => ("words", TEXT),
+            BIGS => ("bigs", BIG),
+            _ => ("packs", PACK),
+        };
+        let (_, make, show) = owned_type(elem);
+        self.names += 1;
+        let new = format!("x{}", self.names);
+        // What the body does with the list before the next element is read.
+        let inside = |on: &str, change: &str| format!("for z in {on} {{\n{change}{show}(z);\n}}\n");
+        let part = format!("{x}[0..2]");
+        let text = match self.rng.below(16) {
+            0 => inside(&x, &format!("push(edit {x}, {make}(5));\n")),
+            1 => inside(&x, &format!("{x} = make_{list}(5);\n")),
+            2 => inside(&x, &format!("print(reset_{list}(edit {x}));\n")),
+            3 => inside(&x, &format!("while reset_{list}(edit {x}) > 5 {{\n}}\n")),
+            4 => inside(&x, &format!("{x}[1] = {make}(5);\n")),
+            5 => inside(&x, &format!("pop(edit {x});\npush(edit {x}, {make}(6));\n")),
+            6 => inside(&part, &format!("{x} = make_{list}(5);\n")),
+            7 => inside(&part, &format!("push(edit {x}, {make}(5));\n")),
+            8 => inside(&x, &format!("z = {make}(5);\n")),
+            9 if ty != BIGS => inside(&x, &format!("let {new} = z;\n{show}({new});\n")),
+            10 => format!("let {new} = {part};\n"),
+            11 => format!("{x} = {part};\n"),
+            12 => format!("print(pair_{list}({part}, edit {x}));\n"),
+            13 => format!("show_{list}({x}[0..reset_{list}(edit {x}) + 2]);\n"),
+            14 => format!("push(edit {part}, {make}(5));\n"),
+            _ if ty == PACKS && !self.is_visible("name") => inside(&x, &format!("match z.mood {{\nState.Named {{ name }} => {{\n{x} = make_packs(5);\nprint(name);\n}}\n_ => {{\n}}\n}}\n")),
+            _ => format!("for z in {x}[reset_{list}(edit {x})..2] {{\n{show}(z);\n}}\n"),
+        };
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    /// The same with a `take`.
+    fn loop_and_take(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(5) {
+            return None;
+        }
+        let (i, steps, ty) = self.list_to_take()?;
+        let x = format!("{}{steps}", self.vars[i].name);
+        let (list, show) = match ty {
+            WORDS => ("words", "print"),
+            BIGS => ("bigs", "show_big"),
+            _ => ("packs", "show_pack"),
+        };
+        let text = match self.rng.below(6) {
+            0 => format!("for z in {x} {{\nprint(eat_{list}(take {x}));\n{show}(z);\nbreak;\n}}\n"),
+            1 => format!("for z in {x}[0..2] {{\nprint(eat_{list}(take {x}));\n{show}(z);\nbreak;\n}}\n"),
+            2 => format!("for z in take {x} {{\n{show}(z);\n}}\n"),
+            3 => format!("print(show_{list}_and({x}[0..2], eat_{list}(take {x})));\n"),
+            4 if ty != BIGS => format!("for z in {x} {{\nlet y = take z;\n{show}(y);\n}}\n"),
+            _ => format!("show_{list}({x}[0..eat_{list}(take {x})]);\n"),
         };
         self.broken.push(text.clone());
         Some(text)
