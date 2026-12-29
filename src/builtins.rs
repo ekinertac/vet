@@ -170,13 +170,27 @@ impl Checker<'_> {
             return self.hole(UNKNOWN, at, inside);
         };
         let mut values = vec![items];
+        let mut index = None;
         if matches!(func, Builtin::Insert | Builtin::Remove) {
-            values.push(self.wanted(args[1], INT));
+            let (i, got) = self.value(args[1], Some(INT));
+            values.push(i);
+            index = Some(got);
         }
         if let (Builtin::Push | Builtin::Insert, Some(value)) = (func, args.last()) {
             let (e, got) = self.value(*value, Some(elem));
-            self.expect_kept(*value, e, got, elem);
             values.push(e);
+            // One report, because a conversion of each argument compiles and does something else.
+            if index == Some(elem) && got == INT && elem != INT {
+                let fix = format!("write `{name}({}, {}, {})`", self.source(args[0]), self.source(args[2]), self.source(args[1]));
+                self.report("C003", format!("`{name}` takes the index before the element"), at, Some(fix));
+                return self.hole(UNKNOWN, at, values);
+            }
+            if let Some(ty) = index {
+                self.expect(args[1], ty, INT);
+            }
+            self.expect_kept(*value, e, got, elem);
+        } else if let Some(ty) = index {
+            self.expect(args[1], ty, INT);
         }
         let ret = match func {
             Builtin::Pop => {
