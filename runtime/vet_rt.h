@@ -1,5 +1,5 @@
-// C runtime of Vet programs: checked arithmetic, buffered output, bug reports, and
-// the large stack with its overflow check.
+// C runtime of Vet programs: checked arithmetic, buffered output, bug reports, memory,
+// the functions of Text, and the large stack with its overflow check.
 //
 // Used by: `src/emit_c.rs`, which puts this whole file in front of the C code it
 // writes. So generated C is one file that needs only Clang.
@@ -7,7 +7,7 @@
 //
 // Constraints:
 // - Results and texts must be the same as in the interpreter: `src/interp.rs` for
-//   the operations, `src/value.rs` for the text of a float.
+//   the operations, `src/value.rs` for the text of a float and of a Text in a report.
 // - No undefined behaviour. A check comes before each operation that could have it.
 // - Names here start with `vet_`. Names of the user start with `v_`, or with `v`
 //   and a digit, so they never meet.
@@ -37,15 +37,19 @@
 // can have a function that always calls itself. Both are legal in Vet.
 #pragma clang diagnostic ignored "-Wunused"
 #pragma clang diagnostic ignored "-Winfinite-recursion"
+// The text of a `vet_str` can be a C literal, which is made of `char`, or the bytes
+// of a Text. Both are bytes, so a cast at each literal would say nothing.
+#pragma clang diagnostic ignored "-Wpointer-sign"
 
 #define VET_INLINE static inline __attribute__((always_inline))
 #define VET_STOP static __attribute__((cold, noinline, noreturn))
 
 // ---------------------------------------------------------------- output
 
-// With a size, because a text literal can hold a zero byte.
+// With a size, because a text literal can hold a zero byte. This is also how a program
+// looks at a Text that another variable owns.
 typedef struct {
-  const char *text;
+  const uint8_t *text;
   size_t size;
 } vet_str;
 
@@ -99,8 +103,9 @@ static void vet_print_text(const char *text, size_t size) {
   if (vet_out_by_line) vet_flush();
 }
 
-// Room for the lowest Int and a line end.
-enum { VET_INT_TEXT = 24, VET_FLOAT_TEXT = 40 };
+// Room for the lowest Int and a line end. A report shows only the first characters of
+// a text, as many as `SHOWN_CHARACTERS` in `src/value.rs`.
+enum { VET_INT_TEXT = 24, VET_FLOAT_TEXT = 40, VET_SHOWN_CHARACTERS = 60 };
 
 // Writes to the end of `buffer`, which has VET_INT_TEXT bytes.
 static vet_str vet_int_text(int64_t n, char *buffer) {
@@ -377,6 +382,123 @@ VET_INLINE bool vet_ge_float(double a, double b) { return a >= b; }
 VET_INLINE bool vet_eq_bool(bool a, bool b) { return a == b; }
 VET_INLINE bool vet_ne_bool(bool a, bool b) { return a != b; }
 
+// ---------------------------------------------------------------- memory
+
+// All memory of a program goes through `vet_alloc` and `vet_free`. With `-DVET_COUNT`
+// they count the blocks that live, and `vet_thread` looks at the count at the end.
+// Apple Clang has no leak sanitizer, so the tests use this. `-DVET_LIMIT=N` refuses
+// blocks of more than N bytes, to test R008.
+#ifdef VET_COUNT
+static int64_t vet_blocks;
+#define VET_BLOCKS(n) (vet_blocks += (n))
+#else
+#define VET_BLOCKS(n) ((void)0)
+#endif
+
+// An empty value points here and never to NULL, because C forbids calculations and
+// `memcpy` with NULL. The alignment is right for elements of each type.
+static _Alignas(16) uint8_t vet_empty[16];
+
+VET_STOP void vet_bug_memory(const vet_site *site) {
+  vet_bug_begin(site->head);
+  vet_bug_end(site->end);
+}
+
+static void *vet_alloc(size_t size, const vet_site *site) {
+  bool refused = size > PTRDIFF_MAX;
+#ifdef VET_LIMIT
+  refused = refused || size > VET_LIMIT;
+#endif
+  void *memory = refused ? NULL : malloc(size);
+  if (VET_RARE(memory == NULL)) vet_bug_memory(site);
+  VET_BLOCKS(1);
+  return memory;
+}
+
+static void vet_free(void *memory) {
+  free(memory);
+  VET_BLOCKS(-1);
+}
+
+// ---------------------------------------------------------------- text
+
+// A Text with its owner. `cap` 0 means that nothing must be freed: the bytes are a
+// literal in the program file, or the text is empty.
+typedef struct {
+  uint8_t *a;
+  int64_t len;
+  int64_t cap;
+} vet_text;
+
+VET_INLINE vet_str vet_look(vet_text t) {
+  return (vet_str){t.a, (size_t)t.len};
+}
+
+// Nothing writes to a text with `cap` 0, so the cast is safe.
+VET_INLINE vet_text vet_literal(const uint8_t *text, int64_t len) {
+  return (vet_text){(uint8_t *)text, len, 0};
+}
+
+static vet_text vet_copy_text(vet_str s, const vet_site *site) {
+  if (s.size == 0) return (vet_text){vet_empty, 0, 0};
+  uint8_t *a = vet_alloc(s.size, site);
+  memcpy(a, s.text, s.size);
+  return (vet_text){a, (int64_t)s.size, (int64_t)s.size};
+}
+
+VET_INLINE void vet_free_text(vet_text t) {
+  if (t.cap != 0) vet_free(t.a);
+}
+
+static vet_text vet_int_to_text(int64_t n, const vet_site *site) {
+  char text[VET_INT_TEXT];
+  return vet_copy_text(vet_int_text(n, text), site);
+}
+
+static vet_text vet_float_to_text(double f, const vet_site *site) {
+  char text[VET_FLOAT_TEXT];
+  return vet_copy_text(vet_float_text(f, text), site);
+}
+
+VET_INLINE vet_text vet_bool_to_text(bool b) {
+  return b ? vet_literal("true", 4) : vet_literal("false", 5);
+}
+
+VET_INLINE bool vet_eq_text(vet_str a, vet_str b) {
+  return a.size == b.size && memcmp(a.text, b.text, a.size) == 0;
+}
+
+static void vet_print_str(vet_str s) {
+  vet_print_text(s.text, s.size);
+  vet_print_text("\n", 1);
+}
+
+// The same text as `quoted_text` in `src/value.rs`.
+static __attribute__((cold)) void vet_err_quoted(vet_str s) {
+  size_t end = 0;
+  for (int shown = 0; end < s.size; end++) {
+    // Each byte that is not the start of a character has the form 10xxxxxx.
+    if ((s.text[end] & 0xC0) != 0x80 && shown++ == VET_SHOWN_CHARACTERS) break;
+  }
+  vet_err("\"", 1);
+  for (size_t i = 0; i < end; i++) {
+    switch (s.text[i]) {
+      case '\n': vet_err("\\n", 2); break;
+      case '\t': vet_err("\\t", 2); break;
+      case '\r': vet_err("\\r", 2); break;
+      case '\\': vet_err("\\\\", 2); break;
+      case '"': vet_err("\\\"", 2); break;
+      default: vet_err(s.text + i, 1);
+    }
+  }
+  vet_err("\"", 1);
+  if (end < s.size) {
+    vet_err(" ... ", 5);
+    vet_err_int((int64_t)(s.size - end));
+    vet_err(" more bytes", 11);
+  }
+}
+
 // ---------------------------------------------------------------- start and stack
 
 // The program runs on a thread with a stack of 1 GiB, as the interpreter does: that
@@ -463,6 +585,15 @@ static void *vet_thread(void *unused) {
   sigaction(SIGBUS, &action, NULL);
   vet_main();
   vet_flush();
+#ifdef VET_COUNT
+  if (vet_blocks != 0) {
+    vet_err("vet: ", 5);
+    vet_err_int(vet_blocks);
+    vet_err(" blocks were not freed\n", 23);
+    vet_err_flush();
+    _exit(102);
+  }
+#endif
   // The address sanitizer frees the signal stack that it finds here.
   sigaltstack(&before, NULL);
   return NULL;
