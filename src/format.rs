@@ -77,7 +77,7 @@ pub fn float_text(f: f64) -> String {
     if s.contains('.') { s } else { format!("{s}.0") }
 }
 
-fn text_lit(s: &str) -> String {
+pub fn text_lit(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -94,7 +94,7 @@ fn text_lit(s: &str) -> String {
 }
 
 /// `'c'`. The lexer made the number from a character, so there always is one.
-fn char_lit(number: u32) -> String {
+pub fn char_lit(number: u32) -> String {
     let mut out = String::from("'");
     match char::from_u32(number) {
         Some('\n') => out.push_str("\\n"),

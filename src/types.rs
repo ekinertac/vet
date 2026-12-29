@@ -26,7 +26,7 @@
 
 use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
-use crate::format::float_text;
+use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
 use crate::own::check_owned;
 use crate::report::Report;
@@ -43,6 +43,8 @@ const MAX_LEVELS: u32 = 200;
 const MAX_INT: u64 = i64::MAX as u64;
 /// The end of the fix for `+` on texts.
 const USE_JOINED: &str = "` and use `joined`";
+/// The fix for an assignment to a byte or a part of a text.
+const NEW_TEXT: &str = "a text changes only as a whole: build the new one with `append` and parts, and assign that";
 
 const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
 
@@ -197,6 +199,12 @@ pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
 }
 
+/// The character of a text that has only one.
+fn one_char(text: &str) -> Option<char> {
+    let mut all = text.chars();
+    all.next().filter(|_| all.next().is_none())
+}
+
 /// Whether the expression is a name, then fields and elements of it.
 fn place_name(ast: &Ast, id: typed::ExprId) -> bool {
     match &ast.exprs[id as usize].kind {
@@ -225,8 +233,13 @@ impl<'a> Checker<'a> {
     /// C001 for a form that the parser knows and no later stage does. Once for each
     /// `what`, because a program that uses lists uses them on many lines.
     fn not_yet(&mut self, what: &str, at: Span) {
+        self.not_yet_but(what, at, None);
+    }
+
+    /// The same, for a form that something else can replace.
+    fn not_yet_but(&mut self, what: &str, at: Span, fix: Option<String>) {
         if self.unknown.insert(format!("not yet {what}")) {
-            self.report("C001", format!("this version of Vet has no {what} yet"), at, None);
+            self.report("C001", format!("this version of Vet has no {what} yet"), at, fix);
         }
     }
 
@@ -901,7 +914,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let mut inside = vec![];
-                let place = self.place(*target, "an assignment to it", &mut inside);
+                let place = self.place(*target, false, &mut inside);
                 let (v, got) = self.value(*value);
                 match place {
                     Some((place, want)) => {
@@ -938,16 +951,17 @@ impl<'a> Checker<'a> {
                 TStmtKind::For { local, start: first, end: last, body, exit_frees: vec![] }
             }
             StmtKind::ForEach { var, items, body } => {
-                self.not_yet("`for` over elements", s.span);
-                let (items, _) = self.value(*items);
-                // A `For` around a hole, so the rules still see the items and the body.
-                let start = self.hole(INT, s.span, vec![items]);
-                let end = self.hole(INT, s.span, vec![]);
+                let (mut over, ty) = self.value(*items);
+                if ty != TEXT {
+                    self.no_loop_over(*items, ty, s.span);
+                    // The rules still see the items and the body.
+                    over = self.hole(UNKNOWN, s.span, vec![over]);
+                }
                 let mark = self.scope.len();
-                let local = self.add_local(var, UNKNOWN, false, Hold::Look, "choose another name");
+                let local = self.add_local(var, if ty == TEXT { INT } else { UNKNOWN }, false, Hold::Look, "choose another name");
                 let body = self.loop_body(body);
                 self.scope.truncate(mark);
-                TStmtKind::For { local, start, end, body, exit_frees: vec![] }
+                TStmtKind::ForEach { local, items: over, body, exit_frees: vec![] }
             }
             StmtKind::Match { scrutinee, arms } => {
                 let (value, ty) = self.scrutinee(*scrutinee);
@@ -986,6 +1000,20 @@ impl<'a> Checker<'a> {
         self.p.stmts.len() as typed::StmtId - 1
     }
 
+    /// The report for `for x in items` on a value that is no text.
+    fn no_loop_over(&mut self, items: typed::ExprId, ty: TyId, at: Span) {
+        if ty == UNKNOWN {
+            return;
+        }
+        if matches!(self.p.types[ty as usize], Ty::Array { .. }) {
+            let fix = format!("loop over `0..len({})` and use the index", self.source(items));
+            return self.not_yet_but("`for` over elements", at, Some(fix));
+        }
+        let message = format!("`for` goes over a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
+        let fix = (ty == INT).then(|| format!("write `0..{}`", self.source(items)));
+        self.report("C003", message, self.span(items), fix);
+    }
+
     fn returned(&mut self, value: Option<typed::ExprId>, span: Span) -> Option<typed::ExprId> {
         let func = &self.p.funcs[self.func];
         let (ret, name) = (func.ret, func.name.clone());
@@ -1006,9 +1034,8 @@ impl<'a> Checker<'a> {
     }
 
     /// The target of an assignment or an `edit`, and its type. `None` after a mistake.
-    /// `change` names what the program does, for a value that is no place. `inside` gets
-    /// every expression in it, for the hole that replaces it then.
-    fn place(&mut self, id: typed::ExprId, change: &str, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
+    /// `inside` gets every expression in it, for the hole that replaces it then.
+    fn place(&mut self, id: typed::ExprId, is_edit: bool, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
         let ast = self.ast;
         let e = &ast.exprs[id as usize];
         let (base, step) = match &e.kind {
@@ -1022,20 +1049,33 @@ impl<'a> Checker<'a> {
                 return Some((Place { local: l, steps: vec![], span: e.span }, self.locals[l as usize].ty));
             }
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
+            // Only for an `edit`: the parser refuses a part as the target of an assignment.
+            ExprKind::Part { .. } => {
+                let part = self.expr(id);
+                inside.push(part);
+                // With another type it has its report already.
+                if self.ty(part) == TEXT {
+                    let text = self.source(id);
+                    let fix = format!("store `copy({text})` in a `var` first, and pass that with `edit`");
+                    self.report("C021", format!("`{text}` is a part of a text, so it cannot change"), e.span, Some(fix));
+                }
+                return None;
+            }
             _ => {
                 inside.push(self.expr(id));
+                let change = if is_edit { "a change of it" } else { "an assignment to it" };
                 self.report("C009", format!("this value is temporary, so {change} has no effect"), e.span, Some("store it in a `var` first".to_string()));
                 return None;
             }
         };
-        let place = self.place(base, change, inside);
+        let place = self.place(base, is_edit, inside);
         let (kind, ty) = match step {
             ExprKind::Index { index, .. } => {
                 // The index is checked also when the base is wrong.
                 let (i, it) = self.value(*index);
                 inside.push(i);
                 self.expect(*index, it, INT);
-                let ty = self.element(base, place.as_ref()?.1)?;
+                let ty = self.element(base, place.as_ref()?.1, Some(NEW_TEXT.to_string()))?;
                 (StepKind::Index(i), ty)
             }
             ExprKind::Field { name, .. } => {
@@ -1082,7 +1122,7 @@ impl<'a> Checker<'a> {
         let fix = if parts.len() == 2 && !reads_target && self.adds_to_itself(lhs, at) {
             format!("write `append(edit {first}, {})`", self.source(rhs))
         } else {
-            let is_place = matches!(self.ast.exprs[parts[0] as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+            let is_place = matches!(self.ast.exprs[parts[0] as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Part { .. });
             let first = if is_place { format!("copy({first})") } else { first };
             let more: String = parts[1..].iter().map(|e| format!(" append(edit joined, {});", self.source(*e))).collect();
             format!("write `var joined = {first};{more}{USE_JOINED}")
@@ -1137,7 +1177,8 @@ impl<'a> Checker<'a> {
             return (e, ty);
         }
         if ty == TEXT {
-            self.not_yet("`match` on a text", self.span(id));
+            let fix = format!("compare with `==`, such as `if {} == \"a\" {{ .. }}`", self.source(id));
+            self.not_yet_but("`match` on a text", self.span(id), Some(fix));
             return (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN);
         }
         let message = format!("`match` works on `Int`, `Bool`, enums and errors, not on `{}`", self.p.type_name(ty));
@@ -1218,8 +1259,21 @@ impl<'a> Checker<'a> {
                 }
                 (TPatternKind::Bool(*b), seen.bools.insert(*b), b.to_string())
             }
-            PatternKind::Char(_) | PatternKind::Text(_) => {
-                self.not_yet(if matches!(pat.kind, PatternKind::Char(_)) { "characters" } else { "`match` on a text" }, at);
+            PatternKind::Char(n) => {
+                if known && subject != Some(INT) {
+                    let message = expected(self, "a character, which is an `Int`");
+                    self.report("C003", message, at, None);
+                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                }
+                (TPatternKind::Int(*n as i64), seen.ints.insert(*n as i64), char_lit(*n))
+            }
+            // On a text, `scrutinee` has reported the whole `match`, and the type is unknown.
+            PatternKind::Text(t) => {
+                if known {
+                    let message = expected(self, "a text");
+                    let fix = one_char(t).filter(|_| subject == Some(INT)).map(|c| format!("write `{}`", char_lit(c as u32)));
+                    self.report("C003", message, at, fix);
+                }
                 return TPattern { kind: TPatternKind::Wildcard, span: at };
             }
             PatternKind::Variant { path, fields } => {
@@ -1350,11 +1404,51 @@ impl<'a> Checker<'a> {
         self.report("C003", message, self.span(id), fix);
     }
 
-    /// How to turn the number `id` into the other number type or into a text.
+    /// Whether the Int is a character or a byte: a literal, the name of a loop over a text,
+    /// or a call of `byte_at`. Only used for reports, so a search is fast enough.
+    fn is_character(&self, id: typed::ExprId) -> bool {
+        match &self.ast.exprs[id as usize].kind {
+            ExprKind::Char(_) => true,
+            ExprKind::Call { callee, .. } => callee.name == "byte_at",
+            ExprKind::Name(n) => self.lookup(n).is_some_and(|l| {
+                let span = self.locals[l as usize].span;
+                self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::ForEach { var, .. } if var.span == span))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The fix for an operator between the Int `number` and the text `text`. Agents write
+    /// `c == "a"`, as in languages where a character is a short text.
+    fn as_character(&self, op: BinOp, number: typed::ExprId, text: typed::ExprId) -> Option<String> {
+        let literal = if let ExprKind::Text(t) = &self.ast.exprs[text as usize].kind { one_char(t) } else { None };
+        let is_character = self.is_character(number);
+        match (literal, &self.ast.exprs[number as usize].kind) {
+            // `+` is meant to join, so the number becomes a text.
+            (Some(_), _) if op == BinOp::Add && !is_character => self.convert(number, INT, TEXT),
+            // One byte is never this character.
+            (Some(c), ExprKind::Call { args, .. }) if is_character && args.len() == 2 && !c.is_ascii() => {
+                let (t, i) = (self.source(args[0]), self.source(args[1]));
+                Some(format!("write `{t}[{i}..{i} + {}] {} {}`", c.len_utf8(), op.symbol(), self.source(text)))
+            }
+            (Some(c), _) => Some(format!("write `{}`", char_lit(c as u32))),
+            (None, _) if is_character && op != BinOp::Add => Some("compare it with one character, such as `'a'`".to_string()),
+            _ => self.convert(number, INT, TEXT),
+        }
+    }
+
+    /// How to turn the number `id` into the other number type or into a text, or a text of
+    /// one character into its number.
     fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
             // The function must change a place of the right type.
             (_, _, ExprKind::Edit(_)) => None,
+            (TEXT, INT, ExprKind::Text(t)) => one_char(t).map(|c| format!("write `{}`", char_lit(c as u32))),
+            (INT, TEXT, ExprKind::Char(n)) => char::from_u32(*n).map(|c| format!("write `{}`", text_lit(&c.to_string()))),
+            // `to_text` would give the text of the number.
+            (INT, TEXT, _) if self.is_character(id) => {
+                Some(format!("`{}` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`", self.source(id)))
+            }
             (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
             (INT, FLOAT, _) => Some(format!("write `to_float({})`", self.label(id))),
             // Below 2^53 each whole Float is exactly that Int.
@@ -1392,10 +1486,7 @@ impl<'a> Checker<'a> {
             ExprKind::Bool(b) => self.add(TExprKind::Bool(*b), BOOL, at),
             ExprKind::Text(t) => self.add(TExprKind::Text(t.clone()), TEXT, at),
             ExprKind::Name(n) => self.name(n, at),
-            ExprKind::Char(_) => {
-                self.not_yet("characters", at);
-                self.hole(INT, at, vec![])
-            }
+            ExprKind::Char(n) => self.add(TExprKind::Int(*n as i64), INT, at),
             ExprKind::Take(x) => {
                 let (e, ty) = self.value(*x);
                 if self.p.is_owned(ty) && matches!(self.part, Part::Requires | Part::Ensures) {
@@ -1414,15 +1505,21 @@ impl<'a> Checker<'a> {
                 self.hole(UNKNOWN, at, inside)
             }
             ExprKind::Part { base, from, to } => {
-                self.not_yet("parts such as `x[a..b]`", at);
-                let (b, _) = self.value(*base);
-                let mut inside = vec![b];
-                for end in [from, to] {
-                    let (e, ty) = self.value(*end);
-                    self.expect(*end, ty, INT);
-                    inside.push(e);
+                let (b, ty) = self.value(*base);
+                if ty != UNKNOWN && matches!(self.p.types[ty as usize], Ty::Array { .. }) {
+                    self.not_yet("parts of arrays", at);
+                } else if !matches!(ty, TEXT | UNKNOWN) {
+                    self.report("C003", format!("only a text has parts, found `{}`", self.p.type_name(ty)), self.span(*base), None);
                 }
-                self.hole(UNKNOWN, at, inside)
+                let [from, to] = [from, to].map(|end| {
+                    let (e, got) = self.value(*end);
+                    self.expect(*end, got, INT);
+                    e
+                });
+                if ty != TEXT {
+                    return self.hole(UNKNOWN, at, vec![b, from, to]);
+                }
+                self.add(TExprKind::Part { base: b, from, to }, TEXT, at)
             }
             // The parser puts it only before a `.`, and `Field` handles it there.
             ExprKind::TypedName { name, .. } => self.name(&name.name, at),
@@ -1477,7 +1574,11 @@ impl<'a> Checker<'a> {
                 let (b, t) = self.value(*base);
                 let (i, it) = self.value(*index);
                 self.expect(*index, it, INT);
-                match self.element(*base, t) {
+                let for_text = (t == TEXT).then(|| {
+                    let (x, n) = (self.source(*base), self.source(*index));
+                    format!("write `byte_at({x}, {n})` for a byte, or `{x}[{n}..{n} + 1]` for a part")
+                });
+                match self.element(*base, t, for_text) {
                     Some(ty) => self.add(TExprKind::Index { base: b, index: i }, ty, at),
                     None => self.hole(UNKNOWN, at, vec![b, i]),
                 }
@@ -1538,7 +1639,7 @@ impl<'a> Checker<'a> {
             }
             Part::Body => {
                 let mut inside = vec![];
-                match self.place(x, "a change of it", &mut inside) {
+                match self.place(x, true, &mut inside) {
                     Some((place, ty)) => self.add(TExprKind::Edit { place, init: None }, ty, at),
                     None => self.hole(UNKNOWN, at, inside),
                 }
@@ -1655,14 +1756,16 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn element(&mut self, base: typed::ExprId, ty: TyId) -> Option<TyId> {
+    /// The type of the elements of `base`. `for_text` is the fix for an index on a text.
+    fn element(&mut self, base: typed::ExprId, ty: TyId, for_text: Option<String>) -> Option<TyId> {
         if ty == UNKNOWN {
             return None;
         }
         if let Ty::Array { elem, .. } = self.p.types[ty as usize] {
             return Some(elem);
         }
-        self.report("C003", format!("only an array has elements, found `{}`", self.p.type_name(ty)), self.span(base), None);
+        let fix = for_text.filter(|_| ty == TEXT);
+        self.report("C003", format!("only an array has elements, found `{}`", self.p.type_name(ty)), self.span(base), fix);
         None
     }
 
@@ -1810,6 +1913,8 @@ impl<'a> Checker<'a> {
                 // `%` works only on `Int`, so here the `Float` side changes.
                 (INT, _) if op == BinOp::Rem => self.convert(rhs, rt, INT),
                 (_, INT) if op == BinOp::Rem => self.convert(lhs, lt, INT),
+                (INT, TEXT) => self.as_character(op, lhs, rhs),
+                (TEXT, INT) => self.as_character(op, rhs, lhs),
                 (INT, _) => self.convert(lhs, INT, rt),
                 (_, INT) => self.convert(rhs, INT, lt),
                 _ => None,

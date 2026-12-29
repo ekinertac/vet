@@ -585,6 +585,66 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 _ => format!("check `{divisor} != 0` before the division"),
             })
         }
+        "R003" | "R007" if text_access(p, report.at).is_some() => {
+            let (base, ends) = text_access(p, report.at)?;
+            // Before the statement, `(take t)[0..n]` is still `t[0..n]`.
+            let whole = if let TExprKind::Take(x) = p.exprs[base as usize].kind { x } else { base };
+            let len = format!("len({})", text(whole));
+            if p.makes_value(base) && whole == base && !is_constant(p, base) {
+                let then = if report.code == "R003" { "check the length of that text" } else { "cut it only at the start of a character" };
+                return Some(advise(&[base], &[], quoted(&[base]), String::new(), then.to_string()));
+            }
+            let limits = text_limits(&ends.iter().map(|e| text(*e)).collect::<Vec<_>>(), &len);
+            if report.code == "R007" {
+                // The first bad end stopped the program.
+                let byte = report.message.split(' ').nth(1)?;
+                let is_bad = |e: &&ExprId| text(**e) == byte || report.values.iter().any(|(n, v)| *n == text(**e) && v == byte);
+                let bad = *ends.iter().find(is_bad)?;
+                let end = text(bad);
+                let inside = |at: &str| format!("{at} < {len} && byte_at({}, {at}) / 64 == 2", text(whole));
+                let store = to_store(p, &[base, bad]);
+                if !store.is_empty() {
+                    let with = format!("move it to the start of a character: add 1 to it while it is less than `{len}` and its byte divided by 64 is 2");
+                    return Some(advise(&store, &[bad], quoted(&store), with, format!("move `{end}` to the start of a character")));
+                }
+                return Some(match place {
+                    Place::Body => format!("move the end to the start of a character: write `var at = {end}; while {} {{ at = at + 1; }}`, and cut at `at`", inside("at")),
+                    Place::Contract => format!("a clause cannot search the start of a character, so check bytes with `byte_at`, or first check `!({})`", inside(&end)),
+                    Place::Example => "cut the text at the start of a character".to_string(),
+                });
+            }
+            let Some(limits) = limits else {
+                // `t[0..-1]` and `byte_at(t, -1)` count from the end in other languages.
+                let back = ends.iter().rev().map(|e| text(*e)).find(|e| e.starts_with('-'));
+                return Some(match back {
+                    Some(n) => format!("write `{len} - {}` to count from the end", &n[1..]),
+                    None => "correct the ends: the start must not be after the end".to_string(),
+                });
+            };
+            let found: Vec<ExprId> = ends.iter().copied().filter(|e| !is_constant(p, *e) && text(*e) != len).collect();
+            if let Some(text) = disagree(&found, &format!("`{limits}` must hold here"), "correct the calculation") {
+                return Some(text);
+            }
+            let mut checked = vec![base];
+            checked.extend(&ends);
+            let store = to_store(p, &checked);
+            if !store.is_empty() {
+                let with = match ends.len() {
+                    1 => format!("check that the index is from 0 to `{len} - 1`"),
+                    _ => format!("check that 0, the start, the end and `{len}` are in this order"),
+                };
+                return Some(advise(&store, &checked, quoted(&store), with, format!("check `{limits}`")));
+            }
+            // As for an array: a calculated end can be wrong itself.
+            let is_plain = (is_constant(p, whole) || is_param_path(p, func, whole)) && found.iter().all(|e| is_param_path(p, func, *e)) && may_help(&checked);
+            Some(match place {
+                Place::Body if is_plain => format!("add `requires {limits}` to `{name}`, or check it before this access"),
+                Place::Contract if is_plain => format!("add `requires {limits}` above this clause"),
+                Place::Contract => format!("check `{limits}` before it in this clause, with `&&` or `||`"),
+                Place::Example => format!("correct the example so that `{limits}` holds"),
+                Place::Body => format!("check `{limits}` before this access"),
+            })
+        }
         "R003" => {
             let (index, len) = indexed(p, report.at)?;
             let (i, last) = (text(index), len - 1);
@@ -766,6 +826,41 @@ impl Place {
     }
 }
 
+/// The text of a part or a `byte_at` at this position, and its ends or its index.
+fn text_access(p: &Program, at: Span) -> Option<(ExprId, Vec<ExprId>)> {
+    p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
+        TExprKind::Part { base, from, to } => Some((*base, vec![*from, *to])),
+        TExprKind::Builtin { func: Builtin::ByteAt, args } => Some((args[0], vec![args[1]])),
+        _ => None,
+    })
+}
+
+/// The condition for an access that `text_access` found, without what is always true.
+/// `None` if numbers in the source already break it.
+fn text_limits(ends: &[String], len: &str) -> Option<String> {
+    let number = |e: &String| e.parse::<i64>().ok();
+    let mut limits = vec![];
+    match number(&ends[0]) {
+        None => limits.push(format!("{} >= 0", ends[0])),
+        Some(n) if n < 0 => return None,
+        _ => {}
+    }
+    if let [from, to] = ends {
+        match (number(from), number(to)) {
+            (Some(a), Some(b)) if a > b => return None,
+            (Some(_), Some(_)) => {}
+            (_, Some(b)) if b < 0 => return None,
+            _ => limits.push(format!("{from} <= {to}")),
+        }
+        if to != len {
+            limits.push(format!("{to} <= {len}"));
+        }
+    } else {
+        limits.push(format!("{} < {len}", ends[0]));
+    }
+    Some(limits.join(" && "))
+}
+
 /// The index expression and the array length of an access.
 fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     let len = |ty: TyId| if let Ty::Array { len, .. } = p.types[ty as usize] { Some(len) } else { None };
@@ -903,14 +998,14 @@ fn is_constant(p: &Program, e: ExprId) -> bool {
 }
 
 /// True for an expression that `requires` can hold with the same value: only
-/// parameters that never change, and plain operations. An index, a division or
-/// `to_int` is not plain. The body may check it first, and in `requires` it would
+/// parameters that never change, and plain operations. An index, a part, a division,
+/// `byte_at` or `to_int` is not plain. The body may check it first, and in `requires` it would
 /// be a new bug.
 fn from_params(p: &Program, func: &Func, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
         TExprKind::Local(l) => is_fixed_param(func, *l),
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Text(_) => true,
-        TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. } | TExprKind::Builtin { func: Builtin::ToInt, .. } => false,
+        TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. } | TExprKind::Builtin { func: Builtin::ToInt | Builtin::ByteAt, .. } => false,
         TExprKind::Field { .. } | TExprKind::Unary { .. } | TExprKind::Binary { .. } | TExprKind::Builtin { .. } => {
             children(p, e).into_iter().all(|c| from_params(p, func, c))
         }

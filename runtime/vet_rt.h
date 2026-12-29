@@ -514,6 +514,97 @@ VET_INLINE int64_t vet_len_text(vet_str s) {
   return (int64_t)s.size;
 }
 
+// The fixed parts of the report of `t[from..to]` or `byte_at(t, from)`. Both can stop for
+// more than one reason, and all messages have numbers, so the messages are here. `at` is
+// the line with the place. `from`, `to` and `len` are the starts of value lines, as in
+// `vet_site`, and empty for a line that the report does not have.
+typedef struct {
+  vet_str at, from, to, len, end;
+} vet_text_site;
+
+static __attribute__((cold)) void vet_err_line(vet_str name, int64_t n) {
+  if (name.size == 0) return;
+  vet_err_str(name);
+  vet_err_int(n);
+  vet_err("\n", 1);
+}
+
+static __attribute__((cold)) void vet_err_outside(vet_str t, const vet_text_site *site) {
+  vet_err(" is outside a text of length ", 29);
+  vet_err_int((int64_t)t.size);
+  vet_err("\n", 1);
+  vet_err_str(site->at);
+}
+
+VET_STOP void vet_bug_part(vet_str t, int64_t from, int64_t to, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: part ", 17});
+  vet_err_int(from);
+  vet_err("..", 2);
+  vet_err_int(to);
+  vet_err_outside(t, site);
+  vet_err_line(site->from, from);
+  vet_err_line(site->to, to);
+  vet_err_line(site->len, (int64_t)t.size);
+  vet_bug_end(site->end);
+}
+
+VET_STOP void vet_bug_byte(vet_str t, int64_t index, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: index ", 18});
+  vet_err_int(index);
+  vet_err_outside(t, site);
+  vet_err_line(site->from, index);
+  vet_err_line(site->len, (int64_t)t.size);
+  vet_bug_end(site->end);
+}
+
+VET_STOP void vet_bug_cut(int64_t at, vet_str name, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R007: byte ", 17});
+  vet_err_int(at);
+  vet_err(" is inside a character, so the text cannot be cut there\n", 56);
+  vet_err_str(site->at);
+  vet_err_line(name, at);
+  vet_bug_end(site->end);
+}
+
+// Whether byte `at`, from 0 to the size, is in the middle of a character. Each byte that
+// is not the start of a character has the form 10xxxxxx.
+VET_INLINE bool vet_is_inside(vet_str t, int64_t at) {
+  return (size_t)at < t.size && (t.text[at] & 0xC0) == 0x80;
+}
+
+// `t[from..to]`: a look at some bytes of `t`, valid as long as the look `t` is.
+VET_INLINE vet_str vet_part(vet_str t, int64_t from, int64_t to, const vet_text_site *site) {
+  if (VET_RARE(from < 0 || from > to || to > (int64_t)t.size)) vet_bug_part(t, from, to, site);
+  if (VET_RARE(vet_is_inside(t, from))) vet_bug_cut(from, site->from, site);
+  if (VET_RARE(vet_is_inside(t, to))) vet_bug_cut(to, site->to, site);
+  return (vet_str){t.text + from, (size_t)(to - from)};
+}
+
+VET_INLINE int64_t vet_byte_at(vet_str t, int64_t index, const vet_text_site *site) {
+  if (VET_RARE((uint64_t)index >= t.size)) vet_bug_byte(t, index, site);
+  return t.text[index];
+}
+
+// The number of the character that starts at `*at`, which moves behind it. A Text is
+// always valid UTF-8, so the first byte tells how many follow.
+VET_INLINE int64_t vet_next_char(vet_str t, int64_t *at) {
+  const uint8_t *c = t.text + *at;
+  if (c[0] < 0x80) {
+    *at += 1;
+    return c[0];
+  }
+  if (c[0] < 0xE0) {
+    *at += 2;
+    return (c[0] & 0x1F) << 6 | (c[1] & 0x3F);
+  }
+  if (c[0] < 0xF0) {
+    *at += 3;
+    return (c[0] & 0x0F) << 12 | (c[1] & 0x3F) << 6 | (c[2] & 0x3F);
+  }
+  *at += 4;
+  return (c[0] & 0x07) << 18 | (c[1] & 0x3F) << 12 | (c[2] & 0x3F) << 6 | (c[3] & 0x3F);
+}
+
 static void vet_print_str(vet_str s) {
   vet_print_text(s.text, s.size);
   vet_print_text("\n", 1);

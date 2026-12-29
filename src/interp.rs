@@ -193,6 +193,9 @@ enum Task<'a> {
     /// Both ends of the range of a `for` are known.
     For(StmtId),
     Next { stmt: StmtId, next: i64, end: i64 },
+    /// Start the round of a `for` over a text with the character at byte `at`. The text
+    /// stays the last value until the loop ends.
+    NextChar { stmt: StmtId, at: u32 },
     Match(StmtId),
     Return(StmtId),
     Fail(StmtId),
@@ -506,6 +509,21 @@ impl<'a> Machine<'a, '_> {
                 }
                 Ok(())
             }
+            Task::NextChar { stmt, at } => {
+                let TStmtKind::ForEach { local, items, body, exit_frees } = self.stmt(stmt) else { unreachable!("only a `for` over a text") };
+                let Some(Value::Text(text, _)) = self.values.last() else { unreachable!("the text of the loop is the last value") };
+                let Some(c) = text.as_str()[at as usize..].chars().next() else {
+                    self.pop();
+                    self.free(exit_frees);
+                    return Ok(());
+                };
+                self.spend(1)?;
+                let slot = self.slot(*local);
+                self.slots[slot] = Value::Int(c as i64, self.origin(self.expr(*items).span));
+                self.tasks.push(Task::NextChar { stmt, at: at + c.len_utf8() as u32 });
+                self.tasks.push(Task::Block(body));
+                Ok(())
+            }
             Task::Match(s) => {
                 let TStmtKind::Match { scrutinee, arms } = self.stmt(s) else { unreachable!("only a `match`") };
                 let mut value = self.pop();
@@ -559,6 +577,10 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::For(id));
                 self.eval_all([*start, *end].into_iter());
             }
+            TStmtKind::ForEach { items, .. } => {
+                self.tasks.push(Task::NextChar { stmt: id, at: 0 });
+                self.tasks.push(Task::Eval(*items));
+            }
             TStmtKind::Match { scrutinee, .. } => {
                 self.tasks.push(Task::Match(id));
                 self.tasks.push(Task::Eval(*scrutinee));
@@ -573,10 +595,20 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Eval(*value));
             }
             TStmtKind::Free(paths) => self.free(paths),
-            // Only the blocks inside the loop lie above its task.
-            TStmtKind::Break => while !matches!(self.tasks.pop(), Some(Task::While(_) | Task::Next { .. })) {},
+            // Only the blocks inside the loop lie above its task, and no value of them is left.
+            TStmtKind::Break => loop {
+                match self.tasks.pop() {
+                    Some(Task::While(_) | Task::Next { .. }) => break,
+                    Some(Task::NextChar { .. }) => {
+                        let text = self.pop();
+                        debug_assert!(matches!(text, Value::Text(..)), "the text of the loop is the last value");
+                        break;
+                    }
+                    _ => {}
+                }
+            },
             TStmtKind::Continue => {
-                while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. })) {
+                while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. } | Task::NextChar { .. })) {
                     self.tasks.pop();
                 }
             }
@@ -837,6 +869,10 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Apply(id));
                 self.eval_all(items.iter().copied());
             }
+            TExprKind::Part { base, from, to } => {
+                self.tasks.push(Task::Apply(id));
+                self.eval_all([*base, *from, *to].into_iter());
+            }
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => {
                 self.spend(fields.len() as u64 / COPY_PER_STEP)?;
                 self.tasks.push(Task::Apply(id));
@@ -921,7 +957,16 @@ impl<'a> Machine<'a, '_> {
                 let a = self.pop();
                 return self.binary(id, *op, (*lhs, a), (*rhs, b));
             }
+            TExprKind::Part { base, from, to } => {
+                let [end, start] = [self.pop(), self.pop()];
+                let Value::Text(text, made) = self.pop() else { unreachable!("only a text has parts") };
+                self.part_of_text(id, *base, &text, made, [(*from, start), (*to, end)])?
+            }
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
+                (Builtin::ByteAt, index) => {
+                    let Value::Text(text, _) = self.pop() else { unreachable!("the first argument is a text") };
+                    self.byte_at(id, args, &text, index)?
+                }
                 (Builtin::Append, Value::Text(more, _)) => {
                     self.append(args[0], more.as_str(), origin)?;
                     Value::Unit
@@ -968,6 +1013,50 @@ impl<'a> Machine<'a, '_> {
         };
         self.values.push(value);
         Ok(())
+    }
+
+    /// `base[from..to]`. The range is checked first, then both cuts. The part looks into
+    /// `text` and keeps its origin.
+    fn part_of_text(&self, id: ExprId, base: ExprId, text: &Chars, made: Origin, ends: [(ExprId, Value); 2]) -> Result<Value, Box<Outcome>> {
+        let (all, at) = (text.as_str(), self.expr(id).span);
+        let [(from, start), (to, end)] = [&ends[0], &ends[1]].map(|(_, v)| match v {
+            Value::Int(n, made) => (*n, *made),
+            other => unreachable!("an end is an Int: {other:?}"),
+        });
+        if from < 0 || from > to || to > all.len() as i64 {
+            let (mut values, _) = self.operands(&ends);
+            self.add_length(&mut values, base, all.len());
+            // The end that is too large, or the start that is wrong or behind the end.
+            let wrong = if to > all.len() as i64 { end } else { start };
+            return Err(self.bug("R003", format!("part {from}..{to} is outside a text of length {}", all.len()), at, values, Some(wrong)));
+        }
+        for ((n, origin), end) in [(from, start), (to, end)].into_iter().zip(ends) {
+            if !all.is_char_boundary(n as usize) {
+                let (values, _) = self.operands(&[end]);
+                return Err(self.bug("R007", format!("byte {n} is inside a character, so the text cannot be cut there"), at, values, Some(origin)));
+            }
+        }
+        Ok(Value::Text(text.part(from as usize, to as usize), made))
+    }
+
+    fn byte_at(&self, id: ExprId, args: &[ExprId], text: &Chars, index: Value) -> Result<Value, Box<Outcome>> {
+        let Value::Int(i, made) = index else { unreachable!("an index is an Int: {index:?}") };
+        let all = text.as_str().as_bytes();
+        if let Some(byte) = usize::try_from(i).ok().and_then(|i| all.get(i)) {
+            return Ok(Value::Int(*byte as i64, self.origin(self.expr(id).span)));
+        }
+        let (mut values, _) = self.operands(&[(args[1], index)]);
+        self.add_length(&mut values, args[0], all.len());
+        Err(self.bug("R003", format!("index {i} is outside a text of length {}", all.len()), self.expr(id).span, values, Some(made)))
+    }
+
+    /// The line for the length of the text `of`, which an index or a part missed.
+    fn add_length(&self, values: &mut Vec<(String, String)>, of: ExprId, len: usize) {
+        let name = format!("len({})", self.text(self.expr(of).span));
+        // In `t[0..len(t)]` an end can have the same name.
+        if values.iter().all(|(n, _)| *n != name) {
+            values.push((name, len.to_string()));
+        }
     }
 
     /// `append`: the indexes of the place that the first argument edits are the last values.

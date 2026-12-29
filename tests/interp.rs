@@ -519,6 +519,16 @@ fn a_large_copy_costs_steps() {
     assert!(matches!(run_with(text, "f", vec![], 100_000).0, Outcome::Done(Value::Unit)));
 }
 
+/// One step for each character and not for each byte, so the limit counts rounds.
+#[test]
+fn a_round_over_a_text_costs_one_step() {
+    let needs = |text: &str| {
+        let code = format!("fn f() {{\n  for c in \"{text}\" {{\n  }}\n}}\n");
+        (0..100).find(|steps| matches!(run_with(&code, "f", vec![], *steps).0, Outcome::Done(_))).expect("few steps are enough")
+    };
+    assert_eq!([needs("a"), needs("abcde"), needs("é€😀ab")].map(|n| n - needs("")), [1, 5, 5]);
+}
+
 /// A function that adds to a field of its caller works on the text itself. With a copy
 /// for each call, the steps and the time would grow with the square of the rounds. The
 /// time is only compared in `--release`, because other tests run at the same time.

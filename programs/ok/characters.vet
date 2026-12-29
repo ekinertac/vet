@@ -1,0 +1,188 @@
+// Parts of a text and characters: a reader for lines such as `size = 40`, and texts whose
+// characters have 1 to 4 bytes. A part only looks at its text, so `copy` keeps one.
+
+error ReadError {
+  NoName,
+  NoNumber { at: Int },
+}
+
+struct Setting {
+  name: Text,
+  size: Int,
+}
+
+fn is_inside(read t: Text, at: Int) -> Bool
+  example is_inside("é", 0) == false
+  example is_inside("é", 1)
+  example is_inside("é", 2) == false
+{
+  return at >= 0 && at < len(t) && byte_at(t, at) / 64 == 2;
+}
+
+fn width(c: Int) -> Int
+  example width('a') == 1
+  example width('é') == 2
+  example width('€') == 3
+  example width('😀') == 4
+{
+  if c < 128 {
+    return 1;
+  }
+  if c < 2048 {
+    return 2;
+  }
+  if c < 65536 {
+    return 3;
+  }
+  return 4;
+}
+
+fn starts(read t: Text, read with: Text) -> Bool
+  example starts("a€b", "a€")
+  example starts("€", "a") == false
+{
+  if len(with) > len(t) || is_inside(t, len(with)) {
+    return false;
+  }
+  return t[0..len(with)] == with;
+}
+
+// The first place where the text has the byte `c`, or its length.
+fn find(read t: Text, c: Int) -> Int
+  ensures result >= 0 && result <= len(t)
+{
+  for i in 0..len(t) {
+    if byte_at(t, i) == c {
+      return i;
+    }
+  }
+  return len(t);
+}
+
+fn trimmed(read t: Text) -> Text
+  ensures len(result) == 0 || byte_at(result, 0) != ' ' && byte_at(result, len(result) - 1) != ' '
+{
+  var from = 0;
+  var to = len(t);
+  while from < to && byte_at(t, from) == ' ' {
+    from = from + 1;
+  }
+  while from < to && byte_at(t, to - 1) == ' ' {
+    to = to - 1;
+  }
+  return copy(t[from..to]);
+}
+
+fn number(read digits: Text) -> Int
+  errors ReadError
+{
+  var n = 0;
+  var at = 0;
+  for c in digits {
+    if c < '0' || c > '9' || at == 9 {
+      fail ReadError.NoNumber { at: at };
+    }
+    n = n * 10 + (c - '0');
+    at = at + 1;
+  }
+  if at == 0 {
+    fail ReadError.NoNumber { at: 0 };
+  }
+  return n;
+}
+
+fn setting(read line: Text) -> Setting
+  errors ReadError
+{
+  let middle = find(line, '=');
+  let name = trimmed(line[0..middle]);
+  if len(name) == 0 || middle == len(line) {
+    fail ReadError.NoName;
+  }
+  return Setting { name: take name, size: number(trimmed(line[middle + 1..len(line)]))? };
+}
+
+fn report(read line: Text)
+  effects Console
+{
+  let found = setting(line) catch {
+    ReadError.NoName => Setting { name: "no name", size: -1 },
+    ReadError.NoNumber { at } => Setting { name: "no number", size: at },
+  };
+  print(found.name);
+  print(found.size);
+}
+
+fn reversed(read t: Text) -> Text
+  ensures len(result) == len(t)
+  example reversed("aé€😀") == "😀€éa"
+{
+  var out = "";
+  var at = 0;
+  for c in t {
+    let next = at + width(c);
+    var head = copy(t[at..next]);
+    append(edit head, out);
+    out = take head;
+    at = next;
+  }
+  return take out;
+}
+
+fn plain(read t: Text) -> Text
+  example plain("é, \n") == "e, /"
+{
+  var out = "";
+  var at = 0;
+  for c in t {
+    let next = at + width(c);
+    match c {
+      'é' => {
+        append(edit out, "e");
+      }
+      '\n' => {
+        append(edit out, "/");
+      }
+      _ => {
+        append(edit out, t[at..next]);
+      }
+    }
+    at = next;
+  }
+  return take out;
+}
+
+pub fn main()
+  effects Console
+{
+  let text = "size = 40\ncafé = 7\n = 3\nprice € = 4x\nlast=123";
+  var from = 0;
+  while from < len(text) {
+    let end = from + find(text[from..len(text)], '\n');
+    report(text[from..end]);
+    from = end + 1;
+  }
+
+  let mixed = "aé€😀";
+  print(len(mixed));
+  for c in mixed {
+    print(c);
+  }
+  print(mixed[1..6]);
+  print(mixed[3..6] == "€");
+  print(len(mixed[10..10]));
+  print(reversed(mixed));
+  print(plain("né\n😀"));
+  print(starts(mixed, mixed[0..3]));
+  print(starts(mixed[1..3], "a"));
+
+  // The loop has its own text, so the variable can change.
+  var grown = "ab";
+  for c in copy(grown) {
+    append(edit grown, to_text(c));
+  }
+  print(grown);
+  for c in to_text(-5) {
+    print(c == '-');
+  }
+}

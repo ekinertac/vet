@@ -400,6 +400,45 @@ fn a_fix_for_an_overlap_keeps_when_a_part_runs() {
             "store `copy(t)` in a `let` inside an `if`, so that it runs only when it runs now".to_string(),
             "if ok {\n    let old = copy(t);\n    if grew(old, grow(edit t)) {\n      k = 1;\n    }\n  }",
         ),
+        // The end of a part changes the text.
+        (
+            "f(true) == 45",
+            "while len(t[0..grow(edit t)]) < 5 {\n    k = k + 1;\n  }".to_string(),
+            format!("use `while true {{`, store {inner} in a `let` at the start of the body, and `break` when the condition is false"),
+            "while true {\n    let size = grow(edit t);\n    if len(t[0..size]) >= 5 {\n      break;\n    }\n    k = k + 1;\n  }",
+        ),
+        (
+            "f(true) == 0; f(false) == 11",
+            format!("if ok {{\n    k = 0;\n  }} else if t[0..grow(edit t)] == \"x\" {{\n{tail}"),
+            format!("write `else {{ if .. }}`, and store {inner} in a `let` inside that `else`"),
+            "if ok {\n    k = 0;\n  } else {\n    let size = grow(edit t);\n    if t[0..size] == \"x\" {\n      k = 1;\n    }\n  }",
+        ),
+        (
+            "f(true) == 11; f(false) == 0",
+            format!("if ok && t[0..grow(edit t)] == \"x\" {{\n{tail}"),
+            format!("store {inner} in a `let` inside an `if`, so that it runs only when it runs now"),
+            "if ok {\n    let size = grow(edit t);\n    if t[0..size] == \"x\" {\n      k = 1;\n    }\n  }",
+        ),
+        // The header of a `for` runs once.
+        (
+            "f(true) == 11",
+            "for c in t[0..grow(edit t)] {\n    k = k + 1;\n  }".to_string(),
+            format!("store {inner} in a `let` first"),
+            "let size = grow(edit t);\n  for c in t[0..size] {\n    k = k + 1;\n  }",
+        ),
+        (
+            "f(true) == 11; f(false) == 0",
+            "for c in t[0..match ok { true => grow(edit t), false => 0 }] {\n    k = k + 1;\n  }".to_string(),
+            format!("store {inner} in a `let` inside an `if`, so that it runs only when it runs now"),
+            "var end = 0;\n  if ok {\n    let size = grow(edit t);\n    end = size;\n  }\n  for c in t[0..end] {\n    k = k + 1;\n  }",
+        ),
+        // The part itself is stored: only its bytes are copied.
+        (
+            "f(true) == 21",
+            "append(edit t, \"é\");\n  if grew(t[0..2], grow(edit t)) {\n    k = 2;\n  }\n  t = copy(t[0..0]);\n  append(edit t, \"a\");".to_string(),
+            "store `copy(t[0..2])` in a `let` first".to_string(),
+            "append(edit t, \"é\");\n  let old = copy(t[0..2]);\n  if grew(old, grow(edit t)) {\n    k = 2;\n  }\n  t = copy(t[0..0]);\n  append(edit t, \"a\");",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -440,8 +479,151 @@ fn a_fix_for_plus_on_texts_works() {
             assert_has(&check(&format!("plus-fixed-{i}"), &program(fixed)), 0, &["no problems"]);
         }
     }
+    // A part is a place too, so it is copied, and it is no reason for `append` to itself.
+    for (i, (body, fix, fixed)) in [
+        ("s = a[0..1] + \"b\" + \"xab\";", "write `var joined = copy(a[0..1]); append(edit joined, \"b\"); append(edit joined, \"xab\");` and use `joined`", "var joined = copy(a[0..1]);\n  append(edit joined, \"b\");\n  append(edit joined, \"xab\");\n  s = take joined;"),
+        ("append(edit s, \"x\");\n  s = s + s[0..2];", "write `var joined = copy(s); append(edit joined, s[0..2]);` and use `joined`", "append(edit s, \"x\");\n  var joined = copy(s);\n  append(edit joined, s[0..2]);\n  s = take joined;"),
+        ("append(edit s, \"x\");\n  s = s + a[0..2];", "write `append(edit s, a[0..2])`", "append(edit s, \"x\");\n  append(edit s, a[0..2]);"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check(&format!("plus-part-{i}"), &program(body));
+        assert_has(&r, 1, &[plus, &format!("  fix       {fix}\n")]);
+        let fixed = check(&format!("plus-part-fixed-{i}"), &program(fixed).replace("(read a: Text) -> Text\n", "(read a: Text) -> Text\n  requires len(a) == 2 && byte_at(a, 1) / 64 == 1 && byte_at(a, 0) / 64 < 2\n"));
+        assert_has(&fixed, 0, &["no problems"]);
+    }
     let twice = "fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abab\"\n{\n  var s = copy(a);\n  var joined = copy(s);\n  append(edit joined, s);\n  s = take joined;\n  return take s;\n}\n";
     assert_has(&check("plus-twice", twice), 0, &["no problems"]);
+}
+
+/// Bugs of parts and of `byte_at`. Each row has the function with the bug, the fix, and the
+/// function after a reader has followed it, which has no problems.
+#[test]
+fn a_fix_for_a_part_of_a_text_works() {
+    let tools = "fn bump(edit n: Int) -> Int {\n  if n > 90 || n < 0 {\n    n = 0;\n  }\n  n = n + 1;\n  return n;\n}\nfn grow(edit t: Text) -> Int {\n  append(edit t, \"x\");\n  return 1;\n}\nfn make(n: Int) -> Text {\n  return to_text(n);\n}\n";
+    let border = "while at < len(t) && byte_at(t, at) / 64 == 2 { at = at + 1; }";
+    for (i, (program, code, fix, fixed)) in [
+        (
+            "fn f(read t: Text) -> Int {\n  return byte_at(t, 0);\n}\n",
+            "R003",
+            "add `requires 0 < len(t)` to `f`, or check it before this access".to_string(),
+            "fn f(read t: Text) -> Int\n  requires 0 < len(t)\n{\n  return byte_at(t, 0);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text, i: Int) -> Int {\n  return byte_at(t, i);\n}\n",
+            "R003",
+            "add `requires i >= 0 && i < len(t)` to `f`, or check it before this access".to_string(),
+            "fn f(read t: Text, i: Int) -> Int\n  requires i >= 0 && i < len(t)\n{\n  return byte_at(t, i);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text, i: Int) -> Int {\n  let k = i / 2;\n  return byte_at(t, k);\n}\n",
+            "R003",
+            "check `k >= 0 && k < len(t)` before this access".to_string(),
+            "fn f(read t: Text, i: Int) -> Int {\n  let k = i / 2;\n  if k >= 0 && k < len(t) {\n    return byte_at(t, k);\n  }\n  return 0;\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Int {\n  return byte_at(t, -1);\n}\n",
+            "R003",
+            "write `len(t) - 1` to count from the end".to_string(),
+            "fn f(read t: Text) -> Int\n  requires len(t) > 0\n{\n  return byte_at(t, len(t) - 1);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Int {\n  return len(t[0..-1]);\n}\n",
+            "R003",
+            "write `len(t) - 1` to count from the end".to_string(),
+            "fn f(read t: Text) -> Int\n  requires len(t) > 0 && byte_at(t, len(t) - 1) / 64 != 2\n{\n  return len(t[0..len(t) - 1]);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Int {\n  return len(t[3..2]);\n}\n",
+            "R003",
+            "correct the ends: the start must not be after the end".to_string(),
+            "fn f(read t: Text) -> Int {\n  return len(t[0..0]);\n}\n".to_string(),
+        ),
+        (
+            "fn f(take t: Text) -> Text {\n  if len(t) > 0 {\n    return copy((take t)[0..90]);\n  }\n  return take t;\n}\n",
+            "R003",
+            "add `requires 90 <= len(t)` to `f`, or check it before this access".to_string(),
+            "fn f(take t: Text) -> Text {\n  if 900 <= len(t) {\n    return copy((take t)[0..0]);\n  }\n  return take t;\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text, a: Int, b: Int) -> Int {\n  return len(t[a..b]);\n}\n",
+            "R003",
+            "add `requires a >= 0 && a <= b && b <= len(t)` to `f`, or check it before this access".to_string(),
+            "fn border(read t: Text, n: Int) -> Int\n  requires n >= 0 && n <= len(t)\n{\n  var at = n;\n  while at < len(t) && byte_at(t, at) / 64 == 2 {\n    at = at + 1;\n  }\n  return at;\n}\nfn f(read t: Text, a: Int, b: Int) -> Int\n  requires a >= 0 && a <= b && b <= len(t)\n{\n  return len(t[border(t, a)..border(t, b)]);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text, a: Int) -> Int\n  requires a >= 0\n{\n  return len(t[a..len(t)]);\n}\n",
+            "R003",
+            "`requires` on line 2 allows `a = 1`, but `a >= 0 && a <= len(t)` must hold here: correct the calculation, or correct that `requires`".to_string(),
+            String::new(),
+        ),
+        (
+            "fn f(n: Int) -> Int {\n  return len(make(n)[0..5]);\n}\n",
+            "R003",
+            "store `make(n)` in a `let` first, then check the length of that text".to_string(),
+            "fn f(n: Int) -> Int {\n  let t = make(n);\n  if 5 <= len(t) {\n    return len(t[0..5]);\n  }\n  return 0;\n}\n".to_string(),
+        ),
+        (
+            "fn f(n: Int) -> Int {\n  var k = n;\n  return len(\"abc\"[0..bump(edit k)]);\n}\n",
+            "R003",
+            "store `bump(edit k)` in a `let`, and check that 0, the start, the end and `len(\"abc\")` are in this order".to_string(),
+            "fn f(n: Int) -> Int {\n  var k = n;\n  let end = bump(edit k);\n  if 0 <= end && end <= len(\"abc\") {\n    return len(\"abc\"[0..end]);\n  }\n  return 0;\n}\n".to_string(),
+        ),
+        (
+            "fn f(n: Int) -> Int {\n  var k = n;\n  return byte_at(\"abc\", bump(edit k));\n}\n",
+            "R003",
+            "store `bump(edit k)` in a `let`, and check that the index is from 0 to `len(\"abc\") - 1`".to_string(),
+            "fn f(n: Int) -> Int {\n  var k = n;\n  let i = bump(edit k);\n  if i >= 0 && i <= len(\"abc\") - 1 {\n    return byte_at(\"abc\", i);\n  }\n  return 0;\n}\n".to_string(),
+        ),
+        // The check of the length must come after the change of the text.
+        (
+            "fn f(take t: Text) -> Int {\n  var u = take t;\n  return grow(edit u) + byte_at(u, 3);\n}\n",
+            "R003",
+            "store `grow(edit u)` in a `let` first, then check `3 < len(u)`".to_string(),
+            "fn f(take t: Text) -> Int {\n  var u = take t;\n  let one = grow(edit u);\n  if 3 < len(u) {\n    return one + byte_at(u, 3);\n  }\n  return 0;\n}\n".to_string(),
+        ),
+        // The length is known, the characters are not.
+        (
+            "fn f(read t: Text) -> Text {\n  if len(t) < 3 {\n    return \"\";\n  }\n  return copy(t[0..3]);\n}\n",
+            "R007",
+            format!("move the end to the start of a character: write `var at = 3; {border}`, and cut at `at`"),
+            format!("fn f(read t: Text) -> Text {{\n  if len(t) < 3 {{\n    return \"\";\n  }}\n  var at = 3;\n  {border}\n  return copy(t[0..at]);\n}}\n"),
+        ),
+        (
+            "fn f(read t: Text, n: Int) -> Text\n  requires n >= 0 && n < len(t)\n{\n  return copy(t[n..len(t)]);\n}\n",
+            "R007",
+            format!("move the end to the start of a character: write `var at = n; {border}`, and cut at `at`"),
+            format!("fn f(read t: Text, n: Int) -> Text\n  requires n >= 0 && n < len(t)\n{{\n  var at = n;\n  {border}\n  return copy(t[at..len(t)]);\n}}\n"),
+        ),
+        (
+            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || t[0..1] != \" \"\n{\n  return true;\n}\nfn main() {\n  let x = f(\"é\");\n}\n",
+            "R007",
+            "a clause cannot search the start of a character, so check bytes with `byte_at`, or first check `!(1 < len(t) && byte_at(t, 1) / 64 == 2)`".to_string(),
+            "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || !(1 < len(t) && byte_at(t, 1) / 64 == 2) && t[0..1] != \" \"\n{\n  return true;\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Int\n  example f(\"é\"[0..1]) == 1\n{\n  return len(t);\n}\n",
+            "R007",
+            "cut the text at the start of a character".to_string(),
+            "fn f(read t: Text) -> Int\n  example f(\"é\"[0..2]) == 2\n{\n  return len(t);\n}\n".to_string(),
+        ),
+        (
+            "fn f(read t: Text) -> Int\n  example f(\"ab\"[0..3]) == 1\n{\n  return len(t);\n}\n",
+            "R003",
+            "correct the example so that `3 <= len(\"ab\")` holds".to_string(),
+            String::new(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("text-fix-{i}"), &format!("{program}{tools}"), &["t.f"]);
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+        if !fixed.is_empty() {
+            assert_has(&check_with(&format!("text-fixed-{i}"), &format!("{fixed}{tools}"), &["t.f"]), 0, &["no problems"]);
+        }
+    }
 }
 
 /// Each function with an `edit` parameter gets inputs, and a broken `ensures` shows both

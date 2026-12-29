@@ -19,7 +19,8 @@
 //   order for this reason, each with its field number. An assignment evaluates
 //   and range-checks each index of its place from left to right, then
 //   evaluates the value, then stores. An `Edit` finds its place when its turn comes,
-//   and the called function gets it when all arguments are there.
+//   and the called function gets it when all arguments are there. A `Part` evaluates its
+//   text, `from` and `to`, and then checks the range and both cuts.
 // - Each owned value (`Program::owned`) has one owner at each point. `own.rs` checks
 //   that and then writes into the tree where values are freed: `TStmtKind::Free`,
 //   `frees` and `exit_frees`. Both engines only follow these lists. A program
@@ -231,6 +232,9 @@ pub enum TStmtKind {
     While { cond: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     /// `start` and `end` are evaluated once. `end` is not included.
     For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
+    /// `items` is a text, which the loop looks at once, at its start. The local is an `Int`,
+    /// the number of each character in turn.
+    ForEach { local: LocalId, items: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
     /// `frees` goes after the value is made, as in `Fail`.
     Return { value: Option<ExprId>, frees: Vec<OwnPath> },
@@ -243,7 +247,8 @@ pub enum TStmtKind {
 }
 
 /// The target of an assignment or an `Edit`: a `var` or an `edit` parameter, then fields
-/// and elements of it.
+/// and elements of it. `own.rs` also describes what an expression looks at with it, and
+/// only there a step can be a `Part`.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub local: LocalId,
@@ -264,6 +269,8 @@ pub struct PlaceStep {
 pub enum StepKind {
     Field(u32),
     Index(ExprId),
+    /// Only fields and indexes come before it, and other parts.
+    Part(ExprId, ExprId),
 }
 
 #[derive(Clone, Debug)]
@@ -298,17 +305,24 @@ pub enum Builtin {
     ToText,
     /// Puts the second text after the first one, which is an `Edit`. Gives no value.
     Append,
+    /// One byte of a text, as an `Int` from 0 to 255. The second argument is its index.
+    ByteAt,
 }
 
 impl Builtin {
     /// What the function does with each argument, in order.
     pub fn holds(self) -> &'static [Hold] {
-        if self == Builtin::Append { &[Hold::Edit, Hold::Look] } else { &[Hold::Look] }
+        match self {
+            Builtin::Append => &[Hold::Edit, Hold::Look],
+            Builtin::ByteAt => &[Hold::Look, Hold::Own],
+            _ => &[Hold::Look],
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum TExprKind {
+    /// Also a character literal: it is the number of the character.
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -331,6 +345,9 @@ pub enum TExprKind {
     /// `base` is a struct.
     Field { base: ExprId, field: u32 },
     Index { base: ExprId, index: ExprId },
+    /// `base[from..to]` of a text: the bytes from `from` to before `to`. The value looks
+    /// into the base and never owns anything, so it stands only where a value is looked at.
+    Part { base: ExprId, from: ExprId, to: ExprId },
     Call { func: u32, args: Vec<ExprId> },
     Builtin { func: Builtin, args: Vec<ExprId> },
     /// `take x`: the value moves out of the variable. The operand is a `Local`.
@@ -403,10 +420,10 @@ impl Program {
     }
 
     /// Whether the expression makes a value that has no owner yet, so that the position
-    /// where it stands can keep it. A variable and a field or an element of any value
-    /// do not. A `match` that looks at a made value owns its fields.
+    /// where it stands can keep it. A variable and a field, an element or a part of any
+    /// value do not. A `match` that looks at a made value owns its fields.
     pub fn makes_value(&self, id: ExprId) -> bool {
-        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. })
+        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
     }
 
     /// The type as written in source, for messages.

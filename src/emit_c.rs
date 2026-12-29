@@ -43,6 +43,7 @@
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
+//   i3            where the next character starts, in a loop over a text
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned
@@ -545,6 +546,44 @@ impl<'a> Emitter<'a> {
         self.temp(INT, &format!("vet_index({value}, {len}, {site})"))
     }
 
+    /// The site of a part or of `byte_at`: the checked `ends` of the text `of`. The runtime
+    /// has the messages.
+    fn text_site(&mut self, id: ExprId, of: ExprId, ends: &[ExprId]) -> String {
+        let head = self.head("R003", String::new(), self.span(id));
+        let place = head.split_once('\n').map_or("", |(_, rest)| rest);
+        let from = self.operand_line(ends[0]);
+        // As in `int_site`.
+        let to = ends.get(1).map(|e| (*e, self.operand_line(*e))).filter(|(e, to)| *to != from || has_edit(self.p, *e)).map_or(String::new(), |(_, to)| to);
+        let len = value_line(&format!("len({})", self.text(self.span(of))));
+        // In `t[0..len(t)]` an end has the same name.
+        let len = if len == from || len == to { String::new() } else { len };
+        let parts: Vec<String> = [place, &from, &to, &len, &self.blame()].iter().map(|s| format!("{{{}}}", sized(&visible(s)))).collect();
+        let name = format!("s{}", self.number());
+        let _ = writeln!(self.data, "static const vet_text_site {name} = {{{}}};", parts.join(", "));
+        format!("&{name}")
+    }
+
+    /// A look at `base[from..to]`. The look goes into a temporary, because the ends are
+    /// checked in their order among the other parts of the statement. It is valid as long as
+    /// `base` is: until the end of the statement for a value that is made here, and else
+    /// `own.rs` lets nobody change the variable before the last use (C018).
+    pub(crate) fn part(&mut self, id: ExprId, base: ExprId, from: ExprId, to: ExprId) -> String {
+        // `x = copy((take x)[1..2])` gives `x` a new value before the old text ends.
+        let is_taken = matches!(self.p.exprs[base as usize].kind, TExprKind::Take(_));
+        let text = if is_taken { format!("vet_look({})", self.whole(base)) } else { self.look(base) };
+        let start = self.value_before(from, &[to]);
+        let end = self.value(to);
+        let site = self.text_site(id, base, &[from, to]);
+        self.view(&format!("vet_part({text}, {start}, {end}, {site})"))
+    }
+
+    /// A new temporary with a look at a text.
+    fn view(&mut self, value: &str) -> String {
+        let name = format!("t{}", self.number());
+        self.line(&format!("vet_str {name} = {value};"));
+        name
+    }
+
     /// Each variable and field path of a contract: name, type, C place, and the
     /// local if it can be without a value. As `find_paths` in `interp.rs`.
     fn contract_paths(&mut self, id: ExprId, found: &mut Vec<(String, TyId, String, Option<LocalId>)>) {
@@ -867,6 +906,17 @@ impl<'a> Emitter<'a> {
                 self.loop_body(body, exit_frees);
                 self.free_down_to(alive);
             }
+            TStmtKind::ForEach { local, items, body, exit_frees } => {
+                let text = self.look(*items);
+                // One look for all rounds: the body cannot change the text (C018), and a text
+                // that is made here waits in `alive` below the body.
+                let text = self.view(&text);
+                let (name, at) = (self.local(*local), format!("i{}", self.number()));
+                self.open(&format!("for (int64_t {at} = 0; {at} < (int64_t){text}.size;) {{"));
+                self.line(&format!("int64_t {name} = vet_next_char({text}, &{at});"));
+                self.loop_body(body, exit_frees);
+                self.free_down_to(alive);
+            }
             TStmtKind::Match { scrutinee, arms } => {
                 let value = self.value(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, &a.body)).collect();
@@ -1011,6 +1061,7 @@ impl<'a> Emitter<'a> {
                     let i = self.index(index, ty, &name, step.span);
                     let _ = write!(target, ".a[{i}]");
                 }
+                StepKind::Part(..) => unreachable!("a part never changes"),
             }
             ty = step.ty;
             name = self.text(step.span);
@@ -1382,6 +1433,11 @@ impl<'a> Emitter<'a> {
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
                     Builtin::Append => unreachable!("its first argument is an `edit`"),
+                    Builtin::ByteAt => {
+                        let index = self.value(args[1]);
+                        let site = self.text_site(id, args[0], &args[1..]);
+                        self.temp(INT, &format!("vet_byte_at({v}, {index}, {site})"))
+                    }
                     Builtin::Copy => {
                         let copy = self.copy_value(ty, &v, e.span);
                         self.owned_temp(ty, &copy)
@@ -1416,6 +1472,7 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            TExprKind::Part { .. } => unreachable!("a part has no owner, so `look` writes it"),
             TExprKind::Edit { .. } => unreachable!("`call` and `append` write the place of an `edit`"),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }

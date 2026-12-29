@@ -224,6 +224,13 @@ fn first_part(text: &str) -> &str {
     text.trim()
 }
 
+/// Whether the text ends with a part such as `x[a..b]`. Only for a fix, so a `..` in an
+/// inner bracket or in a text can also count.
+fn is_part(text: &str) -> bool {
+    let Some(open) = text.find('[') else { return false };
+    text.ends_with(']') && text[open..].contains("..")
+}
+
 /// What to write in place of `&mut`. `rest` is the text after it.
 fn reference_fix(before: &[Token], rest: &str) -> String {
     let what = first_part(rest);
@@ -246,6 +253,9 @@ fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> 
         '&' => {
             if let Some(after) = rest.strip_prefix("mut ") {
                 return Some(reference_fix(before, after));
+            }
+            if is_part(first_part(rest)) {
+                return Some("remove the `&`: a part is not copied. To keep it, write `copy(..)`".to_string());
             }
             Some("remove the `&`: Vet has no references, and a function gets a copy".to_string())
         }

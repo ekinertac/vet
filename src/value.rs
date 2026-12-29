@@ -13,7 +13,7 @@
 // - The functions here recurse over types, which have at most 200 levels.
 // - A `Value` has at most 32 bytes, because the interpreter moves values all the time.
 // - A clone of a text costs the same for each length, because it shares the bytes. So
-//   a `read` argument is a clone.
+//   a `read` argument is a clone, and a part `t[a..b]` shares the bytes of `t` too.
 
 use std::sync::Arc;
 
@@ -53,6 +53,13 @@ impl Chars {
 
     pub fn as_str(&self) -> &str {
         &self.all[self.start as usize..self.end as usize]
+    }
+
+    /// The bytes from `from` to `to` of this text, which must be at character borders. They
+    /// are shared, as for a clone.
+    pub fn part(&self, from: usize, to: usize) -> Chars {
+        debug_assert!(self.as_str().get(from..to).is_some(), "the caller checks the ends");
+        Chars { all: self.all.clone(), start: self.start + from as u32, end: self.start + to as u32 }
     }
 
     /// Whether another value has the same bytes, so that `append` must copy them first.

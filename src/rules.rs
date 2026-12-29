@@ -99,7 +99,7 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
             let place = match func.body.last().map(|s| &p.stmts[*s as usize].kind) {
                 Some(TStmtKind::If { .. }) => "after the last `if`",
                 Some(TStmtKind::Match { .. }) => "after the last `match`",
-                Some(TStmtKind::While { .. } | TStmtKind::For { .. }) => "after the last loop",
+                Some(TStmtKind::While { .. } | TStmtKind::For { .. } | TStmtKind::ForEach { .. }) => "after the last loop",
                 _ => "at the end of the body",
             };
             r.report("C011", format!("`{}` can reach its end without a `return`", func.name), func.span, Some(format!("add a `return` {place}")));
@@ -159,6 +159,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
         TExprKind::Field { base, .. } => vec![*base],
         TExprKind::Index { base, index } => vec![*base, *index],
+        TExprKind::Part { base, from, to } => vec![*base, *from, *to],
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.clone(),
         TExprKind::Take(e) | TExprKind::Try { call: e, .. } => vec![*e],
         TExprKind::Edit { place, init } => init.iter().copied().chain(place_indexes(place)).collect(),
@@ -168,6 +169,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     }
 }
 
+/// Nothing can change a part of a text, so the place of an assignment or an `edit` has none.
 fn place_indexes(place: &Place) -> impl Iterator<Item = ExprId> + '_ {
     place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None })
 }
@@ -199,6 +201,7 @@ pub(crate) fn parts(p: &Program, id: StmtId) -> (Vec<ExprId>, Vec<&[StmtId]>) {
         TStmtKind::If { cond, then, otherwise } => (vec![*cond], vec![then, otherwise]),
         TStmtKind::While { cond, body, .. } => (vec![*cond], vec![body]),
         TStmtKind::For { start, end, body, .. } => (vec![*start, *end], vec![body]),
+        TStmtKind::ForEach { items, body, .. } => (vec![*items], vec![body]),
         TStmtKind::Match { scrutinee, arms } => (vec![*scrutinee], arms.iter().map(|a| a.body.as_slice()).collect()),
         TStmtKind::Return { value, .. } => (value.iter().copied().collect(), vec![]),
         TStmtKind::Break | TStmtKind::Continue | TStmtKind::Free(_) => (vec![], vec![]),

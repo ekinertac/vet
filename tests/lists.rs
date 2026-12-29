@@ -17,6 +17,10 @@
 mod common;
 
 use common::*;
+use vet::interp::{call, Limits, Outcome};
+use vet::lexer::Source;
+use vet::report::Created;
+use vet::stack::on_big_stack;
 
 /// Functions that most programs here use.
 const TOOLS: &str = "\
@@ -873,6 +877,304 @@ fn contracts_with_edit() {
     assert!(err.starts_with("error R012") && err.contains("n = 0"), "{err}");
     let err = report("edit-ensures", &format!("{function}{}", main(7)));
     assert!(err.starts_with("error R013") && err.contains("n = 4"), "{err}");
+}
+
+// ---------------------------------------------------------------- parts and characters
+
+/// Functions for the tests with parts. `cut` makes a text of its own, `count` counts
+/// characters, and `mixed` has characters of 1, 2, 3 and 4 bytes: a, é, €, 😀. The grammar
+/// has no part of a part, but `print_part` makes one when it gets a part.
+const PARTS: &str = "\
+fn print_part(read t: Text, from: Int, to: Int)
+  effects Console
+{
+  print(t[from..to]);
+}
+
+
+fn mixed() -> Text {
+  return copy(\"aé€😀\");
+}
+
+fn cut(read t: Text, from: Int, to: Int) -> Text {
+  return copy(t[from..to]);
+}
+
+fn count(read t: Text) -> Int {
+  var n = 0;
+  for c in t {
+    n = n + 1;
+  }
+  return n;
+}
+
+fn bump(edit n: Int) -> Int {
+  n = n + 1;
+  return n;
+}
+
+";
+
+fn parts(name: &str, functions: &str, body: &str) -> String {
+    prints(name, &format!("{PARTS}{functions}"), body)
+}
+
+/// The reports of many cases that each end with a bug, from one native program. Each case
+/// is the body of a function. The interpreter must give the same reports.
+fn bugs(name: &str, functions: &str, cases: &[String]) -> Vec<String> {
+    let mut code = format!("{TOOLS}{PARTS}{functions}");
+    for (i, body) in cases.iter().enumerate() {
+        code.push_str(&format!("fn case_{i}()\n  effects Console\n{{\n{body}\n}}\n"));
+    }
+    code.push_str("pub fn main() {\n}\n");
+    let src = Source::new("t.vet", &code);
+    let names: Vec<String> = (0..cases.len()).map(|i| format!("case_{i}")).collect();
+    let exe = folder(name).join("t");
+    let want: Vec<_> = on_big_stack(|| {
+        let p = strip(&program(&src));
+        names.iter().map(|n| expected(&p, &src, index_of(&p, n), vec![], 1_000_000).expect("the case finishes")).collect()
+    })
+    .expect("a thread");
+    let _core = Core::take();
+    build_cases(&src, &names, &[], &exe, "").unwrap_or_else(|e| panic!("{name}: {e}"));
+    want.into_iter()
+        .enumerate()
+        .map(|(i, want)| {
+            let got = std::process::Command::new(&exe).arg(i.to_string()).output().expect("the program starts");
+            assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code().expect("no signal")), want, "{name}: {}", cases[i]);
+            assert!(want.1.starts_with("error R"), "no bug in {}", cases[i]);
+            want.1
+        })
+        .collect()
+}
+
+/// Nobody frees a part, and it reads the bytes of its text. `VET_LIMIT` refuses each
+/// block of more than 8 bytes, so a copy of one of these parts would stop the program.
+#[test]
+fn parts_are_not_copied() {
+    let body = "  let t = \"0123456789abcdefghij\";\n  print(t[2..15]);\n  print(show(t[1..20]));\n  print(t[0..12] == \"0123456789ab\");\n  let n = 3;\n  print_part(t[n..n + 10], 1, 10);\n  print(len(t[n..len(t)]));\n  print(count(t[5..19]));";
+    assert_eq!(parts("part", "", body), "23456789abcde\n19\ntrue\n456789abc\n17\n14\n");
+    let dir = folder("part-limit");
+    std::fs::write(dir.join("t.vet"), format!("{TOOLS}{PARTS}{}", main_with(body))).expect("writable");
+    let _core = Core::take();
+    let out = vet_command(&dir, &["run", "t.vet"]).env("VET_CFLAGS", format!("{} -DVET_LIMIT=8", flags())).output().expect("vet runs");
+    assert_eq!((text(&out.stderr).as_str(), out.status.code()), ("", Some(0)));
+}
+
+/// Row I1: the copy has its own bytes, so it can grow, and the text stays.
+#[test]
+fn copy_of_a_part_can_grow() {
+    let out = parts(
+        "part-copy",
+        "struct Pair {\n  a: Text,\n  b: Text,\n}\n",
+        "  var t = make_text(123456);\n  var u = copy(t[1..3]);\n  append(edit u, \"xyz\");\n  append(edit u, t[3..6]);\n  print(u);\n  print(t);\n  append(edit t, u[0..2]);\n  print(t);\n  \
+         let p = Pair { a: copy(t[0..1]), b: copy(u[0..0]) };\n  print(p.a);\n  print(len(p.b));\n  append(edit u, copy(u[0..2]));\n  print(u);\n  t = copy(t[2..4]);\n  print(t);\n  print(eat(copy(t[0..1])));",
+    );
+    assert_eq!(out, "23xyz456\n123456\n12345623\n1\n0\n23xyz45623\n34\n1\n");
+}
+
+#[test]
+fn empty_part_at_the_end() {
+    let out = parts(
+        "part-empty",
+        "",
+        "  let t = mixed();\n  let n = len(t);\n  print(n);\n  print(len(t[n..n]));\n  print(t[0..0] == t[n..n]);\n  print(t[n..n] == \"\");\n  print(t[0..n] == t);\n  print(len(\"\"[0..0]));\n  print(count(t[n..n]));\n  print(copy(t[n..n]));",
+    );
+    assert_eq!(out, "10\n0\ntrue\ntrue\ntrue\n0\n0\n\n");
+}
+
+/// The text lives until the end of the statement, and is then freed once.
+#[test]
+fn part_of_a_made_text() {
+    let out = parts(
+        "part-made",
+        "struct User {\n  name: Text,\n  n: Int,\n}\nfn make_user(n: Int) -> User {\n  return User { name: to_text(n), n: n };\n}\n\
+         fn first(take t: Text) -> Text {\n  return copy((take t)[0..1]);\n}\nfn tail(n: Int) -> Int\n  errors E\n{\n  return show(risky(n)?[1..len(\"100\")]);\n}\n",
+        "  print(make_text(12345)[1..3]);\n  print(show(make_text(12345)[1..4]));\n  if make_text(77)[0..1] == \"7\" && make_text(12)[1..2] != make_text(12)[0..1] {\n    print(1);\n  }\n  \
+         var x = make_text(98765);\n  x = copy((take x)[1..4]);\n  print(x);\n  print(first(take x));\n  print(make_user(4567).name[1..3]);\n  let u = make_user(89);\n  print(u.name[1..2]);\n  \
+         print_part(make_text(1234)[0..3], 1, 3);\n  print(tail(2) catch {\n    E.Stop { at } => at,\n  });\n  print(tail(3) catch {\n    E.Stop { at } => at + 100,\n  });\n  \
+         while make_text(5)[0..1] != \"5\" {\n  }\n  let len_of = match show(make_text(321)[0..2]) {\n    2 => copy(make_text(654)[0..2]),\n    _ => make_text(0),\n  };\n  print(len_of);",
+    );
+    assert_eq!(out, "23\n3\n1\n876\n8\n56\n9\n23\n2\n103\n65\n");
+}
+
+#[test]
+fn part_out_of_range_is_r003() {
+    let one = |from: &str, to: &str| format!("  let t = make_text(12345);\n  let a = {from};\n  let b = {to};\n  print(\"before\");\n  print(t[a..b]);");
+    let max = "9223372036854775807";
+    let mut cases = vec![one("0 - 1", "3"), one("2", "6"), one("3", "2"), one("6", "7"), one("0 - 9223372036854775807 - 1", max), one("1", "0 - 1"), one(max, max)];
+    cases.extend(
+        [
+            "  let t = make_text(12345);\n  print(t[0..9]);",
+            "  let t = make_text(12345);\n  print(t[0..len(t) + 1]);",
+            "  let t = make_text(12345);\n  let n = 9;\n  print(t[n..n]);",
+            "  print(make_text(12345)[2..len(make_text(1234567))]);",
+            "  let t = make_text(12345);\n  print(t[len(t)..2]);",
+            "  var n = 5;\n  let t = make_text(12345);\n  print(t[bump(edit n)..bump(edit n)]);",
+            "  let t = make_text(12345);\n  print_part(t[1..4], 0, 4);",
+            // The range comes before the cut.
+            "  let t = mixed();\n  print(t[2..99]);",
+        ]
+        .map(String::from),
+    );
+    let all = bugs("part-range", "", &cases);
+    assert!(all.iter().all(|r| r.starts_with("error R003: part ")), "{all:#?}");
+    assert!(all[0].starts_with("error R003: part -1..3 is outside a text of length 5\n"), "{}", all[0]);
+    assert!(all[0].ends_with(": t[a..b]\n  value     a = -1\n  value     b = 3\n  value     len(t) = 5\n  blame     case_0\n"), "{}", all[0]);
+    assert!(all[7].ends_with(": t[0..9]\n  value     len(t) = 5\n  blame     case_7\n"), "{}", all[7]);
+    assert!(all[8].contains("  value     len(t) + 1 = 6\n  value     len(t) = 5\n"), "{}", all[8]);
+    assert!(all[9].contains("  value     n = 9\n  value     len(t) = 5\n"), "{}", all[9]);
+    assert!(all[11].contains("  value     len(t) = 5\n  blame"), "{}", all[11]);
+    assert!(all[12].contains("  value     bump(edit n) = 6\n  value     bump(edit n) = 7\n"), "{}", all[12]);
+    // The interpreter also knows where the bad end was made.
+    let src = Source::new("t.vet", &format!("{}{}", PARTS, main_with("  let t = \"abc\";\n  let a = 1;\n  let b = a + 3;\n  print(t[a..b]);")));
+    let p = program(&src);
+    let Outcome::Bug(r) = call(&p, index_of(&p, "main"), vec![], &Limits { steps: 1000, depth: 10 }, &mut String::new()) else { panic!("a bug") };
+    let Some(Created::At { span, .. }) = r.created else { panic!("{:?}", r.created) };
+    assert_eq!(&src.text[span.start as usize..span.end as usize], "a + 3");
+}
+
+/// Each place inside the characters of 2, 3 and 4 bytes, as the start and as the end.
+#[test]
+fn cut_inside_a_character_is_r007() {
+    let inner = [2, 4, 5, 7, 8, 9];
+    let mut cases: Vec<String> = vec![];
+    for n in inner {
+        cases.push(format!("  let t = mixed();\n  let n = {n};\n  print(t[0..n]);"));
+        cases.push(format!("  let t = mixed();\n  let n = {n};\n  print(t[n..len(t)]);"));
+    }
+    cases.push("  let t = mixed();\n  print(t[2..4]);".to_string());
+    // A part of a part counts from its own start.
+    cases.push("  print_part(mixed()[3..10], 1, 3);".to_string());
+    let all = bugs("part-cut", "", &cases);
+    for (r, n) in all.iter().zip(inner.iter().flat_map(|n| [n, n])) {
+        assert!(r.starts_with(&format!("error R007: byte {n} is inside a character, so the text cannot be cut there\n  at ")), "{r}");
+        assert!(r.contains(&format!("  value     n = {n}\n  blame")), "{r}");
+    }
+    assert!(all[12].starts_with("error R007: byte 2 ") && all[13].starts_with("error R007: byte 1 "), "{all:#?}");
+    let borders = parts("part-borders", "", "  let t = mixed();\n  print(t[0..1]);\n  print(t[1..3]);\n  print(t[3..6]);\n  print(t[6..10]);\n  print_part(t[1..10], 2, 5);\n  let n = 3;\n  print(t[n..6] == \"€\");");
+    assert_eq!(borders, "a\né\n€\n😀\n€\ntrue\n");
+}
+
+#[test]
+fn for_gives_character_numbers() {
+    let out = parts(
+        "for-text",
+        "",
+        "  for c in \"aé€😀\" {\n    print(c);\n  }\n  let t = mixed();\n  for c in t {\n    if c == 'é' || c == '😀' {\n      print(c);\n    }\n  }\n  for c in t[1..6] {\n    print(c);\n  }\n  for c in \"\" {\n    print(c);\n  }\n  \
+         for c in \"\u{0}\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}\" {\n    print(c);\n  }\n  print(count(t));\n  print(len(t));\n  print('a');\n  print('\\n');\n  print('\\'' + 1);",
+    );
+    let limits = "0\n127\n128\n2047\n2048\n65535\n65536\n1114111\n";
+    assert_eq!(out, format!("97\n233\n8364\n128512\n233\n128512\n233\n8364\n{limits}4\n10\n97\n10\n40\n"));
+}
+
+/// The loop looks at its text once, at the start. `continue` goes to the next character.
+#[test]
+fn loops_over_a_text() {
+    let out = parts(
+        "for-ways",
+        "fn upper(read t: Text) -> Int {\n  var n = 0;\n  for c in t {\n    if c < 'A' || c > 'Z' {\n      continue;\n    }\n    n = n + 1;\n    if n == 3 {\n      break;\n    }\n  }\n  return n;\n}\n\
+         fn find(read t: Text, wanted: Int) -> Int {\n  var at = 0;\n  for c in t {\n    if c == wanted {\n      return at;\n    }\n    at = at + 1;\n  }\n  return -1;\n}\n\
+         fn pairs(read a: Text, read b: Text) -> Int {\n  var same_ones = 0;\n  for x in a {\n    for y in b {\n      if x != y {\n        continue;\n      }\n      same_ones = same_ones + 1;\n      if x == '.' {\n        break;\n      }\n    }\n  }\n  return same_ones;\n}\n\
+         fn give(take t: Text) -> Text {\n  for c in t {\n    if c == '2' {\n      return take t;\n    }\n  }\n  return to_text(0);\n}\n",
+        "  print(upper(\"aBcDeFGH\"));\n  print(find(mixed(), '€'));\n  print(find(mixed(), 'x'));\n  print(pairs(\"a.b.\", \"..ab\"));\n  print(give(make_text(123)));\n  print(give(make_text(13)));\n  \
+         var other = make_text(1);\n  for c in make_text(987) {\n    let kept = take other;\n    other = make_text(c);\n    append(edit other, kept[0..1]);\n  }\n  print(other);\n  \
+         var t = make_text(45);\n  for c in copy(t) {\n    append(edit t, to_text(c));\n  }\n  print(t);\n  for c in (take t)[0..2] {\n    t = make_text(c);\n    print(t);\n  }",
+    );
+    assert_eq!(out, "3\n2\n-1\n4\n123\n0\n555\n455253\n52\n53\n");
+}
+
+/// Row H10d: the loop owns the text that it goes over, and each way out frees it once.
+#[test]
+fn a_loop_over_a_made_text_frees_it_once() {
+    let out = parts(
+        "for-made",
+        "fn ways(way: Int) -> Int\n  errors E\n{\n  var n = 0;\n  for c in make_text(12345) {\n    let inner = make_text(c);\n    if way == 1 {\n      break;\n    }\n    if way == 2 {\n      return eat(take inner);\n    }\n    \
+         if way == 3 {\n      continue;\n    }\n    if way == 4 {\n      n = n + len(risky(n + 1)?);\n    }\n    if way == 5 {\n      fail E.Stop { at: c };\n    }\n    for d in same(make_text(77)) {\n      if d == '7' && way == 6 {\n        return d;\n      }\n      \
+         if way == 7 {\n        break;\n      }\n    }\n    n = n + 1;\n  }\n  return n;\n}\n\
+         struct User {\n  name: Text,\n  other: Text,\n}\nfn make_user() -> User {\n  return User { name: to_text(12), other: to_text(3) };\n}\n",
+        "  for way in 0..8 {\n    print(ways(way) catch {\n      E.Stop { at } => at + 1000,\n    });\n  }\n  for c in make_user().name {\n    print(c);\n  }\n  for c in make_user().name[1..2] {\n    print(c);\n    break;\n  }",
+    );
+    assert_eq!(out, "5\n0\n2\n0\n1005\n1049\n55\n5\n49\n50\n50\n");
+}
+
+/// Row H5d: the start is read before the end changes the variable (O10).
+#[test]
+fn ends_are_read_from_left_to_right() {
+    let out = parts(
+        "part-order",
+        "struct Reader {\n  source: Text,\n  at: Int,\n}\nfn step(edit r: Reader) -> Int {\n  r.at = r.at + 2;\n  return r.at;\n}\nfn two(read a: Text, read b: Text) -> Int {\n  return len(a) * 10 + len(b);\n}\n",
+        "  let source = make_text(123456);\n  var from = 1;\n  print(source[from..bump(edit from)]);\n  print(source[from..bump(edit from) + 1]);\n  print(source[bump(edit from) - 4..from]);\n  print(from);\n  \
+         var r = Reader { source: make_text(987654), at: 0 };\n  print(copy(r.source)[r.at..step(edit r)]);\n  print(copy(r.source[r.at..4]));\n  let words = [make_text(12), make_text(345)];\n  var i = 0;\n  print(words[i][0..bump(edit i)]);\n  \
+         print(words[i][0..i]);\n  print(two(source[i..4], source[0..bump(edit i)]));\n  print(i);\n  i = 0;\n  print(byte_at(source, i) * 1000 + byte_at(source, bump(edit i)));\n  print(byte_at(words[i], bump(edit i)));\n  for c in words[i - 1][i - 2..bump(edit i) - 1] {\n    print(c + i);\n  }",
+    );
+    assert_eq!(out, "2\n34\n1234\n4\n98\n76\n1\n3\n32\n2\n49050\n53\n54\n55\n");
+}
+
+#[test]
+fn byte_at_limits() {
+    let out = parts(
+        "byte-at",
+        "fn sum(read t: Text) -> Int {\n  var all = 0;\n  for i in 0..len(t) {\n    all = all + byte_at(t, i);\n  }\n  return all;\n}\n",
+        "  let t = mixed();\n  print(byte_at(t, 0));\n  print(byte_at(t, len(t) - 1));\n  print(byte_at(t, 1));\n  print(byte_at(t, 2));\n  print(sum(t[0..3]));\n  print(byte_at(make_text(5), 0) == '5');\n  print(byte_at(t[1..3], 1));\n  print(byte_at(\"\\n\", 0));",
+    );
+    assert_eq!(out, "97\n128\n195\n169\n461\ntrue\n169\n10\n");
+    let cases = [
+        "  let t = make_text(1234);\n  let i = 4;\n  print(byte_at(t, i));",
+        "  let t = make_text(1234);\n  let i = -1;\n  print(byte_at(t, i));",
+        "  print(byte_at(\"\", 0));",
+        "  let t = make_text(1234);\n  print(byte_at(t, len(t)));",
+        "  print(byte_at(make_text(1234), 9223372036854775807));",
+        "  print(byte_at(make_text(1234)[1..2], 0 - 9223372036854775807 - 1));",
+    ];
+    let all = bugs("byte-at-range", "", &cases.map(String::from));
+    assert!(all[0].starts_with("error R003: index 4 is outside a text of length 4\n"), "{}", all[0]);
+    assert!(all[0].ends_with(": byte_at(t, i)\n  value     i = 4\n  value     len(t) = 4\n  blame     case_0\n"), "{}", all[0]);
+    assert!(all[2].contains(" index 0 is outside a text of length 0\n") && all[2].contains("  value     len(\"\") = 0\n  blame"), "{}", all[2]);
+    assert!(all[3].contains("  value     len(t) = 4\n  blame"), "{}", all[3]);
+}
+
+#[test]
+fn match_on_a_character() {
+    let out = parts(
+        "match-char",
+        "fn kind(c: Int) -> Text {\n  return match c {\n    'a' => \"first\",\n    'é' => \"two bytes\",\n    '😀' => \"four bytes\",\n    '\\n' => \"line\",\n    48 => \"zero\",\n    _ => to_text(c),\n  };\n}\n",
+        "  for c in \"aé€😀\\n0\" {\n    print(kind(c));\n  }\n  match byte_at(\"b\", 0) {\n    'a' => {\n      print(1);\n    }\n    'b' => {\n      print(2);\n    }\n    _ => {\n    }\n  }",
+    );
+    assert_eq!(out, "first\ntwo bytes\n8364\nfour bytes\nline\nzero\n2\n");
+}
+
+#[test]
+fn every_text_function_with_an_empty_text() {
+    let one = |t: &str| {
+        format!("  print(len({t}));\n  print(copy({t}));\n  print({t} == \"\");\n  print({t} != make_text(0)[0..0]);\n  print(count({t}));\n  print(show({t}));\n  print_part({t}, 0, 0);\n  for c in {t} {{\n    print(c);\n  }}\n  print({t});\n  print(eat(copy({t})));")
+    };
+    let want = "0\n\ntrue\nfalse\n0\n0\n\n\n0\n".repeat(4);
+    let mut body = "  let made = copy(\"\");\n  var cut_away = make_text(5);\n  cut_away = copy(cut_away[1..1]);\n  append(edit cut_away, \"\");\n".to_string();
+    body.push_str(&["\"\"", "made", "make_text(7)[1..1]", "cut_away"].map(one).join("\n"));
+    body.push_str("\n  append(edit cut_away, made[0..0]);\n  append(edit cut_away, \"x\"[0..1]);\n  print(cut_away);");
+    assert_eq!(parts("empty", "", &body), format!("{want}x\n"));
+}
+
+/// The source line of a report keeps what looks like a comment inside a literal.
+#[test]
+fn source_text_keeps_slashes_in_a_literal() {
+    let cases = ["  let t = \"a//b\";\n  print(t[0..9]);  // why", "  print(\"http://x\"[0..99]);", "  print(byte_at(\"//\", '/' + '\"')); // \"", "  print(\"//\"[0 // start\n    ..9]);"];
+    let all = bugs("slashes", "", &cases.map(String::from));
+    for (r, line) in all.iter().zip([": t[0..9]\n", ": \"http://x\"[0..99]\n", ": byte_at(\"//\", '/' + '\"')\n", ": \"//\"[0 // start\n"]) {
+        assert!(r.contains(line), "{r}");
+    }
+}
+
+/// Contracts and examples can look at parts and characters.
+#[test]
+fn parts_in_contracts() {
+    let functions = "pub fn starts(read t: Text, read with: Text) -> Bool\n  requires len(with) == 0 || with[0..1] != \" \"\n  ensures !result || t[0..len(with)] == with\n  example starts(\"abc\", \"abc\"[0..2])\n  example starts(\"abc\"[1..3], \"b\")\n  example starts(\"a\", \"ab\") == false\n{\n  \
+        if len(t) < len(with) {\n    return false;\n  }\n  return t[0..len(with)] == with;\n}\npub fn trim(take t: Text) -> Text\n  requires len(t) > 0 && byte_at(t, 0) == ' '\n{\n  return copy(t[1..len(t)]);\n}\n";
+    let out = parts("part-contract", functions,"  print(starts(\"hello\", \"he\"));\n  print(starts(make_text(12), \"2\"));\n  print(trim(copy(\" é\")));");
+    assert_eq!(out, "true\nfalse\né\n");
+    let err = report("part-contract-bug", &format!("{functions}{}", main_with("  print(trim(copy(\"é\")));")));
+    assert!(err.starts_with("error R012: contract broken: len(t) > 0 && byte_at(t, 0) == ' '\n"), "{err}");
 }
 
 /// Only a native program can get R008: the interpreter stops at its step limit.

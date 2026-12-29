@@ -687,7 +687,8 @@ fn nothing_after_a_part() {
         ("fn f() { g(x[1..3].name); }", message, fix, "fn f() { g(x.name); }"),
         ("fn f() { g(x[1..3].len()); }", message, "write `len(x[1..3])`", "fn f() { g(len(x[1..3])); }"),
     ]);
-    assert_eq!(assert_c001("fn f() { x[1..3] = y; }").message, "cannot assign to this expression");
+    let fix = "a part only looks at a value: build the new value and assign it to the whole variable";
+    assert_fixes("C001", &[("fn f() { x[1..3] = y; }", "cannot assign to this expression", fix, "fn f() { x = y; }")]);
 }
 
 #[test]

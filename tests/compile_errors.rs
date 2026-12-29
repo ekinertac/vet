@@ -721,11 +721,9 @@ fn new_forms_are_refused() {
         ("fn f(edit n: Int) {\n  var m = n;\n  push(edit m, 1);\n}\n", 3, "function `push`"),
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
         ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
-        ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts such as `x[a..b]`"),
-        ("fn f() -> Int {\n  return 'a';\n}\n", 2, "characters"),
-        ("fn f(n: Int) {\n  match n {\n    'a' => {\n    }\n    _ => {\n    }\n  }\n}\n", 3, "characters"),
-        ("fn f(n: Int) {\n  match n {\n    \"a\" => {\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`match` on a text"),
-        ("fn f(n: Int) -> Int {\n  return match n {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 3, "`match` on a text"),
+        ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
+        ("fn f(read t: Text) {\n  match t {\n    \"a\" => {\n    }\n    _ => {\n    }\n  }\n}\n", 2, "`match` on a text"),
+        ("fn f(read t: Text) -> Int {\n  return match t {\n    \"a\" => 1,\n    _ => 2,\n  };\n}\n", 2, "`match` on a text"),
         ("fn f() {\n  let a = Option.None;\n}\n", 2, "`Option`"),
         ("fn f() {\n  let a = Option<Int>.None;\n}\n", 2, "`Option`"),
         ("fn f() {\n  let a = Option.Some { value: 1 };\n}\n", 2, "`Option`"),
@@ -734,13 +732,13 @@ fn new_forms_are_refused() {
         ("fn f(n: Int) {\n  match n {\n    Option.Some { value } => {\n      let a = value;\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`Option`"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
         ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
-        ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0) + byte_at(n, 0);\n}\n", 2, "function `pop`"),
+        ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0);\n}\n", 2, "function `pop`"),
     ] {
         let r = errs(text);
         let found = r.iter().find(|r| r.message == format!("this version of Vet has no {what} yet")).unwrap_or_else(|| panic!("{r:#?}\n{text}"));
         assert_eq!((found.code, Source::new("t.vet", text).line_col(found.at.start).0), ("C001", line), "{text}");
         // Two texts hold more than one form.
-        let forms = if text.contains("Option<List") { 2 } else if text.contains("byte_at") { 3 } else { 1 };
+        let forms = if text.contains("Option<List") || text.contains("remove") { 2 } else { 1 };
         assert_eq!(r.len(), forms, "{r:#?}\n{text}");
         // The whole command: exit code 1, and the later stages do not run.
         let file = std::env::temp_dir().join(format!("vet-new-forms-{}.vet", std::process::id()));
@@ -759,7 +757,7 @@ fn new_forms_are_refused() {
 fn refused_forms_keep_their_parts() {
     assert_eq!(codes("fn f() {\n  let a = list [\n    b,\n  ];\n}\n"), [("C001", 2), ("C002", 3)]);
     assert_eq!(codes("fn f(a: [Int; 2]) {\n  let b = a[0..\n    true];\n}\n"), [("C001", 2), ("C003", 3)]);
-    assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C001", 2), ("C002", 3)]);
+    assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C002", 3)]);
     let program = "error E {\n  A,\n}\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int\n  errors E\n{\n  return take(g()?);\n}\nfn take(n: Int) -> Int {\n  return n;\n}\n";
     ok(program);
     one(&program.replace("take(g()?)", "pop(g()?)"), "C001", 12);

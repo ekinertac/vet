@@ -1021,12 +1021,205 @@ fn edit_parameters_in_loops_and_cases() {
     one(&program("match s {\n    State.Named { name } => {\n      s = State.Empty;\n    }\n    _ => {\n    }\n  }"), "C018", 4, "`s` cannot change while the `match` on line 2 reads it", "write `match copy(s)`");
 }
 
+// ---------------------------------------------------------------- parts of a text and `for`
+
+/// O9: a part is a view, so no position keeps it. Each fix gives a program that is right.
+#[test]
+fn a_part_is_not_stored() {
+    for (position, rest) in [
+        ("let u = #;", "return len(u);"),
+        ("var u = \"\"; u = #;", "return len(u);"),
+        ("let u = eat(#);", "return u;"),
+        ("let u = match ok { true => #, false => \"\" };", "return len(u);"),
+        ("let u = risky(n) catch { _ => # };", "return len(u);"),
+        ("let u = [#, \"\"];", "return len(u);"),
+        ("t = #;", "return len(t);"),
+    ] {
+        let program = |word: &str| body(&format!("  {}\n  {rest}", position.replace('#', word)));
+        for (part, copy) in [("t[0..n]", "t[0..n]"), ("make()[0..1]", "make()[0..1]"), ("\"abc\"[1..2]", "\"abc\"[1..2]"), ("(take t)[0..1]", "t[0..1]")] {
+            one(&program(part), "C016", 2, &is_owned(part), &format!("write `copy({copy})`"));
+            ok(&program(&format!("copy({copy})")));
+        }
+    }
+    one("fn f(read t: Text) -> Text {\n  return t[0..1];\n}\n", "C016", 2, &is_owned("t[0..1]"), "write `copy(t[0..1])`");
+    one(&typed("  let x = User { name: u.name[0..1], age: 1 };\n  return 1;"), "C016", 2, &is_owned("u.name[0..1]"), "write `copy(u.name[0..1])`");
+    // Each position that looks accepts it.
+    ok(&typed("  let x = len(u.name[0..1]) + show(a[n][0..n]) + byte_at(l.note[0..1], 0) + mix(make()[0..1], 1);\n  for c in u.name[0..1] {\n  }\n  if u.name[0..1] == a[0][0..1] || \"\"[0..0] != u.name {\n  }\n  return x;"));
+}
+
+/// O8.4. Row I3 is in `tests/lists.rs`: after the loop, all is allowed.
+#[test]
+fn text_cannot_change_in_its_own_loop() {
+    let message = "`t` cannot change while the `for` on line 2 reads it";
+    let program = |on: &str, inside: &str| with_edits(&body(&format!("  for c in {on} {{\n    {inside}\n  }}\n  return 1;")));
+    for (inside, fix) in [
+        ("append(edit t, \"x\");", "loop over `copy(t)`"),
+        ("let x = cut(edit t);", "loop over `copy(t)`"),
+        ("t = \"\";", "loop over `copy(t)`"),
+        ("t = same(take t);", "loop over `copy(t)`"),
+        ("if c == 'x' {\n      t = \"\";\n    }", "loop over `copy(t)`"),
+    ] {
+        let line = if inside.contains("if c") { 4 } else { 3 };
+        one(&program("t", inside), "C018", line, message, fix);
+        ok(&program("copy(t)", inside));
+        let part = "`t` cannot change while the `for` on line 2 reads `t[0..n]`";
+        one(&program("t[0..n]", inside), "C018", line, part, "loop over `copy(t[0..n])`");
+        ok(&program("copy(t[0..n])", inside));
+    }
+    one(&program("t", "let x = eat(take t);\n    break;"), "C018", 3, message, "write `eat(copy(t))`");
+    ok(&program("t", "let x = eat(copy(t));\n    break;"));
+    // The whole variable can leave the function, because nothing reads it after that.
+    ok("fn f(take t: Text) -> Text {\n  for c in t {\n    return take t;\n  }\n  return \"\";\n}\n");
+    one("fn f(take t: Text) -> Int {\n  for c in t {\n    return eat(take t);\n  }\n  return 1;\n}\n", "C018", 3, message, "write `eat(copy(t))`");
+    // Other values, the value after the loop, and a loop that has no variable.
+    ok(&program("t", "var u = copy(t);\n    append(edit u, t);"));
+    ok(&body("  for c in t {\n  }\n  append(edit t, \"x\"); t = make(); return eat(take t);"));
+    ok(&program("(take t)[0..1]", "t = make();"));
+    ok(&program("same(take t)", "t = make();"));
+    // Through a name of a pattern, and in a field.
+    ok(&typed("  for c in u.name {\n    append(edit l.note, u.name); u.age = c;\n  }\n  return 1;"));
+    one(&typed("  for c in u.name {\n    u = make_user();\n  }\n  return 1;"), "C018", 3, "`u` cannot change while the `for` on line 2 reads `u.name`", "loop over `copy(u.name)`");
+    one(&typed("  for c in a[0] {\n    a[1] = \"\";\n  }\n  return 1;"), "C018", 3, "`a[1]` cannot change while the `for` on line 2 reads `a[0]`", "loop over `copy(a[0])`");
+    one(&case("s", "Named { name }", "for c in name { s = State.Empty; }"), "C018", 4, "`s` cannot change while the `match` on line 2 reads it", "write `match copy(s)`, or `match take s` if nothing uses `s` after it");
+    one(&case("take s", "Named { name }", "for c in name { let x = eat(take name); }"), "C018", 4, "`name` cannot change while the `for` on line 4 reads it", "write `eat(copy(name))`");
+}
+
+#[test]
+fn loops_only_look_at_a_text() {
+    one(&body("  for c in take t {\n  }\n  return 1;"), "C021", 2, "`for` only looks at `t`, so `take` would throw it away", "remove `take`");
+    ok(&body("  for c in t {\n  }\n  return len(t);"));
+    one(&body("  for c in t {\n    c = 1;\n  }\n  return 1;"), "C009", 3, "`c` is set by a loop or a pattern, so it cannot change", "copy it first: `var new_c = c;`");
+    one(&body("  let x = eat(take t);\n  for c in t {\n  }\n  return 1;"), "C017", 3, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
+    one(&body("  for i in n {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Int`", "write `0..n`");
+    one(&body("  for i in len(t) {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Int`", "write `0..len(t)`");
+    one(&body("  for i in ok {\n  }\n  return 1;"), "C003", 2, "`for` goes over a text or a range such as `0..10`, not over `Bool`", "");
+    // One mistake gives one report.
+    one(&body("  for c in tt {\n    let x = c + 1;\n  }\n  return 1;"), "C002", 2, "unknown name `tt`", "");
+    // The states of a loop are the ones of each loop.
+    let gone = "`t` may be gone: an earlier round of this loop takes it on line 3";
+    one(&body("  for c in make() {\n    let a = eat(take t);\n  }\n  return 1;"), "C017", 3, gone, "write `copy(t)` on line 3, or give `t` a new value first");
+    ok(&body("  for c in make() {\n    let a = eat(take t);\n    t = \"b\";\n  }\n  return len(t);"));
+    one("fn f(read t: Text) -> Int {\n  for c in t {\n    return c;\n  }\n}\n", "C011", 1, "`f` can reach its end without a `return`", "add a `return` after the last loop");
+}
+
+/// What agents write from other languages. Each fix leads to a program that is right.
+#[test]
+fn text_has_no_index() {
+    let elements = "only an array has elements, found `Text`";
+    let byte = "write `byte_at(t, n)` for a byte, or `t[n..n + 1]` for a part";
+    one(&body("  let x = t[n];\n  return x;"), "C003", 2, elements, byte);
+    ok(&body("  let x = byte_at(t, n);\n  return x;"));
+    one(&body("  if t[n] == \"a\" {\n  }\n  return 1;"), "C003", 2, elements, byte);
+    ok(&body("  if t[n..n + 1] == \"a\" {\n  }\n  return 1;"));
+    one(&body("  if byte_at(t, n) == \"a\" {\n  }\n  return 1;"), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "write `'a'`");
+    ok(&body("  if byte_at(t, n) == 'a' {\n  }\n  return 1;"));
+    // A byte is never a character of two bytes.
+    one(&body("  if byte_at(t, n + 1) == \"é\" {\n  }\n  return 1;"), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "write `t[n + 1..n + 1 + 2] == \"é\"`");
+    ok(&body("  if t[n + 1..n + 1 + 2] == \"é\" {\n  }\n  return 1;"));
+    for (literal, fix) in [("\"a\"", "write `'a'`"), ("\"é\"", "write `'é'`"), ("\"'\"", "write `'\\''`"), ("\"\\n\"", "write `'\\n'`"), ("\"ab\"", "compare it with one character, such as `'a'`"), ("t[0..1]", "compare it with one character, such as `'a'`")] {
+        let program = |other: &str| body(&format!("  for c in make() {{\n    if c == {other} {{\n    }}\n  }}\n  return 1;"));
+        one(&program(literal), "C003", 3, "`==` needs the same type on both sides, found `Int` and `Text`", fix);
+        if let Some(right) = fix.strip_prefix("write `").and_then(|f| f.strip_suffix('`')) {
+            ok(&program(right));
+        }
+    }
+    one(&body("  let x = 5 - \"0\";\n  return x;"), "C003", 2, "`-` needs the same type on both sides, found `Int` and `Text`", "write `'0'`");
+    // A text gets a character only through a part, because `to_text` gives its number.
+    one(&body("  append(edit t, 'a');\n  return 1;"), "C003", 2, "expected `Text`, found `Int`", "write `\"a\"`");
+    let number = "`c` is the number of a character. For its text, count the bytes in `at` and copy the part `[at..next]`";
+    one(&body("  var u = \"\";\n  for c in t {\n    append(edit u, c);\n  }\n  return 1;"), "C003", 4, "expected `Text`, found `Int`", number);
+    one(&body("  append(edit t, n);\n  return 1;"), "C003", 2, "expected `Text`, found `Int`", "write `to_text(n)`");
+    // As a target.
+    let target = "a text changes only as a whole: build the new one with `append` and parts, and assign that";
+    one(&body("  t[n] = 'x';\n  return 1;"), "C003", 2, elements, target);
+    // The arguments of `byte_at`.
+    one(&body("  return byte_at(t);"), "C003", 2, "`byte_at` takes 2 arguments, found 1", "write `byte_at(text, i)`");
+    one(&body("  return byte_at(n, 0);"), "C003", 2, "`byte_at` takes a text first, not `Int`", "");
+    one(&body("  return byte_at(t, \"a\");"), "C003", 2, "expected `Int`, found `Text`", "write `'a'`");
+    one(&body("  return byte_at(take t, 0);"), "C021", 2, "`byte_at` only looks at `t`, so `take` would throw it away", "remove `take`");
+    one(&body("  return len(t[0..ok]);"), "C003", 2, "expected `Int`, found `Bool`", "");
+    one(&body("  return len(n[0..1]);"), "C003", 2, "only a text has parts, found `Int`", "");
+}
+
+#[test]
+fn text_part_cannot_be_edited() {
+    let message = "`t[0..1]` is a part of a text, so it cannot change";
+    let fix = "store `copy(t[0..1])` in a `var` first, and pass that with `edit`";
+    for call in ["append(edit t[0..1], \"a\");", "let x = cut(edit t[0..1]);"] {
+        one(&with_edits(&body(&format!("  {call}\n  return 1;"))), "C021", 2, message, fix);
+    }
+    one(&body("  append(t[0..1], \"a\");\n  return 1;"), "C021", 2, "`append` changes `t[0..1]`", fix);
+    ok(&body("  var part = copy(t[0..1]); append(edit part, \"a\");\n  return 1;"));
+}
+
+/// O8.3, and rows H1h and H1g: a part is a look at its text, wherever it stands.
+#[test]
+fn end_of_a_part_changes_the_text() {
+    let inside = |change: &str, of: &str| format!("`{change}` and `{of}` overlap in this part");
+    let program = |text: &str| with_edits(&body(&format!("  {text}\n  return 1;")));
+    one(&program("let x = len(t[0..cut(edit t)]);"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    one(&program("let x = len(t[cut(edit t)..2]);"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    one(&program("let x = len(t[0..eat(take t)]);"), "C018", 2, &inside("take t", "t"), "write `eat(copy(t))`");
+    one(&program("for c in t[0..cut(edit t)] { }"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    one(&program("let x = copy(t[0..cut(edit t)]);"), "C018", 2, &inside("edit t", "t"), LET_FIRST);
+    // The variable is gone before the end reads it.
+    one(&program("let x = len((take t)[0..len(t)]);"), "C017", 2, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
+    // H1h: the fix copies only the part.
+    let store = "store `copy(t[0..2])` in a `let` first";
+    one(&program("append(edit t, t[0..2]);"), "C018", 2, "`edit t` and `t[0..2]` overlap in this call", store);
+    ok(&program("let part = copy(t[0..2]); append(edit t, part);"));
+    one(&program("let x = mix(t[0..2], cut(edit t));"), "C018", 2, "`edit t` and `t[0..2]` overlap in this call", store);
+    one(&program("let x = mix(t[0..2], eat(take t));"), "C018", 2, "`take t` and `t[0..2]` overlap in this call", "write `eat(copy(t))`");
+    one(&program("let x = byte_at(t[0..2], cut(edit t));"), "C018", 2, "`edit t` and `t[0..2]` overlap in this call", store);
+    one(&program("let x = byte_at(t, cut(edit t));"), "C018", 2, "`edit t` and `t` overlap in this call", "store `copy(t)` in a `let` first");
+    one(&program("if t[0..2] == same(take t) { }"), "C018", 2, "`take t` and `t[0..2]` overlap in this comparison", "write `same(copy(t))`");
+    one(&(edits("  append(edit a[0], a[1][0..1]);")), "C018", 3, "`edit a[0]` and `a[1][0..1]` overlap in this call", "store `copy(a[1][0..1])` in a `let` first");
+    // The part has its report, and a mistake in its end too.
+    let two = check(&program("append(edit t, t[0..eat(n)]);"));
+    assert_eq!(two.iter().map(|r| r.code).collect::<Vec<_>>(), ["C018", "C003"], "{two:#?}");
+    // Two parts, plain ends, and other variables.
+    ok(&program("let x = mix(t[0..1], len(t[1..2])); var k = 0; let y = len(t[k..bump(edit k)]);"));
+    ok(&edits("  let x = len(u.name[0..bump(edit u.age)]) + len(u.name[0..cut(edit l.note)]); append(edit u.name, l.note[0..1]);"));
+    // A `take` for a part that is kept: one mistake, and the fix corrects it.
+    one(&program("let x = mix(t, eat((take t)[0..1]));"), "C016", 2, &is_owned("(take t)[0..1]"), "write `copy(t[0..1])`");
+}
+
+/// Methods and signs of other languages. `check` cannot show these, because the parser
+/// refuses them.
+#[test]
+fn methods_and_references_get_a_vet_form() {
+    let fix_of = |line: &str| {
+        let text = body(&format!("  {line}\n  return 1;"));
+        let r = parse(&Source::new("t.vet", &text)).expect_err("a syntax error");
+        (r[0].code, r[0].fix.clone().unwrap_or_default())
+    };
+    for (wrong, fix, right) in [
+        ("let x = t.len();", "write `len(t)`", "let x = len(t);"),
+        ("let x = t.length();", "write `len(t)`", "let x = len(t);"),
+        ("for c in t.chars() { }", "write `for c in t`: a loop over a text gives its characters", "for c in t { }"),
+        ("for c in t.bytes() { }", "loop over `0..len(t)` and use `byte_at(t, i)`", "for i in 0..len(t) { let c = byte_at(t, i); }"),
+        ("let x = copy(t.clone());", "write `copy(t)`", "let x = copy(t);"),
+        ("t.push_str(\"a\");", "write `append(edit t, \"a\")`", "append(edit t, \"a\");"),
+        ("if t.is_empty() { }", "write `len(t) == 0`", "if len(t) == 0 { }"),
+        ("let x = t.find('a');", "", ""),
+        ("let x = show(&t[0..1]);", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let x = show(t[0..1]);"),
+        ("let x = show(&t);", "remove the `&`: Vet has no references, and a function gets a copy", ""),
+        ("let x = show(t[1..]);", "write `t[1..len(t)]`", "let x = show(t[1..len(t)]);"),
+        ("let x = show(t[..1]);", "write `t[0..1]`", "let x = show(t[0..1]);"),
+    ] {
+        assert_eq!(fix_of(wrong), ("C001", fix.to_string()), "{wrong}");
+        if !right.is_empty() {
+            ok(&body(&format!("  {right}\n  return 1;")));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- random programs: the forms
 
 /// The groups of forms that a random program can have. A later task switches its group
 /// on in `FORMS` and adds it to `GROUPS`.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The groups without forms are for tasks A6 to A9.
+#[allow(dead_code)] // The groups without forms are for tasks A7 to A9.
 struct Forms {
     texts: bool,
     fields: bool,
@@ -1037,7 +1230,7 @@ struct Forms {
     loops: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: false, options: false, lists: false, loops: false };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: false, lists: false, loops: false };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -1055,7 +1248,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -1192,6 +1385,23 @@ const EDIT: Group = Group {
         (PACK, 6, 0, |w, _| w.name_of(PACK)),
         (PACK, 1, 0, |w, _| Some(w.made(PACK))),
     ],
+};
+
+/// Parts of a text and loops over one. Nobody owns a part, so each mistake here reads
+/// memory that somebody else has freed or changed.
+const CUTS: Group = Group {
+    is_on: |f| f.parts,
+    statements: &[
+        (3, 1, Writer::for_text),
+        (2, 0, Writer::renew_from_cut),
+        (1, 0, Writer::cut_and_change),
+        (1, 0, Writer::cut_and_take),
+    ],
+    gives: &[
+        (TEXT, 3, 0, |w, _| Some(format!("make_mixed({})", w.give(INT, 0)))),
+        (INT, 1, 0, Writer::byte),
+    ],
+    looks: &[(TEXT, 5, 0, Writer::cut)],
 };
 
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
@@ -1545,9 +1755,63 @@ fn change_pack(edit p: Pack) -> Int {
 }
 ";
 
+/// Functions for parts, after `EDIT_TOOLS`. `make_mixed` gives characters of 1 to 4 bytes,
+/// and `border` a place where a text can be cut. `shorten` and `eat_start` give a start that
+/// is right for each text, also after they have changed or freed it.
+const CUT_TOOLS: &str = "\
+fn make_mixed(n: Int) -> Text {
+  var t = match n % 4 {
+    0 => copy(\"aé€😀\"),
+    1 => copy(\"😀\"),
+    2 => copy(\"é\"),
+    _ => copy(\"€z\"),
+  };
+  append(edit t, to_text(n));
+  return take t;
+}
+fn border(read t: Text, n: Int) -> Int {
+  var at = n % 8;
+  if at < 0 {
+    at = 0;
+  }
+  while at < len(t) && byte_at(t, at) / 64 == 2 {
+    at = at + 1;
+  }
+  if at > len(t) {
+    return len(t);
+  }
+  return at;
+}
+fn spell(read t: Text) -> Int
+  effects Console
+{
+  var n = 0;
+  for c in t {
+    print(c);
+    n = n + 1;
+  }
+  return n;
+}
+fn wrapped(read t: Text) -> Text {
+  var out = copy(\"[é\");
+  if len(t) < 60 {
+    append(edit out, t);
+  }
+  append(edit out, \"]\");
+  return take out;
+}
+fn shorten(edit t: Text) -> Int {
+  t = make_mixed(len(t));
+  return 0;
+}
+fn eat_start(take t: Text) -> Int {
+  return 0;
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -1635,7 +1899,13 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 20] = [
+const SHAPES: [&str; 26] = [
+    "a part of a variable",
+    "a part of a new text",
+    "a new text from a part of the old one",
+    "a loop over a variable",
+    "a loop over a new text",
+    "another way out of a loop over a new text",
     "an `edit` of a variable that the statement uses",
     "an `edit` of a part",
     "a call with an `edit` as an argument",
@@ -1972,8 +2242,9 @@ impl Writer {
 
     fn copy(&mut self, ty: TyId, depth: u32) -> String {
         let looked = self.look(ty, depth.saturating_sub(1));
-        // Only a part of a new value starts with a parenthesis.
-        let is_place = self.root(&looked).is_some() || looked.starts_with('(');
+        // Only a field, an element or a part of a new value starts with a parenthesis. A look
+        // at a text ends with a bracket only if it is an element or a part.
+        let is_place = self.root(&looked).is_some() || looked.starts_with('(') || ty == TEXT && looked.ends_with(']');
         let mark = if is_place { NEEDED.to_string() } else { String::new() };
         format!("{mark}copy({looked})")
     }
@@ -2362,13 +2633,14 @@ impl Writer {
         self.shapes.insert("a plain value that is read before an `edit`");
         let (i, steps) = self.pick(&fit);
         let x = format!("{}{steps}", self.vars[i].name);
-        let form = self.rng.below(6);
+        let form = self.rng.below(7);
         let text = match (ty, form) {
             (INT, 0) => format!("print({x} + bump(edit {x}) * {x});\n"),
             (INT, 1) => format!("for k in {x}..bump(edit {x}) + 1 {{\nprint(k);\n}}\n"),
             (INT, 2) => format!("for k in [{x}, bump(edit {x}), {x}][1]..{x} + 2 {{\nprint(k);\n}}\n"),
             (INT, 3) => format!("{x} = {x} - bump(edit {x});\n"),
             (INT, 4) => format!("print([{x}, bump(edit {x}), {x}][0]);\n"),
+            (INT, 5) if self.forms.parts => format!("{x} = {x} % 4 + 3;\nprint(\"0123456789\"[{x}..bump(edit {x}) + 1]);\n"),
             (INT, _) => format!("print({x} != bump(edit {x}));\n"),
             (_, 0) => format!("print(sum_big({x}, bump_big(edit {x})));\n"),
             (_, 1) => format!("print(big_before(edit {x}, {x}));\n"),
@@ -2412,6 +2684,138 @@ impl Writer {
         self.prints |= !text.contains(" = ");
         self.broken.push(text.clone());
         Some(text)
+    }
+
+    // ------------------------------------------------------------ parts of a text
+
+    /// A part, in a position that looks. Its ends are borders of characters and in order.
+    fn cut(&mut self, depth: u32) -> Option<String> {
+        let below = depth.saturating_sub(1);
+        if self.one_in(4) {
+            self.shapes.insert("a part of a new text");
+            // Only the first bytes of these are known.
+            return Some(match self.rng.below(4) {
+                0 => format!("to_text({})[0..1]", self.give(INT, below)),
+                1 => format!("wrapped({})[1..3]", self.look(TEXT, below)),
+                2 => format!("({})[0..0]", self.call(TEXT, 1, false)?),
+                _ => format!("{}[0..0]", self.taken_base(TEXT)?),
+            });
+        }
+        let base = if self.one_in(3) { self.part(TEXT)? } else { self.name_of(TEXT)? };
+        // The ends name the text again, so it must be a place that does nothing.
+        let Some(root) = self.root(&base).filter(|_| !base.contains('(')) else { return Some(format!("{base}[0..0]")) };
+        self.shapes.insert("a part of a variable");
+        if self.one_in(5) {
+            return Some(format!("{base}[border({base}, 1)..border({base}, 5)]"));
+        }
+        self.looked.push(root);
+        let border = format!("border({base}, {})", self.give(INT, below));
+        self.looked.pop();
+        Some(if self.one_in(2) { format!("{base}[0..{border}]") } else { format!("{base}[{border}..len({base})]") })
+    }
+
+    fn byte(&mut self, _: u32) -> Option<String> {
+        let x = self.name_of(TEXT)?;
+        Some(format!("match (len({x})) {{ 0 => 0, _ => byte_at({x}, len({x}) - 1), }}"))
+    }
+
+    /// `x = copy((take x)[1..3]);`: as `renew_from_part`.
+    fn renew_from_cut(&mut self, _: u32) -> Option<String> {
+        let fit: Vec<_> = self.editable(TEXT, true).into_iter().filter(|f| !f.1.contains('[')).collect();
+        if fit.is_empty() {
+            return None;
+        }
+        self.shapes.insert("a new text from a part of the old one");
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        let form = if steps.is_empty() { self.rng.below(3) } else { 2 };
+        Some(match form {
+            0 => format!("{x} = wrapped({x});\n{x} = copy((take {x})[1..3]);\n"),
+            1 => format!("{x} = wrapped((take {x})[0..0]);\n"),
+            _ => format!("{x} = copy({x}[0..border({x}, 5)]);\n"),
+        })
+    }
+
+    /// Always breaks O7, O8 or O9: a character of a loop changes, the text of a part
+    /// changes while the part is in use, or nobody owns what a variable keeps.
+    fn cut_and_change(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(5) {
+            return None;
+        }
+        let fit: Vec<_> = self.editable(TEXT, true).into_iter().filter(|f| !f.1.contains('[')).collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let (i, steps) = self.pick(&fit);
+        let x = format!("{}{steps}", self.vars[i].name);
+        let part = format!("{x}[0..border({x}, 5)]");
+        // The new texts of `both` use the memory that the change has freed.
+        let reuse = "both(to_text(98765), to_text(87654));\n";
+        let text = match self.rng.below(13) {
+            0 => format!("print(grow(edit {x}, {part}));\n"),
+            1 => format!("print(cut({part}, edit {x}));\n"),
+            2 => format!("append(edit {x}, {part});\n"),
+            3 => format!("print({part} == renewed(edit {x}));\n"),
+            4 => format!("print({x}[0..shorten(edit {x})]);\n"),
+            5 => format!("print({x}[shorten(edit {x})..border({x}, 5)]);\n"),
+            6 => format!("print(byte_at({part}, shorten(edit {x})));\n"),
+            7 => format!("for z in {x} {{\nprint(z);\nappend(edit {x}, \"and €\");\n{reuse}}}\n"),
+            8 => format!("for z in {part} {{\nprint(z);\n{x} = make_mixed(z);\n{reuse}}}\n"),
+            9 => format!("for z in {part} {{\nprint(z);\nshorten(edit {x});\n{reuse}}}\n"),
+            10 => format!("{x} = {part};\n"),
+            11 => format!("for z in {part} {{\nz = 1;\nprint(z);\n}}\n"),
+            _ => {
+                self.names += 1;
+                format!("let x{} = {part};\n", self.names)
+            }
+        };
+        self.prints |= text.contains("print(");
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    /// The same with a `take`, which only a whole variable can have.
+    fn cut_and_take(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(8) {
+            return None;
+        }
+        let i = self.text_to_take()?;
+        self.prints = true;
+        let x = &self.vars[i].name;
+        let part = format!("{x}[0..border({x}, 5)]");
+        let text = match self.rng.below(5) {
+            0 => format!("print({part} == fresh(take {x}));\n"),
+            // A `for` only looks (O7).
+            3 => format!("for z in take {x} {{\nprint(z);\n}}\n"),
+            1 => format!("print(mixed({part}, fresh(take {x})));\n"),
+            2 => format!("print({x}[0..eat_start(take {x})]);\n"),
+            _ => format!("for z in {part} {{\nprint(z);\nboth(take {x}, to_text(z));\nbreak;\n}}\n"),
+        };
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    /// The loop looks at a variable, or owns a text that each way out must free.
+    fn for_text(&mut self, depth: u32) -> Option<String> {
+        // Short texts, or the program would take too many steps.
+        let on = if self.one_in(2) { self.cut(1)? } else { self.look(TEXT, 1) };
+        let locked = self.locked.len();
+        let root = self.root(&on);
+        self.locked.extend(root);
+        let is_new = root.is_none() && on.contains('(');
+        if root.is_some() || is_new {
+            self.shapes.insert(if is_new { "a loop over a new text" } else { "a loop over a variable" });
+        }
+        let height = self.vars.len();
+        self.loops.push(OpenLoop { entry: self.ways.clone(), height, breaks: vec![] });
+        let c = self.new_variable(INT, false);
+        let body = self.rounds(depth, self.ways.clone());
+        self.close(height);
+        self.locked.truncate(locked);
+        if is_new && ["break;", "continue;", "return", "?", "fail "].iter().any(|way| body.contains(way)) {
+            self.shapes.insert("another way out of a loop over a new text");
+        }
+        Some(format!("for {c} in ({on}) {{\n{body}}}\n"))
     }
 
     /// A `?` inside a plain value for a variable: if it leaves, nothing has changed. The
@@ -2606,7 +3010,15 @@ impl Writer {
         if !self.one_in(10) {
             return None;
         }
-        // A `take` of an outer variable would break a second rule, which hides this one.
+        let i = self.text_to_take()?;
+        self.prints = true;
+        let name = &self.vars[i].name;
+        Some(format!("if {name} == fresh(take {name}) {{\nprint(1);\n}}\n"))
+    }
+
+    /// A text variable for a form that breaks O8 with a `take`. The variable is then gone.
+    /// A `take` of an outer variable would break a second rule, which hides the first one.
+    fn text_to_take(&mut self) -> Option<usize> {
         let inside = self.loops.last().map_or(0, |l| l.height);
         let fit: Vec<usize> = (inside..self.vars.len())
             .filter(|i| self.vars[*i].ty == TEXT && self.vars[*i].can_take && !self.ways.gone.contains(i))
@@ -2618,9 +3030,7 @@ impl Writer {
         if !self.ways.dead {
             self.ways.gone.insert(i);
         }
-        self.prints = true;
-        let name = &self.vars[i].name;
-        Some(format!("if {name} == fresh(take {name}) {{\nprint(1);\n}}\n"))
+        Some(i)
     }
 
     fn if_else(&mut self, depth: u32) -> Option<String> {
@@ -2882,6 +3292,9 @@ impl Writer {
         let mut out = "  requires len(make_text(n)) > 0 && to_text(n) != \"x\"\n".to_string();
         if let Some(name) = looked {
             out.push_str(&format!("  ensures {name} == again({name}) || len(copy({name})) < 0\n"));
+            if self.forms.parts {
+                out.push_str(&format!("  ensures {name}[0..border({name}, n)] == again({name}[0..border({name}, n)])\n"));
+            }
         }
         for v in self.vars.iter().filter(|v| v.ty != INT && v.ty != TEXT) {
             // An `edit` parameter is there at the end, with its new value.
@@ -2916,9 +3329,9 @@ impl Writer {
                 ((_, Hold::Edit), _) => format!("edit {}_{i}", sig.name),
                 ((INT, _), _) => "k".to_string(),
                 ((TEXT, Hold::Look), 0) => "t".to_string(),
-                ((TEXT, Hold::Look), _) => "make_text(k * 7)".to_string(),
-                ((TEXT, _), 0) => "to_text(k)".to_string(),
-                ((TEXT, _), _) => "copy(\"abcd\")".to_string(),
+                ((TEXT, Hold::Look), _) => "make_mixed(k * 7)".to_string(),
+                ((TEXT, _), 0) => "make_mixed(k)".to_string(),
+                ((TEXT, _), _) => "copy(\"a😀cd\")".to_string(),
                 ((ty, _), i) => format!("{}(k + {i})", owned_type(ty).1),
             }).collect();
             let other = match sig.ret {
@@ -2955,7 +3368,9 @@ fn accepted(text: &str, name: &str) -> Option<Program> {
     match checked {
         Ok(p) => Some(p),
         Err(reports) => {
-            let other = reports.iter().find(|r| !matches!(r.code, "C016" | "C017" | "C018" | "C021"));
+            // `cut_and_change` changes the character `z` of a loop (O7).
+            let is_expected = |r: &Report| matches!(r.code, "C016" | "C017" | "C018" | "C021") || r.message.starts_with("`z` is set by a loop");
+            let other = reports.iter().find(|r| !is_expected(r));
             assert!(other.is_none(), "{name} breaks a rule that is not about ownership: {other:?}\n{text}");
             None
         }
@@ -3032,7 +3447,7 @@ fn random_batch(seed: u64) -> usize {
         let Written { text, broken, .. } = self::written(&mut rng, &FORMS);
         let name = format!("seed {seed}, written program {written}");
         let Some(p) = accepted(&text, &name) else { continue };
-        assert!(broken.is_empty(), "{name} is accepted, although this breaks O8:\n{}\n{text}", broken.join("\n"));
+        assert!(broken.is_empty(), "{name} is accepted, although this breaks O7, O8 or O9:\n{}\n{text}", broken.join("\n"));
         let src = Source::new("t.vet", &text);
         let run = || expected(&strip(&p), &src, index_of(&p, "main"), vec![], 300_000);
         let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| panic!("the interpreter panics for {name}\n{text}"));

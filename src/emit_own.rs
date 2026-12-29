@@ -22,7 +22,8 @@
 //   list itself stays, because the code after it belongs to another way.
 //
 // How an owned value looks in C:
-// - A `Text` is a `vet_text`, and a look at one is a `vet_str`.
+// - A `Text` is a `vet_text`, and a look at one is a `vet_str`. A part of a text is only a
+//   look: it is in no list here, because it owns nothing.
 // - All other owned types are arrays, structs and enums with a text somewhere inside,
 //   laid out as the plain ones. A look is the place itself, which goes to a function as a
 //   pointer. `freeN` and `copyN` do the work for type N.
@@ -69,6 +70,7 @@ impl Emitter<'_> {
         match &e.kind {
             TExprKind::Local(l) => self.look_at_local(*l),
             TExprKind::Text(text) => format!("(vet_str){{{}}}", sized(text)),
+            TExprKind::Part { base, from, to } => self.part(id, *base, *from, *to),
             _ => {
                 let value = self.value(id);
                 self.look_at(e.ty, &value)
@@ -238,7 +240,7 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------ parts
 
-    /// The value before a field or an index. After `take`, it moves out of the variable:
+    /// The value before a field, an index or a part. After `take`, it moves out of the variable:
     /// it lives until the end of the statement, and the variable can get a new value
     /// before that, as in `x = f((take x).name)`.
     pub(crate) fn whole(&mut self, id: ExprId) -> String {

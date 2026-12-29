@@ -857,7 +857,9 @@ impl<'a> Parser<'a> {
                 let espan = self.ast.exprs[e as usize].span;
                 if self.eat(&T::Eq) {
                     if !self.is_place(e) {
-                        return Err(c001("cannot assign to this expression".to_string(), espan, Some("assign to a name, a field or an element".to_string())));
+                        let is_part = matches!(self.ast.exprs[e as usize].kind, ExprKind::Part { .. });
+                        let fix = if is_part { "a part only looks at a value: build the new value and assign it to the whole variable" } else { "assign to a name, a field or an element" };
+                        return Err(c001("cannot assign to this expression".to_string(), espan, Some(fix.to_string())));
                     }
                     let value = self.expr()?;
                     self.expect(&T::Semi)?;
@@ -1385,11 +1387,19 @@ impl<'a> Parser<'a> {
         let at = self.here();
         let message = "only a function name can be called".to_string();
         let is_variant = self.path_of(e).is_some_and(|(path, _)| path.len() == 2 && path.iter().all(|p| is_upper(&p.name)));
-        if !is_variant {
+        let method = match &self.ast.exprs[e as usize].kind {
+            ExprKind::Field { base, name } if !is_variant => Some((*base, name.name.clone())),
+            _ => None,
+        };
+        if !is_variant && method.is_none() {
             return Ok(c001(message, at, None));
         }
         self.pos += 1;
         let args = self.delimited(&T::RParen, |p| p.argument())?;
+        if let Some((base, name)) = method {
+            let fix = self.function_for(&name, self.expr_text(base), &args);
+            return Ok(c001(message, at, fix));
+        }
         let name = self.expr_text(e);
         let is_some = name.starts_with("Option") && name.ends_with(".Some");
         let (open, close) = if self.no_struct { ("(", ")") } else { ("", "") };
@@ -1399,6 +1409,20 @@ impl<'a> Parser<'a> {
             _ => format!("write `{open}{name} {{ .. }}{close}` with the name of each field"),
         };
         Ok(c001(message, at, Some(fix)))
+    }
+
+    /// What to write in place of a method of other languages, `x.name(args)`. `None` for a
+    /// name that has no clear match.
+    fn function_for(&self, name: &str, x: &str, args: &[ExprId]) -> Option<String> {
+        Some(match (name, args) {
+            ("len" | "length" | "size", []) => format!("write `len({x})`"),
+            ("is_empty", []) => format!("write `len({x}) == 0`"),
+            ("clone" | "copy", []) => format!("write `copy({x})`"),
+            ("chars", []) => format!("write `for c in {x}`: a loop over a text gives its characters"),
+            ("bytes" | "as_bytes", []) => format!("loop over `0..len({x})` and use `byte_at({x}, i)`"),
+            ("push_str", [more]) => format!("write `append(edit {x}, {})`", self.expr_text(*more)),
+            _ => return None,
+        })
     }
 
     fn postfix(&mut self) -> R<ExprId> {

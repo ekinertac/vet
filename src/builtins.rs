@@ -24,7 +24,7 @@ pub(crate) const FUNC_NAMES: [&str; 14] = [
 /// Name, function, result type, and what the argument can be, for messages. The
 /// result of `copy` has the type of its argument, so its entry here is not used.
 /// `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 8] = [
+const TABLE: [(&str, Builtin, TyId, &str); 9] = [
     ("print", Builtin::Print, UNIT, "an `Int`, a `Float`, a `Bool` or a text"),
     ("len", Builtin::Len, INT, "an array or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
@@ -33,6 +33,7 @@ const TABLE: [(&str, Builtin, TyId, &str); 8] = [
     ("copy", Builtin::Copy, UNKNOWN, "a text, or a value with a text inside"),
     ("to_text", Builtin::ToText, TEXT, "an `Int`, a `Float` or a `Bool`"),
     ("append", Builtin::Append, UNIT, "two texts"),
+    ("byte_at", Builtin::ByteAt, INT, "a text first"),
 ];
 
 /// `None` also for a reserved name whose function does not exist yet.
@@ -50,12 +51,25 @@ impl Checker<'_> {
         let wanted = func.holds().len();
         if args.len() != wanted {
             let inside = args.iter().map(|a| self.value(*a).0).collect();
-            let fix = (func == Builtin::Append).then(|| "write `append(edit text, more)`".to_string());
+            let fix = match func {
+                Builtin::Append => Some("write `append(edit text, more)`".to_string()),
+                Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
+                _ => None,
+            };
             self.report("C003", format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len()), at, fix);
             return self.hole(UNKNOWN, at, inside);
         }
         if func == Builtin::Append {
             return self.append_call(args, at);
+        }
+        if func == Builtin::ByteAt {
+            let (text, ty) = self.value(args[0]);
+            if !matches!(ty, TEXT | UNKNOWN) {
+                self.wrong_argument(name, takes, args[0], ty);
+            }
+            let (index, got) = self.value(args[1]);
+            self.expect(args[1], got, INT);
+            return self.add(TExprKind::Builtin { func, args: vec![text, index] }, INT, at);
         }
         let arg = args[0];
         let (e, ty) = self.value(arg);
@@ -95,7 +109,7 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
-            Builtin::Append => unreachable!("`append_call` checks it"),
+            Builtin::Append | Builtin::ByteAt => unreachable!("they have two arguments"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);

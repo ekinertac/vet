@@ -17,7 +17,12 @@
 // Values with parts: a variable is there or gone as a whole, because `take` does not work
 // on a field or an element. A `Place` names a part, and `overlaps` compares two. The
 // names of a `match` own the parts of a made value, and look into any other: then
-// `readings` holds the place, which cannot change until the case ends.
+// `readings` holds the place, which cannot change until the case ends. The same is true
+// for a `for` over a text until its last round.
+//
+// A part `t[a..b]` is a view into a text that something else owns, and it makes no value.
+// So a position that keeps a value refuses it, and it ends with its statement. Until then
+// `overlap` and `taken_inside` treat it as a look at the whole text.
 //
 // `edit`: the function can take an `edit` parameter like its own variable, but never
 // frees it, and must give it a value before each way out (`way_out`). The rules about
@@ -119,12 +124,13 @@ struct Subject {
     is_renewed: bool,
 }
 
-/// A place that a case around this point looks into with a name.
+/// A place that something around this point looks into: a name of a case, or a `for`.
 #[derive(Clone)]
 struct Reading {
     place: Place,
-    /// The `match`.
+    /// The `match` or the `for`.
     at: Span,
+    is_loop: bool,
     /// How many calls were open when the case began.
     calls: usize,
     /// From the `Subject`.
@@ -146,7 +152,7 @@ struct Owner<'a> {
     /// The statement that runs now.
     stmt_at: Span,
     loops: Vec<Loop>,
-    /// What cannot change here, because a name of a pattern looks into it.
+    /// What cannot change here, because a name of a pattern or a `for` looks into it.
     readings: Vec<Reading>,
     /// The calls of functions around this point.
     calls: Vec<Span>,
@@ -193,13 +199,14 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
 
 // ---------------------------------------------------------------- places
 
-/// The place that an expression names: a variable, then fields and elements of it.
+/// The place that an expression names: a variable, then fields, elements and parts of it.
 pub(crate) fn place_of(p: &Program, id: ExprId) -> Option<Place> {
     let e = &p.exprs[id as usize];
     let (base, kind) = match e.kind {
         TExprKind::Local(local) => return Some(Place { local, steps: vec![], span: e.span }),
         TExprKind::Field { base, field } => (base, StepKind::Field(field)),
         TExprKind::Index { base, index } => (base, StepKind::Index(index)),
+        TExprKind::Part { base, from, to } => (base, StepKind::Part(from, to)),
         _ => return None,
     };
     let mut place = place_of(p, base)?;
@@ -213,16 +220,16 @@ fn owned_place(p: &Program, id: ExprId) -> Option<Place> {
     place_of(p, id).filter(|_| p.is_owned(p.exprs[id as usize].ty))
 }
 
-/// The expression before all fields and indexes.
+/// The expression before all fields, indexes and parts.
 fn root(p: &Program, id: ExprId) -> ExprId {
     match p.exprs[id as usize].kind {
-        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => root(p, base),
+        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Part { base, .. } => root(p, base),
         _ => id,
     }
 }
 
 /// Whether a change of one place can change or end the other. Two indexes always count
-/// as equal, and a place overlaps its own beginning.
+/// as equal, and so do two parts. A place overlaps its own beginning.
 fn overlaps(a: &Place, b: &Place) -> bool {
     let same = |x: &PlaceStep, y: &PlaceStep| !matches!((&x.kind, &y.kind), (StepKind::Field(f), StepKind::Field(g)) if f != g);
     a.local == b.local && a.steps.iter().zip(&b.steps).all(|(x, y)| same(x, y))
@@ -260,13 +267,18 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
         TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call }),
         // `(take u).name` gets a C016 where the value is kept, and its fix has no `take`.
         // So this `take` does not count, or one mistake would give two reports.
-        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
+        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Part { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
             let mut path = id;
             loop {
                 match p.exprs[path as usize].kind {
                     TExprKind::Field { base, .. } => path = base,
                     TExprKind::Index { base, index } => {
                         find_changes(p, index, false, call, out);
+                        path = base;
+                    }
+                    TExprKind::Part { base, from, to } => {
+                        find_changes(p, from, false, call, out);
+                        find_changes(p, to, false, call, out);
                         path = base;
                     }
                     _ => return,
@@ -307,7 +319,7 @@ fn use_of(p: &Program, id: ExprId, hold: Hold) -> Use {
     }
 }
 
-/// What changes a place that a name of a pattern looks into.
+/// What changes a place that a `Reading` protects.
 enum By {
     Take,
     Edit,
@@ -663,24 +675,26 @@ impl Owner<'_> {
         if subject.owns {
             names.iter().for_each(|l| self.declare(*l));
         } else if let Some(place) = &subject.place {
-            self.readings.push(Reading { place: place.clone(), at: subject.at, calls: self.calls.len(), is_renewed: subject.is_renewed });
+            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, calls: self.calls.len(), is_renewed: subject.is_renewed });
         }
         if self.part != Part::Body && subject.is_made {
             self.brief.extend(names);
         }
     }
 
-    /// C018 for a change of a place that a name of a pattern looks into.
+    /// C018 for a change of a place that a name of a pattern or a `for` looks into.
     fn is_read(&mut self, place: &Place, at: Span, by: By) -> bool {
         let Some(r) = self.readings.iter().find(|r| overlaps(&r.place, place)) else { return false };
         let (changed, read) = (self.place_text(place), self.place_text(&r.place));
         let what = if changed == read { "it".to_string() } else { format!("`{read}`") };
-        let message = format!("`{changed}` cannot change while the `match` on line {} reads {what}", self.line(r.at));
+        let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, self.line(r.at));
         // `match take x` leaves `x` without a value, so it is a C017 if something uses
         // `x` before the next assignment.
         let can_take = r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own;
         let fix = match by {
             By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
+            // A loop over `0..len(t)` would turn characters into bytes.
+            _ if r.is_loop => format!("loop over `copy({read})`"),
             By::Edit => format!("write `match copy({read})`"),
             By::Value(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
             _ if r.is_renewed => format!("write `match take {read}` or `match copy({read})`"),
@@ -766,6 +780,19 @@ impl Owner<'_> {
                 self.open_loop();
                 let normal = self.state.clone();
                 *exit_frees = self.rounds(body, normal);
+            }
+            TStmtKind::ForEach { items, body, exit_frees, .. } => {
+                self.look(*items, "for");
+                self.open_loop();
+                let normal = self.state.clone();
+                let readings = self.readings.len();
+                // Always, also without an owned name: the loop itself reads the text again in
+                // each round. A made value has no place, and nobody can name it.
+                if let Some(place) = place_of(self.p, *items) {
+                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, calls: self.calls.len(), is_renewed: false });
+                }
+                *exit_frees = self.rounds(body, normal);
+                self.readings.truncate(readings);
             }
             TStmtKind::Match { scrutinee, arms } => {
                 self.walk(*scrutinee);
@@ -855,7 +882,12 @@ impl Owner<'_> {
             TExprKind::Field { base, .. } => self.walk_inside(base),
             TExprKind::Index { base, index } => {
                 self.walk_inside(base);
-                self.index(base, index);
+                self.index(base, index, "index");
+            }
+            TExprKind::Part { base, from, to } => {
+                self.walk_inside(base);
+                self.index(base, from, "part");
+                self.index(base, to, "part");
             }
             TExprKind::Local(_) => {}
             TExprKind::Take(x) if matches!(self.p.exprs[x as usize].kind, TExprKind::Local(_)) => {}
@@ -867,10 +899,11 @@ impl Owner<'_> {
         }
     }
 
-    fn index(&mut self, base: ExprId, index: ExprId) {
+    /// An index, or one end of a part. `what` says which.
+    fn index(&mut self, base: ExprId, index: ExprId, what: &str) {
         self.walk(index);
         if let Some(place) = place_of(self.p, base) {
-            self.taken_inside(index, false, &place, "index");
+            self.taken_inside(index, false, &place, what);
         }
     }
 
@@ -1020,7 +1053,9 @@ impl Owner<'_> {
         // `edit` replaces the wrong word.
         let x = if let TExprKind::Take(x) = self.p.exprs[id as usize].kind { x } else { id };
         let text = self.source(self.p.exprs[x as usize].span);
-        let fix = if self.part != Part::Body || place_of(self.p, x).is_some() {
+        let fix = if matches!(self.p.exprs[x as usize].kind, TExprKind::Part { .. }) {
+            format!("store `copy({text})` in a `var` first, and pass that with `edit`")
+        } else if self.part != Part::Body || place_of(self.p, x).is_some() {
             format!("write `edit {text}`")
         } else {
             "store it in a `var` first, and pass that with `edit`".to_string()
@@ -1115,7 +1150,12 @@ impl Owner<'_> {
             TExprKind::Field { base, .. } => self.walk(*base),
             TExprKind::Index { base, index } => {
                 self.walk(*base);
-                self.index(*base, *index);
+                self.index(*base, *index, "index");
+            }
+            TExprKind::Part { base, from, to } => {
+                self.walk(*base);
+                self.index(*base, *from, "part");
+                self.index(*base, *to, "part");
             }
             TExprKind::Call { func, args } => {
                 let callee = &self.p.funcs[*func as usize];
