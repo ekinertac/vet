@@ -30,7 +30,7 @@ use crate::format::float_text;
 use crate::lexer::{one_line, Span};
 use crate::own::check_owned;
 use crate::report::Report;
-use crate::rules::check_rules;
+use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
 use std::collections::{HashMap, HashSet};
 
@@ -1057,15 +1057,37 @@ impl<'a> Checker<'a> {
         self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::Let { name, .. } if name.span == span))
     }
 
-    /// For `a + b + c` on texts: when `a + b` has just got its report, adds `c` to that
-    /// one, so that the whole chain gets one report with one `joined`.
-    fn joins_more(&mut self, lhs: typed::ExprId, rhs: typed::ExprId, at: Span) -> bool {
-        let (first, more) = (self.span(lhs), self.source(rhs));
-        let Some(r) = self.reports.last_mut().filter(|r| r.at == first) else { return false };
-        // The form for `x = x + y;` cannot be here, because `a + b` is not the whole value.
-        let Some(start) = r.fix.as_ref().and_then(|f| f.strip_suffix(USE_JOINED)) else { return false };
-        r.fix = Some(format!("{start} append(edit joined, {more});{USE_JOINED}"));
-        r.at = at;
+    /// The values that `+` joins here, from left to right. `sums` gets each inner `+`.
+    fn summands(&self, id: typed::ExprId, sums: &mut Vec<Span>) -> Vec<typed::ExprId> {
+        let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = self.ast.exprs[id as usize].kind else { return vec![id] };
+        sums.push(self.span(id));
+        let mut out = self.summands(lhs, sums);
+        out.extend(self.summands(rhs, sums));
+        out
+    }
+
+    /// C003 for `+` on texts. The whole chain gets one report, so this one takes the place
+    /// of those for the inner `+`. `reads_target` is for `x = x + y;`: `append` cannot read
+    /// the text that it changes. Returns whether there is a report.
+    fn plus_on_texts(&mut self, lhs: typed::ExprId, rhs: typed::ExprId, is_text: bool, reads_target: bool, at: Span) -> bool {
+        let mut sums = vec![];
+        let mut parts = self.summands(lhs, &mut sums);
+        parts.extend(self.summands(rhs, &mut sums));
+        let before = self.reports.len();
+        self.reports.retain(|r| !(sums.contains(&r.at) && r.fix.as_ref().is_some_and(|f| f.ends_with(USE_JOINED))));
+        if !is_text && self.reports.len() == before {
+            return false;
+        }
+        let first = self.source(parts[0]);
+        let fix = if parts.len() == 2 && !reads_target && self.adds_to_itself(lhs, at) {
+            format!("write `append(edit {first}, {})`", self.source(rhs))
+        } else {
+            let is_place = matches!(self.ast.exprs[parts[0] as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+            let first = if is_place { format!("copy({first})") } else { first };
+            let more: String = parts[1..].iter().map(|e| format!(" append(edit joined, {});", self.source(*e))).collect();
+            format!("write `var joined = {first};{more}{USE_JOINED}")
+        };
+        self.report("C003", "`+` works on `Int` and `Float`, not on `Text`".to_string(), at, Some(fix));
         true
     }
 
@@ -1770,6 +1792,16 @@ impl<'a> Checker<'a> {
             self.expect(rhs, rt, BOOL);
             return self.add(kind, BOOL, at);
         }
+        if op == BinOp::Add && [lt, rt].iter().all(|t| matches!(*t, TEXT | UNKNOWN)) {
+            let mut base = l;
+            while let TExprKind::Field { base: b, .. } | TExprKind::Index { base: b, .. } = self.p.exprs[base as usize].kind {
+                base = b;
+            }
+            let reads_target = matches!(self.p.exprs[base as usize].kind, TExprKind::Local(x) if uses_local(&self.p, r, x));
+            if self.plus_on_texts(lhs, rhs, lt == TEXT || rt == TEXT, reads_target, at) {
+                return self.add(kind, UNKNOWN, at);
+            }
+        }
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         let mut ty = if lt == UNKNOWN { rt } else { lt };
@@ -1788,20 +1820,8 @@ impl<'a> Checker<'a> {
         } else if ty != UNKNOWN && !equality {
             // `%` on `Float` is refused: no decision gives it a meaning.
             let (fits, on) = if op == BinOp::Rem { (ty == INT, "`Int`") } else { (ty == INT || ty == FLOAT, "`Int` and `Float`") };
-            if op == BinOp::Add && ty == TEXT && lt == UNKNOWN && self.joins_more(lhs, rhs, at) {
-                ty = UNKNOWN;
-            } else if !fits {
-                let fix = (op == BinOp::Add && ty == TEXT).then(|| {
-                    let more = self.source(rhs);
-                    let first = self.source(lhs);
-                    if self.adds_to_itself(lhs, at) {
-                        return format!("write `append(edit {first}, {more})`");
-                    }
-                    let is_place = matches!(self.ast.exprs[lhs as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
-                    let first = if is_place { format!("copy({first})") } else { first };
-                    format!("write `var joined = {first}; append(edit joined, {more});{USE_JOINED}")
-                });
-                self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, fix);
+            if !fits {
+                self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, None);
                 ty = UNKNOWN;
             }
         }

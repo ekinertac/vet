@@ -267,6 +267,183 @@ fn a_fix_puts_an_earlier_edit_first() {
     assert_has(&r, 1, &["error R003", "  fix       store `next(edit n) - 1` in a `let` first, then check `n`\n"]);
 }
 
+/// A part that does not run once in each case cannot go into a `let` before the statement.
+/// Each row has the body with the bug, the fix, and the body after a reader has followed
+/// it. The same examples hold for both, so the fix keeps the values.
+#[test]
+fn a_fix_keeps_when_a_part_runs() {
+    let tools = "fn step(edit i: Int) -> Bool {\n  i = i + 1;\n  return i < 10;\n}\nfn next(edit n: Int) -> Int {\n  n = n / 2;\n  return 1;\n}\nfn half(edit n: Int) -> Int {\n  n = n / 2;\n  return n;\n}\n";
+    let head = "(ok: Bool, start: Int) -> Int\n";
+    let tail = "    return n + 100;\n  }\n  return n + 200;";
+    let inside = "inside an `if`, so that it runs only when it runs now";
+    let zero = "then check `n != 0`";
+    for (i, (code, examples, body, fix, fixed)) in [
+        (
+            "R002",
+            "f(true, 6) == 6; f(false, 6) == 103",
+            format!("if ok {{\n    return n;\n  }} else if next(edit n) + 10 / n > 3 {{\n{tail}"),
+            format!("write `else {{ if .. }}`, and store `next(edit n)` in a `let` inside that `else`, {zero}"),
+            "if ok {\n    return n;\n  } else {\n    let one = next(edit n);\n    if n != 0 {\n      if one + 10 / n > 3 {\n        return n + 100;\n      }\n    }\n  }\n  return n + 200;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 6) == 6; f(false, 6) == 103",
+            format!("if ok {{\n    return n;\n  }} else if 10 / half(edit n) > 2 {{\n{tail}"),
+            "write `else { if .. }`, and store `half(edit n)` in a `let` inside that `else`, and check it before the division".to_string(),
+            "if ok {\n    return n;\n  } else {\n    let by = half(edit n);\n    if by != 0 {\n      if 10 / by > 2 {\n        return n + 100;\n      }\n    }\n  }\n  return n + 200;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 6) == 6; f(false, 6) == 103; f(false, -6) == 194",
+            format!("if ok {{\n    return n;\n  }} else if start > 0 && next(edit n) + 10 / n > 3 {{\n{tail}"),
+            format!("write `else {{ if .. }}`, and store `next(edit n)` in a `let` inside an `if` in that `else`, so that it runs only when it runs now, {zero}"),
+            "if ok {\n    return n;\n  } else {\n    if start > 0 {\n      let one = next(edit n);\n      if n != 0 {\n        if one + 10 / n > 3 {\n          return n + 100;\n        }\n      }\n    }\n  }\n  return n + 200;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 6) == 103; f(false, 6) == 206",
+            format!("if ok && next(edit n) + 10 / n > 3 {{\n{tail}"),
+            format!("store `next(edit n)` in a `let` {inside}, {zero}"),
+            "if ok {\n    let one = next(edit n);\n    if n != 0 && one + 10 / n > 3 {\n      return n + 100;\n    }\n  }\n  return n + 200;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 6) == 106; f(false, 6) == 103",
+            format!("if ok || next(edit n) + 10 / n > 3 {{\n{tail}"),
+            format!("store `next(edit n)` in a `let` {inside}, {zero}"),
+            "var is_big = ok;\n  if !ok {\n    let one = next(edit n);\n    is_big = n != 0 && one + 10 / n > 3;\n  }\n  if is_big {\n    return n + 100;\n  }\n  return n + 200;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 6) == 403; f(false, 6) == 706",
+            "let x = match ok {\n    true => next(edit n) + 10 / n,\n    false => 7,\n  };\n  return x * 100 + n;".to_string(),
+            format!("store `next(edit n)` in a `let` {inside}, {zero}"),
+            "var x = 7;\n  if ok {\n    let one = next(edit n);\n    if n != 0 {\n      x = one + 10 / n;\n    }\n  }\n  return x * 100 + n;".to_string(),
+        ),
+        // The first `next` stays in the condition of the `if`.
+        (
+            "R002",
+            "f(true, 12) == 103",
+            format!("if next(edit n) > 0 && next(edit n) + 10 / n > 3 {{\n{tail}"),
+            format!("store `next(edit n)` in a `let` {inside}, {zero}"),
+            "if next(edit n) > 0 {\n    let one = next(edit n);\n    if n != 0 && one + 10 / n > 3 {\n      return n + 100;\n    }\n  }\n  return n + 200;".to_string(),
+        ),
+        // The check behind `&&` needs a part that runs always.
+        (
+            "R003",
+            "f(true, 6) == 202",
+            "let a = [0, 0, start, 0];\n  n = -1;\n  while step(edit n) && a[n] == 0 {\n    k = k + 1;\n  }\n  return k * 100 + n;".to_string(),
+            "use `while true {`, store `step(edit n)` in a `let` at the start of the body, then check `n`, and `break` when the condition is false".to_string(),
+            "let a = [0, 0, start, 0];\n  n = -1;\n  while true {\n    let more = step(edit n);\n    if !more || n >= 4 {\n      break;\n    }\n    if a[n] != 0 {\n      break;\n    }\n    k = k + 1;\n  }\n  return k * 100 + n;".to_string(),
+        ),
+        (
+            "R002",
+            "f(true, 100) == 312",
+            "while k < 3 && next(edit n) + 10 / n > 0 {\n    k = k + 1;\n  }\n  return k * 100 + n;".to_string(),
+            format!("use `while true {{`, store `next(edit n)` in a `let` inside an `if` in the body, so that it runs only when it runs now, {zero}, and `break` when the condition is false"),
+            "while true {\n    if k >= 3 {\n      break;\n    }\n    let one = next(edit n);\n    if n == 0 {\n      break;\n    }\n    if one + 10 / n <= 0 {\n      break;\n    }\n    k = k + 1;\n  }\n  return k * 100 + n;".to_string(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let examples: String = examples.split("; ").map(|e| format!("  example {e}\n")).collect();
+        let program = |body: &str| format!("{tools}fn f{head}{examples}{{\n  var n = start % 1000;\n  var k = 0;\n  {body}\n}}\n");
+        let r = check_with(&format!("when-{i}"), &program(&body), &["t.f"]);
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+        assert!(!r.out.contains("R014"), "{}", r.out);
+        assert_has(&check_with(&format!("when-fixed-{i}"), &program(&fixed), &["t.f"]), 0, &["no problems"]);
+    }
+}
+
+/// The same for C018. The program before the fix does not compile, so the examples say
+/// what its text means: `grow` runs in each round, or only when `ok` lets it.
+#[test]
+fn a_fix_for_an_overlap_keeps_when_a_part_runs() {
+    let tools = "fn grow(edit t: Text) -> Int {\n  append(edit t, \"x\");\n  return len(t);\n}\nfn fits(n: Int, read t: Text) -> Bool {\n  return n < 5 && len(t) < 9;\n}\nfn grew(read t: Text, n: Int) -> Bool {\n  return n > len(t) && n < 5;\n}\n";
+    let tail = "    k = 1;\n  }";
+    let inner = "the inner result";
+    for (i, (examples, body, fix, fixed)) in [
+        (
+            "f(true) == 45",
+            "while fits(grow(edit t), t) {\n    k = k + 1;\n  }".to_string(),
+            format!("use `while true {{`, store {inner} in a `let` at the start of the body, and `break` when the condition is false"),
+            "while true {\n    let size = grow(edit t);\n    if !fits(size, t) {\n      break;\n    }\n    k = k + 1;\n  }",
+        ),
+        (
+            "f(true) == 45",
+            "while grew(t, grow(edit t)) {\n    k = k + 1;\n  }".to_string(),
+            "use `while true {`, store `copy(t)` in a `let` at the start of the body, and `break` when the condition is false".to_string(),
+            "while true {\n    let old = copy(t);\n    if !grew(old, grow(edit t)) {\n      break;\n    }\n    k = k + 1;\n  }",
+        ),
+        (
+            "f(true) == 0; f(false) == 11",
+            format!("if ok {{\n    k = 0;\n  }} else if fits(grow(edit t), t) {{\n{tail}"),
+            format!("write `else {{ if .. }}`, and store {inner} in a `let` inside that `else`"),
+            "if ok {\n    k = 0;\n  } else {\n    let size = grow(edit t);\n    if fits(size, t) {\n      k = 1;\n    }\n  }",
+        ),
+        (
+            "f(true) == 11; f(false) == 0",
+            format!("if ok && fits(grow(edit t), t) {{\n{tail}"),
+            format!("store {inner} in a `let` inside an `if`, so that it runs only when it runs now"),
+            "if ok {\n    let size = grow(edit t);\n    if fits(size, t) {\n      k = 1;\n    }\n  }",
+        ),
+        (
+            "f(true) == 12; f(false) == 1",
+            format!("if grow(edit t) > 0 && ok && grew(t, grow(edit t)) {{\n{tail}"),
+            "store `copy(t)` in a `let` inside an `if`, so that it runs only when it runs now".to_string(),
+            "if grow(edit t) > 0 && ok {\n    let old = copy(t);\n    if grew(old, grow(edit t)) {\n      k = 1;\n    }\n  }",
+        ),
+        (
+            "f(true) == 11; f(false) == 0",
+            "let is_grown = match ok {\n    true => grew(t, grow(edit t)),\n    false => false,\n  };\n  if is_grown {\n    k = 1;\n  }".to_string(),
+            "store `copy(t)` in a `let` inside an `if`, so that it runs only when it runs now".to_string(),
+            "if ok {\n    let old = copy(t);\n    if grew(old, grow(edit t)) {\n      k = 1;\n    }\n  }",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let examples: String = examples.split("; ").map(|e| format!("  example {e}\n")).collect();
+        let program = |body: &str| format!("{tools}fn f(ok: Bool) -> Int\n{examples}{{\n  var t = \"\";\n  var k = 0;\n  {body}\n  return k * 10 + len(t);\n}}\n");
+        assert_has(&check(&format!("overlap-{i}"), &program(&body)), 1, &["error C018", &format!("  fix       {fix}\n")]);
+        assert_has(&check(&format!("overlap-fixed-{i}"), &program(fixed)), 0, &["no problems"]);
+    }
+}
+
+/// `append` reads the text that it changes, so a right side with the same variable needs
+/// a new one. Each chain gets one report, also with parentheses.
+#[test]
+fn a_fix_for_plus_on_texts_works() {
+    let plus = "error C003: `+` works on `Int` and `Float`, not on `Text`";
+    let program = |body: &str| format!("fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abxab\"\n{{\n  var s = copy(a);\n  {body}\n  return take s;\n}}\n");
+    for (i, (body, fix, fixed)) in [
+        ("append(edit s, \"x\");\n  s = s + s;", "write `var joined = copy(s); append(edit joined, s);` and use `joined`", ""),
+        (
+            "s = s + (\"x\" + s);",
+            "write `var joined = copy(s); append(edit joined, \"x\"); append(edit joined, s);` and use `joined`",
+            "var joined = copy(s);\n  append(edit joined, \"x\");\n  append(edit joined, s);\n  s = take joined;",
+        ),
+        (
+            "s = (a + \"x\") + (\"\" + a);",
+            "write `var joined = copy(a); append(edit joined, \"x\"); append(edit joined, \"\"); append(edit joined, a);` and use `joined`",
+            "var joined = copy(a);\n  append(edit joined, \"x\");\n  append(edit joined, \"\");\n  append(edit joined, a);\n  s = take joined;",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check(&format!("plus-{i}"), &program(body));
+        assert_has(&r, 1, &[plus, &format!("  fix       {fix}\n")]);
+        assert_eq!(count(&r, "error"), 1, "{}", r.out);
+        if !fixed.is_empty() {
+            assert_has(&check(&format!("plus-fixed-{i}"), &program(fixed)), 0, &["no problems"]);
+        }
+    }
+    let twice = "fn f(read a: Text) -> Text\n  example f(\"ab\") == \"abab\"\n{\n  var s = copy(a);\n  var joined = copy(s);\n  append(edit joined, s);\n  s = take joined;\n  return take s;\n}\n";
+    assert_has(&check("plus-twice", twice), 0, &["no problems"]);
+}
+
 /// Each function with an `edit` parameter gets inputs, and a broken `ensures` shows both
 /// values of the parameter. The replay token finds the same bug.
 #[test]

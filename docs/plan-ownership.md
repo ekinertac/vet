@@ -197,7 +197,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 
 - `==` and `!=` work on all types, with the limit of T3 for a `T` (B). `<` and its relatives work on `Int` and `Float`, and on `Text` (B), where texts compare byte by byte.
 - `match` also works on a `Text` or a part, with text literals and `_` last **(Q)**.
-- `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003. Only for `a = a + b;` the fix is "write `append(edit a, b)`", because `append` changes `a`. Else it is "write `var joined = copy(a); append(edit joined, b);` and use `joined`", without `copy` for a made value, and with one more `append` for each further `+ c`.
+- `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003. Only for `a = a + b;`, where `b` does not read `a`, the fix is "write `append(edit a, b)`", because `append` changes `a`. Else it is "write `var joined = copy(a); append(edit joined, b);` and use `joined`", without `copy` for a made value, and with one more `append` for each further `+ c`.
 - `Option` is `enum Option<T> { None, Some { value: T } }`. `None` is first, so it is the simplest value for shrinking. `Option` has no functions of its own. `Option<Int>` is plain, and `Option<Text>` is owned.
 - (B) `list [value; n]` makes `n` copies of a plain value. `n` is any `Int`. `pop` and `remove` need an owner of the list, not a `[T]`.
 - Not in this part: search, split, join, and reading a number from a text. Programs can write them.
@@ -233,6 +233,8 @@ Fixes for C018. The first row that fits is used:
 | a change in a loop over a list or array | `for p in players { push(edit players, make()); }` | "loop over `0..len(players)` and use the index" | A9 |
 | an assignment to what a `match` looks at | `match msg { Msg.Named { name } => { msg = make(name); } .. }` | "write `match take msg` or `match copy(msg)`" if each case gives `msg` a new value, else "write `match copy(msg)`, or `match take msg` if nothing uses `msg` after it". Only `copy` if `msg` cannot be taken (O3) or the new value uses it | A4 |
 | an `edit` of what a `match` looks at | the same with `change(edit msg);` | "write `match copy(msg)`", because after `take` there is nothing to edit | A5 |
+
+A `let` before the statement is right only for a part that runs once in each case. For a part of a `while` condition, after `else if`, behind `&&` or `||` and in a case, the fix also says where the `let` goes. `src/advice.rs` has these texts, also for the fixes of bugs.
 
 These mistakes come up often, so each has its own `fix`:
 

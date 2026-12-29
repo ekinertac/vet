@@ -6,7 +6,7 @@
 //
 // Called by: `types.rs`, as the last pass of `check_types`.
 // Depends on: `typed.rs` (the tree), `rules.rs` for walks over it and `has_hole`,
-// `builtins.rs` for names, `lexer.rs`.
+// `builtins.rs` for names, `advice.rs` for fixes with a `let`, `lexer.rs`.
 //
 // How it works: one walk over the statements in the order in which they run, with a
 // list of the variables that are gone. Each way through an `if`, `match`, `catch`,
@@ -39,6 +39,7 @@
 // - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree.
 // - One mistake gives one report, so a variable counts as present after its C017.
 
+use crate::advice;
 use crate::ast::BinOp;
 use crate::builtins::builtin_name;
 use crate::lexer::{line_of, one_line, Span};
@@ -155,6 +156,10 @@ struct Owner<'a> {
     /// Each `take` that a C017 has named.
     reported: HashSet<(LocalId, Span)>,
     reports: Vec<Report>,
+    /// Reports whose fix is a `let` for a part of a statement: the index, the part and
+    /// its text. The fix is written at the end, because it depends on what is around the
+    /// part, and the walk takes these nodes out of the tree.
+    lets: Vec<(usize, Span, String)>,
 }
 
 pub fn check_owned(p: &mut Program) -> Vec<Report> {
@@ -173,11 +178,15 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
         brief: vec![],
         reported: HashSet::new(),
         reports: vec![],
+        lets: vec![],
     };
     for f in 0..o.p.funcs.len() {
         if !has_hole(o.p, &o.p.funcs[f]) {
             o.function(f);
         }
+    }
+    for (i, at, what) in o.lets {
+        o.reports[i].fix = Some(advice::store(advice::spot(o.p, at), &[what], ""));
     }
     o.reports
 }
@@ -306,8 +315,6 @@ enum By {
     Value(ExprId),
 }
 
-const LET_FIRST: &str = "store the inner result in a `let` first";
-
 fn reads_result(p: &Program, id: ExprId) -> bool {
     matches!(p.exprs[id as usize].kind, TExprKind::Result) || children(p, id).into_iter().any(|c| reads_result(p, c))
 }
@@ -399,15 +406,16 @@ impl Owner<'_> {
         let message = format!("`{} {name}` and `{}{shown}` overlap in this {what}", words.0, words.1);
         // An `edit` stands always in a call. If that is the one around both, it is an
         // argument of it.
+        let is_direct = change.call.is_none() && call.is_some();
         let fix = if !change.is_edit {
             self.with_copy(&name, change.at, change.call.or(call))
-        } else if change.call.is_some() || call.is_none() {
-            // The inner result before a first look would change what that look sees.
-            if is_first { format!("store `copy({shown})` in a `let` first") } else { LET_FIRST.to_string() }
-        } else if is_edit {
+        } else if is_direct && is_edit {
             self.one_edit(&change.place, looked)
         } else {
-            format!("store `copy({shown})` in a `let` first")
+            // The inner result before a first look would change what that look sees.
+            let part = if is_direct || is_first { (looked.span, format!("`copy({shown})`")) } else { (change.at, "the inner result".to_string()) };
+            self.lets.push((self.reports.len(), part.0, part.1));
+            String::new()
         };
         self.report("C018", message, change.at, fix);
     }

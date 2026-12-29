@@ -5,7 +5,8 @@
 // Called by: `cli.rs`, and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
-// same time), `rules.rs` for `children` and `parts`, `own.rs` for `changes`.
+// same time), `rules.rs` for `children` and `parts`, `own.rs` for `changes`,
+// `advice.rs` for fixes with a `let`.
 //
 // Constraints:
 // - The number of threads never changes the result. The inputs of a function depend
@@ -30,6 +31,7 @@
 //   the source are never followed, because a branch, an assignment or a call can
 //   cut the link. The same test limits advice to add a new `requires` (P25).
 
+use crate::advice;
 use crate::ast::BinOp;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
@@ -524,14 +526,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
     let kept = |a: ExprId| if p.is_owned(p.exprs[a as usize].ty) && !p.makes_value(a) { format!("`copy({})`", text(a)) } else { format!("`{}`", text(a)) };
     // The advice for the result of `to_store`: `with` when a checked value is stored
     // itself, else `after`, because then only something before it is.
-    let advice = |store: &[ExprId], checked: &[ExprId], names: Vec<String>, with: String, after: String| {
-        let (is_checked, how) = (store.iter().any(|e| checked.contains(e)), if names.len() > 1 { " each, in this order" } else { "" });
-        let names = names.join(" and ");
-        if is_checked {
-            format!("store {names} in a `let`{how}, and {with}")
-        } else {
-            format!("store {names} in a `let`{}, then {after}", if how.is_empty() { " first" } else { how })
-        }
+    let advise = |store: &[ExprId], checked: &[ExprId], names: Vec<String>, with: String, after: String| {
+        let rest = if store.iter().any(|e| checked.contains(e)) { format!(", and {with}") } else { format!(", then {after}") };
+        // All parts of `store` have the same place.
+        advice::store(advice::spot(p, p.exprs[store[0] as usize].span), &names, &rest)
     };
     let quoted = |ids: &[ExprId]| ids.iter().map(|e| kept(*e)).collect::<Vec<_>>();
     match report.code {
@@ -558,7 +556,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     _ if store.iter().all(|e| operands.contains(e)) => "their size".to_string(),
                     _ => format!("the size of {names}"),
                 };
-                return Some(advice(&store, &operands, quoted(&store), format!("check {whose} before this operation"), format!("check the size of {names}")));
+                return Some(advise(&store, &operands, quoted(&store), format!("check {whose} before this operation"), format!("check the size of {names}")));
             }
             Some(match place {
                 Place::Body if is_input && may_help(&operands) => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
@@ -579,7 +577,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let store = to_store(p, &[*rhs]);
             if !store.is_empty() {
                 let what = if store.len() > 1 { "the divisor" } else { "it" };
-                return Some(advice(&store, &[*rhs], quoted(&store), format!("check {what} before the division"), format!("check `{divisor} != 0`")));
+                return Some(advise(&store, &[*rhs], quoted(&store), format!("check {what} before the division"), format!("check `{divisor} != 0`")));
             }
             Some(match place {
                 Place::Body if from_params(p, func, *rhs) && may_help(&[*rhs]) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
@@ -601,7 +599,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let store = to_store(p, &[index]);
             if !store.is_empty() {
                 let what = if store.len() > 1 { "the index" } else { "it" };
-                return Some(advice(&store, &[index], quoted(&store), format!("correct {what} or check that it is from 0 to {last} before this access"), format!("check `{i}`")));
+                return Some(advise(&store, &[index], quoted(&store), format!("correct {what} or check that it is from 0 to {last} before this access"), format!("check `{i}`")));
             }
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
             // a plain parameter gets the advice to limit it.
@@ -618,7 +616,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let store = to_store(p, args);
             if !store.is_empty() {
                 let with = if store.len() > 1 { after.clone() } else { check("it") };
-                return Some(advice(&store, args, quoted(&store), with, after));
+                return Some(advise(&store, args, quoted(&store), with, after));
             }
             (!is_constant(p, args[0])).then_some(after)
         }
@@ -652,7 +650,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                         Some(i) => format!("{} (`{}`)", kept(*e), callee.params[i].name),
                         None => kept(*e),
                     });
-                    advice(&store, &used, names.collect(), format!("check `{rule}` before the call{meaning}"), format!("check `{rule}`{meaning}"))
+                    advise(&store, &used, names.collect(), format!("check `{rule}` before the call{meaning}"), format!("check `{rule}`{meaning}"))
                 }
                 Place::Body => format!("check `{rule}` before the call{meaning}"),
                 Place::Example => format!("call `{}` with arguments for which `{rule}` holds{meaning}", callee.name),
@@ -690,8 +688,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
 /// come too early, so that part is stored. And a stored part runs before all others, so an
 /// earlier one is stored too if the order between them matters.
 ///
-/// shortcut: a stored part behind `&&`, `||` or a case then runs always, and one in a
-/// `while` condition only once. Say so in the text if agents make that mistake.
+/// Behind `&&`, `||` or in a case the `let` goes inside an `if`, see `advice.rs`. The parts
+/// before that operator are then in the condition of the `if`, so they need no `let`.
 fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
     let Some(last) = checked.last() else { return vec![] };
     let mut all = vec![];
@@ -714,7 +712,10 @@ fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
         let must_stay = |j: &usize| changes_in(all[i], all[*j]) || changes_in(all[*j], all[i]) || is_seen(p, all[i]) && is_seen(p, all[*j]);
         is_stored[i] |= (i + 1..all.len()).any(|j| is_stored[j] && must_stay(&j));
     }
-    all.iter().zip(is_stored).filter(|(_, is_stored)| *is_stored).map(|(e, _)| *e).collect()
+    let stored: Vec<ExprId> = all.iter().zip(is_stored).filter(|(_, is_stored)| *is_stored).map(|(e, _)| *e).collect();
+    let skips = |e: &ExprId| advice::spot(p, p.exprs[*e as usize].span).skips;
+    let most = stored.iter().map(skips).max();
+    stored.into_iter().filter(|e| Some(skips(e)) == most).collect()
 }
 
 /// Whether running the expression can print or pass on an error, so that its place among

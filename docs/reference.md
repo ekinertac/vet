@@ -92,7 +92,7 @@ total
 
 ## Differences from Rust that cause mistakes
 
-- There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`.
+- There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
 - Return a result with `return`: the last expression is not the result.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
@@ -217,7 +217,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over elements or count down.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot loop over elements or count down. An `edit` in a `while` condition runs in each round.
 - `match` works on `Int`, `Bool`, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - A `match` statement has a block for each case, without a comma. A `match` value has one expression for each case, with a comma.
 - A `match` covers all cases. On `Int` it needs `_`. Put `_` last.
