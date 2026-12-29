@@ -45,7 +45,8 @@
 //   start, so the first round stands for all rounds.
 // - A function with a `Hole` is skipped, because its values are not known. A program
 //   without owned variables gets no new statement and no list.
-// - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree.
+// - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree, and
+//   `verify.rs` calls `changes` and `has_path` to choose the fix for a bug.
 // - One mistake gives one report, so a variable counts as present after its C017.
 
 use crate::advice;
@@ -106,7 +107,7 @@ fn path_of(place: &Place) -> OwnPath {
 }
 
 /// Whether the place is a variable or a field of one, so that `take` can move it.
-fn has_path(place: &Place) -> bool {
+pub(crate) fn has_path(place: &Place) -> bool {
     place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_)))
 }
 
@@ -262,7 +263,8 @@ pub(crate) struct Change {
     pub is_edit: bool,
     /// The whole `take x` or `edit x`.
     pub at: Span,
-    /// The innermost call of a function around it, if it is inside the expression.
+    /// The innermost call around it, also of a built-in function, if it is inside the
+    /// expression.
     pub call: Option<Span>,
 }
 
@@ -306,7 +308,7 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
         }
         _ => {}
     }
-    let call = if matches!(e.kind, TExprKind::Call { .. }) { Some(e.span) } else { call };
+    let call = if matches!(e.kind, TExprKind::Call { .. } | TExprKind::Builtin { .. }) { Some(e.span) } else { call };
     for (i, c) in children(p, id).into_iter().enumerate() {
         let keeps = match &e.kind {
             TExprKind::Array(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
@@ -749,7 +751,7 @@ impl Owner<'_> {
         let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, self.line(r.at));
         // `match take x` leaves `x` without a value, so it is a C017 if something uses
         // `x` before the next assignment.
-        let can_take = r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own;
+        let can_take = self.can_take(&r.place);
         let fix = match by {
             By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
             // A loop over `0..len(t)` would turn characters into bytes.
@@ -905,10 +907,10 @@ impl Owner<'_> {
         }
         let text = self.source(at);
         // A part of a made value needs the copy also after a `let`, so the fix names no `let`.
-        let fix = match (kind, taken) {
-            (TExprKind::Local(l), _) if start == id && self.part == Part::Body && self.local(l).hold == Hold::Own => format!("write `take {text}` to give it away, or `copy({text})`"),
-            (_, Some(place)) => format!("write `copy({})`", self.without_take(at, span, &place)),
-            _ => format!("write `copy({text})`"),
+        let fix = match taken {
+            Some(place) => format!("write `copy({})`", self.without_take(at, span, &place)),
+            None if self.part == Part::Body && place_of(self.p, id).is_some_and(|place| self.can_take(&place)) => format!("write `take {text}` to give it away, or `copy({text})`"),
+            None => format!("write `copy({text})`"),
         };
         self.report("C016", format!("`{text}` is owned, so it is not copied here"), at, fix);
     }
@@ -943,6 +945,12 @@ impl Owner<'_> {
         let TExprKind::Local(l) = self.p.exprs[id as usize].kind else { return None };
         let local = self.local(l);
         (local.hold == Hold::Own && self.p.is_owned(local.ty)).then_some(l)
+    }
+
+    /// Whether a fix can offer `take` for this place: the function owns the variable, and
+    /// the path has only fields, because nothing can be taken out of an array (O3).
+    fn can_take(&self, place: &Place) -> bool {
+        self.local(place.local).hold == Hold::Own && has_path(place)
     }
 
     /// The text of a path that begins with `take` of this place, but without the word.
@@ -1067,10 +1075,7 @@ impl Owner<'_> {
             let (why, more) = if is_param {
                 ("belongs to the caller", ", or declare the parameter with `take`".to_string())
             } else {
-                // The `match` can take the value only from a variable that the function owns. For a
-                // field of one, the fix has only `copy`, as the fixes for C016 and C018 do.
-                let of = self.readings.iter().find(|r| r.names.contains(&l));
-                let of = of.filter(|r| r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own);
+                let of = self.readings.iter().find(|r| r.names.contains(&l)).filter(|r| self.can_take(&r.place));
                 let more = of.map_or(String::new(), |r| {
                     let of = self.place_text(&r.place);
                     format!(", or `match take {of}` on line {} if nothing uses `{of}` after it", self.line(r.at))
@@ -1110,13 +1115,17 @@ impl Owner<'_> {
                 continue;
             }
             let others = operands.iter().enumerate().filter(|(j, (_, how))| *j != i && *how != Use::Wrong);
-            let mut changes = others.flat_map(|(j, (o, how))| changes(self.p, *o, *how == Use::Keep).into_iter().map(move |c| (j, c)));
+            let changes = others.flat_map(|(j, (o, how))| changes(self.p, *o, *how == Use::Keep).into_iter().map(move |c| (j, c)));
             let is_edit = *how == Use::Edit;
             // `push(edit t, 'a' + cut(edit t))` is right: the nested call is over before the
             // outer one gets the value. An index would be checked before that call and used
             // after it. A nested `take` would leave no value for the outer call.
-            let nests = is_edit && place.steps.iter().all(|s| matches!(s.kind, StepKind::Field(_)));
-            let Some((j, c)) = changes.find(|(_, c)| overlaps(&c.place, &place) && !(nests && c.is_edit && c.call.is_some())) else { continue };
+            let nests = is_edit && has_path(&place);
+            let is_inner = |c: &Change| c.is_edit && c.call.is_some();
+            let wrong = changes.filter(|(_, c)| overlaps(&c.place, &place) && !(nests && is_inner(c)));
+            // In `f(edit t, cut(edit t), t)` the look needs the text after `cut`. So the inner
+            // result comes first in a `let`, and then the copy that the first `edit` needs.
+            let Some((j, c)) = wrong.min_by_key(|(j, c)| is_edit || i < *j || !is_inner(c)) else { continue };
             found.push(place.local);
             self.overlapping(&c, &place, is_edit, !is_edit && i < j, if call.is_some() { "call" } else { "comparison" }, call);
         }
@@ -1178,7 +1187,7 @@ impl Owner<'_> {
         let (message, fix) = if !takes {
             (format!("`{name}` does not change `{text}`"), "remove `edit`".to_string())
         } else {
-            let take = if place.steps.is_empty() && self.local(place.local).hold == Hold::Own { format!("write `take {text}` to give it away, or `copy({text})`") } else { format!("write `copy({text})`") };
+            let take = if self.can_take(place) { format!("write `take {text}` to give it away, or `copy({text})`") } else { format!("write `copy({text})`") };
             (format!("`{name}` takes `{text}`, and does not change it for the caller"), take)
         };
         self.report("C021", message, at, fix);

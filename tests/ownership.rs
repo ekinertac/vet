@@ -451,12 +451,19 @@ fn text_in_a_field_is_not_copied() {
     ] {
         let program = |word: &str| typed(&format!("  {}\n  return 1;", position.replace('#', word)));
         for place in ["l.note", "u.name"] {
-            one(&program(place), "C016", 2, &is_owned(place), &format!("write `copy({place})`"));
+            one(&program(place), "C016", 2, &is_owned(place), &format!("write `take {place}` to give it away, or `copy({place})`"));
+            ok(&program(&format!("take {place}")));
             ok(&program(&format!("copy({place})")));
         }
         ok(&program("make()"));
     }
-    one(&typed("  let x = l.state;\n  return 1;"), "C016", 2, &is_owned("l.state"), "write `copy(l.state)`");
+    one(&typed("  let x = l.state;\n  return 1;"), "C016", 2, &is_owned("l.state"), "write `take l.state` to give it away, or `copy(l.state)`");
+    // The caller has an `edit` parameter back after the call, so a field cannot leave.
+    one(&with_edits("fn f(edit l: Load) -> Text {\n  return l.note;\n}\n"), "C016", 2, &is_owned("l.note"), "write `copy(l.note)`");
+    // In a contract nothing can be given away.
+    one(&format!("fn f(take u: User) -> Int\n  requires eat(u.name) > 0\n{{\n  return eat_user(take u);\n}}\n{TYPES}"), "C016", 2, &is_owned("u.name"), "write `copy(u.name)`");
+    // An element cannot be taken, and so no field of one.
+    one(&edits("  let x = users[0].name;"), "C016", 3, &is_owned("users[0].name"), "write `copy(users[0].name)`");
     one(&typed("  let x = u;\n  return 1;"), "C016", 2, &is_owned("u"), "write `take u` to give it away, or `copy(u)`");
     one(&format!("fn f(read u: User) -> Text {{\n  return u.name;\n}}\n{TYPES}"), "C016", 2, &is_owned("u.name"), "write `copy(u.name)`");
     one(&format!("fn f() -> User\n  ensures eat(result.name) > 0\n{{\n  return make_user();\n}}\n{TYPES}"), "C016", 2, &is_owned("result.name"), "write `copy(result.name)`");
@@ -544,12 +551,24 @@ fn take_goes_into_an_option() {
     one(&case("o", "take value.note"), "C021", 2, "`value` looks into another value, so it cannot be given away", "write `copy(value.note)`, or `match take o` on line 2 if nothing uses `o` after it");
 }
 
+/// Before the loop only a field is gone. A round that ends without the whole value leaves
+/// less than that, so the next round has nothing that its assignment could complete.
+#[test]
+fn a_round_that_takes_the_whole_leaves_no_field() {
+    let program = |renew: &str| typed(&format!("  let q = take l.note;\n  for i in 0..3 {{\n    l.note = to_text(i);\n    let x = eat_load(take l);{renew}\n  }}\n  return 1;"));
+    one(&program(""), "C017", 5, "`l` may be gone: an earlier round of this loop takes it on line 5", "write `copy(l)` on line 5, or give `l` a new value first");
+    ok(&program("\n    l = make_load();"));
+}
+
 /// O8 with a field that leaves.
 #[test]
 fn a_taken_field_overlaps() {
     one(&typed("  return mix(u.name, eat(take u.name));"), "C018", 2, "`take u.name` and `u.name` overlap in this call", "write `eat(copy(u.name))`");
     ok(&typed("  return mix(u.name, eat(copy(u.name)));"));
     one(&edits("  let x = pair_up(l, eat(take l.note));").replace("pair_up", "mix_load").replace("fn bump(", "fn mix_load(read l: Load, n: Int) -> Int {\n  return n;\n}\nfn bump("), "C018", 3, "`take l.note` and `l` overlap in this call", "write `eat(copy(l.note))`");
+    // A call of a built-in function is a nested call too, so the fix has only that one.
+    one(&typed("  return mix(u.name, len(match ok { true => take u.name, false => \"\" }));"), "C018", 2, "`take u.name` and `u.name` overlap in this call", "write `len(match ok { true => copy(u.name), false => \"\" })`");
+    ok(&typed("  return mix(u.name, len(match ok { true => copy(u.name), false => \"\" }));"));
     one(&edits("  grow(edit l.note, same(take l.note));"), "C018", 3, "`take l.note` and `edit l.note` overlap in this call", "write `same(copy(l.note))`");
     ok(&edits("  grow(edit l.note, same(take u.name)); let x = mix(l.note, eat_state(take l.state)) + l.sizes[eat_user(make_user())];"));
     one(&case("l.state", "Named { name }", "let x = take l.state;"), "C018", 4, "`l.state` cannot change while the `match` on line 2 reads it", "write `copy(l.state)`");
@@ -682,7 +701,7 @@ fn match_on_a_place_looks() {
     let message = "`name` looks into another value, so it cannot be given away";
     for on in ["s", "l.state", "make_load().state", "[make_state(), make_state()][0]"] {
         // The next test has the `match` that owns.
-        let more = if on == "s" { ", or `match take s` on line 2 if nothing uses `s` after it" } else { "" };
+        let more = if ["s", "l.state"].contains(&on) { format!(", or `match take {on}` on line 2 if nothing uses `{on}` after it") } else { String::new() };
         let fix = &format!("write `copy(name)`{more}");
         for pattern in ["Named { name }", "Both { name, size }"] {
             one(&case(on, pattern, "let x = eat(take name);"), "C021", 4, message, fix);
@@ -719,11 +738,19 @@ fn match_with_an_owned_name_keeps_its_value() {
     one(&value_case("s", "Named { name }", "eat_state(take s) + len(name)"), "C018", 2, message, "write `eat_state(copy(s))`");
     // Only the call inside the case is part of the fix.
     one(&typed("  return mix(\"\", match s { State.Named { name } => match ok { true => len(name), false => eat_state(take s) }, _ => 0 });"), "C018", 2, message, "write `eat_state(copy(s))`");
-    // Parts: only `copy` can work.
+    // A field can be taken too, but an element cannot.
     let part = "`l.state` cannot change while the `match` on line 2 reads it";
-    one(&case("l.state", "Named { name }", "l.state = State.Empty;"), "C018", 4, part, "write `match copy(l.state)`");
+    let both = "write `match copy(l.state)`, or `match take l.state` if nothing uses `l.state` after it";
+    one(&case("l.state", "Named { name }", "l.state = State.Empty;"), "C018", 4, part, both);
     let whole = "`l` cannot change while the `match` on line 2 reads `l.state`";
-    one(&case("l.state", "Named { name }", "l = make_load();"), "C018", 4, whole, "write `match copy(l.state)`");
+    one(&case("l.state", "Named { name }", "l = make_load();"), "C018", 4, whole, both);
+    for on in ["take l.state", "copy(l.state)"] {
+        ok(&case(on, "Named { name }", "l.state = State.Empty;"));
+        ok(&case(on, "Named { name }", "l = make_load();"));
+    }
+    // The new value uses `l`, so after a `take` it could miss a part.
+    one(&case("l.state", "Named { name }", "l.state = State.Named { name: copy(l.note) };"), "C018", 4, part, "write `match copy(l.state)`");
+    one(&with_edits("fn f(edit l: Load) {\n  match l.state {\n    State.Named { name } => {\n      l.state = State.Empty;\n    }\n    _ => {\n    }\n  }\n}\n"), "C018", 4, part, "write `match copy(l.state)`");
     one(&case("l.state", "Named { name }", "let x = eat_load(take l);"), "C018", 4, whole, "write `eat_load(copy(l))`");
     let rows = |inside: &str| typed(&format!("  var rows = [make_load(), make_load()]; match rows[0].state {{\n    State.Named {{ name }} => {{\n      {inside}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;"));
     one(&rows("rows[1].state = State.Empty;"), "C018", 4, "`rows[1].state` cannot change while the `match` on line 2 reads `rows[0].state`", "write `match copy(rows[0].state)`");
@@ -933,7 +960,9 @@ fn edit_is_repeated_in_the_call() {
     one(&edits("  grow(edit u.name, edit l.note);"), "C021", 3, "`grow` does not change `l.note`", "remove `edit`");
     one(&edits("  append(edit u.name, edit l.note);"), "C021", 3, "`append` does not change `l.note`", "remove `edit`");
     one(&edits("  let x = eat_user(edit u);"), "C021", 3, "`eat_user` takes `u`, and does not change it for the caller", "write `take u` to give it away, or `copy(u)`");
-    one(&edits("  let x = eat(edit u.name);"), "C021", 3, "`eat` takes `u.name`, and does not change it for the caller", "write `copy(u.name)`");
+    one(&edits("  let x = eat(edit u.name);"), "C021", 3, "`eat` takes `u.name`, and does not change it for the caller", "write `take u.name` to give it away, or `copy(u.name)`");
+    ok(&edits("  let x = eat(take u.name);"));
+    one(&edits("  let x = eat(edit users[0].name);"), "C021", 3, "`eat` takes `users[0].name`, and does not change it for the caller", "write `copy(users[0].name)`");
     // A wrong word is the first mistake, so an overlap waits.
     one(&edits("  let x = mix(edit u.name, len(u.name));"), "C021", 3, "`mix` does not change `u.name`", "remove `edit`");
 }
@@ -984,6 +1013,11 @@ fn edit_overlaps_another_argument() {
         // The nested call is right, and the look is the mistake.
         ("let y = three(edit x, x, cut(edit x));", "`edit x` and `x` overlap in this call", "store `copy(x)` in a `let` first"),
         ("let y = three_last(cut(edit x), x, edit x);", "`edit x` and `x` overlap in this call", LET_FIRST),
+        // A copy before the call would have the value from before `cut`.
+        ("let y = three_middle(edit x, cut(edit x), x);", "`edit x` and `x` overlap in this call", LET_FIRST),
+        ("let y = three_middle(edit u.name, change_user(edit u), u.name);", "`edit u` and `u.name` overlap in this call", LET_FIRST),
+        // The next report, after that fix.
+        ("let r = cut(edit x); let y = three_middle(edit x, r, x);", "`edit x` and `x` overlap in this call", "store `copy(x)` in a `let` first"),
         ("trim(edit x, cut(edit x) + eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
         ("trim(edit u.name, eat_user(take u));", "`take u` and `edit u.name` overlap in this call", "write `eat_user(copy(u))`"),
         // Two elements.
@@ -1022,6 +1056,10 @@ fn three(edit t: Text, read more: Text, n: Int) -> Int {
   append(edit t, more);
   return n;
 }
+fn three_middle(edit t: Text, n: Int, read more: Text) -> Int {
+  append(edit t, more);
+  return n;
+}
 fn three_last(n: Int, read more: Text, edit t: Text) -> Int {
   append(edit t, more);
   return n;
@@ -1046,6 +1084,8 @@ fn a_nested_call_can_edit_the_same_value() {
         "append(edit u.name, to_text(change_user(edit u)));",
         "pay(edit u, edit users[0], cut(edit u.name));",
         "let y = three(edit x, copy(x), cut(edit x));",
+        "let r = cut(edit x); let c = copy(x); let y = three_middle(edit x, r, c);",
+        "let r = change_user(edit u); let c = copy(u.name); let y = three_middle(edit u.name, r, c);",
         "let y = plus(edit n2, match bump(edit n2) { 1 => 2, _ => bump(edit n2) });",
         // The index of the other place is a nested call.
         "two(edit n2, edit xs[bump(edit n2)]);",
