@@ -1,5 +1,5 @@
 // Tests for `vet check`: which bugs it finds, what each report says, shrinking,
-// replay tokens, notes, exit codes and JSON.
+// replay tokens, notes, exit codes and JSON. Each fix is also applied, for lists too.
 // Most tests run the real `vet` binary on a file, because text, exit code and
 // the printed replay command are what a user sees. The tests of `vet::inputs`
 // call the library.
@@ -2053,6 +2053,69 @@ fn same_output_as_before() {
         let new = now.iter().find(|n| n.starts_with(&format!("{name}:"))).unwrap_or_else(|| panic!("{name} is gone"));
         assert_eq!(*new, old);
     }
+}
+
+/// The fix of a bug with a list, and the program after the fix, which has no error. The
+/// functions have `edit xs: List<Int>` and `i: Int` if the row does not begin with `pub`.
+#[test]
+fn a_fix_for_a_list_works() {
+    let tools = "fn head(edit xs: List<Int>) -> Int\n  requires len(xs) > 0\n{\n  return xs[0];\n}\n";
+    let whole = |text: &str| {
+        let text = if text.starts_with("pub ") { text.to_string() } else { format!("pub fn f(edit xs: List<Int>, i: Int) -> Int {{\n  {text}\n}}\n") };
+        if text.contains("head(") { text + tools } else { text }
+    };
+    let mut wrong_rows = vec![];
+    for (n, (wrong, code, fix, right)) in [
+        ("pub fn f(read xs: List<Int>, i: Int) -> Int {\n  return xs[i];\n}\n", "R003", "add `requires i >= 0 && i < len(xs)` to `f`, or check it before this access", "pub fn f(read xs: List<Int>, i: Int) -> Int\n  requires i >= 0 && i < len(xs)\n{\n  return xs[i];\n}\n"),
+        ("pub fn f(read xs: List<Text>) -> Int {\n  return len(xs[0]);\n}\n", "R003", "add `requires 0 < len(xs)` to `f`, or check it before this access", "pub fn f(read xs: List<Text>) -> Int\n  requires 0 < len(xs)\n{\n  return len(xs[0]);\n}\n"),
+        ("return xs[i];", "R003", "check `i >= 0 && i < len(xs)` before this access", "if i >= 0 && i < len(xs) { return xs[i]; } return 0;"),
+        ("xs[i] = 5; return 0;", "R003", "check `i >= 0 && i < len(xs)` before this access", "if i >= 0 && i < len(xs) { xs[i] = 5; } return 0;"),
+        ("insert(edit xs, i, 5); return 0;", "R003", "check `0 <= i && i <= len(xs)` before this access", "if 0 <= i && i <= len(xs) { insert(edit xs, i, 5); } return 0;"),
+        ("return remove(edit xs, i);", "R003", "check `i >= 0 && i < len(xs)` before this access", "if i >= 0 && i < len(xs) { return remove(edit xs, i); } return 0;"),
+        ("return xs[len(xs) - 1];", "R003", "check `len(xs) - 1 >= 0` before this access", "if len(xs) - 1 >= 0 { return xs[len(xs) - 1]; } return 0;"),
+        ("var ys = list [1]; pop(edit ys); return ys[0];", "R003", "check `0 < len(ys)` before this access", "var ys = list [1]; pop(edit ys); if 0 < len(ys) { return ys[0]; } return 0;"),
+        ("return list [i, 2][i];", "R003", "store `list [i, 2]` in a `let` first, then check the length of that list", "let ys = list [i, 2]; if i >= 0 && i < len(ys) { return ys[i]; } return 0;"),
+        ("pub fn f(i: Int) -> Int {\n  return list [5, 2][i];\n}\n", "R003", "add `requires i >= 0 && i < len(list [5, 2])` to `f`, or check it before this access", "pub fn f(i: Int) -> Int\n  requires i >= 0 && i < len(list [5, 2])\n{\n  return list [5, 2][i];\n}\n"),
+        ("return head(edit xs);", "R012", "check `len(xs) > 0` before the call", "if len(xs) > 0 { return head(edit xs); } return 0;"),
+        // The index is found once, because it changes a list.
+        ("var ys = list [7]; return xs[remove(edit ys, 0)];", "R003", "store `remove(edit ys, 0)` in a `let`, and check that the index is from 0 to `len(xs) - 1`", "var ys = list [7]; let k = remove(edit ys, 0); if k >= 0 && k < len(xs) { return xs[k]; } return 0;"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("list-fix-{n}"), &whole(wrong), &["t.vet"]);
+        let got = r.out.lines().find(|l| l.starts_with("  fix ")).unwrap_or("").trim_start_matches("  fix       ").to_string();
+        if !r.out.starts_with(&format!("error {code}")) || got != fix {
+            wrong_rows.push(format!("{wrong}\n{}", r.out));
+        }
+        let r = check_with(&format!("list-fixed-{n}"), &whole(right), &["t.vet"]);
+        if r.code != 0 {
+            wrong_rows.push(format!("after the fix, {right}\n{}{}", r.out, r.err));
+        }
+    }
+    assert!(wrong_rows.is_empty(), "{}", wrong_rows.join("\n"));
+}
+
+/// Lists are inputs of a function: empty first, then small, and a list in a report is as
+/// short as the bug allows. The token gives the same list again.
+#[test]
+fn lists_are_generated_and_shrink() {
+    let text = "struct Cart {\n  names: List<Text>,\n  rows: List<List<Int>>,\n}\n\
+        pub fn total(read c: Cart) -> Int\n  ensures result < 3\n{\n  return len(c.names);\n}\n\
+        pub fn deep(read c: Cart) -> Bool {\n  for i in 0..len(c.rows) {\n    for k in 0..len(c.rows[i]) {\n      if c.rows[i][k] == 0 && k == 1 {\n        return list [true][5];\n      }\n    }\n  }\n  return false;\n}\n";
+    let dir = folder("list-inputs", text);
+    let r = vet(&dir, &["check", "t.vet", "--seed", "3"]);
+    assert_has(&r, 1, &["  value     c = Cart { names: list [\"\", \"\", \"\"], rows: list [] }\n", "  value     c = Cart { names: list [], rows: list [list [0, 0]] }\n"]);
+    let head = |out: &str| out.lines().filter(|l| l.starts_with("error") || l.starts_with("  value")).map(String::from).collect::<Vec<_>>();
+    let replays: Vec<&str> = r.out.lines().filter_map(|l| l.strip_prefix("  replay    vet ")).collect();
+    let mut again = vec![];
+    for replay in replays {
+        let r = vet(&dir, &replay.split(' ').collect::<Vec<_>>());
+        assert_eq!(r.code, 1, "{}", r.err);
+        again.extend(head(&r.out));
+    }
+    assert_eq!(again, head(&r.out));
+    std::fs::remove_dir_all(&dir).expect("removable");
 }
 
 #[test]

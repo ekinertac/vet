@@ -1,7 +1,8 @@
 // Compile errors of ownership: who owns a value, when it is gone, who can change it, and
 // which words a program needs (C016, C017, C018, the part of C021 that needs types, and
-// C003, C009 and C012 for `edit`). And random
-// programs, which find a rule that is missing and memory that is freed wrongly.
+// C003, C009 and C012 for `edit`). The mistakes with lists, also those with the form of
+// another language. And random programs, which find a rule that is missing and memory that
+// is freed wrongly.
 // `docs/plan-ownership.md` has the rules (O1 to O13) and the names of the test rows.
 //
 // Calls `vet::types::check_types`, and `tests/common` for the random programs, which run
@@ -12,8 +13,10 @@
 // - `written` writes programs. To add forms, write a `Group` and add it to `GROUPS` and
 //   `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`. A form that breaks a
 //   rule in each program goes into `Writer::broken`, so the loss of the rule shows also
-//   where no output changes. A new type also needs a row in `owned_type`, a choice in `any_type`, a contract
-//   in `part_clause`, and its parts in `PARTS`.
+//   where no output changes. A new type also needs a row in `owned_type`, a choice in
+//   `any_type`, a contract in `part_clause`, and its parts in `PARTS`.
+// - Each list in a random program has at least two elements at each point, so that 0, 1
+//   and `place(n)` are always right indexes. A new form or tool must keep that.
 // - Only native code can lose or reuse memory, and only if the text owns some. So most
 //   random texts are made when the program runs, and literals are rare.
 
@@ -1547,12 +1550,311 @@ fn methods_and_references_get_a_vet_form() {
     }
 }
 
+// ---------------------------------------------------------------- lists
+
+/// A program with `var xs: List<Int>`, `var us: List<User>`, `var ss: List<Text>` and
+/// `var b: Bag`, whose body starts on line 2.
+fn lists(text: &str) -> String {
+    let start = "var xs = list [n, 2, 3]; var us = list [make_user(), make_user()]; var ss = list [make(), make()]; var b = make_bag();";
+    format!("fn f(n: Int, ok: Bool) -> Int errors E {{ {start} if ok {{ fail E.B; }}\n{text}\n  return 1;\n}}\n{TYPES}{LIST_TOOLS}")
+}
+
+const LIST_TOOLS: &str = "\
+struct Bag {
+  rows: List<User>,
+  sizes: List<Int>,
+}
+fn make_bag() -> Bag {
+  return Bag { rows: list [make_user()], sizes: list<Int> [] };
+}
+fn cut(edit xs: List<User>) -> Int {
+  xs = list<User> [];
+  return 1;
+}
+fn grow(edit xs: List<Int>) -> Int {
+  push(edit xs, 1);
+  return 0;
+}
+fn pop_one(edit xs: List<Int>) -> Int
+  errors E
+{
+  match pop(edit xs) {
+    Option.Some { value } => {
+      return value;
+    }
+    Option.None => {
+      fail E.A;
+    }
+  }
+}
+fn rename(edit t: Text, n: Int) {
+  t = to_text(n);
+}
+fn set(edit n: Int, m: Int) {
+  n = m;
+}
+fn eat_list(take xs: List<Int>) -> Int {
+  return len(xs);
+}
+fn eat_users(take xs: List<User>) -> Int {
+  return len(xs);
+}
+fn look(read u: User, n: Int) -> Int {
+  return u.age + n;
+}
+fn count(read xs: List<Int>) -> Int {
+  return len(xs);
+}
+fn count_users(read us: List<User>) -> Int {
+  return len(us);
+}
+";
+
+/// Rows H1b, H2d, H6a, H6b, and the same mistakes in a field. Each fix compiles.
+#[test]
+fn a_change_moves_the_list() {
+    for (wrong, message, fix, right) in [
+        // H1b: the outer place has an index, and the inner call can free the element.
+        ("rename(edit us[0].name, cut(edit us));", "`edit us` and `edit us[0].name` overlap in this call", LET_FIRST, "let k = cut(edit us); rename(edit us[0].name, k);"),
+        ("rename(edit b.rows[0].name, cut(edit b.rows));", "`edit b.rows` and `edit b.rows[0].name` overlap in this call", LET_FIRST, "let k = cut(edit b.rows); rename(edit b.rows[0].name, k);"),
+        ("set(edit xs[0], grow(edit xs));", "`edit xs` and `edit xs[0]` overlap in this call", LET_FIRST, "let k = grow(edit xs); set(edit xs[0], k);"),
+        ("set(edit xs[0], remove(edit xs, 1));", "`edit xs` and `edit xs[0]` overlap in this call", LET_FIRST, "let k = remove(edit xs, 1); set(edit xs[0], k);"),
+        ("set(edit b.sizes[0], pop_one(edit b.sizes)?);", "`edit b.sizes` and `edit b.sizes[0]` overlap in this call", LET_FIRST, "let k = pop_one(edit b.sizes)?; set(edit b.sizes[0], k);"),
+        // H2d.
+        ("let k = look(us[0], eat_users(take us));", "`take us` and `us[0]` overlap in this call", "write `eat_users(copy(us))`", "let k = look(us[0], eat_users(copy(us)));"),
+        ("let k = look(us[0], cut(edit us));", "`edit us` and `us[0]` overlap in this call", "store `copy(us[0])` in a `let` first", "let u = copy(us[0]); let k = look(u, cut(edit us));"),
+        // H6a.
+        ("let k = xs[grow(edit xs)];", "`edit xs` and `xs` overlap in this index", LET_FIRST, "let i = grow(edit xs); let k = xs[i];"),
+        ("xs[remove(edit xs, 0)] = 5;", "`edit xs` and `xs` overlap in this index", LET_FIRST, "let i = remove(edit xs, 0); xs[i] = 5;"),
+        // H6b, also with plain elements: the index is checked before the value.
+        ("us[0] = remove(edit us, 0);", "`edit us` and `us[0]` overlap in this assignment", LET_FIRST, "let u = remove(edit us, 0); us[0] = take u;"),
+        ("xs[0] = remove(edit xs, 0);", "`edit xs` and `xs[0]` overlap in this assignment", LET_FIRST, "let k = remove(edit xs, 0); xs[0] = k;"),
+        ("xs[0] = pop_one(edit xs)?;", "`edit xs` and `xs[0]` overlap in this assignment", LET_FIRST, "let k = pop_one(edit xs)?; xs[0] = k;"),
+        // Two elements can be the same one.
+        ("push(edit xs, eat_list(take xs));", "`take xs` and `edit xs` overlap in this call", "write `eat_list(copy(xs))`", "push(edit xs, eat_list(copy(xs)));"),
+    ] {
+        one(&lists(&format!("  {wrong}")), "C018", 2, message, fix);
+        ok(&lists(&format!("  {right}")));
+    }
+}
+
+/// The exception of O8.1 for lists: the outer place has only fields, so the outer call gets
+/// the list after the nested call. A value that the call copies does not overlap either.
+#[test]
+fn a_nested_call_changes_the_same_list() {
+    for right in [
+        "push(edit xs, pop_one(edit xs)?);",
+        "push(edit b.sizes, pop_one(edit b.sizes)?);",
+        "push(edit xs, remove(edit xs, 0));",
+        "push(edit us, remove(edit us, 0));",
+        "push(edit xs, match pop(edit xs) { Option.Some { value } => value, Option.None => 0 });",
+        "insert(edit xs, remove(edit xs, 0), remove(edit xs, 0));",
+        "push(edit b.sizes, grow(edit b.sizes) + 1);",
+        "push(edit xs, xs[0]);",
+        "insert(edit xs, len(xs) - 1, 5);",
+        "push(edit us, copy(us[0]));",
+        "set(edit xs[0], len(xs));",
+    ] {
+        ok(&lists(&format!("  {right}")));
+    }
+}
+
+/// Row H3b and O1: an owned element stays in its list.
+#[test]
+fn owned_element_is_not_copied() {
+    for (wrong, what, right) in [
+        ("let u = us[0];", "us[0]", "let u = copy(us[0]);"),
+        ("us[0] = us[1];", "us[1]", "us[0] = copy(us[1]);"),
+        ("push(edit us, us[0]);", "us[0]", "push(edit us, copy(us[0]));"),
+        ("insert(edit us, 0, us[1]);", "us[1]", "insert(edit us, 0, copy(us[1]));"),
+        ("let l = list [ss[0]];", "ss[0]", "let l = list [copy(ss[0])];"),
+        ("let t = b.rows[0].name;", "b.rows[0].name", "let t = copy(b.rows[0].name);"),
+        ("let b2 = Bag { rows: b.rows, sizes: xs };", "", ""),
+    ] {
+        let program = lists(&format!("  {wrong}"));
+        if what.is_empty() {
+            assert_eq!(check(&program).iter().map(|r| (r.code, r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [
+                ("C016", "write `take b.rows` to give it away, or `copy(b.rows)`"),
+                ("C016", "write `take xs` to give it away, or `copy(xs)`"),
+            ]);
+            continue;
+        }
+        one(&program, "C016", 2, &is_owned(what), &format!("write `copy({what})`"));
+        ok(&lists(&format!("  {right}")));
+    }
+    // H3b: a made list ends with the statement, so its element needs a copy too.
+    one(&lists("  let u = list [make_user()][0];"), "C016", 2, &is_owned("list [make_user()][0]"), "write `copy(list [make_user()][0])`");
+    ok(&lists("  let u = copy(list [make_user()][0]);"));
+    // Nothing can be taken out of a list, because its place would have no value.
+    let r = parse(&Source::new("t.vet", &lists("  let u = take us[0];"))).expect_err("a wrong `take`");
+    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C021", Some("write `copy(us[0])`, or `remove(edit us, 0)` if `us` is a list")));
+    ok(&lists("  let u = remove(edit us, 0);"));
+}
+
+/// The first report of a program, also if it is a syntax error.
+fn first(text: &str) -> (&'static str, String) {
+    let r = parse(&Source::new("t.vet", text)).err().unwrap_or_else(|| check(text));
+    r.first().map_or(("", String::new()), |r| (r.code, r.fix.clone().unwrap_or_default()))
+}
+
+/// What an agent writes from Rust, Python and JavaScript, and what it must write here. The
+/// last column follows the fix, and it compiles.
+#[test]
+fn lists_from_other_languages() {
+    let empty = "write `list<Int> []` with the right type for an empty list";
+    let loops = "loop over `0..len(xs)` and use `xs[i]`";
+    let each = "for i in 0..len(xs) { set(edit xs[i], i); }";
+    let mut wrong_fixes = vec![];
+    for (wrong, code, fix, right) in [
+        ("var v = [];", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        // After this fix, the next report is the one of `var v = [];`.
+        ("var v: List<Int> = [];", "C001", "remove `: Type`", "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = vec![];", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = Vec::new();", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = List::new();", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = Vec::with_capacity(10);", "C001", empty, "var v = list<Int> []; push(edit v, 1);"),
+        ("var v = Vec<Int>::new();", "C001", "write `list<Int> []`", "var v = list<Int> []; push(edit v, 1);"),
+        ("let v = vec![1, 2];", "C001", "write `list [1, 2]`", "let v = list [1, 2]; let k = len(v);"),
+        ("let v = vec!(1, n);", "C001", "write `list [1, n]`", "let v = list [1, n]; let k = len(v);"),
+        ("let v = list [0; n];", "C001", "start with `var items = list<Int> [];` and the right type, then write `for i in 0..n { push(edit items, 0); }`", "var items = list<Int> []; for i in 0..n { push(edit items, 0); }"),
+        ("let v = vec![0; n];", "C001", "start with `var items = list<Int> [];` and the right type, then write `for i in 0..n { push(edit items, 0); }`", "var items = list<Int> []; for i in 0..n { push(edit items, 0); }"),
+        ("xs = [1, 2];", "C003", "write `list [1, 2]`", "xs = list [1, 2];"),
+        ("var a = [1, 2]; a = list [3, 4];", "C003", "write `[3, 4]`", "var a = [1, 2]; a = [3, 4];"),
+        ("let k = count([1, 2]);", "C003", "write `list [1, 2]`", "let k = count(list [1, 2]);"),
+        ("let a = [1, 2]; let k = count(a);", "C003", "write `var items = list<Int> [];` and `for i in 0..2 { push(edit items, a[i]); }` before it, and use `items`", "let a = [1, 2]; var items = list<Int> []; for i in 0..2 { push(edit items, a[i]); } let k = count(items);"),
+        ("let a = [make(), make()]; ss = a;", "C003", "write `var items = list<Text> [];` and `for i in 0..2 { push(edit items, copy(a[i])); }` before it, and use `items`", "let a = [make(), make()]; var items = list<Text> []; for i in 0..2 { push(edit items, copy(a[i])); } ss = take items;"),
+        ("xs = [n; 4];", "C003", "write `var items = list<Int> [];` and `for i in 0..4 { push(edit items, n); }` before it, and use `items`", "var items = list<Int> []; for i in 0..4 { push(edit items, n); } xs = take items;"),
+        ("xs.push(4);", "C001", "write `push(edit xs, 4)`", "push(edit xs, 4);"),
+        ("b.sizes.push(n + 1);", "C001", "write `push(edit b.sizes, n + 1)`", "push(edit b.sizes, n + 1);"),
+        ("let k = xs.len();", "C001", "write `len(xs)`", "let k = len(xs);"),
+        ("let k = xs.length();", "C001", "write `len(xs)`", "let k = len(xs);"),
+        ("let k = xs.pop();", "C001", "write `pop(edit xs)`", "let k = pop(edit xs);"),
+        ("let k = xs.pop(0);", "C001", "write `remove(edit xs, 0)`", "let k = remove(edit xs, 0);"),
+        ("let k = xs.remove(0);", "C001", "write `remove(edit xs, 0)`", "let k = remove(edit xs, 0);"),
+        ("xs.insert(0, n);", "C001", "write `insert(edit xs, 0, n)`", "insert(edit xs, 0, n);"),
+        ("if xs.is_empty() { }", "C001", "write `len(xs) == 0`", "if len(xs) == 0 { }"),
+        ("if !xs.is_empty() { }", "C001", "write `(len(xs) == 0)`", "if !(len(xs) == 0) { }"),
+        ("for x in xs.iter() { }", "C001", loops, each),
+        ("for x in xs.iter_mut() { }", "C001", loops, each),
+        ("for x in xs { }", "C001", "loop over `0..len(xs)` and use the index", each),
+        ("let k = xs.get(n);", "C001", "write `xs[n]`, after a check that `n` is less than `len(xs)`", "if n >= 0 && n < len(xs) { let k = xs[n]; }"),
+        ("let v = xs.clone();", "C001", "write `copy(xs)`", "let v = copy(xs); let k = len(v);"),
+        ("let k = count(&xs);", "C001", "remove the `&`: Vet has no references, and a function gets a copy", "let k = count(xs);"),
+        ("push(xs, 4);", "C021", "write `edit xs`", "push(edit xs, 4);"),
+        ("push(take xs, 4);", "C021", "write `edit xs`", "push(edit xs, 4);"),
+        ("push(edit xs);", "C003", "write `push(edit items, value)`, or `push(edit text, c)`", "push(edit xs, 1);"),
+        ("var a = [1, 2]; push(edit a, 3);", "C003", "an array keeps its length: make it a list, such as `list [1, 2]`", "var a = list [1, 2]; push(edit a, 3);"),
+    ] {
+        let got = first(&lists(&format!("  {wrong}")));
+        if got != (code, fix.to_string()) {
+            wrong_fixes.push(format!("{wrong}\n   got {got:?}\n  want {:?}", (code, fix)));
+        }
+        let r = first(&lists(&format!("  {right}")));
+        if !r.0.is_empty() {
+            wrong_fixes.push(format!("the right form `{right}` gives {r:?}"));
+        }
+    }
+    assert!(wrong_fixes.is_empty(), "{}", wrong_fixes.join("\n"));
+    // The types of a function.
+    for (wrong, code, fix, right) in [
+        ("read v: Vec<Int>", "C002", "write `List<Int>`", "read v: List<Int>"),
+        ("read v: [Int]", "C001", "write `List<Int>`, or `[Int; 3]` with the right length", "read v: List<Int>"),
+        ("v: List<Int>", "C021", "write `read v: ..` to look, `edit` to change it, or `take` to own it", "read v: List<Int>"),
+        // Then the report is the one of the row above.
+        ("v: &List<Int>", "C001", "remove the `&`: Vet has no references, and a function gets a copy", "read v: List<Int>"),
+    ] {
+        let program = |param: &str| format!("fn f({param}) -> Int {{\n  return len(v);\n}}\n");
+        assert_eq!(first(&program(wrong)), (code, fix.to_string()), "{wrong}");
+        ok(&program(right));
+    }
+}
+
+/// C019. The place that wants the value can give the type.
+#[test]
+fn empty_list_needs_a_type() {
+    let fix = "write `list<Int> []` with the right type";
+    for wrong in ["let v = list [];", "let k = len(list []);", "let v = list [list []];"] {
+        one(&lists(&format!("  {wrong}")), "C019", 2, "the element type of this list is not known", fix);
+    }
+    for right in [
+        "let v = list<Int> []; let k = len(v);",
+        "let k = count(list []);",
+        "xs = list [];",
+        "b = Bag { rows: list [], sizes: list [] };",
+        "push(edit b.sizes, len(list<Text> []));",
+        "let v = list [list [1], list []]; let k = len(v);",
+        "let is_same = xs == list [];",
+    ] {
+        ok(&lists(&format!("  {right}")));
+    }
+    ok("fn none() -> List<Text> {\n  return list [];\n}\n");
+    ok("fn none() -> Option<List<Text>> {\n  return Option.Some { value: list [] };\n}\n");
+}
+
+/// O13. A list of the type itself has no fixed depth, and the fix leads to a program.
+#[test]
+fn struct_contains_itself_through_a_list() {
+    let fix = "keep the values in a list and store an `Int` index here";
+    for (text, line) in [
+        ("struct Node {\n  next: List<Node>,\n}\n", 2),
+        ("struct Node {\n  next: Option<List<Node>>,\n}\n", 2),
+        ("struct Node {\n  next: List<[Node; 2]>,\n}\n", 2),
+        ("enum Tree {\n  Leaf,\n  Branch { parts: List<Tree> },\n}\n", 3),
+        ("struct A {\n  b: List<B>,\n}\nstruct B {\n  a: List<A>,\n}\n", 5),
+    ] {
+        let r = check(text);
+        assert_eq!(r.len(), 1, "{r:#?}");
+        let at = Source::new("t.vet", text).line_col(r[0].at.start).0;
+        assert_eq!((r[0].code, at, r[0].fix.as_deref()), ("C013", line, Some(fix)), "{text}");
+    }
+    ok("struct Node {\n  next: List<Int>,\n}\nstruct Tree {\n  nodes: List<Node>,\n}\nfn add(edit t: Tree, parent: Int) {\n  push(edit t.nodes, Node { next: list [] });\n  push(edit t.nodes[parent].next, len(t.nodes) - 1);\n}\n");
+}
+
+/// The forms of later tasks have a clear message, and no other report hides it.
+#[test]
+fn later_forms_of_lists_are_refused() {
+    for (wrong, message) in [
+        ("for x in xs { }", "this version of Vet has no `for` over elements yet"),
+        ("let k = count(xs[0..1]);", "this version of Vet has no parts of lists yet"),
+        ("let v = list [0; 5];", "this version of Vet cannot repeat a value in a list yet"),
+        ("swap(edit xs, 0, 1);", "this version of Vet has no function `swap` yet"),
+    ] {
+        let text = lists(&format!("  {wrong}"));
+        let r = parse(&Source::new("t.vet", &text)).err().unwrap_or_else(|| check(&text));
+        assert_eq!((r[0].code, r[0].message.as_str()), ("C001", message), "{wrong}");
+    }
+}
+
+/// The words before the first argument of the functions that change a list.
+#[test]
+fn list_functions_need_edit() {
+    for (wrong, code, message, fix, right) in [
+        ("push(xs, 4);", "C021", "`push` changes `xs`", "write `edit xs`", "push(edit xs, 4);"),
+        ("pop(b.sizes);", "C021", "`pop` changes `b.sizes`", "write `edit b.sizes`", "pop(edit b.sizes);"),
+        ("insert(xs, 0, 4);", "C021", "`insert` changes `xs`", "write `edit xs`", "insert(edit xs, 0, 4);"),
+        ("let k = remove(xs, 0);", "C021", "`remove` changes `xs`", "write `edit xs`", "let k = remove(edit xs, 0);"),
+        ("let k = len(edit xs);", "C021", "`len` does not change `xs`", "remove `edit`", "let k = len(xs);"),
+    ] {
+        one(&lists(&format!("  {wrong}")), code, 2, message, fix);
+        ok(&lists(&format!("  {right}")));
+    }
+    one(&lists("  let ys = list [1];\n  push(edit ys, 2);"), "C009", 3, "`ys` is declared with `let`, so it cannot change", "write `var ys` on line 2");
+}
+
+/// A list that was taken is gone, also after only one way.
+#[test]
+fn a_taken_list_is_gone() {
+    one(&lists("  let k = eat_list(take xs);\n  push(edit xs, 1);"), "C017", 3, "`xs` was taken on line 2", "write `copy(xs)` on line 2, or give `xs` a new value first");
+    ok(&lists("  let k = eat_list(copy(xs));\n  push(edit xs, 1);"));
+    ok(&lists("  let k = eat_list(take xs);\n  xs = list<Int> [];\n  push(edit xs, 1);"));
+}
+
 // ---------------------------------------------------------------- random programs: the forms
 
 /// The groups of forms that a random program can have. A later task switches its group
 /// on in `FORMS` and adds it to `GROUPS`.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The groups without forms are for tasks A8 and A9.
+#[allow(dead_code)] // The group without forms is for task A9.
 struct Forms {
     texts: bool,
     fields: bool,
@@ -1563,7 +1865,7 @@ struct Forms {
     loops: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: false, loops: false };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: false };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -1581,7 +1883,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -1632,12 +1934,19 @@ const BOX: TyId = 8;
 const BIG: TyId = 9;
 const PACK: TyId = 10;
 const CARD: TyId = 11;
-// 12 is `[State; 2]`.
+const SHOP: TyId = 12;
+// 13 is `[State; 2]`.
 /// `Option<Text>`
-const MAYBE: TyId = 13;
+const MAYBE: TyId = 14;
 /// `Option<Int>`, which is plain.
-const COUNT: TyId = 14;
-const NAMES: TyId = 15;
+const COUNT: TyId = 15;
+/// `List<Text>`
+const WORDS: TyId = 16;
+/// `List<Pack>`, whose elements have a text, a plain part and an enum.
+const PACKS: TyId = 17;
+const NAMES: TyId = 18;
+/// `List<Big>`, whose elements are plain and have 40 bytes.
+const BIGS: TyId = 19;
 
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
@@ -1790,9 +2099,79 @@ const OPTIONS: Group = Group {
     ],
 };
 
+/// Lists, whose elements move when the list grows and end when it ends. Each list has at
+/// least two elements at each point where a form can use it, so an index of an array is
+/// right for a list too.
+const LISTS: Group = Group {
+    is_on: |f| f.lists,
+    statements: &[
+        (4, 0, Writer::add_to_list),
+        (4, 0, Writer::change_list),
+        (4, 0, Writer::read_then_change_list),
+        (3, 0, Writer::change_and_look_at_list),
+    ],
+    gives: &[
+        (WORDS, 2, 0, |w, _| Some(w.made(WORDS))),
+        (WORDS, 6, 0, |w, _| w.take(WORDS)),
+        (WORDS, 1, 0, |w, depth| Some(w.copy(WORDS, depth))),
+        (WORDS, 3, 1, |w, depth| Some(format!("list {}", w.two(TEXT, depth)))),
+        (WORDS, 3, 1, |w, depth| w.call(WORDS, depth, false)),
+        (WORDS, 1, 1, |w, depth| Some(w.match_value(WORDS, depth))),
+        (BIGS, 2, 0, |w, _| Some(w.made(BIGS))),
+        (BIGS, 6, 0, |w, _| w.take(BIGS)),
+        (BIGS, 1, 0, |w, depth| Some(w.copy(BIGS, depth))),
+        (BIGS, 3, 1, |w, depth| Some(format!("list {}", w.two(BIG, depth)))),
+        (BIGS, 3, 1, |w, depth| w.call(BIGS, depth, false)),
+        (PACKS, 2, 0, |w, _| Some(w.made(PACKS))),
+        (PACKS, 6, 0, |w, _| w.take(PACKS)),
+        (PACKS, 1, 0, |w, depth| Some(w.copy(PACKS, depth))),
+        (PACKS, 3, 1, |w, depth| Some(format!("list {}", w.two(PACK, depth)))),
+        (PACKS, 3, 1, |w, depth| w.call(PACKS, depth, false)),
+        (SHOP, 2, 0, |w, _| Some(w.made(SHOP))),
+        (SHOP, 6, 0, |w, _| w.take(SHOP)),
+        (SHOP, 1, 0, |w, depth| Some(w.copy(SHOP, depth))),
+        (SHOP, 3, 1, |w, depth| Some(w.literal("Shop", &[("words", WORDS), ("packs", PACKS), ("note", TEXT)], depth))),
+        (SHOP, 3, 1, |w, depth| w.call(SHOP, depth, false)),
+        (INT, 1, 0, |w, depth| Some(format!("len({})", w.look(WORDS, depth.saturating_sub(1))))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(WORDS, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(BIGS, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(PACKS, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(SHOP, &["==", "!="], depth))),
+    ],
+    looks: &[
+        (WORDS, 6, 0, |w, _| w.name_of(WORDS)),
+        (WORDS, 3, 0, |w, _| w.part(WORDS)),
+        (WORDS, 1, 0, |w, _| Some(w.made(WORDS))),
+        (WORDS, 1, 1, |w, depth| Some(format!("list {}", w.two(TEXT, depth)))),
+        (BIGS, 6, 0, |w, _| w.name_of(BIGS)),
+        (BIGS, 1, 0, |w, _| Some(w.made(BIGS))),
+        (BIGS, 1, 1, |w, depth| w.call(BIGS, depth, false)),
+        (PACKS, 6, 0, |w, _| w.name_of(PACKS)),
+        (PACKS, 3, 0, |w, _| w.part(PACKS)),
+        (PACKS, 1, 0, |w, _| Some(w.made(PACKS))),
+        (PACK, 3, 0, |w, _| w.part(PACK)),
+        (SHOP, 6, 0, |w, _| w.name_of(SHOP)),
+        (SHOP, 1, 0, |w, _| Some(w.made(SHOP))),
+    ],
+};
+
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
 /// an index.
-const PARTS: [(TyId, TyId, &str); 19] = [
+const PARTS: [(TyId, TyId, &str); 33] = [
+    (WORDS, TEXT, "[]"),
+    (WORDS, TEXT, "[]"),
+    (BIGS, BIG, "[]"),
+    (BIGS, INT, "[].a"),
+    (PACKS, PACK, "[]"),
+    (PACKS, TEXT, "[].note"),
+    (PACKS, STATE, "[].mood"),
+    (PACKS, BIG, "[].big"),
+    (PACKS, INT, "[].big.c"),
+    (SHOP, WORDS, ".words"),
+    (SHOP, PACKS, ".packs"),
+    (SHOP, TEXT, ".note"),
+    (SHOP, TEXT, ".words[]"),
+    (SHOP, STATE, ".packs[].mood"),
     (CARD, MAYBE, ".title"),
     (CARD, MAYBE, ".title"),
     (CARD, COUNT, ".size"),
@@ -1833,6 +2212,10 @@ fn owned_type(ty: TyId) -> (&'static str, &'static str, &'static str) {
         CARD => ("Card", "make_card", "show_card"),
         MAYBE => ("Option<Text>", "make_maybe", "show_maybe"),
         COUNT => ("Option<Int>", "make_count", "show_count"),
+        WORDS => ("List<Text>", "make_words", "show_words"),
+        BIGS => ("List<Big>", "make_bigs", "show_bigs"),
+        PACKS => ("List<Pack>", "make_packs", "show_packs"),
+        SHOP => ("Shop", "make_shop", "show_shop"),
         _ => unreachable!("a type without tools"),
     }
 }
@@ -2326,9 +2709,185 @@ fn risky_maybe(take o: Option<Text>, n: Int) -> Option<Text>
 }
 ";
 
+/// Functions for lists, after `OPTION_TOOLS`. Each leaves at least two elements. `reset_`
+/// and `eat_` give an index that is right for each list, after they have ended the old
+/// list and used its memory for other values.
+const GROWING_TOOLS: &str = "\
+struct Shop {
+  words: List<Text>,
+  packs: List<Pack>,
+  note: Text,
+}
+fn make_words(n: Int) -> List<Text> {
+  return list [to_text(n), to_text(n + 20)];
+}
+fn make_bigs(n: Int) -> List<Big> {
+  var all = list<Big> [];
+  for i in 0..2 + place(n) {
+    push(edit all, make_big(n + i));
+  }
+  return all;
+}
+fn make_packs(n: Int) -> List<Pack> {
+  return list [make_pack(n), make_pack(n + 1)];
+}
+fn make_shop(n: Int) -> Shop {
+  return Shop { words: make_words(n), packs: make_packs(n), note: to_text(n) };
+}
+fn show_words(read all: List<Text>) -> Int
+  effects Console
+{
+  for i in 0..len(all) {
+    print(all[i]);
+  }
+  return len(all);
+}
+fn show_bigs(read all: List<Big>) -> Int
+  effects Console
+{
+  for i in 0..len(all) {
+    show_big(all[i]);
+  }
+  return len(all);
+}
+fn show_packs(read all: List<Pack>) -> Int
+  effects Console
+{
+  for i in 0..len(all) {
+    show_pack(all[i]);
+  }
+  return len(all);
+}
+fn show_shop(read s: Shop) -> Int
+  effects Console
+{
+  print(s.note);
+  return show_words(s.words) + show_packs(s.packs);
+}
+fn add_word(edit all: List<Text>, take t: Text) -> Int {
+  if len(all) > 8 {
+    all = make_words(len(t));
+  }
+  push(edit all, take t);
+  return len(all);
+}
+fn pull_word(edit all: List<Text>) -> Text {
+  let was = remove(edit all, 0);
+  all = make_words(len(was) + 50);
+  return was;
+}
+fn reset_words(edit all: List<Text>) -> Int {
+  all = make_words(len(all) + 60);
+  return 0;
+}
+fn renewed_words(edit all: List<Text>) -> List<Text> {
+  let was = copy(all);
+  all = make_words(len(was) + 70);
+  return was;
+}
+fn drop_words(take all: List<Text>) {
+}
+fn eat_words(take all: List<Text>) -> Int {
+  drop_words(take all);
+  let other = make_words(88);
+  return place(len(other[0]));
+}
+fn fresh_first(take all: List<Text>) -> Text {
+  return copy(all[0]);
+}
+fn risky_words(edit all: List<Text>, n: Int) -> Int
+  errors E
+{
+  if len(all) > 8 {
+    pop(edit all);
+  }
+  push(edit all, risky(n)?);
+  insert(edit all, place(n), risky(n + 1)?);
+  return len(all);
+}
+fn risky_list(n: Int) -> List<Text>
+  errors E
+{
+  return list [risky(n)?, to_text(n), risky(n + 1)?];
+}
+fn add_big(edit all: List<Big>, b: Big) -> Int {
+  push(edit all, b);
+  if len(all) > 8 {
+    all = make_bigs(b.a);
+  }
+  return len(all);
+}
+fn pull_big(edit all: List<Big>) -> Big {
+  let was = remove(edit all, 0);
+  all = make_bigs(was.a + 1);
+  return was;
+}
+fn reset_bigs(edit all: List<Big>) -> Int {
+  all = make_bigs(len(all) + 40);
+  return 0;
+}
+fn drop_bigs(take all: List<Big>) {
+}
+fn eat_bigs(take all: List<Big>) -> Int {
+  drop_bigs(take all);
+  let other = make_bigs(55);
+  return place(other[0].a);
+}
+fn last_big(take all: List<Big>) -> Big {
+  return all[len(all) - 1];
+}
+fn last_number(take all: List<Big>) -> Int {
+  return all[len(all) - 1].a;
+}
+fn last_length(take all: List<Text>) -> Int {
+  return len(all[len(all) - 1]);
+}
+fn big_and(b: Big, take all: List<Big>) -> Int {
+  drop_bigs(take all);
+  let other = make_bigs(56);
+  return b.a * 100 + b.e + other[0].a;
+}
+fn big_or(b: Big, edit all: List<Big>) -> Int {
+  all[0].a = 7;
+  all[1].a = 8;
+  all = make_bigs(57);
+  return b.a * 100 + b.e;
+}
+fn add_pack(edit all: List<Pack>, take p: Pack) -> Int {
+  if len(all) > 8 {
+    all = make_packs(p.big.a);
+  }
+  push(edit all, take p);
+  return len(all);
+}
+fn pull_pack(edit all: List<Pack>) -> Pack {
+  let was = remove(edit all, 0);
+  all = make_packs(len(was.note) + 80);
+  return was;
+}
+fn reset_packs(edit all: List<Pack>) -> Int {
+  all = make_packs(len(all) + 60);
+  return 0;
+}
+fn drop_packs(take all: List<Pack>) {
+}
+fn eat_packs(take all: List<Pack>) -> Int {
+  drop_packs(take all);
+  let other = make_packs(66);
+  return place(other[0].big.a);
+}
+fn sell(edit s: Shop, n: Int) -> Text {
+  push(edit s.words, to_text(n));
+  let was = remove(edit s.words, place(n));
+  s.packs[0].note = copy(was);
+  push(edit s.packs, remove(edit s.packs, 0));
+  return was;
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -2416,9 +2975,12 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 41] = [
+const SHAPES: [&str; 44] = [
     "a field with another name",
     "a field with another name inside a case with its own name",
+    "a `push` to a list",
+    "a list that a statement uses twice",
+    "an element that is read before its list ends",
     "a nested `edit` of what the outer call edits",
     "a `match` on a text",
     "a `match` on a part of a text",
@@ -2619,7 +3181,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
     static SIGS: OnceLock<Vec<Sig>> = OnceLock::new();
     let sigs = SIGS.get_or_init(|| {
         let tools = program(&Source::new("t.vet", &all_tools()));
-        for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT] {
+        for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT, WORDS, BIGS, PACKS, SHOP] {
             assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
         }
         let sig = |f: &Func| Sig {
@@ -2776,6 +3338,9 @@ impl Writer {
 
     /// The type of a new variable, parameter or result: mostly an owned one.
     fn any_type(&mut self) -> TyId {
+        if self.forms.lists && self.one_in(3) {
+            return self.pick(&[WORDS, BIGS, PACKS, SHOP]);
+        }
         if self.forms.options && self.one_in(4) {
             return self.pick(&[MAYBE, MAYBE, COUNT, CARD]);
         }
@@ -3247,6 +3812,11 @@ impl Writer {
         let change = match variable.ty {
             STATE if self.forms.edit && self.rng.below(2) == 0 => format!("next_state(edit {});\n", variable.name),
             BOX if self.forms.edit && self.rng.below(2) == 0 => format!("change_box(edit {0}, 0);\nchange_box(edit {0}, 1);\n", variable.name),
+            // The list moves, and nothing in it changes.
+            PACKS | SHOP if self.rng.below(2) == 0 => {
+                let steps = if variable.ty == SHOP { ".packs" } else { "" };
+                format!("for k in 0..9 {{\npush(edit {}{steps}, make_pack(k));\n}}\n", variable.name)
+            }
             _ => self.renew(i, ""),
         };
         // The new texts of `both` use the memory that the change has freed.
@@ -3340,6 +3910,174 @@ impl Writer {
             _ => format!("print({x} == renewed_names(edit {x}));\n"),
         };
         self.prints |= text.contains("print(");
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    // ------------------------------------------------------------ lists
+
+    /// A list in a variable or a field that can change now, and its type.
+    fn list_to_change(&mut self) -> Option<(usize, &'static str, TyId)> {
+        let ty = self.pick(&[WORDS, BIGS, PACKS]);
+        let fit = self.editable(ty, true);
+        if fit.is_empty() {
+            return None;
+        }
+        let (i, steps) = self.pick(&fit);
+        Some((i, steps, ty))
+    }
+
+    /// `push` or `insert` with any value, which can change the same list in a call.
+    fn add_to_list(&mut self, _: u32) -> Option<String> {
+        let (ty, elem) = self.pick(&[(WORDS, TEXT), (BIGS, BIG), (PACKS, PACK)]);
+        if self.editable(ty, true).is_empty() {
+            return None;
+        }
+        self.shapes.insert("a `push` to a list");
+        let held = self.held.len();
+        let place = self.edited(ty);
+        let start = if self.one_in(3) { format!("insert({place}, place({})", self.give(INT, 1)) } else { format!("push({place}") };
+        let value = self.small_part(elem, 2);
+        self.held.truncate(held);
+        Some(format!("{start}, {value});\n"))
+    }
+
+    /// Changes of a list in which the list is used twice, all accepted.
+    fn change_list(&mut self, _: u32) -> Option<String> {
+        let (i, steps, ty) = self.list_to_change()?;
+        self.shapes.insert("a list that a statement uses twice");
+        let elem = match ty {
+            WORDS => TEXT,
+            BIGS => BIG,
+            _ => PACK,
+        };
+        let x = format!("{}{steps}", self.vars[i].name);
+        let (_, make, show) = owned_type(elem);
+        let copied = |at: &str| if is_plain(elem) { format!("{x}[{at}]") } else { format!("copy({x}[{at}])") };
+        let number = self.rng.below(50);
+        let text = match self.rng.below(9) {
+            0 => format!("push(edit {x}, remove(edit {x}, 0));\n"),
+            1 => format!("push(edit {x}, {});\nremove(edit {x}, 0);\n", copied("1")),
+            2 => format!("insert(edit {x}, len({x}) - 1, {make}({number}));\npop(edit {x});\n"),
+            3 => format!("insert(edit {x}, 1, remove(edit {x}, 0));\n"),
+            4 => format!("{x}[1] = {};\n{show}({x}[1]);\n", copied("0")),
+            5 => format!("push(edit {x}, {make}({number}));\n{show}(remove(edit {x}, 0));\n"),
+            6 => format!("{x} = list [{}, {}];\n", copied("1"), copied("0")),
+            7 if !self.is_visible("value") => {
+                let value = if is_plain(elem) { "value" } else { "take value" };
+                format!("match pop(edit {x}) {{\nOption.Some {{ value }} => {{\n{show}(value);\npush(edit {x}, {value});\n}}\nOption.None => {{\n}}\n}}\n")
+            }
+            // Longer than each block that the list had before.
+            _ => format!("for k in 0..9 {{\npush(edit {x}, {make}(k));\n}}\nwhile len({x}) > 3 {{\npop(edit {x});\n}}\n"),
+        };
+        self.prints |= text.contains(show);
+        Some(text)
+    }
+
+    /// A plain value from a list, before a later part of the statement ends, moves or
+    /// changes the list (O10). Accepted, so an element that is read too late shows.
+    fn read_then_change_list(&mut self, _: u32) -> Option<String> {
+        let (x, ty, word) = if self.one_in(2) {
+            let (i, steps, ty) = self.list_to_change()?;
+            (format!("{}{steps}", self.vars[i].name), ty, "edit")
+        } else {
+            let (i, steps, ty) = self.list_to_take()?;
+            (format!("{}{steps}", self.vars[i].name), ty, "take")
+        };
+        self.shapes.insert("an element that is read before its list ends");
+        self.prints = true;
+        let ends = |list: &str| format!("{}_{list}({word} {x})", if word == "take" { "eat" } else { "reset" });
+        let big = if word == "take" { format!("last_big(take {x})") } else { format!("pull_big(edit {x})") };
+        Some(match ty {
+            WORDS => match self.rng.below(2) {
+                0 => format!("print(len({x}[0]) + {});\n", ends("words")),
+                _ => format!("print(len({x}) + {});\n", ends("words")),
+            },
+            PACKS => match self.rng.below(3) {
+                0 if !self.is_visible("size") => format!("print(match {x}[0].mood {{ State.Named {{ size }} => size + {}, _ => 0, }});\n", ends("packs")),
+                1 => format!("print({x}[1].big.a + {});\n", ends("packs")),
+                _ => format!("print(sum_big({x}[0].big, {}));\n", ends("packs")),
+            },
+            _ => match self.rng.below(9) {
+                0 => format!("print({x}[0].a + {});\n", ends("bigs")),
+                1 if word == "take" => format!("print(big_and({x}[1], take {x}));\n"),
+                1 => format!("print(big_or({x}[1], edit {x}));\n"),
+                2 => format!("print(sum_big({x}[0], {}));\n", ends("bigs")),
+                3 => format!("print({x}[0] == {big});\n"),
+                4 => format!("show_big([{x}[0], {big}][0]);\n"),
+                5 => format!("show_bigs(list [{x}[1], {big}]);\n"),
+                6 => format!("show_big(Big {{ a: {x}[0].a, b: {x}[1].a, c: {}, d: 1, e: 2 }});\n", ends("bigs")),
+                7 => format!("for k in {x}[0].e..{} + 6 {{\nprint(k);\n}}\n", ends("bigs")),
+                _ => format!("show_big({big});\n"),
+            },
+        })
+    }
+
+    /// A list for a form with a `take`. It is then gone. As in `text_to_take`, a variable
+    /// from outside of the loop would break a second rule.
+    fn list_to_take(&mut self) -> Option<(usize, &'static str, TyId)> {
+        let inside = self.loops.last().map_or(0, |l| l.height);
+        let ty = self.pick(&[WORDS, BIGS, PACKS]);
+        let fit: Vec<_> = (inside..self.vars.len())
+            .filter(|i| self.vars[*i].can_take && !self.locked.contains(i))
+            .flat_map(|i| std::iter::once((self.vars[i].ty, "")).chain(fields_to_take(self.vars[i].ty)).map(move |f| (i, f)))
+            .filter(|(i, f)| f.0 == ty && self.ways.has(*i, f.1))
+            .map(|(i, f)| (i, f.1))
+            .collect();
+        if fit.is_empty() {
+            return None;
+        }
+        let (i, steps) = self.pick(&fit);
+        self.ways.take(i, steps);
+        Some((i, steps, ty))
+    }
+
+    /// Always breaks O1 or O8: the list moves or ends while an element of it is in use.
+    fn change_and_look_at_list(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(5) {
+            return None;
+        }
+        // Only this form shows the loss of the rule for a `take`.
+        let text = if self.one_in(4) {
+            let (i, steps, ty) = self.list_to_take()?;
+            let x = format!("{}{steps}", self.vars[i].name);
+            match (ty, self.rng.below(3)) {
+                (WORDS, 0) => format!("print({x}[0] == fresh_first(take {x}));\n"),
+                (WORDS, 1) => format!("print(mixed({x}[0], fresh_first(take {x})));\n"),
+                (WORDS, _) => format!("print({x}[eat_words(take {x})]);\n"),
+                (BIGS, _) => format!("show_big({x}[eat_bigs(take {x})]);\n"),
+                _ => format!("print({x}[eat_packs(take {x})].note);\n"),
+            }
+        } else {
+            let (i, steps, ty) = self.list_to_change()?;
+            let x = format!("{}{steps}", self.vars[i].name);
+            self.names += 1;
+            let new = format!("x{}", self.names);
+            match (ty, self.rng.below(9)) {
+                // The outer place has an index, and the nested call ends the element.
+                (WORDS, 0) => format!("print(grow(edit {x}[1], pull_word(edit {x})));\n"),
+                (WORDS, 1) => format!("print(grow(edit {x}[1], remove(edit {x}, 0)));\n"),
+                (WORDS, 2) => format!("print(mixed({x}[0], pull_word(edit {x})));\n"),
+                (WORDS, 3) => format!("print({x}[0] == pull_word(edit {x}));\n"),
+                (WORDS, 4) => format!("print({x}[reset_words(edit {x})]);\n"),
+                (WORDS, 5) => format!("{x}[1] = pull_word(edit {x});\n"),
+                (WORDS, 6) => format!("let {new} = {x}[0];\nprint({new});\n"),
+                (WORDS, 7) => format!("push(edit {x}, {x}[0]);\n"),
+                (WORDS, _) => format!("two(edit {x}[0], edit {x}[1]);\n"),
+                (BIGS, 0 | 1) => format!("{x}[1] = pull_big(edit {x});\n"),
+                (BIGS, 2 | 3) => format!("print(mix_in(edit {x}[0].a, reset_bigs(edit {x})));\n"),
+                (BIGS, 4 | 5) => format!("print(bump_big(edit {x}[reset_bigs(edit {x})]));\n"),
+                (BIGS, 6 | 7) => format!("print(big_before(edit {x}[0], pull_big(edit {x})));\n"),
+                (BIGS, _) => format!("print(trade(edit {x}[0].a, edit {x}[1].a));\n"),
+                (_, 0 | 1) => format!("print(grow(edit {x}[1].note, fresh(to_text(reset_packs(edit {x})))));\n"),
+                (_, 2 | 3) => format!("print(mixed({x}[0].note, to_text(reset_packs(edit {x}))));\n"),
+                (_, 4) => format!("{x}[1].note = to_text(reset_packs(edit {x}));\n"),
+                (_, 5) => format!("let {new} = {x}[0].mood;\nshow_state({new});\n"),
+                (_, 6) => format!("print({x}[0] == pull_pack(edit {x}));\n"),
+                (_, _) => format!("print(change_pack(edit {x}[reset_packs(edit {x})]));\n"),
+            }
+        };
+        self.prints |= text.contains("print(") || text.contains("show_");
         self.broken.push(text.clone());
         Some(text)
     }
@@ -3479,7 +4217,7 @@ impl Writer {
     /// A `?` inside a plain value for a variable: if it leaves, nothing has changed. The
     /// caller of a function sees it if the variable is an `edit` parameter.
     fn fill_big(&mut self, _: u32) -> Option<String> {
-        let fit: Vec<_> = self.editable(BIG, true).into_iter().filter(|f| self.vars[f.0].is_edit).collect();
+        let fit: Vec<_> = self.editable(BIG, true).into_iter().filter(|f| self.vars[f.0].is_edit && !f.1.contains('[')).collect();
         let owes = self.ways.gone.iter().any(|g| self.vars[g.0].is_edit);
         if fit.is_empty() || !self.can_fail || owes {
             return None;
@@ -3709,6 +4447,9 @@ impl Writer {
             CARD => format!("copy({name}).title == {name}.title && {name}.size == {name}.size"),
             BIG => format!("{name}.a == {name}.a && {name} == {name}"),
             PACK => format!("copy({name}).big == {name}.big && {name}.note == copy({name}.note)"),
+            BIGS => format!("copy({name})[1] == {name}[1] && list [{name}[0], {name}[1]][0].a == {name}[0].a"),
+            PACKS => format!("match {name}[0].mood {{ State.Named {{ name }} => name == copy({name})[0].note || len({name}) > 0, _ => copy({name}) == {name} }}"),
+            SHOP => format!("copy({name}).words == {name}.words && {name}.packs[1] == copy({name}.packs)[1]"),
             _ => format!("{name}[0] == copy({name})[0]"),
         }
     }
