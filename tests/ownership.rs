@@ -576,10 +576,13 @@ fn value_case(on: &str, pattern: &str, value: &str) -> String {
 fn match_on_a_place_looks() {
     let message = "`name` looks into another value, so it cannot be given away";
     for on in ["s", "l.state", "make_load().state", "[make_state(), make_state()][0]"] {
+        // The next test has the `match` that owns.
+        let more = if on == "s" { ", or `match take s` on line 2 if nothing uses `s` after it" } else { "" };
+        let fix = &format!("write `copy(name)`{more}");
         for pattern in ["Named { name }", "Both { name, size }"] {
-            one(&case(on, pattern, "let x = eat(take name);"), "C021", 4, message, "write `copy(name)`");
+            one(&case(on, pattern, "let x = eat(take name);"), "C021", 4, message, fix);
             one(&case(on, pattern, "let x = name;"), "C016", 4, &is_owned("name"), "write `copy(name)`");
-            one(&value_case(on, pattern, "eat(take name)"), "C021", 2, message, "write `copy(name)`");
+            one(&value_case(on, pattern, "eat(take name)"), "C021", 2, message, fix);
             ok(&case(on, pattern, "let x = eat(copy(name)) + len(name);"));
             ok(&value_case(on, pattern, "eat(copy(name)) + len(name)"));
         }
@@ -667,7 +670,21 @@ fn a_change_inside_a_match_gets_a_fix_that_works() {
 fn names_of_names_look_into_the_same_value() {
     let program = |inside: &str| format!("enum Wrap {{\n  Some {{ outer: State }},\n  None,\n}}\nfn f(take first: Wrap) -> Int {{\n  var w = take first;\n  match w {{\n    Wrap.Some {{ outer }} => {{\n      match outer {{\n        State.Named {{ name }} => {{\n          {inside}\n        }}\n        _ => {{\n        }}\n      }}\n    }}\n    _ => {{\n    }}\n  }}\n  return 1;\n}}\n{TYPES}");
     one(&program("w = Wrap.None;"), "C018", 11, "`w` cannot change while the `match` on line 7 reads it", "write `match copy(w)`, or `match take w` if nothing uses `w` after it");
-    one(&program("let x = take outer;"), "C021", 11, "`outer` looks into another value, so it cannot be given away", "write `copy(outer)`");
+    one(&program("let x = take outer;"), "C021", 11, "`outer` looks into another value, so it cannot be given away", "write `copy(outer)`, or `match take w` on line 7 if nothing uses `w` after it");
+    // `outer` itself cannot be taken, so the inner `match` cannot take it.
+    one(&program("let x = take name;"), "C021", 11, "`name` looks into another value, so it cannot be given away", "write `copy(name)`");
+}
+
+/// The second fix of a `take` in a case of a variable that the function owns.
+#[test]
+fn a_case_can_own_the_value_of_a_variable() {
+    let program = |hold: &str, on: &str| format!("fn f({hold} o: Option<Text>) -> Text {{\n  return match {on} {{\n    Option.Some {{ value }} => take value,\n    Option.None => \"\",\n  }};\n}}\n");
+    let message = "`value` looks into another value, so it cannot be given away";
+    one(&program("take", "o"), "C021", 3, message, "write `copy(value)`, or `match take o` on line 2 if nothing uses `o` after it");
+    ok(&program("take", "take o"));
+    for hold in ["read", "edit"] {
+        one(&program(hold, "o"), "C021", 3, message, "write `copy(value)`");
+    }
 }
 
 /// Plain fields are copied at the start of the case.

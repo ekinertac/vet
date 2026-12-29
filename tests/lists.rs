@@ -1324,6 +1324,21 @@ fn option_of_an_option() {
     assert_eq!(out, "1\n\n0\n\n3\n1\ntrue\nfalse\nfalse\ntrue\n1\n1\n3\nfalse\n");
 }
 
+/// The elements are owned, so the `Option` around the array is too.
+#[test]
+fn option_of_an_array_of_texts() {
+    let functions = "struct Row {\n  cells: Option<[Text; 2]>,\n}\n\
+        fn pair(n: Int) -> Option<[Text; 2]> {\n  return Option.Some { value: [to_text(n), to_text(n + 1)] };\n}\n\
+        fn second(take o: Option<[Text; 2]>) -> Text {\n  return match take o {\n    Option.Some { value } => copy(value[1]),\n    Option.None => to_text(0),\n  };\n}\n";
+    let out = prints(
+        "option-array",
+        functions,
+        "  let a = pair(10);\n  let b = copy(a);\n  print(a == b);\n  print(second(take a));\n  var row = Row { cells: take b };\n  let old = copy(row);\n  row.cells = pair(20);\n  print(row == old);\n  \
+         print(second(copy(row.cells)));\n  row.cells = Option.None;\n  print(second(copy(row.cells)));",
+    );
+    assert_eq!(out, "true\n11\nfalse\n21\n0\n");
+}
+
 /// The type names `Option<..>` have characters that no C name can have, and a program can
 /// have types and names that look like what a compiler would make of them.
 #[test]

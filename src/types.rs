@@ -1089,6 +1089,10 @@ impl<'a> Checker<'a> {
                 TStmtKind::Match { scrutinee: value, arms: out }
             }
             StmtKind::Return(value) => TStmtKind::Return { value: self.returned(*value, s.span), frees: vec![] },
+            StmtKind::Fail(e) if self.is_none(*e) => {
+                self.report("C003", format!("`fail` needs an error, found `{}`", self.source(*e)), self.span(*e), None);
+                TStmtKind::Fail { value: self.hole(UNKNOWN, self.span(*e), vec![]), frees: vec![] }
+            }
             StmtKind::Fail(e) => {
                 let (v, ty) = self.value(*e, None);
                 if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
@@ -1135,6 +1139,11 @@ impl<'a> Checker<'a> {
             }
             return None;
         };
+        if ret == UNIT && self.is_none(id) {
+            let fix = if name == "main" { "write `return;`" } else { "write `return;`, or declare the result, such as `-> Option<Int>`" };
+            self.report("C003", format!("`{name}` has no result type, so it cannot return a value"), self.span(id), Some(fix.to_string()));
+            return Some(self.hole(UNKNOWN, self.span(id), vec![]));
+        }
         let (e, ty) = self.value(id, (ret != UNIT).then_some(ret));
         if ret == UNIT && ty != UNKNOWN {
             let fix = if name == "main" { "write `return;`".to_string() } else { format!("add `-> {}` to the signature of `{name}`", self.p.type_name(ty)) };
@@ -1721,6 +1730,15 @@ impl<'a> Checker<'a> {
                 id = call;
             }
         }
+        if let ExprKind::StructLit { path, fields, .. } = &self.ast.exprs[id as usize].kind {
+            if let ([_, _], [field]) = (&path[..], &fields[..]) {
+                let value = self.source(field.value);
+                let is_sum = matches!(self.ast.exprs[field.value as usize].kind, ExprKind::Binary { .. });
+                let (open, close) = if is_sum && self.is_operand(self.span(id)) { ("(", ")") } else { ("", "") };
+                let declare = self.declared_by(id).map_or(String::new(), |what| format!(", or declare the {what} as `Option<{}>`", self.p.type_name(inner)));
+                return format!("write `{open}{value}{close}`{declare}");
+            }
+        }
         let value = if !self.p.is_owned(inner) {
             "value"
         } else if place_name(self.ast, id) || self.part != Part::Body {
@@ -1729,6 +1747,30 @@ impl<'a> Checker<'a> {
             "take value"
         };
         format!("write `match {} {{ Option.Some {{ value }} => {value}, Option.None => .. }}`", self.source(id))
+    }
+
+    /// What in a signature gives the position of the expression its type, also through the
+    /// cases of a `match`. Only used for reports, like `is_let`.
+    fn declared_by(&self, mut id: typed::ExprId) -> Option<&'static str> {
+        let around = |id| self.ast.exprs.iter().position(|e| matches!(&e.kind, ExprKind::Match { arms, .. } if arms.iter().any(|a| a.value == id)));
+        while let Some(outer) = around(id) {
+            id = outer as typed::ExprId;
+        }
+        if self.ast.stmts.iter().any(|s| matches!(s.kind, StmtKind::Return(Some(value)) if value == id)) {
+            return Some("result");
+        }
+        let is_argument = self.ast.exprs.iter().any(|e| {
+            matches!(&e.kind, ExprKind::Call { callee, args } if args.contains(&id) && matches!(self.sym(&callee.name), Some(Sym::Func(_))))
+        });
+        is_argument.then_some("parameter")
+    }
+
+    /// `Option.None`, or a name for it in other languages, that no type can help.
+    fn is_none(&self, id: typed::ExprId) -> bool {
+        match &self.ast.exprs[id as usize].kind {
+            ExprKind::Name(n) => NULLS.contains(&n.as_str()) && !self.is_local(n) && self.sym(n).is_none(),
+            _ => self.source(id) == "Option.None",
+        }
     }
 
     /// The fix for `null` in a position that wants `want`.
@@ -1976,7 +2018,8 @@ impl<'a> Checker<'a> {
             self.scope.truncate(mark);
             let got = self.ty(value);
             if must.is_none() && ty == UNKNOWN {
-                ty = got;
+                // With an `Option` too much or too few, this case is wrong and not the later ones.
+                ty = want.filter(|w| self.inside_option(*w) == Some(got) || self.inside_option(got) == Some(*w)).unwrap_or(got);
             }
             if matches!(want, None | Some(UNKNOWN)) {
                 want = Some(ty);
@@ -2045,8 +2088,13 @@ impl<'a> Checker<'a> {
                     let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{n}.{}`", v.name));
                     self.report("C003", format!("`{n}` is a type, not a value"), at, fix);
                 }
+                // Each position can need another fix.
+                None if NULLS.contains(&n) => {
+                    let fix = self.none_for(want);
+                    self.report("C002", format!("unknown name `{n}`"), at, fix);
+                }
                 None => {
-                    let fix = if NULLS.contains(&n) { self.none_for(want) } else { similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())) };
+                    let fix = similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()));
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
                 }
             }

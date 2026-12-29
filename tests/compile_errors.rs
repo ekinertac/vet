@@ -892,6 +892,10 @@ fn patterns_of_an_option() {
             "  let first = 1;\n  match opt {\n    Option.Some { value } => {\n    }\n    _ => {\n    }\n  }",
         ),
     ]);
+    // Nobody can rename the `value` of an `Option`, also when the inner type is another one.
+    let program = |inner: &str| format!("enum E {{\n  A {{ value: Int }},\n}}\nfn g(e: E) -> Int {{\n  return match e {{\n    E.A {{ value }} => value,\n  }};\n}}\nfn f(o: Option<E>) -> Int {{\n  return match o {{\n    Option.Some {{ value }} => {inner},\n    _ => 0,\n  }};\n}}\n");
+    one_fix(&program("match value { E.A { value } => value }"), "C010", 11, nested);
+    ok(&program("g(value)"));
     one("error E {\n  A,\n}\nfn f()\n  errors E\n{\n  fail E.A;\n}\nfn g() {\n  f() catch {\n    Option.None => g(),\n    _ => g(),\n  };\n}\n", "C003", 11);
     one("fn f() -> Int\n  example f() fails Option.None\n{\n  return 1;\n}\n", "C003", 2);
 }
@@ -900,6 +904,8 @@ fn patterns_of_an_option() {
 #[test]
 fn options_of_other_languages() {
     let get = "write `match opt { Option.Some { value } => value, Option.None => .. }`";
+    // The parser does not know the type.
+    let unwrap = format!("{get}, and for an owned value write `match take opt` and `take value`");
     let only = "only a function name can be called";
     let missing = "if this can be missing, give it the type `Option<Int>` and write `Option.None`";
     let int = |fix: &'static str| ("C003", "expected `Int`, found `Option<Int>`", fix);
@@ -933,9 +939,13 @@ fn options_of_other_languages() {
         ("  if opt {\n  }", "C003", "expected `Bool`, found `Option<Int>`", "write `opt != Option.None`", "  if opt != Option.None {\n  }"),
         ("  if !opt {\n  }", "C003", "expected `Bool`, found `Option<Int>`", "write `(opt != Option.None)`", "  if !(opt != Option.None) {\n  }"),
         // Methods.
-        ("  int(opt.unwrap());", "C001", only, get, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
-        ("  int(opt.expect(\"no\"));", "C001", only, get, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
-        ("  int(opt.unwrap_or(n + 1));", "C001", only, "write `match opt { Option.Some { value } => value, Option.None => n + 1 }`", "  int(match opt { Option.Some { value } => value, Option.None => n + 1 });"),
+        ("  int(opt.unwrap());", "C001", only, &unwrap, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
+        ("  int(opt.expect(\"no\"));", "C001", only, &unwrap, "  int(match opt { Option.Some { value } => value, Option.None => 0 });"),
+        ("  int(opt.unwrap_or(n + 1));", "C001", only, "write `match opt { Option.Some { value } => value, Option.None => n + 1 }`, and for an owned value write `match take opt` and `take value`", "  int(match opt { Option.Some { value } => value, Option.None => n + 1 });"),
+        ("  eat(title.unwrap());", "C001", only, "write `match title { Option.Some { value } => value, Option.None => .. }`, and for an owned value write `match take title` and `take value`", "  eat(match take title { Option.Some { value } => take value, Option.None => \"\" });"),
+        ("  eat(text(1).unwrap());", "C001", only, "write `match text(1) { Option.Some { value } => value, Option.None => .. }`, and for an owned value write `take value`", "  eat(match text(1) { Option.Some { value } => take value, Option.None => \"\" });"),
+        // Only a whole variable can be taken.
+        ("  eat(all[0].unwrap());", "C001", only, "write `match all[0] { Option.Some { value } => value, Option.None => .. }`, and for an owned value write `copy(value)`", "  let all = [take title];\n  eat(match all[0] { Option.Some { value } => copy(value), Option.None => \"\" });"),
         ("  let a = opt.is_some();", "C001", only, "write `opt != Option.None`", "  let a = opt != Option.None;"),
         ("  if title.is_none() && b {\n  }", "C001", only, "write `title == Option.None`", "  if title == Option.None && b {\n  }"),
         ("  if !opt.is_some() {\n  }", "C001", only, "write `(opt != Option.None)`", "  if !(opt != Option.None) {\n  }"),
@@ -948,6 +958,104 @@ fn options_of_other_languages() {
     ]);
 }
 
+/// The fix for a needless `Option.Some` takes the literal away and does not match on it.
+#[test]
+fn option_literals_where_the_value_is_wanted() {
+    let not_int = "expected `Int`, found `Option<Int>`";
+    let result = "write `n`, or declare the result as `Option<Int>`";
+    option_fixes(&[
+        ("  if b {\n    return Option.Some { value: n };\n  }", "C003", not_int, result, "  if b {\n    return n;\n  }"),
+        ("  if b {\n    return match n {\n      0 => n,\n      _ => Option.Some { value: n },\n    };\n  }", "C003", not_int, result, "  if b {\n    return match n {\n      0 => n,\n      _ => n,\n    };\n  }"),
+        // The first case is wrong too, and the position knows the type.
+        ("  if b {\n    return match n {\n      0 => Option.Some { value: n },\n      _ => 1,\n    };\n  }", "C003", not_int, result, "  if b {\n    return match n {\n      0 => n,\n      _ => 1,\n    };\n  }"),
+        ("  o = match n {\n    0 => n,\n    _ => Option.Some { value: n },\n  };", "C003", "expected `Option<Int>`, found `Int`", "write `Option.Some { value: n }`", "  o = match n {\n    0 => Option.Some { value: n },\n    _ => Option.Some { value: n },\n  };"),
+        ("  int(Option.Some { value: n });", "C003", not_int, "write `n`, or declare the parameter as `Option<Int>`", "  int(n);"),
+        ("  eat(Option.Some { value: take name });", "C003", "expected `Text`, found `Option<Text>`", "write `take name`, or declare the parameter as `Option<Text>`", "  eat(take name);"),
+        ("  let a = match n {\n    0 => n,\n    _ => Option.Some { value: n },\n  };", "C003", not_int, "write `n`", "  let a = match n {\n    0 => n,\n    _ => n,\n  };"),
+        ("  p.x = Option<Int>.Some { value: n };", "C003", not_int, "write `n`", "  p.x = n;"),
+        ("  print(Option.Some { value: n });", "C003", "`print` takes an `Int`, a `Float`, a `Bool` or a text, not `Option<Int>`", "write `n`", "  print(n);"),
+        // Without parentheses the product would be another number.
+        ("  let a = Option.Some { value: n + 1 } * 2;", "C003", "`*` needs the same type on both sides, found `Option<Int>` and `Int`", "write `(n + 1)`", "  let a = (n + 1) * 2;"),
+    ]);
+    ok("fn f(n: Int) -> Option<Int> {\n  return Option.Some { value: n };\n}\nfn g(o: Option<Int>) {\n  g(Option.Some { value: 1 });\n}\n");
+}
+
+/// The short form of other languages, for each kind of literal.
+#[test]
+fn fields_without_a_value() {
+    let not = "expected `:`, found";
+    let header = "a struct literal here needs parentheses, because `{` starts a block";
+    let wrap = "wrap the literal in parentheses: `(Name { field: value })`";
+    option_fixes(&[
+        ("  let value = n;\n  o = Option.Some { value };", "C001", &format!("{not} `}}`"), "write `value: value`", "  let value = n;\n  o = Option.Some { value: value };"),
+        ("  o = Option.Some { n };", "C001", &format!("{not} `}}`"), "write `value: n`", "  o = Option.Some { value: n };"),
+        ("  let x = n;\n  p = P { x, o: opt };", "C001", &format!("{not} `,`"), "write `x: x`", "  let x = n;\n  p = P { x: x, o: opt };"),
+        ("  let x = n;\n  p = P { o: opt, x };", "C001", &format!("{not} `}}`"), "write `x: x`", "  let x = n;\n  p = P { o: opt, x: x };"),
+        ("  if o == Option.Some { n } {\n  }", "C001", header, wrap, "  if o == (Option.Some { value: n }) {\n  }"),
+    ]);
+    let variant = |field: &str| format!("enum E {{\n  A {{ size: Int }},\n}}\nfn f(size: Int) -> E {{\n  return E.A {{ {field} }};\n}}\n");
+    let r = parse(&Source::new("t.vet", &variant("size"))).expect_err("no value");
+    assert_eq!(r.iter().map(|r| (r.code, r.fix.as_deref())).collect::<Vec<_>>(), [("C001", Some("write `size: size`"))]);
+    ok(&variant("size: size"));
+}
+
+/// Without a result type no type for the `Option.None` can help.
+#[test]
+fn none_where_no_option_can_stand() {
+    let program = |result: &str, line: &str| format!("error E {{\n  A,\n}}\nfn f(b: Bool){result}\n  errors E\n{{\n  if b {{\n    fail E.A;\n  }}\n  {line}\n}}\n");
+    for none in ["Option.None", "None", "null"] {
+        let r = one(&program("", &format!("return {none};")), "C003", 10);
+        assert_eq!(r.message, "`f` has no result type, so it cannot return a value");
+        assert_eq!(r.fix.as_deref(), Some("write `return;`, or declare the result, such as `-> Option<Int>`"));
+        let r = one(&program("", &format!("fail {none};")), "C003", 10);
+        assert_eq!((r.message, r.fix), (format!("`fail` needs an error, found `{none}`"), None));
+    }
+    ok(&program("", "return;"));
+    ok(&program(" -> Option<Int>", "return Option.None;"));
+    one_fix("fn main() {\n  return None;\n}\n", "C003", 2, "write `return;`");
+    ok("fn main() {\n  return;\n}\n");
+}
+
+/// Each `None` can need another fix, so one report does not stand for all of them.
+#[test]
+fn each_none_gets_its_report() {
+    let r = errs("fn f(n: Int) -> Option<Int> {\n  let a = None;\n  if n > 0 {\n    return None;\n  }\n  return null;\n}\n");
+    let found: Vec<_> = r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))).collect();
+    let right = "write `Option.None`";
+    assert_eq!(found, [("C002", "unknown name `None`", WITH_TYPE), ("C002", "unknown name `None`", right), ("C002", "unknown name `null`", right)]);
+    ok("fn f(n: Int) -> Option<Int> {\n  let a = Option<Int>.None;\n  if n > 0 {\n    return Option.None;\n  }\n  return Option.None;\n}\n");
+    // Another unknown name is one mistake.
+    one(&body("  let a = m;\n  let b = m;"), "C002", 2);
+}
+
+/// The positions of an `Option.None` that no other test has.
+#[test]
+fn none_in_calls_of_built_in_functions_and_examples() {
+    ok("fn f() -> Option<Text> {\n  return copy(Option.None);\n}\n");
+    one_fix("fn f() {\n  let a = copy(Option.None);\n}\n", "C019", 2, WITH_TYPE);
+    ok("fn f() {\n  let a = copy(Option<Text>.None);\n}\n");
+    ok("fn f(edit o: Option<Int>) -> Int\n  example f(edit Option.None) == 1\n{\n  o = Option.None;\n  return 1;\n}\n");
+    one("fn f() {\n  let a = Option<[Int; 131072]>.None;\n}\n", "C013", 2);
+    ok("fn f() {\n  let a = Option<[Int; 131071]>.None;\n}\n");
+    // The number of arguments is the mistake.
+    one("fn f() {\n  let a = len(Option.None, 1);\n}\n", "C003", 2);
+}
+
+/// The table of owned types: an array inside an `Option` counts too.
+#[test]
+fn option_of_an_array_is_owned_like_its_elements() {
+    let program = |elem: &str, value: &str| {
+        format!("struct S {{\n  all: Option<[{elem}; 2]>,\n}}\nfn f(take o: Option<[{elem}; 2]>, take s: S) {{\n  let a = {value};\n  let b = {value};\n}}\n")
+    };
+    for value in ["o", "s"] {
+        ok(&program("Int", value).replace("take ", ""));
+        let r = errs(&program("Text", value));
+        assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C016", "C016"], "{value}");
+    }
+    let r = errs("fn f(take t: Text) {\n  let o = Option.Some { value: [take t] };\n  let a = o;\n}\n");
+    assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C016"]);
+}
+
 /// The names in the cases are always `value`, so a fix for another name says that too.
 #[test]
 fn cases_of_an_option_from_other_languages() {
@@ -955,7 +1063,14 @@ fn cases_of_an_option_from_other_languages() {
     let right = on("Option.Some { value }", "Option.None", "value");
     let not = "a case names the variant as `Type.Variant { field }`";
     let rename = "write `Option.Some { value }`, and use `value` for `x` in this case";
+    // A case that only looks at an owned value needs no `take`.
+    let away = ". To give an owned `value` away, write `match take opt` and `take value`";
     let get = "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }`, and use `value` for `x`";
+    let (get, get_value, get_rest) = (
+        &format!("{get}{away}"),
+        &format!("write `match opt {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ .. }} }}`{away}"),
+        &format!("write `match opt {{ Option.Some {{ value }} => {{ .. }} Option.None => {{ .. }} }}` with the rest of the block in the first case, and use `value` for `x`{away}"),
+    );
     let rows = [
         (on("Some(x)", "None", "x"), not, rename),
         (on("Option.Some(x)", "Option.None", "x"), not, rename),
@@ -969,8 +1084,8 @@ fn cases_of_an_option_from_other_languages() {
         ("  if let Some(x) = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let Option::Some(x) = opt {\n    int(x);\n  } else {\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let x = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
-        ("  if let Some(value) = opt {\n    int(value);\n  }".to_string(), "Vet has no `if let`", "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }`"),
-        ("  let Some(x) = opt else {\n    return 0;\n  };\n  int(x);".to_string(), "Vet has no `let` with a pattern", "write `match opt { Option.Some { value } => { .. } Option.None => { .. } }` with the rest of the block in the first case, and use `value` for `x`"),
+        ("  if let Some(value) = opt {\n    int(value);\n  }".to_string(), "Vet has no `if let`", get_value),
+        ("  let Some(x) = opt else {\n    return 0;\n  };\n  int(x);".to_string(), "Vet has no `let` with a pattern", get_rest),
         ("  if let P.A = p {\n  }".to_string(), "Vet has no `if let`", "write a `match`"),
     ];
     let rows: Vec<_> = rows.iter().map(|(wrong, message, fix)| (wrong.as_str(), "C001", *message, *fix, right.as_str())).collect();
@@ -979,8 +1094,15 @@ fn cases_of_an_option_from_other_languages() {
         "  while let Some(x) = find(n) {\n    int(x);\n  }",
         "C001",
         "Vet has no `while let`",
-        "write `while true { match find(n) { Option.Some { value } => { .. } Option.None => { break; } } }`, and use `value` for `x`",
+        "write `while true { match find(n) { Option.Some { value } => { .. } Option.None => { break; } } }`, and use `value` for `x`. To give an owned `value` away, write `take value`",
         "  while true {\n    match find(n) {\n      Option.Some { value } => {\n        int(value);\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }",
+    )]);
+    option_fixes(&[(
+        "  if let Some(x) = title {\n    eat(take x);\n  }",
+        "C001",
+        "Vet has no `if let`",
+        "write `match title { Option.Some { value } => { .. } Option.None => { .. } }`, and use `value` for `x`. To give an owned `value` away, write `match take title` and `take value`",
+        "  match take title {\n    Option.Some { value } => {\n      eat(take value);\n    }\n    Option.None => {\n    }\n  }",
     )]);
 }
 

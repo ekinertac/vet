@@ -303,7 +303,10 @@ impl<'a> Parser<'a> {
     /// `{ name :`, which cannot start a block. But `{ Color::Red` can: it is a block
     /// with a wrong pattern.
     fn at_fields(&self) -> bool {
-        self.at(&T::LBrace) && matches!(self.peek_at(1), Some(T::Ident(_))) && self.peek_at(2) == Some(&T::Colon) && !self.is_double(2, &T::Colon)
+        // `{ x }` and `{ x, ..` are fields without a value. No block starts so: a
+        // statement has a `;`.
+        let is_field = matches!(self.peek_at(2), Some(T::Colon | T::Comma | T::RBrace)) && !self.is_double(2, &T::Colon);
+        self.at(&T::LBrace) && matches!(self.peek_at(1), Some(T::Ident(_))) && is_field
     }
 
     fn at_word(&self, word: &str) -> bool {
@@ -403,6 +406,17 @@ impl<'a> Parser<'a> {
     fn some_of(&self, name: &str, value: &str) -> String {
         let (open, close) = if self.no_struct { ("(", ")") } else { ("", "") };
         format!("write `{open}{name}.Some {{ value: {value} }}{close}`")
+    }
+
+    /// How a case gives the `value` of the `Option` `of` away if it is owned. The parser
+    /// does not know the type, so the fix names both ways.
+    fn for_owned(&self, of: ExprId) -> String {
+        match &self.ast.exprs[of as usize].kind {
+            ExprKind::Name(n) => format!("`match take {n}` and `take value`"),
+            // `take` moves only a whole variable.
+            ExprKind::Field { .. } | ExprKind::Index { .. } => "`copy(value)`".to_string(),
+            _ => "`take value`".to_string(),
+        }
     }
 
     /// A variant of `Option` at the token `n`, where a pattern stands. Names that this
@@ -512,6 +526,9 @@ impl<'a> Parser<'a> {
             fix += ", and test `value` inside the first case";
         } else if !name.is_empty() && name != "value" {
             fix += &format!(", and use `value` for `{name}`");
+        }
+        if found != Some(Inside::Nothing) {
+            fix += &format!(". To give an owned `value` away, write {}", self.for_owned(of));
         }
         Ok(c001(message, at, Some(fix)))
     }
@@ -1587,7 +1604,7 @@ impl<'a> Parser<'a> {
             let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < start).map(|t| &t.kind);
             let is_compared = |k: Option<&T>| matches!(k, Some(T::EqEq | T::NotEq));
             let is_operand = before == Some(&T::Bang) || is_compared(before) || is_compared(self.peek());
-            let fix = self.function_for(&name, self.expr_text(base), &args, is_operand);
+            let fix = self.function_for(&name, base, &args, is_operand);
             return Ok(c001(message, at, fix));
         }
         let name = self.expr_text(e);
@@ -1603,9 +1620,12 @@ impl<'a> Parser<'a> {
 
     /// What to write in place of a method of other languages, `x.name(args)`. `None` for a
     /// name that has no clear match. A comparison gets parentheses if `is_operand`.
-    fn function_for(&self, name: &str, x: &str, args: &[ExprId], is_operand: bool) -> Option<String> {
+    fn function_for(&self, name: &str, base: ExprId, args: &[ExprId], is_operand: bool) -> Option<String> {
+        let x = self.expr_text(base);
         let (open, close) = if is_operand { ("(", ")") } else { ("", "") };
-        let unwrap = |other: &str| format!("write `match {x} {{ Option.Some {{ value }} => value, Option.None => {other} }}`");
+        let unwrap = |other: &str| {
+            format!("write `match {x} {{ Option.Some {{ value }} => value, Option.None => {other} }}`, and for an owned value write {}", self.for_owned(base))
+        };
         Some(match (name, args) {
             ("is_some", []) => format!("write `{open}{x} != Option.None{close}`"),
             ("is_none", []) => format!("write `{open}{x} == Option.None{close}`"),
@@ -1681,9 +1701,16 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.pos += 1;
+                    let is_some = matches!(&path[..], [ty, variant] if ty.name == "Option" && variant.name == "Some");
                     let fields = self.delimited(&T::RBrace, |p| {
                         let fstart = p.start();
                         let name = p.ident()?;
+                        if matches!(p.peek(), Some(T::Comma | T::RBrace)) {
+                            let mut r = p.expected(&show(&T::Colon));
+                            let field = if is_some { "value" } else { &name.name };
+                            r.fix = Some(format!("write `{field}: {}`", name.name));
+                            return Err(r);
+                        }
                         p.expect(&T::Colon)?;
                         let value = p.expr()?;
                         Ok(FieldInit { name, value, span: p.span_from(fstart) })

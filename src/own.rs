@@ -135,6 +135,8 @@ struct Reading {
     calls: usize,
     /// From the `Subject`.
     is_renewed: bool,
+    /// The owned names of the case. Empty for a `for`.
+    names: Vec<LocalId>,
 }
 
 struct Owner<'a> {
@@ -676,7 +678,7 @@ impl Owner<'_> {
         if subject.owns {
             names.iter().for_each(|l| self.declare(*l));
         } else if let Some(place) = &subject.place {
-            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, calls: self.calls.len(), is_renewed: subject.is_renewed });
+            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, calls: self.calls.len(), is_renewed: subject.is_renewed, names: names.clone() });
         }
         if self.part != Part::Body && subject.is_made {
             self.brief.extend(names);
@@ -790,7 +792,7 @@ impl Owner<'_> {
                 // Always, also without an owned name: the loop itself reads the text again in
                 // each round. A made value has no place, and nobody can name it.
                 if let Some(place) = place_of(self.p, *items) {
-                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, calls: self.calls.len(), is_renewed: false });
+                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, calls: self.calls.len(), is_renewed: false, names: vec![] });
                 }
                 *exit_frees = self.rounds(body, normal);
                 self.readings.truncate(readings);
@@ -974,9 +976,16 @@ impl Owner<'_> {
         if self.local(l).hold == Hold::Look {
             let is_param = (l as usize) < self.p.funcs[self.func].params.len();
             let (why, more) = if is_param {
-                ("belongs to the caller", ", or declare the parameter with `take`")
+                ("belongs to the caller", ", or declare the parameter with `take`".to_string())
             } else {
-                ("looks into another value, so it cannot be given away", "")
+                // The `match` can take the value only from a whole variable that the function owns.
+                let of = self.readings.iter().find(|r| r.names.contains(&l));
+                let of = of.filter(|r| r.place.steps.is_empty() && self.local(r.place.local).hold == Hold::Own);
+                let more = of.map_or(String::new(), |r| {
+                    let of = self.place_text(&r.place);
+                    format!(", or `match take {of}` on line {} if nothing uses `{of}` after it", self.line(r.at))
+                });
+                ("looks into another value, so it cannot be given away", more)
             };
             return self.report("C021", format!("`{name}` {why}"), at, format!("write `copy({name})`{more}"));
         }
