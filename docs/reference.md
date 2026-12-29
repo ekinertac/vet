@@ -1,6 +1,6 @@
 # Vet language reference
 
-Vet is a small, strict language that looks like Rust. A program is one `.vet` file. `vet check` finds compile errors, then runs each function with generated inputs to find bugs. If a feature is not in this text, Vet does not have it.
+Vet is a small, strict language that looks like Rust. A program is one `.vet` file. `vet check` finds compile errors, then runs each function with generated inputs. If a feature is not in this text, Vet does not have it.
 
 ## A complete program
 
@@ -119,7 +119,7 @@ total
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
-- All values are copied on assignment, in calls and on return, except owned ones: see Text. An `edit` parameter is not copied.
+- All values are copied on assignment, in calls and on return, except owned ones: see Text.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Keep the values in a list and store an index.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
 - `Option.None` and `list []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
@@ -232,7 +232,30 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
 - A `match` covers all cases, on `Int` and texts with `_`. Put `_` last.
 
-Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only. `vet run` needs `fn main()` without parameters, result or errors.
+Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only.
+
+## Arguments, input and exit code
+
+The full form of `main`. Leave out what you do not need:
+
+```vet
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  example main(list ["-c"], "ab") == 0
+{
+  if len(args) != 1 || args[0] != "-c" {
+    print("usage: count -c");
+    return 1;
+  }
+  print(len(input));
+  return 0;
+}
+```
+
+- `args` has no program name. `input` is the whole standard input.
+- The exit code is 0 to 255, but 101 means a bug.
+- `main` has no `errors`: `return run(args, input) catch { UsageError.Unknown => 1 };`
+- With parameters it has no `requires`: anything can come. Use `if`.
 
 ## Signatures
 
@@ -248,7 +271,7 @@ Clauses come after the result type, always in this order:
 | `example f(0) fails A.Empty` | A call with its expected error. |
 | `example f(edit 1)` | A call without a result |
 
-You can write several `requires`, `ensures` and `example` lines. Order matters: put `i < len(items)` above a clause that reads `items[i]`. They cannot print, and `requires` and `ensures` cannot call a function that can fail.
+You can write several `requires`, `ensures` and `example` lines. Order matters: put `i < len(items)` above a clause that reads `items[i]`. Only an `example` of `main` can print, and `requires` and `ensures` cannot call a function that can fail.
 
 A missing `effects` or `errors` means none. An unused one is an error.
 
@@ -273,7 +296,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int {
 }
 ```
 
-This gives R003 with `place = 4`. If a function is correct only for some inputs, say so with `requires`:
+This gives R003 with `place = 4`. If only some inputs are right, say so with `requires`:
 
 ```vet
 fn shelf_count(shelves: [Int; 4], place: Int) -> Int
@@ -285,7 +308,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 - Limit numbers that you multiply or add often: `requires n >= 0 && n <= 20`.
 - Limit the parameter of a recursion or a long loop, but not a sum that it passes on (R012).
-- Each caller must satisfy the `requires`, or it gets R012. Repeat it there, or check the value first.
+- Each caller must satisfy the `requires`, or it gets R012: repeat it there, or check first.
 - For a struct, write a function such as `is_valid` above.
 
 ## Reading a report
@@ -302,16 +325,16 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | --- | --- |
 | `vet check FILE.vet` | Compile errors, examples and generated inputs. It hides what `main` prints. |
 | `vet check FILE.FUNCTION` | One function: `vet check shelf.shelf_count` |
-| `vet run FILE.vet` | Builds and runs `main`, without generated inputs |
+| `vet run FILE.vet -l x` | Runs `main` with the arguments `-l` and `x` |
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 
-`vet check` also has `--seed N` for other inputs, `--json` for one JSON object per report and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns the program's exit code. A native bug report goes to stderr, without `created`, `fix` and `replay`.
+`vet check` also has `--seed N` for other inputs, `--json` and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program. A native bug report goes to stderr, without `created`, `fix` and `replay`.
 
 ## Limits
 
-- No input, no files, no modules.
-- `vet check` tries about 250 inputs per function, so it misses rare cases. It does not find bugs that need `nan`, `inf` or a huge `Float`.
+- No files, no stderr, no modules.
+- `vet check` tries about 250 inputs per function, so it misses rare cases, and bugs that need `nan`, `inf` or a huge `Float`.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls.
 
@@ -350,6 +373,8 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | R012 | `requires` broken |
 | R013 | `ensures` broken |
 | R014 | `example` broken |
+| R015 | Exit code outside 0 to 255 |
+| R016 | Argument or input is not UTF-8 |
 | N001 | Input did not finish. Correct, limit or ignore the loop. |
 | N002 | Most inputs broke `requires`. Add an `example`. |
 | N003 | Slow function, so fewer inputs ran. Ignore it. |

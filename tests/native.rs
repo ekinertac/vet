@@ -838,7 +838,7 @@ fn build_writes_where_it_is_told() {
         assert_eq!(vet(&dir, &["build", "sub/t.vet", "-o", out]).status.code(), Some(2));
     }
     assert_eq!(std::fs::read_to_string(dir.join("sub/t.vet")).expect("readable"), source);
-    for args in [&["build"][..], &["run"], &["run", "--fast", "sub/t.vet"], &["build", "sub/t.vet", "-o"], &["run", "sub/t.vet", "sub/t.vet"], &["run", "sub/t"]] {
+    for args in [&["build"][..], &["run"], &["run", "--fast", "sub/t.vet"], &["build", "sub/t.vet", "-o"], &["build", "sub/t.vet", "sub/t.vet"],&["run", "sub/t"]] {
         assert_eq!(vet(&dir, args).status.code(), Some(2), "{args:?}");
     }
     assert_eq!(vet(&dir, &["build", "sub/t.vet", "-o", "no/such/folder/t"]).status.code(), Some(2));

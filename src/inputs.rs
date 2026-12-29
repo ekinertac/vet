@@ -18,6 +18,9 @@
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these
 //   there is none, so the reports would be false alarms.
+// - A program whose `main` has parameters is a tool (`is_tool`). Its texts have more line
+//   ends, tabs and texts of the program such as `-l`, and shrinking also removes from the
+//   front and the middle. Other programs keep their inputs, so their tokens stay valid.
 // - `verify.rs` asks for related numbers in half of the rounds (`Inputs::args`).
 //   `draw` never relates them.
 // - The functions here recurse over types, which have at most 200 levels.
@@ -127,6 +130,43 @@ impl Pool {
 pub struct Literals {
     all: Pool,
     own: Vec<Pool>,
+    /// The short texts of a program whose `main` has parameters, such as `-l`. `None` for all
+    /// other programs.
+    tool: Option<Vec<String>>,
+}
+
+/// The most bytes of a text literal that is used as an input. A longer one is a message.
+const LONGEST_LITERAL: usize = 20;
+
+/// Whether the program reads arguments or input. Only then the inputs and their shrinking
+/// know about lines and options, so other programs keep their inputs and tokens.
+fn is_tool(p: &Program) -> bool {
+    p.funcs.iter().any(|f| f.name == "main" && !f.params.is_empty())
+}
+
+/// See `Literals::tool`.
+fn tool_texts(p: &Program) -> Option<Vec<String>> {
+    if !is_tool(p) {
+        return None;
+    }
+    let pattern = |pat: &TPattern| if let TPatternKind::Text(t) = &pat.kind { Some(t.clone()) } else { None };
+    let mut texts: Vec<String> = vec![];
+    for e in &p.exprs {
+        match &e.kind {
+            TExprKind::Text(t) => texts.push(t.clone()),
+            TExprKind::Match { arms, .. } => texts.extend(arms.iter().filter_map(|a| pattern(&a.pat))),
+            _ => {}
+        }
+    }
+    for s in &p.stmts {
+        if let TStmtKind::Match { arms, .. } = &s.kind {
+            texts.extend(arms.iter().filter_map(|a| pattern(&a.pat)));
+        }
+    }
+    texts.retain(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL);
+    texts.sort_unstable();
+    texts.dedup();
+    Some(texts)
 }
 
 impl Literals {
@@ -163,7 +203,7 @@ impl Literals {
             all.floats.extend(&pool.floats);
         }
         all.sort();
-        Literals { all, own }
+        Literals { all, own, tool: tool_texts(p) }
     }
 }
 
@@ -179,7 +219,7 @@ pub fn function_at(p: &Program, span: Span) -> Option<u32> {
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
     let turns = [rng.below(1 << 32) as usize; 3];
-    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns, is_related: false, earlier: vec![], made: 0, rng: Rng::new(rng.next()) };
+    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, tool: literals.tool.as_deref(), turns, is_related: false, earlier: vec![], made: 0, rng: Rng::new(rng.next()) };
     inputs.value(ty, range)
 }
 
@@ -188,6 +228,8 @@ pub struct Inputs<'a> {
     p: &'a Program,
     own: &'a Pool,
     all: &'a Pool,
+    /// `Literals::tool`.
+    tool: Option<&'a [String]>,
     /// The next literal of `own` to use, for each range. Taking turns uses every
     /// literal, and random choice can miss one.
     turns: [usize; 3],
@@ -205,7 +247,7 @@ const MOST_VALUES: u32 = 5_000;
 
 impl<'a> Inputs<'a> {
     pub fn new(p: &'a Program, literals: &'a Literals, func: u32, rng: Rng) -> Inputs<'a> {
-        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], is_related: false, earlier: vec![], made: 0, rng }
+        Inputs { p, own: &literals.own[func as usize], all: &literals.all, tool: literals.tool.as_deref(), turns: [0; 3], is_related: false, earlier: vec![], made: 0, rng }
     }
 
     /// Arguments for the function.
@@ -260,8 +302,20 @@ impl<'a> Inputs<'a> {
 
     /// Few characters, so that equal texts and equal neighbours are common. `é` has two
     /// bytes, which shows a program that takes bytes for characters.
+    ///
+    /// A program that reads arguments or input works on options, lines, words and columns, in
+    /// each of its functions. So it also gets its own texts, line ends, tabs and digits. A
+    /// third of its texts have so few characters that equal lines are common.
     fn text(&mut self) -> String {
-        (0..self.rng.below(9)).map(|_| self.rng.pick(&['a', 'b', ' ', 'é'])).collect()
+        let characters: &[char] = match self.tool {
+            None => &['a', 'b', ' ', 'é'],
+            Some(texts) => match self.rng.below(6) {
+                0 | 1 if !texts.is_empty() => return texts[self.rng.below(texts.len() as u64) as usize].clone(),
+                2 | 3 => &['a', ' ', '\n'],
+                _ => &['a', 'b', ' ', 'é', '1', '\t', '\n', '\n'],
+            },
+        };
+        (0..self.rng.below(9)).map(|_| self.rng.pick(characters)).collect()
     }
 
     fn fields(&mut self, fields: &[FieldDef], range: Range) -> Vec<Value> {
@@ -544,6 +598,9 @@ impl Shrinker<'_, '_> {
         if let Value::Text(t, _) = self.at(path) {
             let mut shorter = t.as_str().to_string();
             while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, text(shorter.clone())) {}
+            if is_tool(self.p) {
+                self.characters(path);
+            }
             return;
         }
         match self.p.types[ty as usize] {
@@ -551,6 +608,12 @@ impl Shrinker<'_, '_> {
             Ty::List { elem } => {
                 let mut shorter = self.items(path).clone();
                 while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, list(shorter.clone())) {}
+                let mut at = 0;
+                while is_tool(self.p) && at < self.items(path).len() {
+                    let mut shorter = self.items(path).clone();
+                    shorter.remove(at);
+                    at += usize::from(!self.attempt(path, list(shorter)));
+                }
                 let len = self.items(path).len();
                 self.elements(path, elem, 0, len);
             }
@@ -567,6 +630,20 @@ impl Shrinker<'_, '_> {
                 self.fields(path, &variants[variant as usize].fields);
             }
             _ => {}
+        }
+    }
+
+    /// Leaves out each character that the bug does not need, from the start. The end alone is
+    /// not enough here: a bug at the second line needs what stands before it.
+    fn characters(&mut self, path: &[usize]) {
+        let mut at = 0;
+        while let Value::Text(t, _) = self.at(path) {
+            let old = t.as_str();
+            let Some(c) = old[at..].chars().next() else { return };
+            let shorter = format!("{}{}", &old[..at], &old[at + c.len_utf8()..]);
+            if !self.attempt(path, text(shorter)) {
+                at += c.len_utf8();
+            }
         }
     }
 

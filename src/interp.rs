@@ -60,6 +60,9 @@ use std::collections::HashSet;
 /// depth 1.
 pub const MAX_DEPTH: u32 = 10_000;
 
+/// The highest exit code that `main` can return. The system keeps no larger one.
+pub const MAX_EXIT_CODE: i64 = 255;
+
 /// Copying 16 numbers takes about as long as one step.
 const COPY_PER_STEP: u64 = 16;
 /// The same for the bytes of a text.
@@ -588,9 +591,12 @@ impl<'a> Machine<'a, '_> {
             // The slots of the call go here anyway. For an error that `?` passes on, this
             // is all that happens, so `frees` of `Try` is not read.
             Task::Return(s) => {
-                let TStmtKind::Return { frees, .. } = self.stmt(s) else { unreachable!("only a `return`") };
+                let TStmtKind::Return { value: e, frees } = self.stmt(s) else { unreachable!("only a `return`") };
                 self.free(frees);
                 let value = self.pop();
+                if let (Some(e), "main") = (*e, self.func().name.as_str()) {
+                    self.check_exit_code(e, &value)?;
+                }
                 self.finish(value)
             }
             Task::Fail(s) => {
@@ -845,6 +851,18 @@ impl<'a> Machine<'a, '_> {
             report.blame = Some("caller".to_string());
         }
         Err(end)
+    }
+
+    /// R015: the system keeps only 8 bits of an exit code, so 256 would mean success. Checked
+    /// for each call of `main`, also one in an example.
+    fn check_exit_code(&self, e: ExprId, value: &Value) -> Step {
+        match value {
+            Value::Int(code, _) if !(0..=MAX_EXIT_CODE).contains(code) => {
+                let (values, origin) = self.operands(&[(e, value.clone())]);
+                Err(self.bug("R015", format!("the exit code {code} is not from 0 to {MAX_EXIT_CODE}"), self.expr(e).span, values, origin))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The body returned normally: check `ensures`, then leave.

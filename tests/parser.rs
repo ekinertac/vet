@@ -435,6 +435,41 @@ fn double_colon_names_the_form_with_a_point() {
     assert!(messages("fn f() { if x == R { a: 1 } { } }")[0].0.contains("needs parentheses"));
 }
 
+/// Vet has no function that reads arguments or input or that ends the program. `main` has a
+/// parameter or a result for each.
+#[test]
+fn calls_of_the_standard_library_name_the_form_of_main() {
+    for (value, form) in [
+        ("std::env::args()", "`read args: List<Text>`"),
+        ("env::args().collect()", "`read args: List<Text>`"),
+        ("std::io::stdin().read_line(1)", "`read input: Text`"),
+        ("io::read_to_string(io::stdin())", "`read input: Text`"),
+        ("std::process::exit(1)", "`-> Int`"),
+        ("process::exit(1)", "`-> Int`"),
+        ("ExitCode::from(1)", "`-> Int`"),
+        ("ExitCode::SUCCESS", "`-> Int`"),
+    ] {
+        let r = messages(&format!("fn main() {{ let a = {value}; }}"));
+        assert_eq!((r.len(), r[0].0.as_str()), (1, "Vet has no `::`"), "{value}");
+        assert!(r[0].1.as_ref().is_some_and(|fix| fix.contains(form)), "{value}: {:?}", r[0].1);
+    }
+    // A type of the program with such a name is still meant.
+    let r = messages("enum ExitCode { SUCCESS, FAILURE }\nfn f() { let a = ExitCode::SUCCESS; }");
+    assert_eq!(r[0].1.as_deref(), Some("write `ExitCode.SUCCESS`"));
+}
+
+/// The parts of `main` in other languages that do not even parse.
+#[test]
+fn a_foreign_main_gets_the_right_form() {
+    let form = "write `fn main(read args: List<Text>, read input: Text) -> Int` without the parts that you do not need";
+    for start in ["fn main() -> Result<(), String>", "fn main() -> ()", "fn main(argc, argv)", "fn main(args: [String])", "fn main(mut args: List<Text>)"] {
+        assert_eq!(messages(&format!("{start} {{ }}"))[0].1.as_deref(), Some(form), "{start}");
+        assert_eq!(messages(&format!("{start} {{ }}")).len(), 1, "{start}");
+    }
+    assert_eq!(messages("fn f(argc, argv) { }")[0].1, None);
+    assert_eq!(messages("use std::env;\nfn main() { }"), [("expected `fn`, `struct`, `enum` or `error`, found `use`".to_string(), Some("remove this line: Vet has no modules".to_string()))]);
+}
+
 /// Each place takes another form of a name. The third text is the program with the
 /// fix applied, and it goes through the type checker.
 #[test]

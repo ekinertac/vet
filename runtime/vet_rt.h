@@ -1,5 +1,6 @@
 // C runtime of Vet programs: checked arithmetic, buffered output, bug reports, memory,
-// the functions of Text, the checks of lists, and the large stack with its overflow check.
+// the functions of Text, the checks of lists, the arguments and the input of `main`, and the
+// large stack with its overflow check.
 //
 // Used by: `src/emit_c.rs`, which puts this whole file in front of the C code it
 // writes. So generated C is one file that needs only Clang.
@@ -30,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -75,13 +77,18 @@ static bool vet_write(int fd, const char *text, size_t size) {
   return true;
 }
 
+// The result of `main`, once it is known.
+static int vet_exit_code;
+
 // Without a reader there is nothing left to do, so the program ends quietly, as if
-// it had finished. Any other failure, such as a full disk, loses data.
+// it had finished. Any other failure, such as a full disk, loses data. After the end of
+// `main` its exit code counts, so a short output ends in the same way with and without a
+// reader.
 static __attribute__((cold, noinline)) void vet_flush(void) {
   size_t used = vet_out_used;
   vet_out_used = 0;
   if (vet_write(1, vet_out, used)) return;
-  if (errno == EPIPE || errno == EBADF) _exit(0);
+  if (errno == EPIPE || errno == EBADF) _exit(vet_exit_code);
   const char *why = strerror(errno);
   vet_write(2, "vet: cannot write the output: ", 30);
   vet_write(2, why, strlen(why));
@@ -731,6 +738,139 @@ static __attribute__((cold)) void vet_err_quoted(vet_str s) {
   }
 }
 
+// ---------------------------------------------------------------- arguments, input, exit code
+
+static int64_t vet_arg_count;
+static char **vet_arg_texts;
+
+// Without the name of the program. A caller can leave out even that.
+static void vet_keep_args(int count, char **all) {
+  vet_arg_count = count > 1 ? count - 1 : 0;
+  vet_arg_texts = all + 1;
+}
+
+// The place of the first byte that no valid UTF-8 text has there, or the size if all is
+// valid. The rules are those of `from_utf8` in Rust, which the interpreter uses: no form
+// that is longer than needed, no surrogate and nothing above 0x10FFFF.
+static size_t vet_find_not_utf8(const uint8_t *t, size_t size) {
+  size_t at = 0;
+  while (at < size) {
+    // Most input is plain ASCII, and Clang turns this loop into a few vector operations.
+    size_t block = size - at < 64 ? size - at : 64;
+    uint8_t all = 0;
+    for (size_t i = 0; i < block; i++) all |= t[at + i];
+    size_t end = at + block;
+    if (all < 0x80) {
+      at = end;
+      continue;
+    }
+    while (at < end) {
+      uint8_t c = t[at];
+      if (c < 0x80) {
+        at++;
+        continue;
+      }
+      // Only the second byte has other limits than 80 to BF, and only after some first bytes.
+      size_t more = c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+      uint8_t low = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+      uint8_t high = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+      if (c < 0xC2 || c > 0xF4 || more >= size - at || t[at + 1] < low || t[at + 1] > high) return at;
+      for (size_t i = 2; i <= more; i++) {
+        if ((t[at + i] & 0xC0) != 0x80) return at;
+      }
+      at += more + 1;
+    }
+  }
+  return size;
+}
+
+// The message comes between the `head` and the `tail` of the site. `arg` is the number of the
+// argument, or -1 for the input.
+VET_STOP void vet_bug_utf8(int64_t arg, size_t byte, const vet_site *site) {
+  vet_bug_begin(site->head);
+  if (arg < 0) {
+    vet_err("`input`", 7);
+  } else {
+    vet_err("`args[", 6);
+    vet_err_int(arg);
+    vet_err("]`", 2);
+  }
+  vet_err(" is not valid UTF-8: the character at byte ", 43);
+  vet_err_int((int64_t)byte);
+  vet_err(" is broken", 10);
+  vet_err_str(site->tail);
+  vet_bug_end(site->end);
+}
+
+// The elements of `args`. The system keeps the bytes until the program ends, so each text
+// has `cap` 0, as a literal has.
+static vet_text *vet_make_args(const vet_site *wrong, const vet_site *memory) {
+  if (vet_arg_count == 0) return (vet_text *)vet_empty;
+  vet_text *args = vet_alloc((size_t)vet_arg_count * sizeof(vet_text), memory);
+  for (int64_t i = 0; i < vet_arg_count; i++) {
+    const uint8_t *text = (const uint8_t *)vet_arg_texts[i];
+    size_t size = strlen(vet_arg_texts[i]), byte = vet_find_not_utf8(text, size);
+    if (byte < size) vet_bug_utf8(i, byte, wrong);
+    args[i] = vet_literal(text, (int64_t)size);
+  }
+  return args;
+}
+
+static void vet_free_args(vet_text *args) {
+  if (vet_arg_count > 0) vet_free(args);
+}
+
+// One `read` cannot ask for more on macOS.
+#define VET_MOST_READ ((size_t)1 << 30)
+
+// The whole standard input. It goes directly into the memory of the text. A closed one is
+// empty, as `/dev/null` is.
+static vet_text vet_read_input(const vet_site *wrong, const vet_site *memory) {
+  int64_t cap = 1 << 16;
+  struct stat file;
+  if (fstat(0, &file) == 0 && S_ISREG(file.st_mode)) {
+    // Only a guess that saves growth, because a file can change. One byte more, so that
+    // the last `read` can find the end without growth.
+    off_t rest = file.st_size - lseek(0, 0, SEEK_CUR);
+    if (rest >= cap && rest < INT64_MAX) cap = (int64_t)rest + 1;
+  }
+  vet_text input = {vet_alloc((size_t)cap, memory), 0, cap};
+  for (;;) {
+    if (input.len == input.cap) {
+      int64_t next = vet_next_cap(input.cap, input.cap);
+      input.a = vet_grow(input.a, input.len, input.cap, next, 1, memory);
+      input.cap = next;
+    }
+    size_t room = (size_t)(input.cap - input.len);
+    ssize_t n = read(0, input.a + input.len, room < VET_MOST_READ ? room : VET_MOST_READ);
+    if (n > 0) {
+      input.len += n;
+    } else if (n == 0 || errno == EBADF) {
+      break;
+    } else if (errno == EAGAIN) {
+      // Another program made the pipe or the terminal non-blocking.
+      struct pollfd wait = {0, POLLIN, 0};
+      poll(&wait, 1, -1);
+    } else if (errno != EINTR) {
+      // Such as a folder or a broken disk. The program has not started, so the code is that
+      // of a start without a stack.
+      const char *why = strerror(errno);
+      vet_err("vet: cannot read the input: ", 28);
+      vet_err(why, strlen(why));
+      vet_err("\n", 1);
+      vet_err_flush();
+      _exit(2);
+    }
+  }
+  size_t byte = vet_find_not_utf8(input.a, (size_t)input.len);
+  if (byte < (size_t)input.len) vet_bug_utf8(-1, byte, wrong);
+  return input;
+}
+
+VET_INLINE void vet_check_exit_code(int64_t code, int64_t high, const vet_site *site) {
+  if (VET_RARE(code < 0 || code > high)) vet_bug_index(site, code);
+}
+
 // ---------------------------------------------------------------- start and stack
 
 // The program runs on a thread with a stack of 1 GiB, as the interpreter does: that
@@ -853,7 +993,7 @@ static int vet_start(void (*start)(void)) {
     return 2;
   }
   pthread_join(thread, NULL);
-  return 0;
+  return vet_exit_code;
 }
 
 // ---------------------------------------------------------------- the program

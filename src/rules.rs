@@ -94,8 +94,8 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
         r.errors(&bodies[i]);
         r.effects(i as u32, &bodies[i]);
         r.unused_errors(i as u32, &bodies[i]);
-        // A `main` with a result has its C015 already.
-        if func.ret != UNIT && func.name != "main" && !ends(p, &func.body) {
+        // A `main` with another result than `Int` has its C015 already.
+        if func.ret != UNIT && (func.name != "main" || func.ret == INT) && !ends(p, &func.body) {
             let place = match func.body.last().map(|s| &p.stmts[*s as usize].kind) {
                 Some(TStmtKind::If { .. }) => "after the last `if`",
                 Some(TStmtKind::Match { .. }) => "after the last `match`",

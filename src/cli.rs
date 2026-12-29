@@ -11,6 +11,9 @@
 // written, or no Clang. With several files the worst code wins, and every file is
 // tried. After a successful build, `vet run` becomes the program and so has its code.
 //
+// `vet run` has no options of its own: everything after the file goes to the program, also
+// `-h` and bytes that are not UTF-8. So arguments are `OsString` until `run_os` has split them.
+//
 // `vet run` and `vet build` do not run generated inputs. They print compile errors
 // to stderr, because stdout belongs to the program.
 //
@@ -39,7 +42,7 @@ use std::path::Path;
 
 const USAGE: &str = "\
 usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [--json] [--jobs N]
-       vet run FILE
+       vet run FILE [ARGUMENT...]
        vet build FILE [-o OUT] [--emit-c]
        vet fmt [--check] FILE...
   check           find compile errors, then run each function with generated inputs
@@ -51,7 +54,8 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
   --jobs N        check at most N functions at the same time (default: one for
                   each core); the output is the same for every N
   run             build the program, run `main` and return its exit code;
-                  a program that stops on a bug exits 101
+                  a program that stops on a bug exits 101; the program gets
+                  every ARGUMENT, also one that starts with `-`
   build           build a native program with Clang
   -o OUT          the file to write (default: the name of FILE without .vet)
   --emit-c        write C text and no program (default OUT ends in .c)
@@ -77,24 +81,30 @@ pub fn format_checked(src: &Source) -> Result<String, String> {
     Ok(text)
 }
 
-/// `run` for the arguments of the process, which can be any bytes.
-pub fn run_os(args: Vec<OsString>) -> i32 {
-    match args.into_iter().map(OsString::into_string).collect() {
+/// `run` for the arguments of the process, which can be any bytes. `vet run` gives the ones
+/// after FILE to the program, and a wrong one is reported there, as for a built program.
+pub fn run_os(mut args: Vec<OsString>) -> i32 {
+    let ours = if args.first().is_some_and(|a| a == "run") { args.len().min(2) } else { args.len() };
+    let program_args = args.split_off(ours);
+    match args.into_iter().map(OsString::into_string).collect::<Result<Vec<String>, _>>() {
+        Ok(args) if args.first().is_some_and(|a| a == "run") => run_command(args.get(1), &program_args),
         Ok(args) => run(args),
         Err(bad) => usage(format!("an argument is not UTF-8 text: {}", bad.to_string_lossy())),
     }
 }
 
 pub fn run(args: Vec<String>) -> i32 {
+    if args.first().is_some_and(|a| a == "run") {
+        return run_os(args.into_iter().map(OsString::from).collect());
+    }
     // Also after a command, where people and agents try it first.
     let has_help = args.iter().any(|a| a == "-h" || a == "--help");
     match args.first().map(String::as_str) {
-        Some("check" | "run" | "build" | "fmt") if has_help => {
+        Some("check" | "build" | "fmt") if has_help => {
             println!("{USAGE}");
             0
         }
         Some("check") => check_command(&args[1..]),
-        Some("run") => run_command(&args[1..]),
         Some("build") => build_command(&args[1..]),
         Some("fmt") => fmt_command(&args[1..]),
         Some("-h") | Some("--help") | Some("help") => {
@@ -238,17 +248,22 @@ fn read(path: &str) -> Option<Vec<u8>> {
 
 // -------------------------------------------------------------------- run, build
 
-fn run_command(args: &[String]) -> i32 {
-    if let Some(option) = args.iter().find(|a| a.starts_with('-')) {
-        return usage(format!("unknown option `{option}`"));
+/// `vet run` has no options, so everything after FILE belongs to the program, also `--help`.
+fn run_command(file: Option<&String>, program_args: &[OsString]) -> i32 {
+    let Some(file) = file else { return usage("run needs a FILE".to_string()) };
+    if file == "-h" || file == "--help" {
+        println!("{USAGE}");
+        return 0;
     }
-    let [file] = args else { return usage("run needs one FILE".to_string()) };
+    if file.starts_with('-') {
+        return usage(format!("unknown option `{file}`; the arguments of the program come after FILE"));
+    }
     let c = match c_text(file) {
         Ok(c) => c,
         Err(code) => return code,
     };
     // A program that starts takes the place of this process.
-    eprintln!("vet: {}", native::run(&c));
+    eprintln!("vet: {}", native::run(&c, program_args));
     2
 }
 

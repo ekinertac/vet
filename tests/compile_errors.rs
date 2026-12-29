@@ -290,11 +290,106 @@ fn c013_too_large() {
 #[test]
 fn c015_bad_main() {
     one("fn main(a: Int) {\n}\n", "C015", 1);
-    one("fn main() -> Int {\n  return 0;\n}\n", "C015", 1);
-    one("fn main() -> Int {\n}\n", "C015", 1);
     one("error E { A }\nfn main()\n  errors E\n{\n}\n", "C015", 2);
     ok("fn main() {\n}\n");
     ok("pub fn main() {\n}\n");
+    let right = ["read args: List<Text>", "read input: Text", "read args: List<Text>, read input: Text", "read input: Text, read args: List<Text>"];
+    for params in right {
+        ok(&format!("fn main({params}) {{\n}}\n"));
+        ok(&format!("fn main({params}) -> Int {{\n  return 0;\n}}\n"));
+    }
+    one("fn main() -> Int {\n}\n", "C011", 1);
+}
+
+/// A wrong part of `main` with one report, its fix, and the part that the fix asks for.
+#[test]
+fn c015_fixes_can_be_applied() {
+    let args = "read args: List<Text>";
+    let input = "read input: Text";
+    for (wrong, right) in [
+        ("args: Vec<String>", args),
+        ("args: List<Text>", args),
+        ("read args: List<String>", args),
+        ("edit args: List<Text>", args),
+        ("take args: List<Text>", args),
+        ("args: [Text; 2]", args),
+        ("read argv: List<Text>", args),
+        ("input: String", input),
+        ("input: Text", input),
+        ("take input: Text", input),
+        ("read input: List<Text>", input),
+        ("read stdin: Text", input),
+        ("read text: Text", input),
+    ] {
+        let program = |param: &str| format!("fn main({param}) {{\n}}\n");
+        let fix = one(&program(wrong), "C015", 1).fix.expect("a fix");
+        let form = fix.strip_prefix("write `").and_then(|f| f.split('`').next()).unwrap_or_else(|| panic!("no form in `{fix}`"));
+        assert_eq!(form, right, "for `{wrong}`");
+        ok(&program(form));
+    }
+    // A new name is a second change, so the fix says it.
+    one_fix("fn main(read text: Text) {\n  let n = len(text);\n}\n", "C015", 1, "use the name `input`");
+    // No parameter of `main` is left for these.
+    for text in [
+        "fn main(argc: Int, read args: List<Text>) {\n}\n",
+        "fn main(read args: List<Text>, read files: List<Text>) {\n}\n",
+        "fn main(read input: Text, flag: Bool) {\n}\n",
+    ] {
+        one_fix(text, "C015", 1, "remove");
+    }
+    for ret in ["ExitCode", "Bool", "i32", "Option<Int>"] {
+        one_fix(&format!("fn main() -> {ret} {{\n}}\n"), "C015", 1, "write `-> Int`");
+    }
+    // The unknown type is still reported where it is not a part of `main`.
+    assert_eq!(codes("fn main(args: Vec<String>) {\n}\nfn f(read t: String) {\n}\n"), vec![("C015", 1), ("C002", 3)]);
+}
+
+/// Nobody checks the caller of `main`, so `vet check` would only skip the inputs that break
+/// the program.
+#[test]
+fn main_with_input_has_no_requires() {
+    for clause in ["requires", "debug requires"] {
+        one_fix(&format!("fn main(read args: List<Text>) -> Int\n  {clause} len(args) > 0\n{{\n  return 0;\n}}\n"), "C015", 2, "check `len(args) > 0` with `if`");
+    }
+    ok("fn main(read args: List<Text>) -> Int\n  ensures result <= 1\n  example main(list [\"a\"]) == 0\n{\n  return 0;\n}\n");
+}
+
+/// An example of `main` can print, because `vet check` hides it. Other examples cannot.
+#[test]
+fn an_example_can_call_main() {
+    ok("fn main(read input: Text) -> Int\n  effects Console\n  example main(\"\") == 0\n{\n  print(input);\n  return 0;\n}\n");
+    ok("fn main()\n  effects Console\n  example main()\n{\n  print(1);\n}\n");
+    one("fn show()\n  effects Console\n  example show()\n{\n  print(1);\n}\n", "C012", 3);
+    one("fn main() -> Int\n  effects Console\n  ensures main() == 0\n{\n  print(1);\n  return 0;\n}\n", "C012", 3);
+}
+
+/// Calls of other languages that read the arguments or the input, or end the program.
+#[test]
+fn foreign_input_names_the_parameters_of_main() {
+    for (value, fix) in [
+        ("args()", "`read args: List<Text>`"),
+        ("argv", "`read args: List<Text>`"),
+        ("args", "`read args: List<Text>`"),
+        ("read_line()", "`read input: Text`"),
+        ("input()", "`read input: Text`"),
+        ("stdin", "`read input: Text`"),
+        ("exit(1)", "`-> Int`"),
+    ] {
+        one_fix(&format!("fn main() {{\n  let a = {value};\n}}\n"), "C002", 2, fix);
+    }
+    one_fix("fn main(read args: List<Text>) {\n  let n = len(args());\n}\n", "C003", 2, "write `args`");
+    one_fix("fn main() {\n  return 1;\n}\n", "C003", 2, "`-> Int`");
+    one_fix("fn main() -> Int {\n  return;\n}\n", "C003", 2, "`return 0;`");
+}
+
+/// `main` cannot have the other modes, so no fix may ask for them.
+#[test]
+fn fixes_keep_the_parameters_of_main() {
+    let start = "fn eat(take t: Text) {\n}\nfn main(read input: Text) {\n";
+    for (line, code) in [("eat(take input);", "C021"), ("append(edit input, \"a\");", "C009")] {
+        let fix = one(&format!("{start}  {line}\n}}\n"), code, 4).fix.expect("a fix");
+        assert!(fix.contains("copy(input)") && !fix.contains("declare"), "{fix}");
+    }
 }
 
 // ---------------------------------------------------------------- required by name

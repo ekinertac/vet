@@ -1107,7 +1107,9 @@ impl Owner<'_> {
         if self.local(l).hold == Hold::Look {
             let is_param = (l as usize) < self.p.funcs[self.func].params.len();
             let (why, more) = if is_param {
-                ("belongs to the caller", ", or declare the parameter with `take`".to_string())
+                // The parameters of `main` have only one form.
+                let is_main = self.p.funcs[self.func].name == "main";
+                ("belongs to the caller", if is_main { String::new() } else { ", or declare the parameter with `take`".to_string() })
             } else {
                 let of = self.readings.iter().find(|r| r.names.contains(&l)).filter(|r| self.can_take(&r.place));
                 let more = of.map_or(String::new(), |r| {

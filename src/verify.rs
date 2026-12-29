@@ -37,7 +37,7 @@ use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::BinOp;
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
-use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH};
+use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::lexer::{line_of, one_line, Span};
 use crate::own::changes;
 use crate::parallel;
@@ -490,8 +490,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
     let at = |wanted: fn(&TExprKind) -> bool| p.exprs.iter().find(|e| e.span == report.at && wanted(&e.kind)).map(|e| &e.kind);
     // A new `requires` on a parameter that the experiment cleared would not help
     // (ruling P25). Without an experiment nothing is known, so the advice stays.
+    // And `main` can have none, because nobody checks what the person who starts it gives.
+    let is_main = func.name == "main";
     let may_help = |exprs: &[ExprId]| {
-        matters.is_empty() || (0..func.params.len()).any(|i| matters[i] != Some(false) && exprs.iter().any(|e| uses_local(p, *e, i as LocalId)))
+        !is_main && (matters.is_empty() || (0..func.params.len()).any(|i| matters[i] != Some(false) && exprs.iter().any(|e| uses_local(p, *e, i as LocalId))))
     };
     // The parameters that a `requires` limits and that matter, at most two.
     let causes: Vec<LocalId> = (0..func.params.len() as LocalId)
@@ -813,8 +815,23 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let rule = report.message.strip_prefix("contract broken: ")?;
             // A `requires` can refuse any input with a wrong result, so it comes last
             // and with its condition. Without an input there is nothing to exclude.
-            let exclude = if input.is_empty() { "" } else { "; if callers must never pass this input, exclude it with a `requires`" };
+            let exclude = if input.is_empty() || is_main { "" } else { "; if callers must never pass this input, exclude it with a `requires`" };
             Some(format!("correct the body so that `{rule}` holds; change this `ensures` only if the rule itself is wrong{exclude}"))
+        }
+        "R015" => {
+            let code = *p.stmts.iter().find_map(|s| match &s.kind {
+                TStmtKind::Return { value: Some(e), .. } if p.exprs[*e as usize].span == report.at => Some(e),
+                _ => None,
+            })?;
+            let store = to_store(p, &[code]);
+            if !store.is_empty() {
+                let last = format!("return a number from 0 to {MAX_EXIT_CODE} in each case");
+                return Some(advise(&store, &[code], quoted(&store), last.clone(), last));
+            }
+            Some(match is_constant(p, code) {
+                true => format!("return a number from 0 to {MAX_EXIT_CODE}"),
+                false => format!("check `{}` before this `return`, and return a number from 0 to {MAX_EXIT_CODE} in each case", text(code)),
+            })
         }
         "R014" => Some(format!("correct `{name}`, or the example if it states the wrong result")),
         _ => None,

@@ -7,7 +7,7 @@
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
 // (names and calls of the built-in functions), `parser.rs` (`NULLS` and the texts
-// of fixes for patterns), and two passes
+// of fixes for patterns and for `main`), and two passes
 // that it runs on the result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who
 // owns each value.
 //
@@ -40,7 +40,7 @@ use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, is_variant, other_name, second_match, NULLS};
+use crate::parser::{bound, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
 use crate::report::Report;
 use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
@@ -818,10 +818,15 @@ impl<'a> Checker<'a> {
         for item in &ast.items {
             let Item::Fn(f) = item else { continue };
             self.func_name = Some(f.name.name.clone());
+            let is_main = f.name.name == "main";
             let mut params = vec![];
             for p in &f.params {
-                let ty = self.written(p.ty);
-                params.push(self.param(p, ty));
+                params.push(if is_main {
+                    self.main_param(p, &f.params)
+                } else {
+                    let ty = self.written(p.ty);
+                    self.param(p, ty)
+                });
             }
             let mut func = Func {
                 name: f.name.name.clone(),
@@ -829,7 +834,7 @@ impl<'a> Checker<'a> {
                 is_pub: f.is_pub,
                 params,
                 locals: vec![],
-                ret: f.ret.map_or(UNIT, |t| self.written(t)),
+                ret: f.ret.map_or(UNIT, |t| if is_main { self.main_result(t) } else { self.written(t) }),
                 errors: vec![],
                 error_spans: vec![],
                 uses_console: false,
@@ -864,8 +869,8 @@ impl<'a> Checker<'a> {
                     _ => {}
                 }
             }
-            if func.name == "main" {
-                self.check_main(&func);
+            if is_main {
+                self.check_main(f, &func);
             }
             self.p.funcs.push(func);
         }
@@ -917,20 +922,88 @@ impl<'a> Checker<'a> {
         UNKNOWN
     }
 
-    fn check_main(&mut self, f: &Func) {
-        let mut wrong = vec![];
-        if !f.params.is_empty() {
-            wrong.push("parameters");
+    /// A type in the signature of `main`. A wrong one is C015 and the caller reports it, so
+    /// the report that `written` gives for a type of another language goes away. The names in
+    /// `unknown` go too, because the same type can be wrong in another function.
+    fn written_in_main(&mut self, id: TypeId) -> TyId {
+        let (count, unknown) = (self.reports.len(), self.unknown.clone());
+        let ty = self.written(id);
+        if self.reports.len() == count {
+            return ty;
         }
-        if f.ret != UNIT {
-            wrong.push("a result");
+        self.reports.truncate(count);
+        self.unknown = unknown;
+        UNKNOWN
+    }
+
+    /// A parameter of `main`. After a mistake it gets the type that the writer means, so the
+    /// body has no reports about it.
+    fn main_param(&mut self, p: &Param, all: &[Param]) -> Local {
+        const ARGS: &str = "read args: List<Text>";
+        const INPUT: &str = "read input: Text";
+        let ty = self.written_in_main(p.ty);
+        let texts = self.list_of(TEXT);
+        let name = p.name.name.as_str();
+        if p.mode == Mode::Read && [("args", texts), ("input", TEXT)].contains(&(name, ty)) {
+            return self.param(p, ty);
         }
-        if !f.errors.is_empty() {
-            wrong.push("declared errors");
+        let source = self.source_of(self.ast.types[p.ty as usize].span);
+        // The type tells what an unknown name means.
+        let means_args = match name {
+            "args" | "argv" | "arguments" => Some(true),
+            "input" | "stdin" => Some(false),
+            _ if ty == texts || ["Vec<", "List<", "[", "Array<"].iter().any(|start| source.starts_with(start)) => Some(true),
+            _ if ty == TEXT || foreign_type(source.as_str()) == Some("Text") => Some(false),
+            _ => None,
+        };
+        let right = |is_args: bool| if is_args { ("args", ARGS, texts) } else { ("input", INPUT, TEXT) };
+        // Two parameters cannot get the same name.
+        let right = means_args.map(right).filter(|(wanted, ..)| name == *wanted || all.iter().all(|other| other.name.name != *wanted));
+        let fix = match right {
+            Some((wanted, form, _)) if name == wanted => format!("write `{form}`"),
+            Some((wanted, form, _)) => format!("write `{form}`, and use the name `{wanted}` in `main`"),
+            None => format!("remove `{name}`: `main` can have only `{ARGS}` and `{INPUT}`"),
+        };
+        self.report("C015", format!("`main` cannot have the parameter `{}`", self.source_of(p.span)), p.span, Some(fix));
+        let (ty, hold) = right.map_or((ty, Hold::Own), |(_, _, ty)| (ty, Hold::Look));
+        Local { name: p.name.name.clone(), span: p.name.span, ty, is_var: false, hold }
+    }
+
+    fn main_result(&mut self, id: TypeId) -> TyId {
+        let ty = self.written_in_main(id);
+        if ty != INT {
+            let at = self.ast.types[id as usize].span;
+            let fix = "write `-> Int` for the exit code, from 0 to 255, or remove the result".to_string();
+            self.report("C015", format!("`main` cannot have the result `{}`", self.source_of(at)), at, Some(fix));
         }
-        if !wrong.is_empty() {
-            let fix = "`fn main()` is enough: no parameters, no `->` and no `errors`; handle errors with `catch`".to_string();
-            self.report("C015", format!("`main` cannot have {}", wrong.join(" or ")), f.span, Some(fix));
+        ty
+    }
+
+    fn check_main(&mut self, f: &FnDecl, func: &Func) {
+        if !func.errors.is_empty() {
+            let fix = "remove `errors` from `main`, and handle each error with `catch`".to_string();
+            self.report("C015", "`main` cannot have declared errors".to_string(), func.span, Some(fix));
+        }
+        if func.params.is_empty() {
+            return;
+        }
+        // The person who starts the program knows no contract. So a `requires` would only
+        // hide the inputs that break the program from `vet check`.
+        for clause in &f.clauses {
+            let Clause::Requires { expr, span, .. } = clause else { continue };
+            let fix = format!("remove this line, and check `{}` with `if` in the body: any arguments and any input can come", self.source(*expr));
+            self.report("C015", "`main` with parameters cannot have a `requires`".to_string(), *span, Some(fix));
+        }
+    }
+
+    /// The advice for a name or a function of another language that gives the arguments or
+    /// the input, or ends the program.
+    fn of_main(name: &str, is_call: bool) -> Option<&'static str> {
+        match name {
+            "args" | "argv" | "arguments" | "get_args" => Some(ARGS_OF_MAIN),
+            "input" | "stdin" | "read_line" | "readline" | "read_input" | "read_stdin" | "read_to_string" | "read_all" | "getline" | "gets" => Some(INPUT_OF_MAIN),
+            "exit" | "abort" | "quit" if is_call => Some(CODE_OF_MAIN),
+            _ => None,
         }
     }
 
@@ -1235,7 +1308,8 @@ impl<'a> Checker<'a> {
         let (ret, name) = (func.ret, func.name.clone());
         let Some(id) = value else {
             if ret != UNIT && ret != UNKNOWN {
-                self.report("C003", format!("`{name}` must return a value of type `{}`", self.p.type_name(ret)), span, None);
+                let fix = (name == "main").then(|| "write `return 0;` for success, or another exit code".to_string());
+                self.report("C003", format!("`{name}` must return a value of type `{}`", self.p.type_name(ret)), span, fix);
             }
             return None;
         };
@@ -1246,7 +1320,11 @@ impl<'a> Checker<'a> {
         }
         let (e, ty) = self.value(id, (ret != UNIT).then_some(ret));
         if ret == UNIT && ty != UNKNOWN {
-            let fix = if name == "main" { "write `return;`".to_string() } else { format!("add `-> {}` to the signature of `{name}`", self.p.type_name(ty)) };
+            let fix = match name.as_str() {
+                "main" if ty == INT => "add `-> Int` to the signature of `main` for an exit code, or write `return;`".to_string(),
+                "main" => "write `return;`".to_string(),
+                _ => format!("add `-> {}` to the signature of `{name}`", self.p.type_name(ty)),
+            };
             self.report("C003", format!("`{name}` has no result type, so it cannot return a value"), self.span(id), Some(fix));
         } else if ret != UNIT {
             self.expect_kept(id, e, ty, ret);
@@ -1382,7 +1460,7 @@ impl<'a> Checker<'a> {
             let is_param = (l as usize) < self.p.funcs[self.func].params.len();
             let what = if is_param { "a parameter" } else { "set by a loop or a pattern" };
             // The caller does not see a change of a copy, so `edit` comes first.
-            let edit = if is_param && local.ty != UNKNOWN {
+            let edit = if is_param && local.ty != UNKNOWN && self.p.funcs[self.func].name != "main" {
                 format!("declare `edit {name}: {}` to change it for the caller, or ", self.p.type_name(local.ty))
             } else {
                 String::new()
@@ -2379,7 +2457,7 @@ impl<'a> Checker<'a> {
                     self.report("C002", format!("unknown name `{n}`"), at, fix);
                 }
                 None => {
-                    let fix = similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()));
+                    let fix = similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())).or_else(|| Self::of_main(n, false).map(str::to_string));
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
                 }
             }
@@ -2706,6 +2784,7 @@ impl<'a> Checker<'a> {
                         "Int" => Some("write `to_int(..)`".to_string()),
                         "Float" => Some("write `to_float(..)`".to_string()),
                         "Option" => Some(OPTION_FORMS.to_string()),
+                        "args" | "input" if args.is_empty() => Some(format!("write `{name}`")),
                         _ => None,
                     };
                     self.report("C003", format!("`{name}` is not a function"), callee.span, fix);
@@ -2717,6 +2796,7 @@ impl<'a> Checker<'a> {
                 }
                 None => {
                     let fix = similar(name, FUNC_NAMES.into_iter().filter(|n| builtin(n).is_some()).chain(self.p.funcs.iter().map(|f| f.name.as_str())));
+                    let fix = fix.or_else(|| Self::of_main(name, true).map(str::to_string));
                     self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);
                 }
             }
@@ -2746,6 +2826,8 @@ impl<'a> Checker<'a> {
         }
         let problem = match self.part {
             Part::Body => None,
+            // Nearly every `main` prints, and `vet check` hides the output of an example.
+            Part::Example if name == "main" => None,
             _ if prints => Some("has the effect `Console`"),
             Part::Requires | Part::Ensures if fails => Some("can fail"),
             _ => None,

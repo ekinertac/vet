@@ -53,6 +53,11 @@ const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 /// The parser does not know the type of the elements.
 const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
+/// The advice for a call that reads the arguments or the input, or ends the program. In Vet
+/// these are the parameters and the result of `main`.
+pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name; another function gets it from its caller";
+pub(crate) const INPUT_OF_MAIN: &str = "give `main` the parameter `read input: Text`, and use `input`, which has the whole standard input; another function gets it from its caller";
+pub(crate) const CODE_OF_MAIN: &str = "give `main` the result `-> Int`, and end the program with a `return` in `main`, such as `return 1;`";
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
@@ -441,6 +446,9 @@ impl<'a> Parser<'a> {
                     format!("write `{ty}.{variant}`")
                 }
             }
+            (NamePlace::Value, [.., "env", "args" | "args_os"]) => ARGS_OF_MAIN.to_string(),
+            (NamePlace::Value, [.., "io", "stdin" | "read_to_string"]) => INPUT_OF_MAIN.to_string(),
+            (NamePlace::Value, [.., "process", "exit"] | [.., "ExitCode", _]) => CODE_OF_MAIN.to_string(),
             (NamePlace::Value, _) => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
         };
         Err(c001("Vet has no `::`".to_string(), at, Some(fix)))
@@ -711,7 +719,13 @@ impl<'a> Parser<'a> {
                 Ok(if is_error { Item::Error(decl) } else { Item::Enum(decl) })
             }
             Some(T::Fn) | Some(T::Pub) => self.fn_decl().map(Item::Fn),
-            _ => Err(self.expected("`fn`, `struct`, `enum` or `error`")),
+            _ => {
+                let mut r = self.expected("`fn`, `struct`, `enum` or `error`");
+                if self.at_word("use") || self.at_word("import") {
+                    r.fix = Some("remove this line: Vet has no modules".to_string());
+                }
+                Err(r)
+            }
         }
     }
 
@@ -745,12 +759,24 @@ impl<'a> Parser<'a> {
         let is_pub = self.eat(&T::Pub);
         self.expect(&T::Fn)?;
         let name = self.ident()?;
-        self.expect(&T::LParen)?;
-        let params = self.delimited(&T::RParen, |p| p.param())?;
-        let ret = if self.eat(&T::Arrow) { Some(self.ty()?) } else { None };
+        let header = self.params_and_result();
+        // `main` has only one form, so the report shows it and not a step on the way to it.
+        let (params, ret) = header.map_err(|mut r| {
+            if name.name == "main" {
+                r.fix = Some("write `fn main(read args: List<Text>, read input: Text) -> Int` without the parts that you do not need".to_string());
+            }
+            r
+        })?;
         let clauses = self.clauses()?;
         let body = self.block()?;
         Ok(FnDecl { is_pub, name, params, ret, clauses, body, span: self.span_from(start) })
+    }
+
+    fn params_and_result(&mut self) -> R<(Vec<Param>, Option<TypeId>)> {
+        self.expect(&T::LParen)?;
+        let params = self.delimited(&T::RParen, |p| p.param())?;
+        let ret = if self.eat(&T::Arrow) { Some(self.ty()?) } else { None };
+        Ok((params, ret))
     }
 
     fn param(&mut self) -> R<Param> {

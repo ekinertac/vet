@@ -327,7 +327,7 @@ impl Emitter<'_> {
 
     /// Only native programs can have this bug: the interpreter stops at its step limit
     /// long before.
-    fn memory_site(&mut self, at: Span) -> String {
+    pub(crate) fn memory_site(&mut self, at: Span) -> String {
         let head = self.head("R008", "the program needs more memory than it can get".to_string(), at);
         let blame = self.blame();
         self.site(&head, ["", ""], &blame)

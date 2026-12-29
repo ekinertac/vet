@@ -66,7 +66,7 @@
 //   line runs it on a big stack.
 
 use crate::ast::{BinOp, UnOp};
-use crate::interp::{is_literal, source_text};
+use crate::interp::{is_literal, source_text, MAX_EXIT_CODE};
 use crate::lexer::{Source, Span};
 use crate::report::{to_text, visible, Report};
 use crate::own::{changes, place_of};
@@ -844,21 +844,52 @@ impl<'a> Emitter<'a> {
         self.close("}");
     }
 
+    /// `begin`, which prepares the call of `main` and cleans up after it. Empty if there is
+    /// nothing to do around the call. The parameters and the texts belong to `begin`, because
+    /// `main` only looks at them. The runtime has the reading and its reports.
+    fn begin(&mut self, main: u32) -> String {
+        let func = &self.p.funcs[main as usize];
+        if func.params.is_empty() && func.ret == UNIT && !self.has_requires(main) {
+            return String::new();
+        }
+        self.func = main;
+        // The constants of all functions are written already, so these stand here.
+        let data = std::mem::take(&mut self.data);
+        let (mut first, mut last, mut args) = (String::new(), String::new(), vec![]);
+        if self.has_requires(main) {
+            // Nothing calls `main`, so its own name is the place. A `main` with parameters
+            // has no `requires`.
+            let site = self.call_site(func.span);
+            let _ = write!(first, "  q{main}_main({site});\n");
+        }
+        for l in &func.params {
+            // The runtime writes the message, because only it knows the argument and the byte.
+            let head = self.head("R016", NUMBER.to_string(), l.span);
+            let (wrong, memory) = (self.site(&head, ["", ""], "  blame     caller\n"), self.memory_site(l.span));
+            if l.ty == TEXT {
+                let _ = write!(first, "  vet_text input = vet_read_input({wrong}, {memory});\n");
+                last += "  vet_free_text(input);\n";
+                args.push("vet_look(input)".to_string());
+            } else {
+                let _ = write!(first, "  vet_text *args = vet_make_args({wrong}, {memory});\n");
+                last += "  vet_free_args(args);\n";
+                args.push(format!("(V{TEXT}){{args, vet_arg_count}}"));
+            }
+        }
+        let result = if func.ret == UNIT { "" } else { "vet_exit_code = (int)" };
+        let begin = format!("static void begin(void) {{\n{first}  {result}v_main({});\n{last}}}\n", args.join(", "));
+        std::mem::replace(&mut self.data, data) + &begin
+    }
+
     /// The table of recursive functions for R006, and `main`.
     fn start(&mut self) -> String {
         let p = self.p;
         let Some(main) = p.funcs.iter().position(|f| f.name == "main") else { return String::new() };
-        let main = main as u32;
-        let mut out = String::new();
+        let mut out = self.begin(main as u32);
         let mut before = String::new();
-        if self.has_requires(main) {
-            // Nothing calls `main`, so its own name is the place.
-            self.func = main;
-            let data = std::mem::take(&mut self.data);
-            let site = self.call_site(p.funcs[main as usize].span);
-            let _ = write!(out, "{}static void begin(void) {{\n  q{main}_main({site});\n  v_main();\n}}\n", std::mem::replace(&mut self.data, data));
-        }
         let first = if out.is_empty() { "v_main" } else { "begin" };
+        let has_args = p.funcs[main].params.iter().any(|l| l.ty != TEXT);
+        let params = if has_args { "int argc, char **argv" } else { "void" };
         let mut rows = vec![];
         for (f, call) in self.recursive_calls() {
             self.func = f;
@@ -872,7 +903,10 @@ impl<'a> Emitter<'a> {
             let _ = write!(out, "static const vet_recursive recursive[] = {{\n{}}};\n", rows.concat());
             before = format!("  vet_recursives = recursive;\n  vet_recursive_count = {};\n", rows.len());
         }
-        format!("{out}int main(void) {{\n{before}  return vet_start({first});\n}}\n")
+        if has_args {
+            before += "  vet_keep_args(argc, argv);\n";
+        }
+        format!("{out}int main({params}) {{\n{before}  return vet_start({first});\n}}\n")
     }
 
     /// The functions that can call themselves, directly or through others. With the
@@ -1088,6 +1122,7 @@ impl<'a> Emitter<'a> {
         if checks {
             self.scoped(|e| {
                 e.into(value, "result");
+                e.exit_code(value, "result");
                 e.frees(frees);
                 e.free_above(0);
             });
@@ -1100,6 +1135,7 @@ impl<'a> Emitter<'a> {
                     v = e.temp(ty, &v);
                 }
                 e.given(&v);
+                e.exit_code(value, &v);
                 e.frees(frees);
                 e.free_above(0);
                 e.line(&format!("return {v};"));
@@ -1115,6 +1151,18 @@ impl<'a> Emitter<'a> {
             self.line("return done;");
             self.close("}");
         }
+    }
+
+    /// In `main`, checks the returned value `value`, which is `v` in C, as an exit code.
+    fn exit_code(&mut self, value: ExprId, v: &str) {
+        let func = &self.p.funcs[self.func as usize];
+        if func.name != "main" || func.ret != INT {
+            return;
+        }
+        let head = self.head("R015", format!("the exit code {NUMBER} is not from 0 to {MAX_EXIT_CODE}"), self.span(value));
+        let (line, blame) = (self.operand_line(value), self.blame());
+        let site = self.site(&head, [&line, ""], &blame);
+        self.line(&format!("vet_check_exit_code({v}, {MAX_EXIT_CODE}, {site});"));
     }
 
     /// The `tag` for an error type in the result of the current function.

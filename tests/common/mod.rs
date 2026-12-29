@@ -1,7 +1,8 @@
 // Helpers for the tests that run a program in both engines: native code must print,
 // return and report exactly what the interpreter does.
 //
-// Used by: `tests/native.rs`, `tests/lists.rs` and `tests/ownership.rs`.
+// Used by: `tests/native.rs`, `tests/lists.rs`, `tests/ownership.rs` and
+// `tests/main_input.rs`.
 // Depends on: the `vet` binary, Clang, and the stages of the compiler.
 //
 // - `assert_same` runs one program in both engines and compares stdout, the bug
@@ -121,6 +122,8 @@ pub fn index_of(p: &Program, name: &str) -> u32 {
 pub fn expected(p: &Program, src: &Source, func: u32, args: Vec<Value>, steps: u64) -> Option<(String, String, i32)> {
     let mut out = String::new();
     match call(p, func, args, &Limits { steps, depth: MAX_DEPTH }, &mut out) {
+        // Only the result of `main` is an exit code.
+        Outcome::Done(Value::Int(code, _)) if p.funcs[func as usize].name == "main" => Some((out, String::new(), code as i32)),
         Outcome::Done(_) | Outcome::Failed(..) => Some((out, String::new(), 0)),
         Outcome::Bug(r) if r.code == "R006" => None,
         Outcome::Bug(mut r) => {

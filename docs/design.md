@@ -142,7 +142,7 @@ error R012: contract broken: count > 0
 
 ## Commands in milestone 1
 
-`vet check`, `vet run`, `vet build` and `vet fmt`. Exit codes: 0 for success, 1 for problems found, 2 for wrong usage. A built program that stops on a bug exits with 101.
+`vet check`, `vet run`, `vet build` and `vet fmt`. Exit codes: 0 for success, 1 for problems found, 2 for wrong usage. A built program that stops on a bug exits with 101. Otherwise its exit code is the result of `main`, 0 to 255, or 0 without a result.
 
 ## Milestones
 

@@ -12,6 +12,7 @@
 // - Messages here are for a person. The command line prints them after `vet: ` and
 //   exits with 2, because the program of the user is not at fault.
 
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -96,9 +97,10 @@ impl Drop for TempFolder {
 }
 
 /// Builds the C text and replaces this process with the program, so nothing can end
-/// the one and leave the other running. Returns only a message, when that failed.
+/// the one and leave the other running. The program gets `args`, and the standard input of
+/// this process. Returns only a message, when that failed.
 #[cfg(unix)]
-pub fn run(c: &str) -> String {
+pub fn run(c: &str, args: &[OsString]) -> String {
     let folder = match TempFolder::new() {
         Ok(folder) => folder,
         Err(e) => return format!("cannot make a temporary folder: {e}"),
@@ -112,13 +114,13 @@ pub fn run(c: &str) -> String {
     for other in std::fs::read_dir(&folder.0).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| *path != program) {
         let _ = if other.is_dir() { std::fs::remove_dir_all(&other) } else { std::fs::remove_file(&other) };
     }
-    let error = std::os::unix::process::CommandExt::exec(&mut Command::new(&program));
+    let error = std::os::unix::process::CommandExt::exec(Command::new(&program).args(args));
     format!("cannot start the program: {error}")
 }
 
 /// The C runtime needs POSIX, so there is no program to run elsewhere.
 #[cfg(not(unix))]
-pub fn run(_: &str) -> String {
+pub fn run(_: &str, _: &[OsString]) -> String {
     "`vet run` needs macOS or Linux".to_string()
 }
 
