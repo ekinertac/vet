@@ -9,7 +9,9 @@
 // - `HELPERS` stands after each program with a mistake, so line 1 is the first line of
 //   the test.
 // - `random_program` writes programs. To add forms, write a `Group` and add it to
-//   `GROUPS` and `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`.
+//   `GROUPS` and `FORMS`. If a form can hide a mistake, add its shape to `SHAPES`. A
+//   new owned type also needs a place where the writer names `TEXT`: in `call`, `case`,
+//   `declare`, `print`, `renew`, `function` and `main`.
 // - Only native code can lose or reuse memory, and only if the text owns some. So most
 //   random texts are made when the program runs, and literals are rare.
 
