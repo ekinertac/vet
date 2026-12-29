@@ -154,6 +154,17 @@ Each milestone is a separate plan and must work before the next one starts.
 4. **Agent tools:** `show`, `replace` and `callers` by symbol name, packages and permissions.
 5. **Wider use:** tasks, WebAssembly and libraries.
 
+## Speed of the tools (milestone 2)
+
+Agreed on 2026-12-29. Agents run `vet check` after almost every change, so its time matters most. First measurement on an Apple M4 that was busy with other work, 1,000 small functions with 16,000 lines: `vet check` 5.9 s, `vet build` 1.1 s, of which Clang needs about 1.0 s.
+
+1. **Check only what changed.** `vet check` remembers the result of each function under a hash of its code, everything that it uses, the seed and the version of Vet. A function runs again only if one of these changed. A remembered report is printed again, never left out.
+2. **Use all cores.** Functions are checked in parallel, by default on every core. The output is the same, byte for byte, with any number of cores. A `--jobs` option limits the number. Memory must not grow without a limit on a computer with many cores.
+3. **Build in parallel.** For large programs, the C code is split into several files that Clang compiles at the same time. An optimized build must not become slower code because of the split, so this starts with quick builds.
+4. **A quick build** without optimization for daily work, with the same safety checks. It is not used for speed comparisons.
+
+Measured before and after: 1, 2, 4 and all cores, with the same program. The aim for `vet check` is at least 3 times faster on 4 fast cores, and more with more cores. One function with a very slow input still limits the total time, so large functions may also split their inputs.
+
 ## Packages (milestone 4)
 
 Agreed on 2026-12-29, after a look at pnpm, uv, Go, Cargo and Zig. These are rules, not a finished design.
