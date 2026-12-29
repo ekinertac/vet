@@ -468,6 +468,10 @@ VET_INLINE bool vet_eq_text(vet_str a, vet_str b) {
   return a.size == b.size && memcmp(a.text, b.text, a.size) == 0;
 }
 
+VET_INLINE int64_t vet_len_text(vet_str s) {
+  return (int64_t)s.size;
+}
+
 static void vet_print_str(vet_str s) {
   vet_print_text(s.text, s.size);
   vet_print_text("\n", 1);

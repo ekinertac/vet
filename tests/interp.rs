@@ -535,6 +535,30 @@ fn a_long_text_costs_steps() {
     assert!(out.len() < 100_000 * 17, "{} bytes", out.len());
 }
 
+/// Each operation that reads or makes all bytes of a text pays for them.
+#[test]
+fn work_on_texts_costs_steps() {
+    let run = |body: &str| {
+        let text = format!("fn f() {{\n  let t = \"{}\";\n  let u = copy(t);\n  for i in 0..100 {{\n    {body}\n  }}\n}}\n", "x".repeat(200_000));
+        run_with(&text, "f", vec![], 100_000).0
+    };
+    for body in ["let v = copy(t);", "let v = t == u;", "if t != u {\n    }"] {
+        let outcome = run(body);
+        assert!(matches!(outcome, Outcome::NotFinished), "{outcome:?}: {body}");
+    }
+    // Looking at a text copies nothing.
+    assert!(matches!(run("let v = len(t);"), Outcome::Done(Value::Unit)));
+}
+
+/// A report writes the source on one line, and `//` in a text is no comment there.
+#[test]
+fn a_text_with_slashes_stays_in_the_report() {
+    let text = "fn f(n: Int) -> Int {\n  return n /\n    (len(\"a // b\") - // a comment\n      len(\"c // d\"));\n}\n";
+    let divisor = "len(\"a // b\") - len(\"c // d\")";
+    let r = assert_bug(text, &[1], "R002", 2, &[("n", "1"), (divisor, "0")]);
+    assert_eq!(r.message, format!("division by zero: n / ({divisor})"));
+}
+
 #[test]
 fn a_copy_of_nested_values_costs_more_than_one_of_numbers() {
     // Each element needs two allocations of its own.

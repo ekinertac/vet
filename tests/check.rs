@@ -127,6 +127,31 @@ fn shrinks_to_smallest() {
     assert_has(&r, 1, &["  value     x = 8.0\n"]);
 }
 
+/// Bugs that need a certain text are found, get small, and come back with a replay.
+#[test]
+fn texts_are_generated_and_shrink() {
+    let text = "fn f(take name: Text, read other: Text) -> Int {\n  if len(name) > 3 && name != other {\n    return 1 / (len(name) - len(name));\n  }\n  return 0;\n}\n";
+    let dir = folder("texts", text);
+    let r = vet(&dir, &["check", "t.vet"]);
+    assert_has(&r, 1, &["error R002: division by zero: 1 / (len(name) - len(name))\n", "  value     name = \"", "  blame     f\n"]);
+    let name = r.out.lines().find_map(|l| l.strip_prefix("  value     name = ")).expect("the value");
+    assert_eq!(name.len(), 6, "4 bytes and two quotes: {name}");
+    let args = replay_args(&r.out);
+    let again = vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_has(&again, 1, &["error R002", &format!("name = {name}\n")]);
+    std::fs::remove_dir_all(&dir).expect("removable");
+    let r = check("texts-contract", "fn f(read t: Text) -> Int\n  requires len(t) > 0\n{\n  return 10 / len(t);\n}\nfn g(take t: Text) -> Int {\n  return f(t);\n}\n");
+    assert_has(&r, 1, &["error R012: contract broken: len(t) > 0\n", "t = \"\"\n", "  blame     caller\n"]);
+}
+
+/// Advice about a parameter that the call takes: before the call it is still there.
+#[test]
+fn a_fix_names_a_text_without_take() {
+    let r = check("take-fix", "fn f(take t: Text) -> Int\n  requires len(t) > 0\n{\n  return 10 / len(t);\n}\nfn g(take word: Text) -> Int {\n  return f(take word);\n}\n");
+    assert_has(&r, 1, &["error R012"]);
+    assert!(!r.out.contains("is `take word`"), "{}", r.out);
+}
+
 #[test]
 fn numbers_that_depend_on_each_other_shrink_together() {
     // One number alone cannot change without losing the bug.

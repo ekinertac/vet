@@ -48,6 +48,6 @@ The sieve is slower because Vet has no slices and checks each index, and because
 
 ## What is missing
 
-- Lists, text values, input, files and modules. A program is one file that works with numbers, structs, enums and arrays of a fixed size.
+- Lists, input, files and modules. A program is one file that works with numbers, texts, structs, enums and arrays of a fixed size. A text cannot be inside another type yet.
 - `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
 - Tested on macOS only.

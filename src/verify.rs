@@ -38,7 +38,7 @@ use crate::parallel;
 use crate::report::{target, Report, Severity};
 use crate::rules::children;
 use crate::typed::*;
-use crate::value::{value_text, Value, NOWHERE};
+use crate::value::{value_text, Chars, Value, NOWHERE};
 
 /// The limit for one run. `docs/reference.md` names it.
 pub const STEPS: u64 = 100_000;
@@ -591,9 +591,11 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             // have them, or may use them for other values.
             let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
             let used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
+            // Before the call, the argument `take x` is still `x`.
+            let given = |a: ExprId| if let TExprKind::Take(x) = p.exprs[a as usize].kind { text(x) } else { text(a) };
             let names: Vec<String> = callee.params.iter().zip(args)
-                .filter(|(l, a)| used.contains(a) && text(**a) != l.name)
-                .map(|(l, a)| format!("`{}` is `{}`", l.name, text(*a)))
+                .filter(|(l, a)| used.contains(a) && given(**a) != l.name)
+                .map(|(l, a)| format!("`{}` is `{}`", l.name, given(*a)))
                 .collect();
             let meaning = if names.is_empty() { String::new() } else { format!(", where {}", names.join(" and ")) };
             Some(match place {
@@ -669,19 +671,19 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     None
 }
 
-/// How many numbers and booleans a value holds, in the order of `with_leaf`.
+/// How many numbers, booleans and texts a value holds, in the order of `with_leaf`.
 fn leaf_count(v: &Value) -> usize {
     match v {
-        Value::Int(..) | Value::Float(..) | Value::Bool(..) => 1,
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => 1,
         Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => parts.iter().map(leaf_count).sum(),
         Value::Unit => 0,
     }
 }
 
-/// The number or boolean with this position inside a value.
+/// The number, boolean or text with this position inside a value.
 fn leaf(v: &Value, n: usize) -> Option<&Value> {
     match v {
-        Value::Int(..) | Value::Float(..) | Value::Bool(..) => (n == 0).then_some(v),
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => (n == 0).then_some(v),
         Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => {
             let mut n = n;
             for part in parts {
@@ -697,7 +699,7 @@ fn leaf(v: &Value, n: usize) -> Option<&Value> {
     }
 }
 
-/// The value with one number or boolean replaced.
+/// The value with one number, boolean or text replaced.
 fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
     let rebuild = |parts: &[Value]| {
         // The number of the first leaf of the part.
@@ -713,7 +715,7 @@ fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
             .collect::<Vec<Value>>()
     };
     match v {
-        Value::Int(..) | Value::Float(..) | Value::Bool(..) => new.clone(),
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => new.clone(),
         Value::Array(parts) => Value::Array(rebuild(parts)),
         Value::Struct(parts) => Value::Struct(rebuild(parts)),
         Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: rebuild(fields) },
@@ -739,6 +741,11 @@ fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
         }
         Value::Float(f, _) => [0.0, 1.0, -1.0, f - 1.0, f + 1.0].into_iter().filter(|x| x != f).map(|x| Value::Float(x, NOWHERE)).collect(),
         Value::Bool(b, _) => vec![Value::Bool(!b, NOWHERE)],
+        Value::Text(t, _) => {
+            let old = t.as_str();
+            let others = [String::new(), "a".to_string(), format!("{old}a")];
+            others.into_iter().filter(|x| x != old).map(|x| Value::Text(Chars::new(x), NOWHERE)).collect()
+        }
         _ => vec![],
     }
 }
@@ -769,7 +776,8 @@ fn uses_local(p: &Program, e: ExprId, local: LocalId) -> bool {
 fn is_constant(p: &Program, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
         TExprKind::Local(_) | TExprKind::Result | TExprKind::Call { .. } => false,
-        TExprKind::Builtin { func: Builtin::Len, .. } => true,
+        // The length of an array is in its type, whatever the array holds.
+        TExprKind::Builtin { func: Builtin::Len, args } if p.exprs[args[0] as usize].ty != TEXT => true,
         _ => children(p, e).into_iter().all(|c| is_constant(p, c)),
     }
 }
@@ -781,7 +789,7 @@ fn is_constant(p: &Program, e: ExprId) -> bool {
 fn from_params(p: &Program, func: &Func, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
         TExprKind::Local(l) => (*l as usize) < func.params.len(),
-        TExprKind::Int(_) | TExprKind::Float(_) => true,
+        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Text(_) => true,
         TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. } | TExprKind::Builtin { func: Builtin::ToInt, .. } => false,
         TExprKind::Field { .. } | TExprKind::Unary { .. } | TExprKind::Binary { .. } | TExprKind::Builtin { .. } => {
             children(p, e).into_iter().all(|c| from_params(p, func, c))

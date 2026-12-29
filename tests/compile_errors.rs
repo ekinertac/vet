@@ -559,7 +559,7 @@ fn contracts_can_call_pure_functions() {
 #[test]
 fn int_literal_range() {
     let p = ok("fn f() -> Int {\n  return -9223372036854775808;\n}\n");
-    let TStmtKind::Return(Some(e)) = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
+    let TStmtKind::Return { value: Some(e), .. } = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
     assert!(matches!(p.exprs[e as usize].kind, TExprKind::Int(i64::MIN)));
     ok("fn f() -> Int {\n  return 9223372036854775807;\n}\n");
     one("fn f() -> Int {\n  return 9223372036854775808;\n}\n", "C003", 2);
@@ -570,11 +570,36 @@ fn int_literal_range() {
 }
 
 #[test]
-fn text_only_inside_print() {
-    ok("fn f()\n  effects Console\n{\n  print(\"hi\");\n}\n");
-    one(&body("  let a = \"hi\";"), "C003", 2);
-    one("fn f(a: Text) {\n}\n", "C003", 1);
+fn text_types() {
+    ok("fn f(read a: Text) -> Text\n  effects Console\n{\n  print(\"hi\");\n  print(a);\n  let b = \"hi\";\n  let n = len(b) + len(\"hi\");\n  return to_text(n);\n}\n");
     one(&body("  let a = \"a\" == 1;"), "C003", 2);
+    one(&body("  let a = \"a\" + \"b\";"), "C003", 2);
+    one(&body("  let a = \"a\" < \"b\";"), "C003", 2);
+    one(&body("  let a = \"a\"[0];"), "C003", 2);
+    one(&body("  let a = to_text(\"a\");"), "C003", 2);
+    one(&body("  let a = to_text([n]);"), "C003", 2);
+    one(&body("  if \"a\" {\n  }"), "C003", 2);
+    one_fix("fn f(n: Int) -> Text {\n  return n;\n}\n", "C003", 2, "write `to_text(n)`");
+    one_fix("fn f(read t: Text) -> Int {\n  return t.len;\n}\n", "C003", 2, "write `len(t)`");
+    one_fix("fn f(read t: String) {\n}\n", "C002", 1, "write `Text`");
+    one_fix("fn f(read t: Text, take u: Text, n: Int) {\n}\nfn g() {\n  f(\"a\");\n}\n", "C003", 4, "the signature is `f(read t: Text, take u: Text, n: Int)`");
+}
+
+/// No later stage can free a text there yet.
+#[test]
+fn text_inside_other_types_is_refused() {
+    for program in [
+        "struct S { a: Int, t: Text }\n".to_string(),
+        "enum E { A { t: Text } }\n".to_string(),
+        "error E { A { t: Text } }\n".to_string(),
+        "fn f(read a: [Text; 2]) {\n}\n".to_string(),
+        "fn f() -> [[Text; 2]; 2] {\n}\n".replace("{\n}", "{\n  while true {\n  }\n}"),
+        body("  let a = [\"a\", \"b\"];").replace('\n', " "),
+        body("  let a = [\"a\"; 3];").replace('\n', " "),
+    ] {
+        let r = one(&program, "C001", 1);
+        assert_eq!(r.message, "this version of Vet has no `Text` inside other types yet", "{program}");
+    }
 }
 
 #[test]
@@ -679,7 +704,7 @@ fn reports_are_sorted_by_position() {
 #[test]
 fn typed_tree_keeps_source_order_and_field_numbers() {
     let p = ok("struct P { x: Int, y: Bool }\nfn f() -> P {\n  return P { y: true, x: 1 };\n}\n");
-    let TStmtKind::Return(Some(e)) = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
+    let TStmtKind::Return { value: Some(e), .. } = p.stmts[p.funcs[0].body[0] as usize].kind else { panic!() };
     let TExprKind::Struct { id: 0, fields } = &p.exprs[e as usize].kind else { panic!() };
     assert_eq!(fields.iter().map(|f| f.field).collect::<Vec<_>>(), vec![1, 0]);
     assert_eq!(p.exprs[e as usize].ty, p.structs[0].ty);
@@ -705,16 +730,13 @@ fn typed_tree_resolves_places_and_locals() {
 #[test]
 fn new_forms_are_refused() {
     for (text, line, what) in [
-        ("fn f(read a: Int) {\n}\n", 1, "`read` parameters"),
+        ("fn f(edit a: Text) {\n}\n", 1, "`edit` parameters"),
         ("fn f(edit a: [Int; 2]) {\n}\n", 1, "`edit` parameters"),
         ("fn f(edit a: Int) {\n  a = 1;\n}\n", 1, "`edit` parameters"),
-        ("fn f(n: Int,\n  take a: Int) {\n}\n", 2, "`take` parameters"),
         ("fn f(a: List<Int>) {\n}\n", 1, "lists"),
         ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
         ("fn f(a: List) {\n}\n", 1, "lists"),
         ("fn f() -> Option<Int> {\n  while true {\n  }\n}\n", 1, "`Option`"),
-        ("fn f(a: Int) {\n  let b = take a;\n}\n", 2, "`take`"),
-        ("struct P {\n  x: Int,\n}\nfn f(p: P) -> Int {\n  return take p.x;\n}\n", 5, "`take`"),
         ("fn f(n: Int) {\n  f(edit n);\n}\n", 2, "`edit` arguments"),
         ("fn f(n: Int) -> Int\n  example f(edit -5) == -5\n{\n  return n;\n}\n", 2, "`edit` arguments"),
         ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
@@ -731,7 +753,6 @@ fn new_forms_are_refused() {
         ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
         ("fn f(n: Int) {\n  match n {\n    Option.Some { value } => {\n      let a = value;\n    }\n    _ => {\n    }\n  }\n}\n", 3, "`Option`"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
-        ("fn f(n: Int) {\n  let a = copy(n);\n}\n", 2, "function `copy`"),
         ("fn f(n: Int) {\n  push(n, 1);\n}\n", 2, "function `push`"),
         ("fn f(n: Int) {\n  append(n, \"a\");\n}\n", 2, "function `append`"),
         ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0) + byte_at(n, 0);\n}\n", 2, "function `pop`"),
@@ -762,7 +783,7 @@ fn refused_forms_keep_their_parts() {
     assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C001", 2), ("C002", 3)]);
     let program = "error E {\n  A,\n}\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int\n  errors E\n{\n  return take(g()?);\n}\nfn take(n: Int) -> Int {\n  return n;\n}\n";
     ok(program);
-    one(&program.replace("take(g()?)", "copy(g()?)"), "C001", 12);
+    one(&program.replace("take(g()?)", "pop(g()?)"), "C001", 12);
 }
 
 #[test]
@@ -813,7 +834,7 @@ fn typed_tree_of_the_sample() {
     assert_eq!((f.requires.len(), f.ensures.len(), f.examples.len()), (1, 1, 1));
     assert!(p.funcs[1].uses_console);
     let TStmtKind::Let { local: 0, init } = p.stmts[p.funcs[1].body[0] as usize].kind else { panic!() };
-    let TExprKind::Catch { call, arms } = &p.exprs[init as usize].kind else { panic!() };
+    let TExprKind::Catch { call, arms, .. } = &p.exprs[init as usize].kind else { panic!() };
     assert!(matches!(p.exprs[*call as usize].kind, TExprKind::Call { func: 0, .. }));
     assert!(matches!(arms[0].pat.kind, TPatternKind::Variant { id: 0, variant: 0, .. }));
     assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN));

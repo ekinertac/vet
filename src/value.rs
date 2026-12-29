@@ -1,15 +1,20 @@
-// Runtime values of the interpreter. Each number and each Bool remembers where
+// Runtime values of the interpreter. Each number, Bool and Text remembers where
 // it was made, so a bug report can name the line that produced a bad value.
 //
 // Used by: `interp.rs`, and by the input generator and `vet check` (Task 6),
 // which build arguments and print them. The C runtime (Task 8) must print
-// floats exactly as `float_text` does.
+// floats exactly as `float_text` does, and a text in a report as `quoted_text`.
 // Depends on: `lexer.rs` for `Span`, `typed.rs` for the names of types and fields.
 //
 // Constraints:
 // - A copy keeps every origin. Only a literal or an operation makes a new one.
 // - `Value` has no `==`, because that would compare origins. Use `same`.
 // - The functions here recurse over types, which have at most 200 levels.
+// - A `Value` has at most 32 bytes, because the interpreter moves values all the time.
+// - A clone of a text costs the same for each length, because it shares the bytes. So
+//   a `read` argument is a clone.
+
+use std::sync::Arc;
 
 use crate::lexer::Span;
 use crate::typed::{FieldDef, Program, Ty, TyId};
@@ -28,18 +33,42 @@ pub const INPUT: u32 = u32::MAX;
 /// The origin of a value that no source line made, such as a generated input.
 pub const NOWHERE: Origin = Origin { func: INPUT, span: Span { start: 0, end: 0 } };
 
+/// The bytes from `start` to `end` of a shared text. Both are at a character border. The
+/// value of a variable that owns its text always covers all of it.
+#[derive(Clone, Debug)]
+pub struct Chars {
+    all: Arc<String>,
+    start: u32,
+    end: u32,
+}
+
+impl Chars {
+    /// A text over 4 GiB cannot exist: the step limit stops the program long before.
+    pub fn new(text: String) -> Chars {
+        let end = u32::try_from(text.len()).expect("the step limit keeps texts short");
+        Chars { all: Arc::new(text), start: 0, end }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.all[self.start as usize..self.end as usize]
+    }
+}
+
 /// The type is not stored: the typed tree knows it everywhere.
 #[derive(Clone, Debug)]
 pub enum Value {
     Int(i64, Origin),
     Float(f64, Origin),
     Bool(bool, Origin),
+    /// The origin is the literal or the call that made it.
+    Text(Chars, Origin),
     Array(Vec<Value>),
     /// Fields in the order of the declaration.
     Struct(Vec<Value>),
     /// An enum or an error.
     Enum { variant: u32, fields: Vec<Value> },
-    /// The result of a function without `->`.
+    /// The result of a function without `->`, and what a slot holds before its variable
+    /// has a value and after the value moved away.
     Unit,
 }
 
@@ -52,6 +81,7 @@ impl Value {
             (Value::Int(a, _), Value::Int(b, _)) => a == b,
             (Value::Float(a, _), Value::Float(b, _)) => a == b,
             (Value::Bool(a, _), Value::Bool(b, _)) => a == b,
+            (Value::Text(a, _), Value::Text(b, _)) => a.as_str() == b.as_str(),
             (Value::Array(a), Value::Array(b)) | (Value::Struct(a), Value::Struct(b)) => all(a, b),
             (Value::Enum { variant: v, fields: a }, Value::Enum { variant: w, fields: b }) => v == w && all(a, b),
             (Value::Unit, Value::Unit) => true,
@@ -67,7 +97,7 @@ impl Value {
         }
     }
 
-    /// What a copy costs: 1 for each number, and 8 for each value with parts,
+    /// What a clone costs: 1 for each number or text, and 8 for each value with parts,
     /// because the copy needs its own allocation there.
     pub fn size(&self) -> u64 {
         match self {
@@ -78,10 +108,10 @@ impl Value {
         }
     }
 
-    /// The origin of a number or Bool.
+    /// The origin of a number, Bool or Text.
     pub fn origin(&self) -> Option<Origin> {
         match self {
-            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) => Some(*o),
+            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) | Value::Text(_, o) => Some(*o),
             _ => None,
         }
     }
@@ -138,6 +168,7 @@ fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut Strin
         (Value::Int(n, _), _) => out.push_str(&n.to_string()),
         (Value::Float(f, _), _) => out.push_str(&float_text(*f)),
         (Value::Bool(b, _), _) => out.push_str(&b.to_string()),
+        (Value::Text(t, _), _) => out.push_str(&quoted_text(t.as_str())),
         _ => out.push_str("nothing"),
     }
     *left = left.saturating_sub(1);
@@ -157,6 +188,30 @@ fn write_fields(p: &Program, defs: &[FieldDef], fields: &[Value], left: &mut u32
         write_value(p, def.ty, field, left, out);
     }
     out.push_str(" }");
+}
+
+/// The most characters of a text that a report shows.
+const SHOWN_CHARACTERS: usize = 60;
+
+/// A text as in the source, with its escapes. A long one is cut: `"abc" ... 40 more
+/// bytes`. `vet_err_quoted` in the C runtime does the same.
+fn quoted_text(text: &str) -> String {
+    let end = text.char_indices().nth(SHOWN_CHARACTERS).map_or(text.len(), |(i, _)| i);
+    let mut out = String::from('"');
+    for c in text[..end].chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' | '"' => out.extend(['\\', c]),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    if end < text.len() {
+        out.push_str(&format!(" ... {} more bytes", text.len() - end));
+    }
+    out
 }
 
 /// The shortest text that reads back as the same number. Exponents from -5 to 16
@@ -186,4 +241,9 @@ pub fn float_text(f: f64) -> String {
     let digits = format!("{digits:0<point$}");
     let (whole, part) = digits.split_at(point);
     format!("{sign}{whole}.{}", if part.is_empty() { "0" } else { part })
+}
+
+#[test]
+fn values_stay_small() {
+    assert!(std::mem::size_of::<Value>() <= 32, "{}", std::mem::size_of::<Value>());
 }

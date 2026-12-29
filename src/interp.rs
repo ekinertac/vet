@@ -23,17 +23,22 @@
 //   cost 1. A copy costs its `Value::size` divided by `COPY_PER_STEP` as well, and
 //   a long literal or a printed text its length divided by the same. Otherwise a
 //   loop that copies a large array would run for minutes inside its step limit,
-//   and a loop that prints could fill the memory.
-// - A path such as `a.b[i]` is read in place, and only its last part is copied.
-//   This is safe because no expression can change a variable.
+//   and a loop that prints could fill the memory. Making, copying and comparing a
+//   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used.
+// - A path such as `a.b[i]` is read in place, and only its last part is copied. It is
+//   read when its turn comes, from left to right. An expression can change a variable
+//   only with `take`, so a `take` after it does not change what it gave (rule O10 of
+//   `docs/plan-ownership.md`). The C output must do the same.
+// - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
+//   the slot, and nothing reads it again. The debug build checks both.
 // - `print` writes one line: the value and `\n`.
 
 use crate::ast::{BinOp, UnOp};
-use crate::lexer::Span;
+use crate::lexer::{one_line, Span};
 use crate::report::{Created, Report};
 use crate::rules::children;
 use crate::typed::*;
-use crate::value::{float_text, value_text, Origin, Value, INPUT};
+use crate::value::{float_text, value_text, Chars, Origin, Value, INPUT};
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
 /// depth 1.
@@ -41,6 +46,8 @@ pub const MAX_DEPTH: u32 = 10_000;
 
 /// Copying 16 numbers takes about as long as one step.
 const COPY_PER_STEP: u64 = 16;
+/// The same for the bytes of a text.
+const BYTES_PER_STEP: u64 = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -168,7 +175,9 @@ enum Task<'a> {
     /// The index of this step of the place is known: check its range.
     CheckStep(&'a Place, u32),
     /// The indexes and the value of an assignment are known.
-    Assign(&'a Place),
+    Assign(StmtId),
+    /// The value of a case is known, so the variables that end there can go.
+    Free(&'a [OwnPath]),
     If(StmtId),
     /// Start the next round of a `while`.
     While(StmtId),
@@ -177,7 +186,7 @@ enum Task<'a> {
     For(StmtId),
     Next { stmt: StmtId, next: i64, end: i64 },
     Match(StmtId),
-    Return,
+    Return(StmtId),
     Fail(StmtId),
     /// The value of this `example` is known, or both sides of its comparison.
     Judge(u32),
@@ -284,6 +293,26 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
+    /// Moves the value out of a variable.
+    fn take(&mut self, local: LocalId) -> Value {
+        let slot = self.slot(local);
+        let value = std::mem::replace(&mut self.slots[slot], Value::Unit);
+        debug_assert!(!matches!(value, Value::Unit), "`{}` has no value to take or free", self.func().locals[local as usize].name);
+        value
+    }
+
+    /// Ends the life of these variables. Costs no step.
+    fn free(&mut self, paths: &[OwnPath]) {
+        for path in paths {
+            self.take(path.local);
+        }
+    }
+
+    /// Counts the work with the bytes of a text.
+    fn spend_bytes(&mut self, bytes: usize) -> Step {
+        self.spend(bytes as u64 / BYTES_PER_STEP)
+    }
+
     /// The last `n` values, in the order they were evaluated.
     fn pop_many(&mut self, n: usize) -> Vec<Value> {
         self.values.split_off(self.values.len() - n)
@@ -302,9 +331,10 @@ impl<'a> Machine<'a, '_> {
             Task::Apply(e) => self.apply(e),
             Task::Logic(e) => {
                 self.spend(1)?;
-                let TExprKind::Binary { op, rhs, .. } = &self.expr(e).kind else { unreachable!("only `&&` and `||`") };
+                let TExprKind::Binary { op, rhs, frees, .. } = &self.expr(e).kind else { unreachable!("only `&&` and `||`") };
                 let left = self.pop_bool();
                 if left == (*op == BinOp::Or) {
+                    self.free(frees);
                     self.values.push(Value::Bool(left, self.origin(self.expr(e).span)));
                 } else {
                     self.tasks.push(Task::LogicEnd(e));
@@ -345,7 +375,16 @@ impl<'a> Machine<'a, '_> {
                 self.enter(func, Some(e))
             }
             // The call returned normally, so there is nothing to handle.
-            Task::Try | Task::Catch(_) => Ok(()),
+            Task::Try => Ok(()),
+            Task::Catch(e) => {
+                let TExprKind::Catch { frees, .. } = &self.expr(e).kind else { unreachable!("only a `catch`") };
+                self.free(frees);
+                Ok(())
+            }
+            Task::Free(paths) => {
+                self.free(paths);
+                Ok(())
+            }
             Task::Select(e) => {
                 let TExprKind::Match { scrutinee, arms } = &self.expr(e).kind else { unreachable!("only a `match`") };
                 let value = self.pop();
@@ -365,7 +404,10 @@ impl<'a> Machine<'a, '_> {
             Task::Leave => self.leave(),
             Task::Block(stmts) => {
                 if let Some((first, rest)) = stmts.split_first() {
-                    self.spend(1)?;
+                    // Nobody wrote a `Free`, so it costs nothing.
+                    if !matches!(self.stmt(*first), TStmtKind::Free(_)) {
+                        self.spend(1)?;
+                    }
                     self.tasks.push(Task::Block(rest));
                     self.exec(*first);
                 }
@@ -388,8 +430,10 @@ impl<'a> Machine<'a, '_> {
                 let ty = before.map_or(root.ty, |s| s.ty);
                 self.check_index(index, ty, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span)))
             }
-            Task::Assign(place) => {
+            Task::Assign(s) => {
+                let TStmtKind::Assign { place, frees, .. } = self.stmt(s) else { unreachable!("only an assignment") };
                 let value = self.pop();
+                self.free(frees);
                 let slot = self.slot(place.local);
                 let count = place.steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
                 let first = self.values.len() - count;
@@ -420,10 +464,12 @@ impl<'a> Machine<'a, '_> {
                 Ok(())
             }
             Task::WhileTest(s) => {
-                let TStmtKind::While { body, .. } = self.stmt(s) else { unreachable!("only a `while`") };
+                let TStmtKind::While { body, exit_frees, .. } = self.stmt(s) else { unreachable!("only a `while`") };
                 if self.pop_bool() {
                     self.tasks.push(Task::While(s));
                     self.tasks.push(Task::Block(body));
+                } else {
+                    self.free(exit_frees);
                 }
                 Ok(())
             }
@@ -434,14 +480,16 @@ impl<'a> Machine<'a, '_> {
                 Ok(())
             }
             Task::Next { stmt, next, end } => {
+                let TStmtKind::For { local, start, end: last, body, exit_frees } = self.stmt(stmt) else { unreachable!("only a `for`") };
                 if next < end {
                     self.spend(1)?;
-                    let TStmtKind::For { local, start, end: last, body } = self.stmt(stmt) else { unreachable!("only a `for`") };
                     let range = Span { start: self.expr(*start).span.start, end: self.expr(*last).span.end };
                     let slot = self.slot(*local);
                     self.slots[slot] = Value::Int(next, self.origin(range));
                     self.tasks.push(Task::Next { stmt, next: next + 1, end });
                     self.tasks.push(Task::Block(body));
+                } else {
+                    self.free(exit_frees);
                 }
                 Ok(())
             }
@@ -454,12 +502,17 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Block(&arm.body));
                 Ok(())
             }
-            Task::Return => {
+            // The slots of the call go here anyway. For an error that `?` passes on, this
+            // is all that happens, so `frees` of `Try` is not read.
+            Task::Return(s) => {
+                let TStmtKind::Return { frees, .. } = self.stmt(s) else { unreachable!("only a `return`") };
+                self.free(frees);
                 let value = self.pop();
                 self.finish(value)
             }
             Task::Fail(s) => {
-                let TStmtKind::Fail(e) = self.stmt(s) else { unreachable!("only a `fail`") };
+                let TStmtKind::Fail { value: e, frees } = self.stmt(s) else { unreachable!("only a `fail`") };
+                self.free(frees);
                 let value = self.pop();
                 self.fail(self.expr(*e).ty, value)
             }
@@ -475,8 +528,8 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Store(*local));
                 self.tasks.push(Task::Eval(*init));
             }
-            TStmtKind::Assign { place, value } => {
-                self.tasks.push(Task::Assign(place));
+            TStmtKind::Assign { place, value, .. } => {
+                self.tasks.push(Task::Assign(id));
                 self.tasks.push(Task::Eval(*value));
                 for (n, step) in place.steps.iter().enumerate().rev() {
                     if let StepKind::Index(index) = step.kind {
@@ -502,15 +555,16 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Match(id));
                 self.tasks.push(Task::Eval(*scrutinee));
             }
-            TStmtKind::Return(None) => self.tasks.push(Task::End),
-            TStmtKind::Return(Some(e)) => {
-                self.tasks.push(Task::Return);
+            TStmtKind::Return { value: None, .. } => self.tasks.push(Task::End),
+            TStmtKind::Return { value: Some(e), .. } => {
+                self.tasks.push(Task::Return(id));
                 self.tasks.push(Task::Eval(*e));
             }
-            TStmtKind::Fail(e) => {
+            TStmtKind::Fail { value, .. } => {
                 self.tasks.push(Task::Fail(id));
-                self.tasks.push(Task::Eval(*e));
+                self.tasks.push(Task::Eval(*value));
             }
+            TStmtKind::Free(paths) => self.free(paths),
             // Only the blocks inside the loop lie above its task.
             TStmtKind::Break => while !matches!(self.tasks.pop(), Some(Task::While(_) | Task::Next { .. })) {},
             TStmtKind::Continue => {
@@ -549,6 +603,9 @@ impl<'a> Machine<'a, '_> {
         self.spend(1)?;
         let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
         self.bind(&arm.pat, &mut value);
+        if !arm.frees.is_empty() {
+            self.tasks.push(Task::Free(&arm.frees));
+        }
         self.tasks.push(Task::Eval(arm.value));
         Ok(())
     }
@@ -646,7 +703,7 @@ impl<'a> Machine<'a, '_> {
     /// The operator and the sides of an example such as `f(1) == 2`.
     fn comparison(&self, example: &Example) -> Option<(BinOp, ExprId, ExprId)> {
         match self.expr(example.expr).kind {
-            TExprKind::Binary { op, lhs, rhs } if example.fails.is_none() && self.expr(example.expr).ty == BOOL && !matches!(op, BinOp::And | BinOp::Or) => {
+            TExprKind::Binary { op, lhs, rhs, .. } if example.fails.is_none() && self.expr(example.expr).ty == BOOL && !matches!(op, BinOp::And | BinOp::Or) => {
                 Some((op, lhs, rhs))
             }
             _ => None,
@@ -689,6 +746,15 @@ impl<'a> Machine<'a, '_> {
             TExprKind::Int(n) => self.values.push(Value::Int(*n, self.origin(e.span))),
             TExprKind::Float(f) => self.values.push(Value::Float(*f, self.origin(e.span))),
             TExprKind::Bool(b) => self.values.push(Value::Bool(*b, self.origin(e.span))),
+            TExprKind::Text(text) => {
+                self.spend_bytes(text.len())?;
+                self.values.push(Value::Text(Chars::new(text.clone()), self.origin(e.span)));
+            }
+            TExprKind::Take(x) => {
+                let TExprKind::Local(l) = self.expr(*x).kind else { unreachable!("only a variable can be taken") };
+                let value = self.take(l);
+                self.values.push(value);
+            }
             TExprKind::Local(_) | TExprKind::Result => return self.load(id),
             TExprKind::Field { .. } | TExprKind::Index { .. } => {
                 self.tasks.push(Task::Load(id));
@@ -731,7 +797,7 @@ impl<'a> Machine<'a, '_> {
                     self.values.push(Value::Unit);
                 }
                 // The length is in the type, so the array is not copied.
-                (Builtin::Len, _) if self.path(args[0]).0 => {
+                (Builtin::Len, _) if self.expr(args[0]).ty != TEXT && self.path(args[0]).0 => {
                     self.tasks.push(Task::Len(id));
                     self.eval_path(args[0]);
                 }
@@ -740,7 +806,7 @@ impl<'a> Machine<'a, '_> {
                     self.tasks.push(Task::Eval(args[0]));
                 }
             },
-            TExprKind::Try(call) => {
+            TExprKind::Try { call, .. } => {
                 self.tasks.push(Task::Try);
                 self.tasks.push(Task::Eval(*call));
             }
@@ -752,7 +818,6 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Select(id));
                 self.tasks.push(Task::Eval(*scrutinee));
             }
-            TExprKind::Text(_) => unreachable!("text is only inside `print`"),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
         Ok(())
@@ -781,23 +846,30 @@ impl<'a> Machine<'a, '_> {
                 },
                 (_, other) => unreachable!("the checker allows no such operand: {other:?}"),
             },
-            TExprKind::Binary { op, lhs, rhs } => {
+            TExprKind::Binary { op, lhs, rhs, .. } => {
                 let b = self.pop();
                 let a = self.pop();
                 return self.binary(id, *op, (*lhs, a), (*rhs, b));
             }
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
                 (Builtin::Print, value) => {
-                    let text = match value {
-                        Value::Int(n, _) => n.to_string(),
-                        Value::Float(f, _) => float_text(f),
-                        Value::Bool(b, _) => b.to_string(),
-                        other => unreachable!("the checker allows no such argument: {other:?}"),
-                    };
-                    self.out.push_str(&text);
+                    match value {
+                        // Costs the same as a literal.
+                        Value::Text(t, _) => {
+                            self.spend(t.as_str().len() as u64 / COPY_PER_STEP)?;
+                            self.out.push_str(t.as_str());
+                        }
+                        other => self.out.push_str(&number_text(&other)),
+                    }
                     self.out.push('\n');
                     Value::Unit
                 }
+                (Builtin::Copy, Value::Text(t, made)) => {
+                    self.spend_bytes(t.as_str().len())?;
+                    Value::Text(Chars::new(t.as_str().to_string()), made)
+                }
+                (Builtin::ToText, value) => Value::Text(Chars::new(number_text(&value)), origin),
+                (Builtin::Len, Value::Text(t, _)) => Value::Int(t.as_str().len() as i64, origin),
                 (Builtin::Len, _) => {
                     self.push_len(id, args[0]);
                     return Ok(());
@@ -837,6 +909,9 @@ impl<'a> Machine<'a, '_> {
         let origin = self.origin(self.expr(id).span);
         let value = match (op, &a.1, &b.1) {
             (BinOp::Eq | BinOp::Ne, x, y) => {
+                if let Value::Text(t, _) = x {
+                    self.spend_bytes(t.as_str().len())?;
+                }
                 self.spend(x.size() / COPY_PER_STEP)?;
                 Value::Bool(x.same(y) == (op == BinOp::Eq), origin)
             }
@@ -933,6 +1008,7 @@ impl<'a> Machine<'a, '_> {
             _ => &self.values[first - 1],
         };
         let found = follow(self.p, id, &from, &mut self.values[first..].iter());
+        debug_assert!(!matches!(found, Value::Unit), "`{}` has no value", self.text(self.expr(id).span));
         // Not `spend`, because `found` still borrows the machine. The check comes
         // before the copy, so a copy never costs more than the limit allows.
         let Some(left) = self.steps.checked_sub(found.size() / COPY_PER_STEP) else {
@@ -1079,11 +1155,21 @@ impl<'a> Machine<'a, '_> {
     }
 }
 
-/// A number or Bool as written, also `-1.5`, which is a negated literal. A report
-/// does not list it, because the source line shows it.
+/// What `print` shows for a number or a Bool.
+fn number_text(value: &Value) -> String {
+    match value {
+        Value::Int(n, _) => n.to_string(),
+        Value::Float(f, _) => float_text(*f),
+        Value::Bool(b, _) => b.to_string(),
+        other => unreachable!("the checker allows no such argument: {other:?}"),
+    }
+}
+
+/// A number, Bool or text as written, also `-1.5`, which is a negated literal. A
+/// report does not list it, because the source line shows it.
 pub(crate) fn is_literal(p: &Program, id: ExprId) -> bool {
     match p.exprs[id as usize].kind {
-        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) => true,
+        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) => true,
         TExprKind::Unary { op: UnOp::Neg, operand } => matches!(p.exprs[operand as usize].kind, TExprKind::Float(_)),
         _ => false,
     }
@@ -1091,11 +1177,7 @@ pub(crate) fn is_literal(p: &Program, id: ExprId) -> bool {
 
 /// Source text on one line, without comments.
 pub(crate) fn source_text(p: &Program, span: Span) -> String {
-    let text = p.text.get(span.start as usize..span.end as usize).unwrap_or("");
-    // No expression that can be part of a report holds a text literal, so `//`
-    // always starts a comment.
-    let lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim());
-    lines.filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    one_line(p.text.get(span.start as usize..span.end as usize).unwrap_or(""))
 }
 
 /// The example as written, without the word `example`.

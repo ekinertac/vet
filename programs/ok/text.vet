@@ -1,0 +1,119 @@
+// Text values: moves, copies, looks, and the ways out of a function that free them.
+
+error NameError {
+  Empty,
+  TooLong { size: Int },
+}
+
+// `read` looks at the text of the caller.
+fn is_short(read name: Text) -> Bool {
+  return len(name) < 5;
+}
+
+fn longer(read a: Text, read b: Text) -> Text
+  ensures len(result) >= len(a) && len(result) >= len(b)
+{
+  if len(a) >= len(b) {
+    return copy(a);
+  }
+  return copy(b);
+}
+
+// `take` owns the text and can give it back.
+fn checked(take name: Text) -> Text
+  errors NameError
+  ensures len(result) > 0 && len(result) <= 6
+{
+  if name == "" {
+    fail NameError.Empty;
+  }
+  if len(name) > 6 {
+    fail NameError.TooLong { size: len(name) };
+  }
+  return take name;
+}
+
+fn first_good(take a: Text, take b: Text) -> Text
+  errors NameError
+{
+  let good = checked(take a) catch {
+    NameError.Empty => checked(take b)?,
+    NameError.TooLong { size } => to_text(size),
+  };
+  return take good;
+}
+
+// The number of digits, counted with texts.
+fn digits(n: Int) -> Int
+  requires n >= 0
+  ensures result == len(to_text(n))
+{
+  var count = 1;
+  var rest = n;
+  while len(to_text(rest)) > 1 {
+    rest = rest / 10;
+    count = count + 1;
+  }
+  return count;
+}
+
+fn choose(take a: Text, take b: Text, first: Bool) -> Text {
+  var chosen = take b;
+  if first {
+    chosen = take a;
+  }
+  return take chosen;
+}
+
+fn label(n: Int) -> Text {
+  return match n % 3 {
+    0 => to_text(n),
+    1 => "one",
+    _ => choose("two", to_text(to_float(n)), n > 0),
+  };
+}
+
+pub fn main()
+  effects Console
+{
+  let name = to_text(1234);
+  print(name);
+  print(is_short(name));
+  print(is_short("a long one"));
+  print(longer(name, "héllo"));
+  print(len("héllo"));
+
+  let moved = take name;
+  let twin = copy(moved);
+  print(moved == twin);
+  print(moved == "1234" && twin != "");
+
+  print(
+    first_good("", take twin) catch {
+      NameError.Empty => "both are empty",
+      NameError.TooLong { size } => to_text(size),
+    },
+  );
+  print(
+    first_good("", "") catch {
+      NameError.Empty => "both are empty",
+      NameError.TooLong { size } => to_text(size),
+    },
+  );
+  print(
+    first_good("much too long", take moved) catch {
+      NameError.Empty => "both are empty",
+      NameError.TooLong { size } => to_text(size),
+    },
+  );
+
+  print(digits(0));
+  print(digits(90210));
+  for n in 0..4 {
+    print(label(n));
+  }
+  print(label(-2));
+  print(to_text(true));
+  print(to_text(0.1));
+  print("a \"quote\" and a \\");
+}

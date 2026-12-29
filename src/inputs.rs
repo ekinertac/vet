@@ -22,7 +22,7 @@
 
 use crate::lexer::Span;
 use crate::typed::*;
-use crate::value::{Value, NOWHERE};
+use crate::value::{Chars, Value, NOWHERE};
 
 fn int(n: i64) -> Value {
     Value::Int(n, NOWHERE)
@@ -34,6 +34,10 @@ fn float(f: f64) -> Value {
 
 fn bool_value(b: bool) -> Value {
     Value::Bool(b, NOWHERE)
+}
+
+fn text(t: String) -> Value {
+    Value::Text(Chars::new(t), NOWHERE)
 }
 
 /// SplitMix64: small, fast, and good for any seed.
@@ -53,7 +57,7 @@ impl Rng {
     }
 
     /// A number from 0 to `n - 1`.
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
@@ -235,8 +239,15 @@ impl<'a> Inputs<'a> {
                 let variant = self.rng.below(variants.len() as u64) as u32;
                 Value::Enum { variant, fields: self.fields(&variants[variant as usize].fields, range) }
             }
-            Ty::Text | Ty::Unit => unreachable!("no parameter has this type"),
+            Ty::Text => text(self.text()),
+            Ty::Unit => unreachable!("no parameter has this type"),
         }
+    }
+
+    /// Few characters, so that equal texts and equal neighbours are common. `é` has two
+    /// bytes, which shows a program that takes bytes for characters.
+    fn text(&mut self) -> String {
+        (0..self.rng.below(9)).map(|_| self.rng.pick(&['a', 'b', ' ', 'é'])).collect()
     }
 
     fn fields(&mut self, fields: &[FieldDef], range: Range) -> Vec<Value> {
@@ -371,7 +382,8 @@ fn zero(p: &Program, ty: TyId) -> Value {
         Ty::Array { elem, len } => Value::Array(vec![zero(p, elem); len as usize]),
         Ty::Struct(s) => Value::Struct(fields(&p.structs[s as usize].fields)),
         Ty::Enum(e) | Ty::Error(e) => Value::Enum { variant: 0, fields: fields(&p.enums[e as usize].variants[0].fields) },
-        Ty::Text | Ty::Unit => Value::Unit,
+        Ty::Text => text(String::new()),
+        Ty::Unit => Value::Unit,
     }
 }
 
@@ -381,6 +393,7 @@ fn is_zero(v: &Value) -> bool {
         // -0.0 is another number: 1.0 / -0.0 is -inf.
         Value::Float(f, _) => f.to_bits() == 0,
         Value::Bool(b, _) => !b,
+        Value::Text(t, _) => t.as_str().is_empty(),
         Value::Enum { variant, .. } if *variant != 0 => false,
         _ => v.parts().iter().all(is_zero),
     }
@@ -482,6 +495,11 @@ impl Shrinker<'_, '_> {
             _ => {}
         }
         if self.attempt(path, zero(self.p, ty)) {
+            return;
+        }
+        if let Value::Text(t, _) = self.at(path) {
+            let mut shorter = t.as_str().to_string();
+            while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, text(shorter.clone())) {}
             return;
         }
         match self.p.types[ty as usize] {
@@ -637,6 +655,9 @@ impl Shrinker<'_, '_> {
 
 const PREFIX: &str = "r1_";
 
+/// The most bytes of one text in a token. `vet check` never makes such a long one.
+const LONGEST_TEXT: u64 = 10_000;
+
 /// FNV-1a, folded to 16 bits.
 fn hash(bytes: &[u8]) -> [u8; 2] {
     let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3));
@@ -701,8 +722,9 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
     }
 }
 
-/// An Int is a zigzag varint, a Float is 01 and 8 bytes, `true` is 01, and an enum
-/// is the number of its variant and then its fields. Any number of zeros in a row
+/// An Int is a zigzag varint, a Float is 01 and 8 bytes, `true` is 01, an enum is the
+/// number of its variant and then its fields, and a text is a varint with the number
+/// of its bytes and then the bytes. The zero of a text is the empty one. Any number of zeros in a row
 /// is 00 and a varint count; no other value begins with 00.
 struct Writer {
     bytes: Vec<u8>,
@@ -747,6 +769,12 @@ impl Writer {
             Value::Bool(b, _) => {
                 if !self.is_zero(!b) {
                     self.bytes.push(1);
+                }
+            }
+            Value::Text(t, _) => {
+                if !self.is_zero(t.as_str().is_empty()) {
+                    self.varint(t.as_str().len() as u64);
+                    self.bytes.extend(t.as_str().bytes());
                 }
             }
             Value::Enum { variant, .. } => {
@@ -898,8 +926,22 @@ impl Reader<'_> {
                 };
                 Value::Enum { variant: variant as u32, fields: self.fields(&v.fields)? }
             }
-            Ty::Text | Ty::Unit => unreachable!("no parameter has this type"),
+            Ty::Text if self.zero()? => text(String::new()),
+            Ty::Text => text(self.text()?),
+            Ty::Unit => unreachable!("no parameter has this type"),
         })
+    }
+
+    fn text(&mut self) -> Result<String, String> {
+        let count = self.varint()?;
+        if count > LONGEST_TEXT {
+            return Err(format!("it holds a text of {count} bytes, and the limit is {LONGEST_TEXT}"));
+        }
+        let mut bytes = vec![];
+        for _ in 0..count {
+            bytes.push(self.byte()?);
+        }
+        String::from_utf8(bytes).map_err(|_| "it holds a text that is not UTF-8".to_string())
     }
 
     fn fields(&mut self, fields: &[FieldDef]) -> Result<Vec<Value>, String> {
@@ -947,11 +989,48 @@ mod tests {
             ("a: E", vec![2], "no variant number 2"),
             ("a: E", huge.to_vec(), "no variant number"),
             ("", vec![1], "more values"),
+            ("read a: Text", vec![2, b'a'], "not complete"),
+            ("read a: Text", vec![1, 0xff], "not UTF-8"),
+            ("read a: Text", vec![1, 0xc3], "not UTF-8"),
+            ("read a: Text", [&[0x91, 0x4e][..], &[b'a'; 10_001]].concat(), "the limit is 10000"),
+            ("read a: Text", huge.to_vec(), "the limit is 10000"),
+            ("read a: Text", vec![1, b'a', b'b'], "more values"),
         ] {
             let e = read(params, &bytes).expect_err(params);
             assert!(e.contains(message), "{params} {bytes:?}: {e}");
         }
         assert!(read("a: Int, b: Int", &run(&[1])).is_ok());
         assert!(matches!(read("a: Int", &huge).as_deref(), Ok([Value::Int(i64::MIN, _)])));
+        assert!(read("read a: Text", &[&[0x90, 0x4e][..], &[b'a'; 10_000]].concat()).is_ok());
+    }
+
+    #[test]
+    fn texts_survive_a_token() {
+        let p = program("read a: Text, n: Int, take b: Text, read c: Text");
+        let args = vec![text("é \0\n".to_string()), int(0), text(String::new()), text("b".repeat(200))];
+        let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
+        assert!(back.len() == 4 && args.iter().zip(&back).all(|(a, b)| a.same(b)), "{back:?}");
+    }
+
+    #[test]
+    fn texts_get_shorter() {
+        let p = program("read a: Text");
+        let has_b = &mut |args: &[Value]| matches!(&args[0], Value::Text(t, _) if t.as_str().contains('b'));
+        let small = shrink(&p, 0, vec![text("a béa".to_string())], has_b);
+        assert!(small[0].same(&text("a b".to_string())), "{small:?}");
+    }
+
+    #[test]
+    fn drawn_texts_have_all_lengths_and_characters() {
+        let p = program("read a: Text");
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        let (mut lengths, mut characters) = ([false; 9], std::collections::BTreeSet::new());
+        for _ in 0..500 {
+            let Value::Text(t, _) = inputs.args(0, Range::Small, false).remove(0) else { panic!() };
+            lengths[t.as_str().chars().count()] = true;
+            characters.extend(t.as_str().chars());
+        }
+        assert_eq!((lengths, characters.into_iter().collect::<String>()), ([true; 9], " abé".to_string()));
     }
 }

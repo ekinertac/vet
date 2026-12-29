@@ -2,7 +2,8 @@
 //
 // Called by: `cli.rs` for `vet run` and `vet build`, and tests.
 // Depends on: `typed.rs` (input), `report.rs` (the fixed text of bug reports),
-// `interp.rs` and `value.rs` for the text of values, `rules.rs` for `children`, and
+// `interp.rs` and `value.rs` for the text of values, `rules.rs` for `children`,
+// `emit_own.rs` for everything that frees or copies owned values, and
 // `runtime/vet_rt.h`, which is copied to the front of the output. The interpreter
 // is the reference: results, output, order and bug reports must be the same.
 //
@@ -11,8 +12,15 @@
 //   without effects: a literal, a temporary `tN`, or a path such as `v0_a.v_b.a[t3]`.
 //   Every operation has its own temporary, because C does not fix the order of
 //   operands, and because deep nesting would break Clang's limit on parentheses.
-// - A path is not copied. This is safe because no Vet expression can change a
-//   variable: only the end of a statement does, and then the path is used up.
+// - A path is not copied, although C reads it later than Vet does. This is safe only if
+//   no later part of the same expression, range or call changes the variable. The one
+//   thing that can is `take`. So a plain value that is still a path must go into a
+//   temporary when a later part takes its variable: rule O10 of
+//   `docs/plan-ownership.md`; `own::changes` finds each `take`. Today only a Text can
+//   be taken, and the only plain value that comes from one is `len(t)`, so it always
+//   goes into a temporary. `own.rs` refuses a call that takes and looks (C018).
+// - `value` of an owned expression returns the place of a value that waits for an
+//   owner, and `look` returns a look at it. `emit_own.rs` explains who frees it.
 // - `into` builds an array, struct or variant directly in the variable that keeps
 //   it. A value can use 1 MiB, and the stack must not hold it twice.
 // - An argument of more than 16 bytes is passed as a pointer. The called function
@@ -56,7 +64,7 @@ const NUMBER: char = '\u{1}';
 /// file name in it appears in bug reports. Without a `main` in the program, the C
 /// text has none.
 pub fn emit_c(p: &Program, src: &Source) -> String {
-    let mut e = Emitter { p, src, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![] };
+    let mut e = Emitter { p, src, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![] };
     let types = e.types();
     let mut prototypes = String::new();
     for ty in 0..p.types.len() as TyId {
@@ -79,8 +87,9 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
     format!("{RUNTIME}\n{types}\n{prototypes}\n{}\n{}{start}", e.data, e.code)
 }
 
-struct Emitter<'a> {
-    p: &'a Program,
+/// The parts that `emit_own.rs` uses are visible to it.
+pub(crate) struct Emitter<'a> {
+    pub(crate) p: &'a Program,
     src: &'a Source,
     /// Constants and report functions, which stand before all functions.
     data: String,
@@ -89,15 +98,25 @@ struct Emitter<'a> {
     /// For new names.
     next: u32,
     /// The function whose code is written now.
-    func: u32,
-    /// The open loops: a number for the label, and whether a `break` uses it.
-    loops: Vec<(u32, bool)>,
+    pub(crate) func: u32,
+    loops: Vec<OpenLoop>,
     /// The locals that a `match` or `catch` in the current contract binds. The
     /// report needs them, so they are declared outside, with a flag `hN` that tells
     /// whether they have a value.
     bound: Vec<LocalId>,
     /// Caller, called function, and the call.
     calls: Vec<(u32, u32, Span)>,
+    /// The owned temporaries that have a value now: type and C place. See `emit_own.rs`.
+    pub(crate) alive: Vec<(TyId, String)>,
+}
+
+struct OpenLoop {
+    /// For the C label behind the loop.
+    label: u32,
+    /// Whether a `break` uses the label.
+    is_used: bool,
+    /// How many temporaries were in `alive` when the body began.
+    alive: usize,
 }
 
 // ---------------------------------------------------------------- C text
@@ -125,7 +144,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// The text and its size, for a `vet_str` or two arguments.
-fn sized(s: &str) -> String {
+pub(crate) fn sized(s: &str) -> String {
     format!("{}, {}", quoted(s), s.len())
 }
 
@@ -160,7 +179,7 @@ fn value_line(name: &str) -> String {
 }
 
 impl<'a> Emitter<'a> {
-    fn line(&mut self, text: &str) {
+    pub(crate) fn line(&mut self, text: &str) {
         for _ in 0..self.indent {
             self.code.push_str("  ");
         }
@@ -184,7 +203,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A new temporary with its value.
-    fn temp(&mut self, ty: TyId, value: &str) -> String {
+    pub(crate) fn temp(&mut self, ty: TyId, value: &str) -> String {
         let name = format!("t{}", self.number());
         let ty = self.type_name(ty);
         self.line(&format!("{ty} {name} = {value};"));
@@ -219,13 +238,16 @@ impl<'a> Emitter<'a> {
             Ty::Int => "int64_t".to_string(),
             Ty::Float => "double".to_string(),
             Ty::Bool => "bool".to_string(),
-            Ty::Unit | Ty::Text => "void".to_string(),
+            Ty::Text => "vet_text".to_string(),
+            Ty::Unit => "void".to_string(),
             Ty::Array { .. } => format!("T{ty}"),
             Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].name),
             Ty::Enum(e) | Ty::Error(e) => format!("T{ty}_{}", self.p.enums[e as usize].name),
         }
     }
 
+    /// True for a type that is passed as it is and has no `eqN` and `showN`: the runtime
+    /// has everything for it.
     fn is_simple(&self, ty: TyId) -> bool {
         matches!(self.p.types[ty as usize], Ty::Int | Ty::Float | Ty::Bool | Ty::Unit | Ty::Text)
     }
@@ -300,8 +322,12 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(out, "typedef struct {{\n{body}}} {};", self.type_name(ty));
     }
 
-    /// A C condition that is true when both values are the same.
+    /// A C condition that is true when both values are the same. An owned value comes
+    /// from `look`.
     fn same(&mut self, ty: TyId, a: &str, b: &str) -> String {
+        if ty == TEXT {
+            return format!("vet_eq_text({a}, {b})");
+        }
         if self.is_simple(ty) {
             return format!("{a} == {b}");
         }
@@ -352,12 +378,14 @@ impl<'a> Emitter<'a> {
     }
 
     /// The statement that writes a value into a bug report. `left` is a C pointer to
-    /// the count of numbers that the text can still show.
+    /// the count of numbers that the text can still show. An owned value comes from
+    /// `look`.
     fn show(&mut self, ty: TyId, value: &str, left: &str) -> String {
         match self.p.types[ty as usize] {
             Ty::Int => format!("vet_err_int({value}); vet_shown({left});"),
             Ty::Float => format!("vet_err_float({value}); vet_shown({left});"),
             Ty::Bool => format!("vet_err_bool({value}); vet_shown({left});"),
+            Ty::Text => format!("vet_err_quoted({value}); vet_shown({left});"),
             _ => format!("show{ty}({}, {left});", self.arg(ty, value)),
         }
     }
@@ -442,13 +470,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// The first two lines of a report in the current function.
-    fn head(&self, code: &'static str, message: String, at: Span) -> String {
+    pub(crate) fn head(&self, code: &'static str, message: String, at: Span) -> String {
         let mut report = Report::error(code, message, at, None);
         report.func = Some(self.p.funcs[self.func as usize].name.clone());
         to_text(&report, self.src)
     }
 
-    fn blame(&self) -> String {
+    pub(crate) fn blame(&self) -> String {
         format!("  blame     {}\n", self.p.funcs[self.func as usize].name)
     }
 
@@ -458,7 +486,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A new site; the result is its address in C. A `NUMBER` in `head` divides it.
-    fn site(&mut self, head: &str, names: [&str; 2], end: &str) -> String {
+    pub(crate) fn site(&mut self, head: &str, names: [&str; 2], end: &str) -> String {
         let name = format!("s{}", self.number());
         let (head, tail) = head.split_once(NUMBER).unwrap_or((head, ""));
         let parts: Vec<String> = [head, tail, names[0], names[1], end].iter().map(|s| format!("{{{}}}", sized(s))).collect();
@@ -516,10 +544,15 @@ impl<'a> Emitter<'a> {
     fn field_path(&mut self, id: ExprId) -> Option<(String, String, Option<LocalId>)> {
         match self.p.exprs[id as usize].kind {
             TExprKind::Local(l) => {
-                let name = self.p.funcs[self.func as usize].locals[l as usize].name.clone();
-                Some((name, self.local(l), self.bound.contains(&l).then_some(l)))
+                let local = &self.p.funcs[self.func as usize].locals[l as usize];
+                let place = if self.p.is_owned(local.ty) { self.look_at_local(l) } else { self.local(l) };
+                Some((local.name.clone(), place, self.bound.contains(&l).then_some(l)))
             }
-            TExprKind::Result => Some(("result".to_string(), "result".to_string(), None)),
+            TExprKind::Result => {
+                let ty = self.p.exprs[id as usize].ty;
+                let place = if self.p.is_owned(ty) { self.look_at(ty, "result") } else { "result".to_string() };
+                Some(("result".to_string(), place, None))
+            }
             TExprKind::Field { base, field } => {
                 let (name, place, local) = self.field_path(base)?;
                 let field = self.field_name(base, field);
@@ -537,6 +570,7 @@ impl<'a> Emitter<'a> {
     /// Checks one contract. The report shows its values, so it gets its own cold
     /// function. For `requires` that function takes the site of the call from `site`.
     fn contract(&mut self, id: ExprId, code: &'static str) {
+        let alive = self.alive.len();
         self.bound.clear();
         bound_locals(self.p, id, &mut self.bound);
         self.open("{");
@@ -559,7 +593,7 @@ impl<'a> Emitter<'a> {
         let (mut params, mut args) = if requires { (vec!["const vet_site *site".to_string()], vec!["site".to_string()]) } else { (vec![], vec![]) };
         let mut body = String::new();
         for (i, (name, ty, place, local)) in paths.iter().enumerate() {
-            params.push(self.param(*ty, &format!("x{i}")));
+            params.push(if self.p.is_owned(*ty) { format!("{} x{i}", self.look_type(*ty)) } else { self.param(*ty, &format!("x{i}")) });
             args.push(self.arg(*ty, place));
             let mut conditions = vec![];
             if let Some(l) = local {
@@ -583,6 +617,7 @@ impl<'a> Emitter<'a> {
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
         let _ = writeln!(self.data, "VET_STOP void {name}({params}) {{\n  vet_bug_begin((vet_str){{{}}});\n{body}  vet_bug_end({end});\n}}", sized(&head));
         self.line(&format!("if (VET_RARE(!{ok})) {name}({});", args.join(", ")));
+        self.free_down_to(alive);
         self.close("}");
         self.bound.clear();
     }
@@ -607,7 +642,10 @@ impl<'a> Emitter<'a> {
 
     fn params(&mut self, f: u32) -> Vec<String> {
         let p = self.p;
-        p.funcs[f as usize].params.iter().enumerate().map(|(i, l)| self.param(l.ty, &format!("v{i}_{}", l.name))).collect()
+        p.funcs[f as usize].params.iter().enumerate().map(|(i, l)| {
+            let name = format!("v{i}_{}", l.name);
+            if p.is_owned(l.ty) && l.hold == Hold::Look { format!("{} {name}", self.look_type(l.ty)) } else { self.param(l.ty, &name) }
+        }).collect()
     }
 
     fn signature(&mut self, f: u32) -> String {
@@ -753,19 +791,28 @@ impl<'a> Emitter<'a> {
 
     fn statement(&mut self, id: StmtId) {
         let p = self.p;
+        let alive = self.alive.len();
         match &p.stmts[id as usize].kind {
             TStmtKind::Let { local, init } => {
                 let ty = self.type_name(p.exprs[*init as usize].ty);
                 let name = self.local(*local);
                 self.line(&format!("{ty} {name};"));
-                self.scoped(|e| e.into(*init, &name));
+                self.scoped(|e| {
+                    e.into(*init, &name);
+                    e.free_down_to(alive);
+                });
             }
-            TStmtKind::Assign { place, value } => self.scoped(|e| e.assign(place, *value)),
+            TStmtKind::Assign { place, value, frees } => self.scoped(|e| {
+                e.assign(place, *value, frees);
+                e.free_down_to(alive);
+            }),
             TStmtKind::Expr(x) => self.scoped(|e| {
                 e.value(*x);
+                e.free_down_to(alive);
             }),
             TStmtKind::If { cond, then, otherwise } => {
                 let cond = self.value(*cond);
+                self.free_down_to(alive);
                 if otherwise.is_empty() && self.add_if(&cond, then) {
                     return;
                 }
@@ -778,46 +825,61 @@ impl<'a> Emitter<'a> {
                 }
                 self.close("}");
             }
-            TStmtKind::While { cond, body } => {
+            TStmtKind::While { cond, body, exit_frees } => {
                 self.open("for (;;) {");
                 let cond = self.value(*cond);
+                self.free_down_to(alive);
                 if cond != "true" {
                     self.line(&format!("if (!{cond}) break;"));
                 }
-                self.loop_body(body);
+                self.loop_body(body, exit_frees);
             }
-            TStmtKind::For { local, start, end, body } => {
+            TStmtKind::For { local, start, end, body, exit_frees } => {
                 let start = self.value(*start);
                 let end = self.value(*end);
                 let (name, last) = (self.local(*local), format!("t{}", self.number()));
                 // `end` can be a variable that the body changes, so the loop has a
                 // copy. The body cannot change `name`.
                 self.open(&format!("for (int64_t {name} = {start}, {last} = {end}; {name} < {last}; {name}++) {{"));
-                self.loop_body(body);
+                self.loop_body(body, exit_frees);
+                self.free_down_to(alive);
             }
             TStmtKind::Match { scrutinee, arms } => {
                 let value = self.value(*scrutinee);
                 let cases: Vec<_> = arms.iter().map(|a| (&a.pat, &a.body)).collect();
                 self.switch(p.exprs[*scrutinee as usize].ty, &value, &cases, |e, body| e.block(body));
+                self.free_down_to(alive);
             }
-            TStmtKind::Return(value) => self.give_result(*value),
-            TStmtKind::Fail(x) => {
+            TStmtKind::Return { value, frees } => {
+                self.give_result(*value, frees);
+                self.alive.truncate(alive);
+            }
+            TStmtKind::Fail { value: x, frees } => {
                 self.open("{");
                 let tag = self.error_tag(p.exprs[*x as usize].ty);
                 let ty = self.result_type(self.func);
                 self.line(&format!("{ty} failed;"));
                 self.line(&format!("failed.tag = {tag};"));
                 self.into(*x, &format!("failed.u.e{}", tag - 1));
+                self.frees(frees);
+                self.free_above(0);
+                self.alive.truncate(alive);
                 self.line("return failed;");
                 self.close("}");
             }
             TStmtKind::Break => {
-                let (label, used) = self.loops.last_mut().expect("the parser allows `break` only in a loop");
-                *used = true;
-                let text = format!("goto end{label};");
-                self.line(&text);
+                let open = self.loops.last_mut().expect("the parser allows `break` only in a loop");
+                open.is_used = true;
+                let (label, alive) = (open.label, open.alive);
+                self.free_above(alive);
+                self.line(&format!("goto end{label};"));
             }
-            TStmtKind::Continue => self.line("continue;"),
+            TStmtKind::Continue => {
+                let alive = self.loops.last().expect("the parser allows `continue` only in a loop").alive;
+                self.free_above(alive);
+                self.line("continue;");
+            }
+            TStmtKind::Free(paths) => self.frees(paths),
         }
     }
 
@@ -834,9 +896,9 @@ impl<'a> Emitter<'a> {
     fn add_if(&mut self, cond: &str, then: &'a [StmtId]) -> bool {
         let p = self.p;
         let [only] = then else { return false };
-        let TStmtKind::Assign { place, value } = &p.stmts[*only as usize].kind else { return false };
+        let TStmtKind::Assign { place, value, .. } = &p.stmts[*only as usize].kind else { return false };
         let sum = &p.exprs[*value as usize];
-        let TExprKind::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs } = &sum.kind else { return false };
+        let TExprKind::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs, .. } = &sum.kind else { return false };
         let same = place.steps.is_empty() && matches!(p.exprs[*lhs as usize].kind, TExprKind::Local(l) if l == place.local);
         let plain = matches!(p.exprs[*rhs as usize].kind, TExprKind::Int(_) | TExprKind::Local(_));
         if sum.ty != INT || !same || !plain {
@@ -853,27 +915,39 @@ impl<'a> Emitter<'a> {
     }
 
     /// The rest of a loop that is open. Closes it.
-    fn loop_body(&mut self, body: &'a [StmtId]) {
+    fn loop_body(&mut self, body: &'a [StmtId], exit_frees: &[OwnPath]) {
         let label = self.number();
-        self.loops.push((label, false));
+        self.loops.push(OpenLoop { label, is_used: false, alive: self.alive.len() });
         self.block(body);
         self.close("}");
-        if let Some((label, true)) = self.loops.pop() {
+        // Only the normal end comes here: a `break` jumps behind it.
+        self.frees(exit_frees);
+        if self.loops.pop().is_some_and(|l| l.is_used) {
             self.line(&format!("end{label}:;"));
         }
     }
 
-    fn give_result(&mut self, value: Option<ExprId>) {
+    /// The result is ready before the first value ends, because it can come from one.
+    fn give_result(&mut self, value: Option<ExprId>, frees: &[OwnPath]) {
         let checks = self.has_ensures();
         let Some(value) = value else {
+            self.frees(frees);
+            self.free_above(0);
             return if checks { self.line("goto finish;") } else { self.give(None) };
         };
         if checks {
-            self.scoped(|e| e.into(value, "result"));
+            self.scoped(|e| {
+                e.into(value, "result");
+                e.frees(frees);
+                e.free_above(0);
+            });
             self.line("goto finish;");
         } else if self.p.funcs[self.func as usize].errors.is_empty() {
             self.scoped(|e| {
                 let v = e.value(value);
+                e.given(&v);
+                e.frees(frees);
+                e.free_above(0);
                 e.line(&format!("return {v};"));
             });
         } else {
@@ -882,6 +956,8 @@ impl<'a> Emitter<'a> {
             self.line(&format!("{ty} done;"));
             self.line("done.tag = 0;");
             self.into(value, "done.u.ok");
+            self.frees(frees);
+            self.free_above(0);
             self.line("return done;");
             self.close("}");
         }
@@ -893,7 +969,8 @@ impl<'a> Emitter<'a> {
         1 + self.p.funcs[self.func as usize].errors.iter().position(|e| *e == id).expect("the checker knows the errors of a function")
     }
 
-    fn assign(&mut self, place: &Place, value: ExprId) {
+    /// `frees` is what is left of the old value.
+    fn assign(&mut self, place: &Place, value: ExprId, frees: &[OwnPath]) {
         let root = &self.p.funcs[self.func as usize].locals[place.local as usize];
         let mut target = self.local(place.local);
         let (mut ty, mut name) = (root.ty, root.name.clone());
@@ -917,7 +994,11 @@ impl<'a> Emitter<'a> {
         if !self.is_simple(ty) && !self.reads(value, place.local) {
             return self.into(value, &target);
         }
+        // An owned value is always finished first: it can read the old one, which ends
+        // then.
         let value = self.value(value);
+        self.given(&value);
+        self.frees(frees);
         // Clang warns about `x = x`.
         if value != target {
             self.line(&format!("{target} = {value};"));
@@ -986,13 +1067,22 @@ impl<'a> Emitter<'a> {
         self.close("}");
     }
 
-    fn catch(&mut self, call: ExprId, arms: &'a [TExprArm], dest: &str) {
+    /// The value of a case. The case is the only code that knows its temporaries.
+    fn arm_value(&mut self, arm: &'a TExprArm, dest: &str) {
+        let alive = self.alive.len();
+        self.into(arm.value, dest);
+        self.frees(&arm.frees);
+        self.free_down_to(alive);
+    }
+
+    fn catch(&mut self, call: ExprId, arms: &'a [TExprArm], frees: &[OwnPath], dest: &str) {
         let (result, f) = self.failing_call(call);
         let p = self.p;
         self.open(&format!("if ({result}.tag == 0) {{"));
         if !dest.is_empty() {
             self.line(&format!("{dest} = {result}.u.ok;"));
         }
+        self.frees(frees);
         self.close("} else {");
         self.indent += 1;
         // The tag of the result names the error type and the tag of the error names
@@ -1008,7 +1098,7 @@ impl<'a> Emitter<'a> {
                 _ => (0, String::new()),
             };
             let case = if i + 1 == arms.len() { "default".to_string() } else { format!("case {key}ULL") };
-            self.arm(&case, &a.pat, &place, a.value, &|e: &mut Self, v| e.into(v, dest));
+            self.arm(&case, &a.pat, &place, a, &|e: &mut Self, a| e.arm_value(a, dest));
         }
         self.close("}");
         self.close("}");
@@ -1016,7 +1106,7 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ expressions
 
-    fn local(&mut self, l: LocalId) -> String {
+    pub(crate) fn local(&mut self, l: LocalId) -> String {
         let func = &self.p.funcs[self.func as usize];
         let local = &func.locals[l as usize];
         let name = format!("v{l}_{}", local.name);
@@ -1028,13 +1118,23 @@ impl<'a> Emitter<'a> {
     fn call(&mut self, id: ExprId) -> (String, u32) {
         let p = self.p;
         let TExprKind::Call { func, args } = &p.exprs[id as usize].kind else { unreachable!("only a call") };
+        let f = &p.funcs[*func as usize];
         let mut given: Vec<String> = vec![];
-        for a in args {
+        for (a, l) in args.iter().zip(&f.params) {
+            if p.is_owned(l.ty) && l.hold == Hold::Look {
+                given.push(self.look(*a));
+                continue;
+            }
             let value = self.value(*a);
-            given.push(self.arg(p.exprs[*a as usize].ty, &value));
+            given.push(self.arg(l.ty, &value));
+        }
+        // Only now: until the last argument is ready, a `?` must free the others.
+        for (value, l) in given.iter().zip(&f.params) {
+            if p.is_owned(l.ty) && l.hold == Hold::Own {
+                self.given(value);
+            }
         }
         self.calls.push((self.func, *func, self.span(id)));
-        let f = &p.funcs[*func as usize];
         let call = format!("v_{}({})", f.name, given.join(", "));
         if self.has_requires(*func) {
             let site = self.call_site(self.span(id));
@@ -1054,7 +1154,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `call?`: an error leaves the current function.
-    fn try_call(&mut self, call: ExprId) -> String {
+    fn try_call(&mut self, call: ExprId, frees: &[OwnPath]) -> String {
         let p = self.p;
         let (result, f) = self.failing_call(call);
         let errors = &p.funcs[f as usize].errors;
@@ -1068,14 +1168,25 @@ impl<'a> Emitter<'a> {
             self.line(&format!("{case}: failed.tag = {tag}; failed.u.e{} = {result}.u.e{i}; break;", tag - 1));
         }
         self.close("}");
+        self.frees(frees);
+        self.free_above(0);
         self.line("return failed;");
         self.close("}");
-        if p.exprs[call as usize].ty == UNIT { String::new() } else { format!("{result}.u.ok") }
+        let ty = p.exprs[call as usize].ty;
+        if ty == UNIT {
+            return String::new();
+        }
+        let ok = format!("{result}.u.ok");
+        if p.is_owned(ty) {
+            self.alive.push((ty, ok.clone()));
+        }
+        ok
     }
 
     /// Writes the code that computes the expression, and returns C text for its
-    /// value: see the top of this file. Empty for a call without a result.
-    fn value(&mut self, id: ExprId) -> String {
+    /// value: see the top of this file. Empty for a call without a result. An owned
+    /// value is then in `alive`, until `given` says that something keeps it.
+    pub(crate) fn value(&mut self, id: ExprId) -> String {
         let p = self.p;
         let e = &p.exprs[id as usize];
         match &e.kind {
@@ -1104,7 +1215,17 @@ impl<'a> Emitter<'a> {
                 let ty = self.type_name(e.ty);
                 self.line(&format!("{ty} {name};"));
                 self.into(id, &name);
+                if p.is_owned(e.ty) {
+                    self.alive.push((e.ty, name.clone()));
+                }
                 name
+            }
+            TExprKind::Text(text) => format!("vet_literal({})", sized(text)),
+            // The variable keeps its bytes in C, but `own.rs` lets nothing use it now.
+            TExprKind::Take(x) => {
+                let place = self.value(*x);
+                self.alive.push((e.ty, place.clone()));
+                place
             }
             TExprKind::Unary { op, operand } => {
                 let v = self.value(*operand);
@@ -1117,18 +1238,27 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            TExprKind::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs } => {
+            TExprKind::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs, frees } => {
                 let left = self.value(*lhs);
                 let result = self.temp(BOOL, &left);
                 self.open(&format!("if ({}{result}) {{", if *op == BinOp::And { "" } else { "!" }));
+                let alive = self.alive.len();
                 let right = self.value(*rhs);
                 self.line(&format!("{result} = {right};"));
+                // The other way never made these.
+                self.free_down_to(alive);
+                if !frees.is_empty() {
+                    self.close("} else {");
+                    self.indent += 1;
+                    self.frees(frees);
+                }
                 self.close("}");
                 result
             }
-            TExprKind::Binary { op, lhs, rhs } => {
-                let a = self.value(*lhs);
-                let b = self.value(*rhs);
+            TExprKind::Binary { op, lhs, rhs, .. } => {
+                let looks = p.is_owned(p.exprs[*lhs as usize].ty);
+                let a = if looks { self.look(*lhs) } else { self.value(*lhs) };
+                let b = if looks { self.look(*rhs) } else { self.value(*rhs) };
                 self.binary(id, *op, (*lhs, &a), (*rhs, &b))
             }
             TExprKind::Call { .. } => {
@@ -1137,21 +1267,32 @@ impl<'a> Emitter<'a> {
                     self.line(&format!("{call};"));
                     return String::new();
                 }
-                self.temp(e.ty, &call)
+                if p.is_owned(e.ty) { self.owned_temp(e.ty, &call) } else { self.temp(e.ty, &call) }
             }
-            TExprKind::Try(call) => self.try_call(*call),
+            TExprKind::Try { call, frees } => self.try_call(*call, frees),
             TExprKind::Builtin { func, args } => {
-                if let TExprKind::Text(text) = &p.exprs[args[0] as usize].kind {
+                if let (Builtin::Print, TExprKind::Text(text)) = (func, &p.exprs[args[0] as usize].kind) {
                     self.line(&format!("vet_print_text({});", sized(&format!("{text}\n"))));
                     return String::new();
                 }
-                let v = self.value(args[0]);
                 let ty = p.exprs[args[0] as usize].ty;
+                let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
+                    Builtin::Copy => {
+                        let copy = self.copy_value(ty, &v, e.span);
+                        self.owned_temp(ty, &copy)
+                    }
+                    Builtin::ToText => {
+                        let text = self.to_text(ty, &v, e.span);
+                        self.owned_temp(TEXT, &text)
+                    }
+                    // Never a path, see the top of this file.
+                    Builtin::Len if ty == TEXT => self.temp(INT, &format!("vet_len_text({v})")),
                     Builtin::Print => {
                         let name = match ty {
                             INT => "int",
                             FLOAT => "float",
+                            TEXT => "str",
                             _ => "bool",
                         };
                         self.line(&format!("vet_print_{name}({v});"));
@@ -1171,7 +1312,6 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            TExprKind::Text(_) => unreachable!("text is only inside `print`"),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
     }
@@ -1243,10 +1383,10 @@ impl<'a> Emitter<'a> {
             }
             TExprKind::Match { scrutinee, arms } => {
                 let value = self.value(*scrutinee);
-                let cases: Vec<_> = arms.iter().map(|a| (&a.pat, a.value)).collect();
-                self.switch(p.exprs[*scrutinee as usize].ty, &value, &cases, |e, v| e.into(v, dest));
+                let cases: Vec<_> = arms.iter().map(|a| (&a.pat, a)).collect();
+                self.switch(p.exprs[*scrutinee as usize].ty, &value, &cases, |e, a| e.arm_value(a, dest));
             }
-            TExprKind::Catch { call, arms } => self.catch(*call, arms, dest),
+            TExprKind::Catch { call, arms, frees } => self.catch(*call, arms, frees, dest),
             // Without a temporary, because the result can be large.
             TExprKind::Call { .. } if e.ty != UNIT => {
                 let call = self.call(id).0;
@@ -1256,6 +1396,7 @@ impl<'a> Emitter<'a> {
                 let value = self.value(id);
                 if !dest.is_empty() {
                     self.line(&format!("{dest} = {value};"));
+                    self.given(&value);
                 }
             }
         }

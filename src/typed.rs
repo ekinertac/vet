@@ -2,7 +2,7 @@
 // interpreter and the C emitter run this tree and nothing else, so it holds
 // indexes for execution, and names and spans for reports.
 //
-// Built by: `types.rs`. Checked by: `rules.rs`. Read by: the interpreter
+// Built by: `types.rs`. Checked by: `rules.rs` and `own.rs`. Read by: the interpreter
 // (Task 5), the input generator (Task 6) and the C emitter (Task 8).
 // Depends on: `lexer.rs` for `Span`, `ast.rs` for the operators.
 //
@@ -19,6 +19,10 @@
 //   order for this reason, each with its field number. An assignment evaluates
 //   and range-checks each index of its place from left to right, then
 //   evaluates the value, then stores.
+// - Each owned value (`Program::owned`) has one owner at each point. `own.rs` checks
+//   that and then writes into the tree where values are freed: `TStmtKind::Free`,
+//   `frees` and `exit_frees`. Both engines only follow these lists. A program
+//   without owned values has none of them.
 // - An integer literal with a minus sign is one `Int` node. So the lowest Int
 //   needs no negation, which would overflow.
 
@@ -46,7 +50,7 @@ pub enum Ty {
     Int,
     Float,
     Bool,
-    /// Only literals, and only directly inside `print`.
+    /// Owned. Not yet inside other types.
     Text,
     /// The result of a function without `->`. No local, field or argument has it.
     Unit,
@@ -65,6 +69,8 @@ pub struct Program {
     pub types: Vec<Ty>,
     /// The bytes of a value of each type in a native program, by `TyId`.
     pub sizes: Vec<u64>,
+    /// Whether a value of the type has memory of its own, by `TyId`. See `is_owned`.
+    pub owned: Vec<bool>,
     pub structs: Vec<StructDef>,
     /// Enums and errors.
     pub enums: Vec<EnumDef>,
@@ -119,6 +125,28 @@ pub struct Local {
     pub ty: TyId,
     /// True only for `var`.
     pub is_var: bool,
+    pub hold: Hold,
+}
+
+/// What a function may do with the value of a local. It matters only for owned types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The function owns the value: a `let`, a `var` or a `take` parameter. Also each
+    /// parameter with a plain type, which is a copy.
+    Own,
+    /// The value belongs to another variable: a `read` parameter, or a name of a loop
+    /// or a pattern.
+    Look,
+    /// An `edit` parameter.
+    Edit,
+}
+
+/// A variable, or a part of it, that a function owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnPath {
+    pub local: LocalId,
+    /// The fields after the variable. Always empty until structs can be owned.
+    pub fields: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,24 +202,32 @@ pub struct TStmt {
     pub span: Span,
 }
 
+/// Each `frees` holds what `own.rs` found: the values that end at this place.
 #[derive(Clone, Debug)]
 pub enum TStmtKind {
     /// `let` and `var`.
     Let { local: LocalId, init: ExprId },
-    Assign { place: Place, value: ExprId },
+    /// `frees` is what is left of the old value. It goes after the new value is made
+    /// and before it is stored.
+    Assign { place: Place, value: ExprId, frees: Vec<OwnPath> },
     /// A call, maybe with `Try` or `Catch`. The result is dropped.
     Expr(ExprId),
     /// `otherwise` is empty without `else`. `else if` is one nested `If`.
     If { cond: ExprId, then: Vec<StmtId>, otherwise: Vec<StmtId> },
-    While { cond: ExprId, body: Vec<StmtId> },
+    /// `exit_frees` belongs to the normal end of the loop. A `break` jumps behind it
+    /// and has its own `Free` before it.
+    While { cond: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     /// `start` and `end` are evaluated once. `end` is not included.
-    For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId> },
+    For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
-    Return(Option<ExprId>),
+    /// `frees` goes after the value is made, as in `Fail`.
+    Return { value: Option<ExprId>, frees: Vec<OwnPath> },
     /// The expression has an error type that the function declares.
-    Fail(ExprId),
+    Fail { value: ExprId, frees: Vec<OwnPath> },
     Break,
     Continue,
+    /// Not written in the source: ends the life of these values.
+    Free(Vec<OwnPath>),
 }
 
 /// The target of an assignment: a `var`, then fields and elements of it.
@@ -235,13 +271,18 @@ pub struct TExpr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
-    /// One `Int`, `Float`, `Bool` or text literal. Needs the Console effect.
+    /// One `Int`, `Float`, `Bool` or `Text`. Needs the Console effect.
     Print,
-    /// The length of an array. The argument is still evaluated.
+    /// The elements of an array or the bytes of a text. The argument is still
+    /// evaluated.
     Len,
     Sqrt,
     ToFloat,
     ToInt,
+    /// A second value from an owned one.
+    Copy,
+    /// The text that `print` shows for an `Int`, a `Float` or a `Bool`.
+    ToText,
 }
 
 #[derive(Clone, Debug)]
@@ -262,17 +303,21 @@ pub enum TExprKind {
     Variant { id: u32, variant: u32, fields: Vec<FieldValue> },
     Unary { op: UnOp, operand: ExprId },
     /// Both sides have the same type. `&&` and `||` skip the right side when
-    /// the left side decides.
-    Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
+    /// the left side decides. `frees` is for the way that skips: what the right side
+    /// takes is gone after both ways.
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId, frees: Vec<OwnPath> },
     /// `base` is a struct.
     Field { base: ExprId, field: u32 },
     Index { base: ExprId, index: ExprId },
     Call { func: u32, args: Vec<ExprId> },
     Builtin { func: Builtin, args: Vec<ExprId> },
-    /// `call?`. The operand is always a `Call`.
-    Try(ExprId),
-    /// `call` is always a `Call`. The arms cover all its errors.
-    Catch { call: ExprId, arms: Vec<TExprArm> },
+    /// `take x`: the value moves out of the variable. The operand is a `Local`.
+    Take(ExprId),
+    /// `call?`. The operand is always a `Call`. `frees` is for the error.
+    Try { call: ExprId, frees: Vec<OwnPath> },
+    /// `call` is always a `Call`. The arms cover all its errors. `frees` is for the
+    /// call that does not fail: what an arm takes is gone after all ways.
+    Catch { call: ExprId, arms: Vec<TExprArm>, frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TExprArm> },
     /// An expression with a mistake that has its report. Holds the checked
     /// parts, so the rules still see the calls inside. Never in a program that
@@ -291,6 +336,8 @@ pub struct TExprArm {
     pub pat: TPattern,
     pub value: ExprId,
     pub span: Span,
+    /// After the value is made.
+    pub frees: Vec<OwnPath>,
 }
 
 /// Arms are tried in order, and at most one of them matches a given value
@@ -319,6 +366,12 @@ pub struct Bind {
 }
 
 impl Program {
+    /// Whether a value of this type has memory of its own, so that it is moved or
+    /// looked at and never copied silently. False for `UNKNOWN`.
+    pub fn is_owned(&self, ty: TyId) -> bool {
+        self.owned.get(ty as usize).is_some_and(|o| *o)
+    }
+
     /// The type as written in source, for messages.
     pub fn type_name(&self, ty: TyId) -> String {
         match self.types.get(ty as usize) {

@@ -26,7 +26,7 @@ use vet::inputs::{draw, Range, Rng};
 use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::native::build_with;
-use vet::typed::{Program, Ty, TyId, BOOL, FLOAT, INT, UNIT};
+use vet::typed::{Program, Ty, TyId, BOOL, FLOAT, INT, TEXT, UNIT};
 use vet::value::{float_text, Value};
 
 // ---------------------------------------------------------------- helpers
@@ -66,6 +66,8 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
     match (v, p.types[ty as usize]) {
         (Value::Int(n, _), _) => n.to_string(),
         (Value::Bool(b, _), _) => b.to_string(),
+        // `draw` makes no character that needs an escape.
+        (Value::Text(t, _), _) => format!("\"{}\"", t.as_str()),
         // `{}` never writes an exponent.
         (Value::Float(f, _), _) => {
             let t = f.to_string();
@@ -90,7 +92,7 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
 fn show(ty: TyId, value: &str) -> String {
     match ty {
         UNIT => "print(\"done\");".to_string(),
-        INT | FLOAT | BOOL => format!("print({value});"),
+        INT | FLOAT | BOOL | TEXT => format!("print({value});"),
         _ => format!("show_{ty}({value});"),
     }
 }
@@ -171,7 +173,11 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
             }
             let range = if round % 4 == 3 { Range::Full } else { Range::Small };
             let args: Vec<Value> = f.params.iter().map(|l| draw(&p, l.ty, range, &mut rng)).collect();
-            let given: Vec<String> = f.params.iter().zip(&args).map(|(l, v)| literal(&p, l.ty, v)).collect();
+            // A copy owns memory, and a literal does not: only then a lost text counts.
+            let given: Vec<String> = f.params.iter().zip(&args).map(|(l, v)| {
+                let value = literal(&p, l.ty, v);
+                if l.ty == TEXT { format!("copy({value})") } else { value }
+            }).collect();
             // Native code has no step limit, so an endless call must not get into it.
             match call(&stripped, i as u32, args, &Limits { steps: STEPS, depth: MAX_DEPTH }, &mut String::new()) {
                 Outcome::NotFinished => continue,

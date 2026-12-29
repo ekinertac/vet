@@ -8,6 +8,7 @@ pub mod ast;
 pub mod parser;
 
 mod builtins;
+mod own;
 pub mod rules;
 pub mod typed;
 pub mod types;
@@ -19,6 +20,7 @@ pub mod value;
 pub mod verify;
 
 pub mod emit_c;
+mod emit_own;
 pub mod native;
 
 pub mod cli;

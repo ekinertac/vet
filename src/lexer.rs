@@ -25,7 +25,7 @@
 
 use crate::report::Report;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -41,6 +41,43 @@ pub struct Source {
 /// formatter, which asks for every token, uses the table of `Ast::line_of`.
 pub fn line_of(text: &str, offset: u32) -> u32 {
     text.as_bytes()[..offset as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1
+}
+
+/// A piece of source that starts and ends with whole tokens, on one line and without
+/// comments, for a report.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let code = line[..comment_start(line.as_bytes())].trim();
+        if !code.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(code);
+        }
+    }
+    out
+}
+
+/// Where the `//` of a line begins, or the end of the line. A `//` inside a text or
+/// character literal is no comment. A literal never goes over a line end.
+fn comment_start(line: &[u8]) -> usize {
+    let mut quote = 0;
+    let mut i = 0;
+    while i < line.len() {
+        let b = line[i];
+        if quote != 0 && b == b'\\' {
+            i += 1;
+        } else if b == quote {
+            quote = 0;
+        } else if quote == 0 && (b == b'"' || b == b'\'') {
+            quote = b;
+        } else if quote == 0 && line[i..].starts_with(b"//") {
+            return i;
+        }
+        i += 1;
+    }
+    line.len()
 }
 
 /// Some editors on Windows write this at the start of a UTF-8 file.

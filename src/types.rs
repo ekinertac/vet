@@ -1,13 +1,13 @@
 // Type checker: resolves every name and type of a syntax tree and builds the
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015,
-// and C001 for the two syntax rules that need context (`break` outside a loop,
+// C021 for a parameter with a wrong or missing mode, and C001 for the two syntax rules that need context (`break` outside a loop,
 // empty braces on a plain variant) and for each form that the parser and the
 // formatter already know, but no later stage (`not_yet`).
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
-// (names and calls of the built-in functions), and `rules.rs`, which it runs on the
-// result for C004 to C008 and C011.
+// (names and calls of the built-in functions), and two passes that it runs on the
+// result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who owns each value.
 //
 // Constraints:
 // - Two passes: all declarations first, then contracts and bodies, so the order
@@ -26,7 +26,8 @@
 use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::float_text;
-use crate::lexer::Span;
+use crate::lexer::{one_line, Span};
+use crate::own::check_owned;
 use crate::report::Report;
 use crate::rules::check_rules;
 use crate::typed::{self, *};
@@ -108,6 +109,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         ast,
         p: Program {
             types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit],
+            owned: vec![false, false, false, true, false],
             text: ast.text.clone(),
             ..Program::default()
         },
@@ -130,8 +132,10 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     c.declare_signatures();
     c.check_functions();
     c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).map_or(0, |l| l.size)).collect();
-    let Checker { p, mut reports, .. } = c;
+    let Checker { mut p, mut reports, .. } = c;
     reports.extend(check_rules(&p));
+    // The last pass, because it writes into the tree where values are freed.
+    reports.extend(check_owned(&mut p));
     if reports.is_empty() {
         debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN && !matches!(e.kind, TExprKind::Hole(_))), "a hole without a report");
         debug_assert!(p.funcs.iter().all(|f| f.locals.iter().all(|l| l.ty != UNKNOWN)), "an untyped local without a report");
@@ -180,6 +184,7 @@ fn foreign_type(name: &str) -> Option<&'static str> {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "long" | "integer" | "Integer" => Some("Int"),
         "f32" | "f64" | "double" | "Double" => Some("Float"),
         "boolean" | "Boolean" => Some("Bool"),
+        "str" | "string" | "String" => Some("Text"),
         _ => None,
     }
 }
@@ -224,7 +229,7 @@ impl<'a> Checker<'a> {
             Some(t) => Some(format!("write `{t}`")),
             None => {
                 let own = self.p.structs.iter().map(|s| s.name.as_str()).chain(self.p.enums.iter().map(|e| e.name.as_str()));
-                similar(name, ["Int", "Float", "Bool"].into_iter().chain(own))
+                similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(own))
             }
         };
         self.unknown(format!("type {name}"), format!("unknown type `{name}`"), at, fix);
@@ -286,6 +291,10 @@ impl<'a> Checker<'a> {
         let mut funcs = 0;
         for item in &self.ast.items {
             let ty = self.p.types.len() as TyId;
+            if !matches!(item, Item::Fn(_)) {
+                // `fields` refuses each field that would make the type owned.
+                self.p.owned.push(false);
+            }
             match item {
                 Item::Struct(s) => {
                     let id = self.p.structs.len() as u32;
@@ -331,7 +340,20 @@ impl<'a> Checker<'a> {
 
     fn fields(&mut self, fields: &'a [FieldDecl]) -> Vec<FieldDef> {
         self.unique(fields.iter().map(|f| &f.name), "field");
-        fields.iter().map(|f| FieldDef { name: f.name.name.clone(), span: f.span, ty: self.resolve(f.ty) }).collect()
+        fields.iter().map(|f| {
+            let ty = self.resolve(f.ty);
+            FieldDef { name: f.name.name.clone(), span: f.span, ty: self.plain_part(ty, f.span) }
+        }).collect()
+    }
+
+    /// The type of a field or an element. `UNKNOWN` for an owned one, because no later
+    /// stage can free a part of a value yet.
+    fn plain_part(&mut self, ty: TyId, at: Span) -> TyId {
+        if !self.p.is_owned(ty) {
+            return ty;
+        }
+        self.not_yet("`Text` inside other types", at);
+        UNKNOWN
     }
 
     /// The type that is written at `id`. Does not check its size, because the
@@ -345,10 +367,7 @@ impl<'a> Checker<'a> {
                     "Int" => INT,
                     "Float" => FLOAT,
                     "Bool" => BOOL,
-                    "Text" => {
-                        self.report("C003", "`Text` cannot be stored or passed: a text is only written directly inside `print`".to_string(), t.span, None);
-                        UNKNOWN
-                    }
+                    "Text" => TEXT,
                     "List" | "Option" => {
                         self.not_yet(if n == "List" { "lists" } else { "`Option`" }, t.span);
                         UNKNOWN
@@ -391,6 +410,7 @@ impl<'a> Checker<'a> {
     /// least one byte, so a length over `MAX_SIZE` is always too large, and
     /// each accepted length fits a u32.
     fn array(&mut self, elem: TyId, len: u64, at: Span) -> TyId {
+        let elem = self.plain_part(elem, at);
         if elem == UNKNOWN {
             return UNKNOWN;
         }
@@ -405,6 +425,7 @@ impl<'a> Checker<'a> {
         }
         let t = self.p.types.len() as TyId;
         self.p.types.push(Ty::Array { elem, len: len as u32 });
+        self.p.owned.push(self.p.is_owned(elem));
         self.arrays.insert(key, t);
         t
     }
@@ -431,7 +452,9 @@ impl<'a> Checker<'a> {
         match self.p.types.get(ty as usize)? {
             Ty::Int | Ty::Float => Some(Layout { size: 8, align: 8, levels: 1 }),
             Ty::Bool => Some(Layout { size: 1, align: 1, levels: 1 }),
-            Ty::Text | Ty::Unit => None,
+            // `vet_text`: a pointer and two numbers.
+            Ty::Text => Some(Layout { size: 24, align: 8, levels: 1 }),
+            Ty::Unit => None,
             Ty::Array { elem, len } => {
                 let e = self.layout(*elem)?;
                 Some(Layout { size: e.size.saturating_mul(*len as u64), align: e.align, levels: e.levels + 1 })
@@ -588,11 +611,8 @@ impl<'a> Checker<'a> {
             self.func_name = Some(f.name.name.clone());
             let mut params = vec![];
             for p in &f.params {
-                if p.mode != Mode::None {
-                    self.not_yet(&format!("`{}` parameters", p.mode.word()), p.span);
-                }
                 let ty = self.written(p.ty);
-                params.push(Local { name: p.name.name.clone(), span: p.name.span, ty, is_var: false });
+                params.push(self.param(p, ty));
             }
             let mut func = Func {
                 name: f.name.name.clone(),
@@ -641,6 +661,32 @@ impl<'a> Checker<'a> {
             self.p.funcs.push(func);
         }
         self.func_name = None;
+    }
+
+    /// Checks the mode of a parameter.
+    fn param(&mut self, p: &Param, mut ty: TyId) -> Local {
+        let (name, word) = (&p.name.name, p.mode.word());
+        let is_owned = self.p.is_owned(ty);
+        let hold = match p.mode {
+            Mode::Edit => {
+                self.not_yet("`edit` parameters", p.span);
+                Hold::Edit
+            }
+            Mode::None if is_owned => {
+                let fix = format!("write `read {name}: ..` to look, `edit` to change it, or `take` to own it");
+                self.report("C021", format!("the owned parameter `{name}` needs a mode"), p.span, Some(fix));
+                // Each use and each call would depend on the word that is missing.
+                ty = UNKNOWN;
+                Hold::Own
+            }
+            Mode::Read | Mode::Take if !is_owned && ty != UNKNOWN => {
+                self.report("C021", format!("`{name}` is plain, so it is copied"), p.span, Some(format!("remove `{word}`")));
+                Hold::Own
+            }
+            Mode::Read => Hold::Look,
+            Mode::None | Mode::Take => Hold::Own,
+        };
+        Local { name: name.clone(), span: p.name.span, ty, is_var: false, hold }
     }
 
     /// A type in a signature, with its size checked.
@@ -695,7 +741,7 @@ impl<'a> Checker<'a> {
             self.c009.clear();
             self.loops = 0;
             for (n, p) in f.params.iter().enumerate() {
-                let ty = self.p.funcs[i].params[n].ty;
+                let Local { ty, hold, .. } = self.p.funcs[i].params[n];
                 let reserved = match p.name.name.as_str() {
                     "result" => Some("`result` is the returned value in `ensures`, so a parameter cannot have this name"),
                     "old" => Some("`old` is reserved for contracts, so a parameter cannot have this name"),
@@ -706,7 +752,7 @@ impl<'a> Checker<'a> {
                 }
                 // Not C009 for an assignment to an `edit` parameter: its form is refused,
                 // and the advice to copy it would be wrong.
-                self.add_local(&p.name, ty, p.mode == Mode::Edit, "choose another name");
+                self.add_local(&p.name, ty, p.mode == Mode::Edit, hold, "choose another name");
             }
             for clause in &f.clauses {
                 match clause {
@@ -764,7 +810,7 @@ impl<'a> Checker<'a> {
 
     /// Declares a local. It exists also after a C010, so its uses are checked
     /// against the declaration that the writer sees last.
-    fn add_local(&mut self, name: &Ident, ty: TyId, is_var: bool, fix: &str) -> LocalId {
+    fn add_local(&mut self, name: &Ident, ty: TyId, is_var: bool, hold: Hold, fix: &str) -> LocalId {
         let taken = match self.lookup(&name.name) {
             Some(l) => {
                 let line = self.ast.line_of(self.locals[l as usize].span.start);
@@ -778,7 +824,7 @@ impl<'a> Checker<'a> {
             self.report("C010", message, name.span, Some(fix.to_string()));
         }
         let id = self.locals.len() as LocalId;
-        self.locals.push(Local { name: name.name.clone(), span: name.span, ty, is_var });
+        self.locals.push(Local { name: name.name.clone(), span: name.span, ty, is_var, hold });
         self.scope.push(id);
         id
     }
@@ -820,7 +866,7 @@ impl<'a> Checker<'a> {
                     Some(l) if self.is_let(l) => format!("choose another name, or declare the first `{0}` with `var` and write `{0} = ..`", name.name),
                     _ => "choose another name".to_string(),
                 };
-                TStmtKind::Let { local: self.add_local(name, ty, *is_var, &fix), init }
+                TStmtKind::Let { local: self.add_local(name, ty, *is_var, Hold::Own, &fix), init }
             }
             StmtKind::Assign { target, value } => {
                 let mut inside = vec![];
@@ -829,7 +875,7 @@ impl<'a> Checker<'a> {
                 match place {
                     Some((place, want)) => {
                         self.expect(*value, got, want);
-                        TStmtKind::Assign { place, value: v }
+                        TStmtKind::Assign { place, value: v, frees: vec![] }
                     }
                     None => {
                         inside.push(v);
@@ -848,17 +894,17 @@ impl<'a> Checker<'a> {
                 };
                 TStmtKind::If { cond, then, otherwise }
             }
-            StmtKind::While { cond, body } => TStmtKind::While { cond: self.condition(*cond), body: self.loop_body(body) },
+            StmtKind::While { cond, body } => TStmtKind::While { cond: self.condition(*cond), body: self.loop_body(body), exit_frees: vec![] },
             StmtKind::For { var, start, end, body } => {
                 let (first, a) = self.value(*start);
                 self.expect(*start, a, INT);
                 let (last, b) = self.value(*end);
                 self.expect(*end, b, INT);
                 let mark = self.scope.len();
-                let local = self.add_local(var, INT, false, "choose another name");
+                let local = self.add_local(var, INT, false, Hold::Look, "choose another name");
                 let body = self.loop_body(body);
                 self.scope.truncate(mark);
-                TStmtKind::For { local, start: first, end: last, body }
+                TStmtKind::For { local, start: first, end: last, body, exit_frees: vec![] }
             }
             StmtKind::ForEach { var, items, body } => {
                 self.not_yet("`for` over elements", s.span);
@@ -867,10 +913,10 @@ impl<'a> Checker<'a> {
                 let start = self.hole(INT, s.span, vec![items]);
                 let end = self.hole(INT, s.span, vec![]);
                 let mark = self.scope.len();
-                let local = self.add_local(var, UNKNOWN, false, "choose another name");
+                let local = self.add_local(var, UNKNOWN, false, Hold::Look, "choose another name");
                 let body = self.loop_body(body);
                 self.scope.truncate(mark);
-                TStmtKind::For { local, start, end, body }
+                TStmtKind::For { local, start, end, body, exit_frees: vec![] }
             }
             StmtKind::Match { scrutinee, arms } => {
                 let (value, ty) = self.scrutinee(*scrutinee);
@@ -885,7 +931,7 @@ impl<'a> Checker<'a> {
                 }
                 TStmtKind::Match { scrutinee: value, arms: out }
             }
-            StmtKind::Return(value) => TStmtKind::Return(self.returned(*value, s.span)),
+            StmtKind::Return(value) => TStmtKind::Return { value: self.returned(*value, s.span), frees: vec![] },
             StmtKind::Fail(e) => {
                 let (v, ty) = self.value(*e);
                 if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
@@ -893,7 +939,7 @@ impl<'a> Checker<'a> {
                     let fix = matches!(self.p.types[ty as usize], Ty::Enum(_)).then(|| format!("declare `{name}` with `error` and not with `enum`"));
                     self.report("C003", format!("`fail` needs an error, found `{name}`"), self.span(*e), fix);
                 }
-                TStmtKind::Fail(v)
+                TStmtKind::Fail { value: v, frees: vec![] }
             }
             StmtKind::Break | StmtKind::Continue => {
                 let is_break = matches!(s.kind, StmtKind::Break);
@@ -990,7 +1036,13 @@ impl<'a> Checker<'a> {
             (format!("`{name}` is declared with `let`, so it cannot change"), format!("write `var {name}` on line {line}"))
         } else {
             let what = if (l as usize) < self.p.funcs[self.func].params.len() { "a parameter" } else { "set by a loop or a pattern" };
-            (format!("`{name}` is {what}, so it cannot change"), format!("copy it first: `var new_{name} = {name};`"))
+            let fix = match local.hold {
+                _ if !self.p.is_owned(local.ty) => format!("copy it first: `var new_{name} = {name};`"),
+                // This costs nothing.
+                Hold::Own => format!("write `var new_{name} = take {name};`"),
+                _ => format!("copy it first: `var new_{name} = copy({name});`"),
+            };
+            (format!("`{name}` is {what}, so it cannot change"), fix)
         };
         self.report("C009", message, at, Some(fix));
     }
@@ -1001,6 +1053,10 @@ impl<'a> Checker<'a> {
         let (e, ty) = self.value(id);
         if ty == UNKNOWN || matches!(self.p.types[ty as usize], Ty::Int | Ty::Bool | Ty::Enum(_) | Ty::Error(_)) {
             return (e, ty);
+        }
+        if ty == TEXT {
+            self.not_yet("`match` on a text", self.span(id));
+            return (self.hole(UNKNOWN, self.span(id), vec![e]), UNKNOWN);
         }
         let message = format!("`match` works on `Int`, `Bool`, enums and errors, not on `{}`", self.p.type_name(ty));
         self.report("C003", message, self.span(id), None);
@@ -1128,7 +1184,7 @@ impl<'a> Checker<'a> {
                 _ => UNKNOWN,
             };
             let fix = if self.is_local(&n.name) { "a pattern uses the name of the field, so rename the other one" } else { "rename the field, or leave it out of the pattern" };
-            let local = self.add_local(n, ty, false, fix);
+            let local = self.add_local(n, ty, false, Hold::Look, fix);
             out.push(Bind { field: field.unwrap_or(0) as u32, local });
         }
         out
@@ -1144,6 +1200,12 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn span(&self, id: typed::ExprId) -> Span {
         self.ast.exprs[id as usize].span
+    }
+
+    /// The expression as written, on one line.
+    pub(crate) fn source(&self, id: typed::ExprId) -> String {
+        let span = self.span(id);
+        one_line(self.ast.text.get(span.start as usize..span.end as usize).unwrap_or(""))
     }
 
     /// How a fix shows an expression: its name, or `..` when it is longer.
@@ -1200,7 +1262,7 @@ impl<'a> Checker<'a> {
         self.report("C003", message, self.span(id), fix);
     }
 
-    /// How to turn the number `id` into the other number type.
+    /// How to turn the number `id` into the other number type or into a text.
     fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
             (INT, FLOAT, ExprKind::Int(n)) => Some(format!("write `{n}.0`")),
@@ -1209,6 +1271,7 @@ impl<'a> Checker<'a> {
             (FLOAT, INT, ExprKind::Float(f)) if f.fract() == 0.0 && *f < 9e15 => Some(format!("write `{f}`")),
             (FLOAT, INT, ExprKind::Float(f)) => Some(format!("write `to_int({})`", float_text(*f))),
             (FLOAT, INT, _) => Some(format!("write `to_int({})`", self.label(id))),
+            (INT | FLOAT | BOOL, TEXT, _) => Some(format!("write `to_text({})`", self.label(id))),
             _ => None,
         }
     }
@@ -1237,18 +1300,22 @@ impl<'a> Checker<'a> {
             },
             ExprKind::Float(f) => self.add(TExprKind::Float(*f), FLOAT, at),
             ExprKind::Bool(b) => self.add(TExprKind::Bool(*b), BOOL, at),
-            ExprKind::Text(_) => {
-                self.report("C003", "a text can only be written directly inside `print`".to_string(), at, None);
-                self.hole(UNKNOWN, at, vec![])
-            }
+            ExprKind::Text(t) => self.add(TExprKind::Text(t.clone()), TEXT, at),
             ExprKind::Name(n) => self.name(n, at),
             ExprKind::Char(_) => {
                 self.not_yet("characters", at);
                 self.hole(INT, at, vec![])
             }
-            ExprKind::Take(x) | ExprKind::Edit(x) => {
-                let is_take = matches!(ast.exprs[id as usize].kind, ExprKind::Take(_));
-                self.not_yet(if is_take { "`take`" } else { "`edit` arguments" }, at);
+            ExprKind::Take(x) => {
+                let (e, ty) = self.value(*x);
+                if self.p.is_owned(ty) && matches!(self.part, Part::Requires | Part::Ensures) {
+                    self.report("C012", "a contract cannot change a value".to_string(), at, Some(format!("write `copy({})`", self.source(*x))));
+                    return self.hole(ty, at, vec![e]);
+                }
+                self.add(TExprKind::Take(e), ty, at)
+            }
+            ExprKind::Edit(x) => {
+                self.not_yet("`edit` arguments", at);
                 let (x, ty) = self.value(*x);
                 self.hole(ty, at, vec![x])
             }
@@ -1335,7 +1402,7 @@ impl<'a> Checker<'a> {
                     self.report("C012", "an example has no caller that `?` can pass the error to".to_string(), at, Some("remove the `?`; an error already breaks the example".to_string()));
                     return self.hole(self.ty(c), at, vec![c]);
                 }
-                self.add(TExprKind::Try(c), self.ty(c), at)
+                self.add(TExprKind::Try { call: c, frees: vec![] }, self.ty(c), at)
             }
             ExprKind::Catch { call, arms } => {
                 let c = self.expr(*call);
@@ -1347,7 +1414,7 @@ impl<'a> Checker<'a> {
                     let inside = std::iter::once(c).chain(arms.iter().map(|a| a.value)).collect();
                     return self.hole(ty, at, inside);
                 }
-                self.add(TExprKind::Catch { call: c, arms }, ty, at)
+                self.add(TExprKind::Catch { call: c, arms, frees: vec![] }, ty, at)
             }
             ExprKind::Match { scrutinee, arms } => {
                 let (s, t) = self.scrutinee(*scrutinee);
@@ -1378,7 +1445,7 @@ impl<'a> Checker<'a> {
                 ty = got;
             }
             self.expect(a.value, got, ty);
-            out.push(TExprArm { pat, value, span: a.span });
+            out.push(TExprArm { pat, value, span: a.span, frees: vec![] });
         }
         (out, ty)
     }
@@ -1463,7 +1530,7 @@ impl<'a> Checker<'a> {
                 self.unknown_field(&type_name, &fields, name);
                 return None;
             }
-            Ty::Array { .. } if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
+            Ty::Array { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
             Ty::Enum(_) | Ty::Error(_) => Some("read the fields of a variant with `match`".to_string()),
             _ => None,
         };
@@ -1602,7 +1669,7 @@ impl<'a> Checker<'a> {
     fn binary(&mut self, op: BinOp, lhs: typed::ExprId, rhs: typed::ExprId, at: Span) -> typed::ExprId {
         let (l, lt) = self.value(lhs);
         let (r, rt) = self.value(rhs);
-        let kind = TExprKind::Binary { op, lhs: l, rhs: r };
+        let kind = TExprKind::Binary { op, lhs: l, rhs: r, frees: vec![] };
         if matches!(op, BinOp::And | BinOp::Or) {
             self.expect(lhs, lt, BOOL);
             self.expect(rhs, rt, BOOL);
@@ -1647,12 +1714,7 @@ impl<'a> Checker<'a> {
         }
         if FUNC_NAMES.contains(&name.as_str()) {
             self.not_yet(&format!("function `{name}`"), callee.span);
-            let mut inside = vec![];
-            for a in args {
-                if !matches!(self.ast.exprs[*a as usize].kind, ExprKind::Text(_)) {
-                    inside.push(self.value(*a).0);
-                }
-            }
+            let inside = self.values(args).into_iter().map(|(e, _)| e).collect();
             return self.hole(UNKNOWN, at, inside);
         }
         let values = self.values(args);
@@ -1682,7 +1744,13 @@ impl<'a> Checker<'a> {
         let (ret, params) = (func.ret, func.params.clone());
         let (prints, fails) = (func.uses_console, !func.errors.is_empty());
         if params.len() != values.len() {
-            let shape = params.iter().map(|p| format!("{}: {}", p.name, self.p.type_name(p.ty))).collect::<Vec<_>>().join(", ");
+            let mode = |l: &Local| match l.hold {
+                Hold::Edit => "edit ",
+                _ if !self.p.is_owned(l.ty) => "",
+                Hold::Look => "read ",
+                Hold::Own => "take ",
+            };
+            let shape = params.iter().map(|p| format!("{}{}: {}", mode(p), p.name, self.p.type_name(p.ty))).collect::<Vec<_>>().join(", ");
             let message = format!("`{name}` takes {}, found {}", plural(params.len(), "argument"), values.len());
             self.report("C003", message, at, Some(format!("the signature is `{name}({shape})`")));
         } else {

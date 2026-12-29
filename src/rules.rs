@@ -2,8 +2,8 @@
 // errors (C005, C006), effects (C007), unused declarations (C008), missing
 // `return` (C011), and `?` or `catch` that has nothing to handle (C003).
 //
-// Called by: `types.rs`, at the end of `check_types`. `interp.rs` uses
-// `children` to find the names in a broken contract.
+// Called by: `types.rs`, at the end of `check_types`. `own.rs` runs after it.
+// Other stages use `children` to walk over expressions.
 // Depends on: `typed.rs` (the tree) and `report.rs`.
 //
 // Constraints:
@@ -160,8 +160,8 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Field { base, .. } => vec![*base],
         TExprKind::Index { base, index } => vec![*base, *index],
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.clone(),
-        TExprKind::Try(call) => vec![*call],
-        TExprKind::Catch { call, arms } | TExprKind::Match { scrutinee: call, arms } => {
+        TExprKind::Take(e) | TExprKind::Try { call: e, .. } => vec![*e],
+        TExprKind::Catch { call, arms, .. } | TExprKind::Match { scrutinee: call, arms } => {
             std::iter::once(*call).chain(arms.iter().map(|a| a.value)).collect()
         }
     }
@@ -171,17 +171,17 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
 fn parts(p: &Program, id: StmtId) -> (Vec<ExprId>, Vec<&[StmtId]>) {
     match &p.stmts[id as usize].kind {
         TStmtKind::Let { init, .. } => (vec![*init], vec![]),
-        TStmtKind::Assign { place, value } => {
+        TStmtKind::Assign { place, value, .. } => {
             let indexes = place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None });
             (indexes.chain([*value]).collect(), vec![])
         }
-        TStmtKind::Expr(e) | TStmtKind::Fail(e) => (vec![*e], vec![]),
+        TStmtKind::Expr(e) | TStmtKind::Fail { value: e, .. } => (vec![*e], vec![]),
         TStmtKind::If { cond, then, otherwise } => (vec![*cond], vec![then, otherwise]),
-        TStmtKind::While { cond, body } => (vec![*cond], vec![body]),
+        TStmtKind::While { cond, body, .. } => (vec![*cond], vec![body]),
         TStmtKind::For { start, end, body, .. } => (vec![*start, *end], vec![body]),
         TStmtKind::Match { scrutinee, arms } => (vec![*scrutinee], arms.iter().map(|a| a.body.as_slice()).collect()),
-        TStmtKind::Return(e) => (e.iter().copied().collect(), vec![]),
-        TStmtKind::Break | TStmtKind::Continue => (vec![], vec![]),
+        TStmtKind::Return { value, .. } => (value.iter().copied().collect(), vec![]),
+        TStmtKind::Break | TStmtKind::Continue | TStmtKind::Free(_) => (vec![], vec![]),
     }
 }
 
@@ -195,9 +195,9 @@ fn find_in_block(p: &Program, stmts: &[StmtId], out: &mut Found) {
         for e in &exprs {
             find_in_expr(p, *e, out);
         }
-        if let TStmtKind::Fail(e) = p.stmts[*s as usize].kind {
-            match p.types.get(p.exprs[e as usize].ty as usize) {
-                Some(Ty::Error(id)) => out.uses.push(Use { kind: Kind::Fail(*id), expr: e }),
+        if let TStmtKind::Fail { value: e, .. } = &p.stmts[*s as usize].kind {
+            match p.types.get(p.exprs[*e as usize].ty as usize) {
+                Some(Ty::Error(id)) => out.uses.push(Use { kind: Kind::Fail(*id), expr: *e }),
                 // `fail` with a wrong value: the writer meant some error.
                 _ => out.hole = true,
             }
@@ -213,7 +213,7 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
     out.hole |= e.ty == UNKNOWN || matches!(e.kind, TExprKind::Hole(_));
     let mut inside = children(p, id);
     let handled = match &e.kind {
-        TExprKind::Try(call) => callee(p, *call).map(|f| (Kind::Try(f), *call)),
+        TExprKind::Try { call, .. } => callee(p, *call).map(|f| (Kind::Try(f), *call)),
         TExprKind::Catch { call, .. } => callee(p, *call).map(|f| (Kind::Catch(f), *call)),
         TExprKind::Call { func, .. } => {
             out.uses.push(Use { kind: Kind::Bare(*func), expr: id });
@@ -236,14 +236,25 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
     }
 }
 
+/// Whether the function has a mistake that already has a report, so that nothing sure
+/// is known about its values.
+pub(crate) fn has_hole(p: &Program, func: &Func) -> bool {
+    let mut found = Found::default();
+    find_in_block(p, &func.body, &mut found);
+    for e in func.requires.iter().chain(&func.ensures).map(|c| c.expr).chain(func.examples.iter().map(|e| e.expr)) {
+        find_in_expr(p, e, &mut found);
+    }
+    found.hole
+}
+
 /// Whether the statement after this list can never run.
 fn ends(p: &Program, stmts: &[StmtId]) -> bool {
     stmts.iter().any(|s| match &p.stmts[*s as usize].kind {
-        TStmtKind::Return(_) | TStmtKind::Fail(_) | TStmtKind::Break | TStmtKind::Continue => true,
+        TStmtKind::Return { .. } | TStmtKind::Fail { .. } | TStmtKind::Break | TStmtKind::Continue => true,
         TStmtKind::If { then, otherwise, .. } => ends(p, then) && ends(p, otherwise),
         // A missing case has its own report.
         TStmtKind::Match { arms, .. } => arms.iter().all(|a| ends(p, &a.body)),
-        TStmtKind::While { cond, body } => matches!(p.exprs[*cond as usize].kind, TExprKind::Bool(true)) && !breaks(p, body),
+        TStmtKind::While { cond, body, .. } => matches!(p.exprs[*cond as usize].kind, TExprKind::Bool(true)) && !breaks(p, body),
         _ => false,
     })
 }
@@ -354,7 +365,7 @@ impl<'a> Rules<'a> {
                 let pats: Vec<&TPattern> = arms.iter().map(|a| &a.pat).collect();
                 self.match_cases(*scrutinee, e.span, &pats, "..");
             }
-            TExprKind::Catch { call, arms } => {
+            TExprKind::Catch { call, arms, .. } => {
                 let pats: Vec<&TPattern> = arms.iter().map(|a| &a.pat).collect();
                 if let Some(f) = callee(p, *call) {
                     let errors = &p.funcs[f as usize].errors;
