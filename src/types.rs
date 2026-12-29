@@ -41,6 +41,8 @@ pub const MAX_SIZE: u64 = 1 << 20;
 /// `let`, where the parser cannot see it.
 const MAX_LEVELS: u32 = 200;
 const MAX_INT: u64 = i64::MAX as u64;
+/// The end of the fix for `+` on texts.
+const USE_JOINED: &str = "` and use `joined`";
 
 const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
 
@@ -100,7 +102,7 @@ pub(crate) struct Checker<'a> {
     locals: Vec<Local>,
     // shortcut: searched from the end, fine under ~1k visible names; use a map if this grows.
     scope: Vec<LocalId>,
-    /// Locals that already have a C009.
+    /// Locals that already have a C009, or a C021 for their mode.
     c009: HashSet<LocalId>,
     loops: u32,
 }
@@ -772,7 +774,12 @@ impl<'a> Checker<'a> {
                 if let Some(message) = reserved {
                     self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
                 }
-                self.add_local(&p.name, ty, false, hold, "choose another name");
+                let id = self.add_local(&p.name, ty, false, hold, "choose another name");
+                // With the right word it can perhaps change, so the C021 comes alone.
+                // Only this can put a C021 on a whole parameter before the bodies.
+                if self.reports.iter().any(|r| r.code == "C021" && r.at == p.span) {
+                    self.c009.insert(id);
+                }
             }
             for clause in &f.clauses {
                 match clause {
@@ -1050,6 +1057,26 @@ impl<'a> Checker<'a> {
         self.ast.stmts.iter().any(|s| matches!(&s.kind, StmtKind::Let { name, .. } if name.span == span))
     }
 
+    /// For `a + b + c` on texts: when `a + b` has just got its report, adds `c` to that
+    /// one, so that the whole chain gets one report with one `joined`.
+    fn joins_more(&mut self, lhs: typed::ExprId, rhs: typed::ExprId, at: Span) -> bool {
+        let (first, more) = (self.span(lhs), self.source(rhs));
+        let Some(r) = self.reports.last_mut().filter(|r| r.at == first) else { return false };
+        // The form for `x = x + y;` cannot be here, because `a + b` is not the whole value.
+        let Some(start) = r.fix.as_ref().and_then(|f| f.strip_suffix(USE_JOINED)) else { return false };
+        r.fix = Some(format!("{start} append(edit joined, {more});{USE_JOINED}"));
+        r.at = at;
+        true
+    }
+
+    /// Whether the operation at `at` is the whole value of `x = x + y;`, and `lhs` is that
+    /// first `x`. Only used for reports, like `is_let`.
+    fn adds_to_itself(&self, lhs: typed::ExprId, at: Span) -> bool {
+        let first = self.source(lhs);
+        place_name(self.ast, lhs)
+            && self.ast.stmts.iter().any(|s| matches!(s.kind, StmtKind::Assign { target, value } if self.span(value) == at && self.source(target) == first))
+    }
+
     fn check_var(&mut self, l: LocalId, at: Span) {
         let local = &self.locals[l as usize];
         if local.can_change() || !self.c009.insert(l) {
@@ -1061,12 +1088,19 @@ impl<'a> Checker<'a> {
         let (message, fix) = if self.is_let(l) {
             (format!("`{name}` is declared with `let`, so it cannot change"), format!("write `var {name}` on line {line}"))
         } else {
-            let what = if (l as usize) < self.p.funcs[self.func].params.len() { "a parameter" } else { "set by a loop or a pattern" };
+            let is_param = (l as usize) < self.p.funcs[self.func].params.len();
+            let what = if is_param { "a parameter" } else { "set by a loop or a pattern" };
+            // The caller does not see a change of a copy, so `edit` comes first.
+            let edit = if is_param && local.ty != UNKNOWN {
+                format!("declare `edit {name}: {}` to change it for the caller, or ", self.p.type_name(local.ty))
+            } else {
+                String::new()
+            };
             let fix = match local.hold {
-                _ if !self.p.is_owned(local.ty) => format!("copy it first: `var new_{name} = {name};`"),
-                // This costs nothing.
+                _ if !self.p.is_owned(local.ty) => format!("{edit}copy it first: `var new_{name} = {name};`"),
+                // This costs nothing, and the caller has given the value away.
                 Hold::Own => format!("write `var new_{name} = take {name};`"),
-                _ => format!("copy it first: `var new_{name} = copy({name});`"),
+                _ => format!("{edit}copy it first: `var new_{name} = copy({name});`"),
             };
             (format!("`{name}` is {what}, so it cannot change"), fix)
         };
@@ -1754,14 +1788,18 @@ impl<'a> Checker<'a> {
         } else if ty != UNKNOWN && !equality {
             // `%` on `Float` is refused: no decision gives it a meaning.
             let (fits, on) = if op == BinOp::Rem { (ty == INT, "`Int`") } else { (ty == INT || ty == FLOAT, "`Int` and `Float`") };
-            if !fits {
+            if op == BinOp::Add && ty == TEXT && lt == UNKNOWN && self.joins_more(lhs, rhs, at) {
+                ty = UNKNOWN;
+            } else if !fits {
                 let fix = (op == BinOp::Add && ty == TEXT).then(|| {
                     let more = self.source(rhs);
-                    if place_name(self.ast, lhs) {
-                        format!("write `append(edit {}, {more})`", self.source(lhs))
-                    } else {
-                        format!("store the first text in a `var` and write `append(edit .., {more})`")
+                    let first = self.source(lhs);
+                    if self.adds_to_itself(lhs, at) {
+                        return format!("write `append(edit {first}, {more})`");
                     }
+                    let is_place = matches!(self.ast.exprs[lhs as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. });
+                    let first = if is_place { format!("copy({first})") } else { first };
+                    format!("write `var joined = {first}; append(edit joined, {more});{USE_JOINED}")
                 });
                 self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, fix);
                 ty = UNKNOWN;

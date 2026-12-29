@@ -5,7 +5,7 @@
 // Called by: `cli.rs`, and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
-// same time), `rules.rs` for `children`, `own.rs` for `changes`.
+// same time), `rules.rs` for `children` and `parts`, `own.rs` for `changes`.
 //
 // Constraints:
 // - The number of threads never changes the result. The inputs of a function depend
@@ -37,7 +37,7 @@ use crate::lexer::{line_of, Span};
 use crate::own::changes;
 use crate::parallel;
 use crate::report::{target, Report, Severity};
-use crate::rules::{children, uses_local};
+use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Value, NOWHERE};
 
@@ -520,21 +520,20 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             format!("`requires` on lines {} and {last} allow {values}, but {but}: {correct}, or correct the `requires`", first.join(", "))
         })
     };
-    // To check an expression with a `take` or an `edit` first would change the variable
-    // twice, so its value needs a `let`. `all` are the operands in their order: one that
-    // reads the same variable must be stored too, or it comes after the change. An inner
-    // `edit` before a checked operand counts as well, because the check would come too early.
-    let to_store = |checked: &[ExprId], all: &[ExprId]| -> Vec<ExprId> {
-        let mut changed: Vec<LocalId> = checked.iter().flat_map(|e| changes(p, *e, false)).map(|c| c.place.local).collect();
-        for e in checked {
-            let before = all.iter().take_while(|a| *a != e).flat_map(|a| changes(p, *a, false));
-            changed.extend(before.filter(|c| c.is_edit && c.call.is_some() && uses_local(p, *e, c.place.local)).map(|c| c.place.local));
+    // A `let` keeps an owned part only as a copy.
+    let kept = |a: ExprId| if p.is_owned(p.exprs[a as usize].ty) && !p.makes_value(a) { format!("`copy({})`", text(a)) } else { format!("`{}`", text(a)) };
+    // The advice for the result of `to_store`: `with` when a checked value is stored
+    // itself, else `after`, because then only something before it is.
+    let advice = |store: &[ExprId], checked: &[ExprId], names: Vec<String>, with: String, after: String| {
+        let (is_checked, how) = (store.iter().any(|e| checked.contains(e)), if names.len() > 1 { " each, in this order" } else { "" });
+        let names = names.join(" and ");
+        if is_checked {
+            format!("store {names} in a `let`{how}, and {with}")
+        } else {
+            format!("store {names} in a `let`{}, then {after}", if how.is_empty() { " first" } else { how })
         }
-        // An `edit` argument stays where it is: it changes its place after the check.
-        all.iter().copied().filter(|e| !matches!(p.exprs[*e as usize].kind, TExprKind::Edit { .. }) && changed.iter().any(|l| uses_local(p, *e, *l))).collect()
     };
-    let stored = |names: Vec<String>| format!("store {} in a `let`{}", names.join(" and "), if names.len() > 1 { " each" } else { "" });
-    let quoted = |ids: &[ExprId]| ids.iter().map(|e| format!("`{}`", text(*e))).collect::<Vec<_>>();
+    let quoted = |ids: &[ExprId]| ids.iter().map(|e| kept(*e)).collect::<Vec<_>>();
     match report.code {
         "R001" => {
             let operands: Vec<ExprId> = match at(|k| matches!(k, TExprKind::Binary { .. } | TExprKind::Unary { .. }))? {
@@ -552,10 +551,14 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&operands, "the result does not fit in an Int", "correct the calculation") {
                 return Some(text);
             }
-            let store = to_store(&operands, &operands);
+            let store = to_store(p, &operands);
             if !store.is_empty() {
-                let whose = if store.len() > 1 { "their" } else { "its" };
-                return Some(format!("{}, and check {whose} size before this operation", stored(quoted(&store))));
+                let whose = match store.len() {
+                    1 => "its size".to_string(),
+                    _ if store.iter().all(|e| operands.contains(e)) => "their size".to_string(),
+                    _ => format!("the size of {names}"),
+                };
+                return Some(advice(&store, &operands, quoted(&store), format!("check {whose} before this operation"), format!("check the size of {names}")));
             }
             Some(match place {
                 Place::Body if is_input && may_help(&operands) => format!("add a `requires` to `{name}` that limits {names}, or check the size before this operation"),
@@ -565,7 +568,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         "R002" => {
             let kind = at(|k| matches!(k, TExprKind::Binary { op: BinOp::Div | BinOp::Rem, .. }))?;
-            let TExprKind::Binary { lhs, rhs, .. } = kind else { return None };
+            let TExprKind::Binary { rhs, .. } = kind else { return None };
             let divisor = text(*rhs);
             if is_constant(p, *rhs) {
                 return None;
@@ -573,10 +576,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&[*rhs], "the divisor must not be 0", "correct the divisor") {
                 return Some(text);
             }
-            let store = to_store(&[*rhs], &[*lhs, *rhs]);
+            let store = to_store(p, &[*rhs]);
             if !store.is_empty() {
                 let what = if store.len() > 1 { "the divisor" } else { "it" };
-                return Some(format!("{}, and check {what} before the division", stored(quoted(&store))));
+                return Some(advice(&store, &[*rhs], quoted(&store), format!("check {what} before the division"), format!("check `{divisor} != 0`")));
             }
             Some(match place {
                 Place::Body if from_params(p, func, *rhs) && may_help(&[*rhs]) => format!("add `requires {divisor} != 0` to `{name}`, or return an error when `{divisor}` is 0"),
@@ -595,8 +598,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&[index], &but, "correct the index") {
                 return Some(text);
             }
-            if !changes(p, index, false).is_empty() {
-                return Some(format!("{}, and correct it or check that it is from 0 to {last} before this access", stored(quoted(&[index]))));
+            let store = to_store(p, &[index]);
+            if !store.is_empty() {
+                let what = if store.len() > 1 { "the index" } else { "it" };
+                return Some(advice(&store, &[index], quoted(&store), format!("correct {what} or check that it is from 0 to {last} before this access"), format!("check `{i}`")));
             }
             // A calculated index can be wrong itself, as in `items[n + 1]`, so only
             // a plain parameter gets the advice to limit it.
@@ -608,10 +613,14 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         "R004" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::ToInt, .. }))? else { return None };
-            if !changes(p, args[0], false).is_empty() {
-                return Some(format!("{}, and check that it is a number inside the Int range before `to_int`", stored(quoted(args))));
+            let check = |what: &str| format!("check that {what} is a number inside the Int range before `to_int`");
+            let after = check(&format!("`{}`", text(args[0])));
+            let store = to_store(p, args);
+            if !store.is_empty() {
+                let with = if store.len() > 1 { after.clone() } else { check("it") };
+                return Some(advice(&store, args, quoted(&store), with, after));
             }
-            (!is_constant(p, args[0])).then(|| format!("check that `{}` is a number inside the Int range before `to_int`", text(args[0])))
+            (!is_constant(p, args[0])).then_some(after)
         }
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
         "R012" => {
@@ -631,9 +640,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 TExprKind::Edit { place, .. } => source_text(p, place.span),
                 _ => text(a),
             };
-            let is_moved = |a: &ExprId| matches!(p.exprs[*a as usize].kind, TExprKind::Take(_) | TExprKind::Edit { .. });
-            let checked: Vec<ExprId> = used.iter().copied().filter(|a| !is_moved(a)).collect();
-            let store = to_store(&checked, args);
+            let store = to_store(p, &used);
             let names: Vec<String> = callee.params.iter().zip(args)
                 .filter(|(l, a)| used.contains(a) && !store.contains(a) && given(**a) != l.name)
                 .map(|(l, a)| format!("`{}` is `{}`", l.name, given(*a)))
@@ -641,11 +648,11 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let meaning = if names.is_empty() { String::new() } else { format!(", where {}", names.join(" and ")) };
             Some(match place {
                 Place::Body if !store.is_empty() => {
-                    let params = callee.params.iter().zip(args).filter(|(_, a)| store.contains(a));
-                    // A `let` keeps an owned part only as a copy.
-                    let kept = |a: ExprId| if p.is_owned(p.exprs[a as usize].ty) && !p.makes_value(a) { format!("copy({})", text(a)) } else { text(a).to_string() };
-                    let names = params.map(|(l, a)| format!("`{}` (`{}`)", kept(*a), l.name)).collect();
-                    format!("{}, and check `{rule}` before the call{meaning}", stored(names))
+                    let names = store.iter().map(|e| match args.iter().position(|a| a == e) {
+                        Some(i) => format!("{} (`{}`)", kept(*e), callee.params[i].name),
+                        None => kept(*e),
+                    });
+                    advice(&store, &used, names.collect(), format!("check `{rule}` before the call{meaning}"), format!("check `{rule}`{meaning}"))
                 }
                 Place::Body => format!("check `{rule}` before the call{meaning}"),
                 Place::Example => format!("call `{}` with arguments for which `{rule}` holds{meaning}", callee.name),
@@ -673,6 +680,67 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         "R014" => Some(format!("correct `{name}`, or the example if it states the wrong result")),
         _ => None,
     }
+}
+
+/// The parts of a statement that need a `let` before these values can be checked, in the
+/// order in which they run. `checked` are operands of one operation, in their order.
+///
+/// To check a value with a `take` or an `edit` in it would change the variable twice, so
+/// it is stored. To check a value that an earlier part of the statement changes would
+/// come too early, so that part is stored. And a stored part runs before all others, so an
+/// earlier one is stored too if the order between them matters.
+///
+/// shortcut: a stored part behind `&&`, `||` or a case then runs always, and one in a
+/// `while` condition only once. Say so in the text if agents make that mistake.
+fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
+    let Some(last) = checked.last() else { return vec![] };
+    let mut all = vec![];
+    // A clause of a contract has no statement, and nothing in it can change a variable.
+    let _ = (0..p.stmts.len() as StmtId).any(|s| runs_before(p, &parts(p, s).0, false, *last, &mut all));
+    all.push(*last);
+    // An argument `take x` or `edit x` stays where it is: the check of `x` comes before it.
+    let is_moved = |e: ExprId| matches!(p.exprs[e as usize].kind, TExprKind::Take(_) | TExprKind::Edit { .. });
+    let changes_in = |by: ExprId, e: ExprId| changes(p, by, false).iter().any(|c| uses_local(p, e, c.place.local));
+    let mut is_stored = vec![false; all.len()];
+    for (i, e) in all.iter().enumerate().filter(|(_, e)| checked.contains(e)) {
+        is_stored[i] |= !is_moved(*e) && !changes(p, *e, false).is_empty();
+        for (j, by) in all[..i].iter().enumerate().filter(|(_, by)| !is_moved(**by) && changes_in(**by, *e)) {
+            is_stored[j] = true;
+            // Both values are checked at the same time, after the change.
+            is_stored[i] |= !is_moved(*e) && checked.contains(by);
+        }
+    }
+    for i in (0..all.len()).rev().filter(|i| !is_moved(all[*i])) {
+        let must_stay = |j: &usize| changes_in(all[i], all[*j]) || changes_in(all[*j], all[i]) || is_seen(p, all[i]) && is_seen(p, all[*j]);
+        is_stored[i] |= (i + 1..all.len()).any(|j| is_stored[j] && must_stay(&j));
+    }
+    all.iter().zip(is_stored).filter(|(_, is_stored)| *is_stored).map(|(e, _)| *e).collect()
+}
+
+/// Whether running the expression can print or pass on an error, so that its place among
+/// others can be seen.
+fn is_seen(p: &Program, e: ExprId) -> bool {
+    let is_it = match &p.exprs[e as usize].kind {
+        TExprKind::Call { func, .. } => p.funcs[*func as usize].uses_console,
+        TExprKind::Try { .. } => true,
+        _ => false,
+    };
+    is_it || children(p, e).into_iter().any(|c| is_seen(p, c))
+}
+
+/// Finds `id` in these expressions, at any depth, and adds what surely runs before it. With
+/// `is_choice`, the expressions after the first one are cases, and only one of them runs.
+fn runs_before(p: &Program, exprs: &[ExprId], is_choice: bool, id: ExprId, out: &mut Vec<ExprId>) -> bool {
+    for (i, e) in exprs.iter().enumerate() {
+        let mark = out.len();
+        out.extend(&exprs[..if is_choice { i.min(1) } else { i }]);
+        let has_cases = matches!(p.exprs[*e as usize].kind, TExprKind::Match { .. } | TExprKind::Catch { .. });
+        if *e == id || runs_before(p, &children(p, *e), has_cases, id, out) {
+            return true;
+        }
+        out.truncate(mark);
+    }
+    false
 }
 
 /// Which part of a function holds a position.

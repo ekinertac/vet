@@ -586,6 +586,33 @@ fn work_on_texts_costs_steps() {
     assert!(matches!(run("let v = len(t);"), Outcome::Done(Value::Unit)));
 }
 
+/// `append` usually adds to the bytes in place. After a `match` that looked at the text,
+/// the name of the pattern still has them, so they are copied, and that costs steps.
+#[test]
+fn append_to_shared_bytes_costs_steps() {
+    let run = |look: &str| {
+        let text = format!(
+            "enum State {{\n  Named {{ name: Text }},\n}}\nfn f() -> Int {{\n  var s = State.Named {{ name: \"{}\" }};\n  for i in 0..100 {{\n    {look}\n    \
+             match take s {{\n      State.Named {{ name }} => {{\n        var t = take name;\n        append(edit t, \"y\");\n        s = State.Named {{ name: take t }};\n      }}\n    }}\n  }}\n  \
+             match s {{\n    State.Named {{ name }} => {{\n      return len(name);\n    }}\n  }}\n}}\n",
+            "x".repeat(200_000)
+        );
+        run_with(&text, "f", vec![], 100_000).0
+    };
+    let outcome = run("match s {\n      State.Named { name } => {\n      }\n    }");
+    assert!(matches!(outcome, Outcome::NotFinished), "{outcome:?}");
+    let outcome = run("");
+    assert!(matches!(outcome, Outcome::Done(Value::Int(200_100, _))), "{outcome:?}");
+}
+
+/// `created` is the last `append` that changed the text.
+#[test]
+fn append_is_the_origin_of_the_text() {
+    let text = "fn short(read t: Text)\n  requires len(t) < 2\n{\n}\nfn f() {\n  var t = \"\";\n  append(edit t, \"a\");\n  append(edit t, \"b\");\n  append(edit t, \"\");\n  short(t);\n}\n";
+    let r = assert_bug(text, &[], "R012", 10, &[("t", "\"ab\"")]);
+    assert_eq!(created_line(text, &r), 8);
+}
+
 /// A report writes the source on one line, and `//` in a text is no comment there.
 #[test]
 fn a_text_with_slashes_stays_in_the_report() {

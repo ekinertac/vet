@@ -193,16 +193,61 @@ fn ends_value(kind: &TokenKind) -> bool {
     matches!(kind, Ident(_) | Int(_) | Float(_) | Text(_) | Char(_) | True | False | RParen | RBracket | RBrace | Question)
 }
 
+/// Whether the innermost open bracket is a `(`, so that an argument or a parameter
+/// stands here, and not a field.
+fn is_in_parentheses(before: &[Token]) -> bool {
+    let mut closed = 0;
+    for token in before.iter().rev() {
+        match token.kind {
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => closed += 1,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace if closed > 0 => closed -= 1,
+            TokenKind::LParen => return true,
+            TokenKind::LBracket | TokenKind::LBrace => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The argument or the type at the start of `text`: up to the `,` or the `)` after it.
+fn first_part(text: &str) -> &str {
+    let mut open = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => open += 1,
+            ')' | ']' | '}' if open > 0 => open -= 1,
+            ')' | ']' | '}' | '\n' => return text[..i].trim(),
+            ',' | ';' if open == 0 => return text[..i].trim(),
+            _ => {}
+        }
+    }
+    text.trim()
+}
+
+/// What to write in place of `&mut`. `rest` is the text after it.
+fn reference_fix(before: &[Token], rest: &str) -> String {
+    let what = first_part(rest);
+    if !what.is_empty() && is_in_parentheses(before) {
+        match before {
+            [.., Token { kind: TokenKind::Ident(name), .. }, Token { kind: TokenKind::Colon, .. }] => return format!("write `edit {name}: {what}`"),
+            [.., Token { kind: TokenKind::LParen | TokenKind::Comma, .. }] => return format!("write `edit {what}`"),
+            _ => {}
+        }
+    }
+    "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`".to_string()
+}
+
 /// What to write in place of `&` and `|`, which other languages have. `rest` is the
 /// text after the character.
-fn single_operator_fix(c: char, before: Option<&Token>, rest: &str) -> Option<String> {
-    let is_operator = before.is_some_and(|t| ends_value(&t.kind));
+fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> {
+    let is_operator = before.last().is_some_and(|t| ends_value(&t.kind));
     match c {
         '&' if is_operator => Some("for two conditions write `&&`; Vet has no operators on bits".to_string()),
         '&' => {
-            let is_mut = rest.strip_prefix("mut").is_some_and(|r| r.starts_with(' '));
-            let sign = if is_mut { "&mut" } else { "&" };
-            Some(format!("remove the `{sign}`: Vet has no references, and a function gets a copy"))
+            if let Some(after) = rest.strip_prefix("mut ") {
+                return Some(reference_fix(before, after));
+            }
+            Some("remove the `&`: Vet has no references, and a function gets a copy".to_string())
         }
         '|' if is_operator => Some("for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits".to_string()),
         _ => None,
@@ -465,7 +510,7 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
             _ => {
                 let c = text[i..].chars().next().expect("i is inside the text");
                 let mut report = c001(format!("unexpected character `{c}`"), i, i + c.len_utf8());
-                report.fix = single_operator_fix(c, tokens.last(), &text[i + c.len_utf8()..]);
+                report.fix = single_operator_fix(c, &tokens,&text[i + c.len_utf8()..]);
                 return Err(report);
             }
         };

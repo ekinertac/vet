@@ -197,7 +197,7 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 
 - `==` and `!=` work on all types, with the limit of T3 for a `T` (B). `<` and its relatives work on `Int` and `Float`, and on `Text` (B), where texts compare byte by byte.
 - `match` also works on a `Text` or a part, with text literals and `_` last **(Q)**.
-- `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003 with the fix `append(edit a, b)`.
+- `text[i]` is C003 with the fix `byte_at(text, i)`. `a + b` on texts is C003. Only for `a = a + b;` the fix is "write `append(edit a, b)`", because `append` changes `a`. Else it is "write `var joined = copy(a); append(edit joined, b);` and use `joined`", without `copy` for a made value, and with one more `append` for each further `+ c`.
 - `Option` is `enum Option<T> { None, Some { value: T } }`. `None` is first, so it is the simplest value for shrinking. `Option` has no functions of its own. `Option<Int>` is plain, and `Option<Text>` is owned.
 - (B) `list [value; n]` makes `n` copies of a plain value. `n` is any `Int`. `pop` and `remove` need an owner of the list, not a `[T]`.
 - Not in this part: search, split, join, and reading a number from a text. Programs can write them.
@@ -225,7 +225,9 @@ Fixes for C018. The first row that fits is used:
 | --- | --- | --- | --- |
 | a `take`, also inside a `for` or a `match` | `f(names, eat(take names));` | "write `eat(copy(names))`". A `let` before the call would only lead to C017 | A2 |
 | two elements | `transfer(edit a[i], edit a[j], 5);` | see the next table | A5 |
-| an inner `edit` | `f(names, cut(edit names));` | "store the inner result in a `let` first" | A5 |
+| two equal places | `tr(edit n, edit n);` | "use two different variables" | A5 |
+| a look before an inner `edit` | `t == cut(edit t)`, `f(names, cut(edit names));` | "store `copy(t)` in a `let` first". The inner result in a `let` would change what the look sees | A5 |
+| another inner `edit` | `cut(edit t) == t`, `f(edit n, bump(edit n));`, `xs[change(edit xs)]` | "store the inner result in a `let` first" | A5 |
 | a direct `edit` and a look | `append(edit t, t);` | "store `copy(t)` in a `let` first" | A5 |
 | a change in a loop over a text | `for c in t { append(edit t, "x"); }` | "loop over `copy(t)`". A loop over `0..len(t)` would turn characters into bytes | A6 |
 | a change in a loop over a list or array | `for p in players { push(edit players, make()); }` | "loop over `0..len(players)` and use the index" | A9 |
@@ -239,6 +241,7 @@ These mistakes come up often, so each has its own `fix`:
 | `transfer(edit a[i], edit a[j], 5)` | C018, "pass `edit a` and both indexes". For two owned elements in stage B also "or use `swap(edit a, i, j)`" |
 | `for p in players { p.score = 0; }` | C009, the loop of O7 |
 | a `take` parameter is changed | C009, "write `var new_out = take out;`" |
+| another parameter is changed | C009, "declare `edit board: [Int; 4]` to change it for the caller, or copy it first: `var new_board = board;`" |
 | `return take x;` | C021, "remove `take`" **(Q)** |
 | `s.out = add(take s.out)?;` with `edit s` | C017, "pass `edit s.out`, so that it keeps a value after an error" |
 | `f(take s.out, next()?);` with `edit s` | C017, "calculate `next()?` in a `let` before the `take`" |

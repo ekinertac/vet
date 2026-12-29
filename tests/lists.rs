@@ -794,6 +794,15 @@ fn bump_twice_in_one_expression() {
     assert_eq!(out, "7\n445\nfalse\n8\n12\n");
 }
 
+/// The only owned variable is the parameter, and only one way out of the loop has taken
+/// it. The other way frees it, because the code after the loop gives it a new value.
+#[test]
+fn edit_parameter_taken_before_one_break() {
+    let functions = "fn renew(edit t: Text, n: Int)\n  effects Console\n{\n  while true {\n    if n > 0 {\n      print(eat(take t));\n      break;\n    }\n    if n < 0 {\n      break;\n    }\n  }\n  t = make_text(n);\n}\n";
+    let out = edits("edit-breaks", functions, "  var t = make_text(100);\n  renew(edit t, -1);\n  print(t);\n  renew(edit t, 7);\n  print(t);\n  renew(edit t, -8);\n  print(t);");
+    assert_eq!(out, "-1\n2\n7\n-8\n");
+}
+
 /// In an example, `edit` can stand before a made value, and an example of a function
 /// without a result has no `==`.
 #[test]

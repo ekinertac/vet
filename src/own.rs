@@ -390,8 +390,9 @@ impl Owner<'_> {
     }
 
     /// C018 for a change next to a use of `looked`, which is an `edit` too with `is_edit`.
+    /// `is_first` says that `looked` stands before the change and has its old value.
     /// `what` names the thing around both, and `call` is that thing if it is a call.
-    fn overlapping(&mut self, change: &Change, looked: &Place, is_edit: bool, what: &str, call: Option<Span>) {
+    fn overlapping(&mut self, change: &Change, looked: &Place, is_edit: bool, is_first: bool, what: &str, call: Option<Span>) {
         let name = self.place_text(&change.place);
         let shown = self.place_text(looked);
         let words = (if change.is_edit { "edit" } else { "take" }, if is_edit { "edit " } else { "" });
@@ -401,7 +402,8 @@ impl Owner<'_> {
         let fix = if !change.is_edit {
             self.with_copy(&name, change.at, change.call.or(call))
         } else if change.call.is_some() || call.is_none() {
-            LET_FIRST.to_string()
+            // The inner result before a first look would change what that look sees.
+            if is_first { format!("store `copy({shown})` in a `let` first") } else { LET_FIRST.to_string() }
         } else if is_edit {
             self.one_edit(&change.place, looked)
         } else {
@@ -416,6 +418,10 @@ impl Owner<'_> {
         if let Some(i) = a.steps.iter().zip(&b.steps).position(|(x, y)| is_index(x) && is_index(y)) {
             let before = Place { local: a.local, steps: a.steps[..i].to_vec(), span: i.checked_sub(1).map_or(a.span, |last| a.steps[last].span) };
             return format!("pass `edit {}` and both indexes", self.place_text(&before));
+        }
+        // One `edit` cannot stand for two parameters of the same type.
+        if a.steps.len() == b.steps.len() {
+            return "use two different variables".to_string();
         }
         let shorter = if a.steps.len() < b.steps.len() { a } else { b };
         format!("pass `edit {}` once", self.place_text(shorter))
@@ -864,7 +870,8 @@ impl Owner<'_> {
     /// and used after it. This counts for plain types too. `keeps` is for `changes`.
     fn taken_inside(&mut self, inside: ExprId, keeps: bool, place: &Place, what: &str) {
         if let Some(c) = changes(self.p, inside, keeps).into_iter().find(|c| overlaps(&c.place, place)) {
-            self.overlapping(&c, place, false, what, None);
+            // The place is found first, but its value is used after the change.
+            self.overlapping(&c, place, false, false, what, None);
             self.forget(&[place.local]);
         }
     }
@@ -959,10 +966,11 @@ impl Owner<'_> {
                 continue;
             }
             let others = operands.iter().enumerate().filter(|(j, (_, how))| *j != i && *how != Use::Wrong);
-            let change = others.flat_map(|(_, (o, how))| changes(self.p, *o, *how == Use::Keep)).find(|c| overlaps(&c.place, &place));
-            let Some(c) = change else { continue };
+            let mut changes = others.flat_map(|(j, (o, how))| changes(self.p, *o, *how == Use::Keep).into_iter().map(move |c| (j, c)));
+            let Some((j, c)) = changes.find(|(_, c)| overlaps(&c.place, &place)) else { continue };
             found.push(place.local);
-            self.overlapping(&c, &place, *how == Use::Edit, if call.is_some() { "call" } else { "comparison" }, call);
+            let is_edit = *how == Use::Edit;
+            self.overlapping(&c, &place, is_edit, !is_edit && i < j, if call.is_some() { "call" } else { "comparison" }, call);
         }
         found
     }

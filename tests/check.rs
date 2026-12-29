@@ -186,13 +186,13 @@ fn a_fix_repeats_no_take() {
         .replace("1.0e0", "100000000000000000000.0 + to_float(len(t))");
     for (i, (value, code, fix)) in [
         ("7 / eat(take t)", "R002", "store `eat(take t)` in a `let`, and check it before the division"),
-        ("len(t) % eat(take t)", "R002", "store `len(t)` and `eat(take t)` in a `let` each, and check the divisor before the division"),
+        ("len(t) % eat(take t)", "R002", "store `len(t)` and `eat(take t)` in a `let` each, in this order, and check the divisor before the division"),
         ("big(take t) + 9", "R001", "store `big(take t)` in a `let`, and check its size before this operation"),
-        ("(len(t) + 9) + big(take t)", "R001", "store `len(t) + 9` and `big(take t)` in a `let` each, and check their size before this operation"),
+        ("(len(t) + 9) + big(take t)", "R001", "store `len(t) + 9` and `big(take t)` in a `let` each, in this order, and check their size before this operation"),
         ("[1, 2][eat(take t)]", "R003", "store `eat(take t)` in a `let`, and correct it or check that it is from 0 to 1 before this access"),
         ("to_int(huge(take t))", "R004", "store `huge(take t)` in a `let`, and check that it is a number inside the Int range before `to_int`"),
         ("less(5, eat(take t))", "R012", "store `eat(take t)` (`m`) in a `let`, and check `n < m` before the call, where `n` is `5`"),
-        ("less(len(t), eat(take t))", "R012", "store `len(t)` (`n`) and `eat(take t)` (`m`) in a `let` each, and check `n < m` before the call"),
+        ("less(len(t), eat(take t))", "R012", "store `len(t)` (`n`) and `eat(take t)` (`m`) in a `let` each, in this order, and check `n < m` before the call"),
     ]
     .into_iter()
     .enumerate()
@@ -212,9 +212,9 @@ fn a_fix_knows_edit() {
         ("n = n / 2;\n  return 7 / n;", "R002", "check `n != 0` before the division"),
         ("return [1, 2][n];", "R003", "correct the index `n`, which must be from 0 to 1, or check it before this access"),
         ("return 7 / bump(edit n);", "R002", "store `bump(edit n)` in a `let`, and check it before the division"),
-        ("return n % bump(edit n);", "R002", "store `n` and `bump(edit n)` in a `let` each, and check the divisor before the division"),
+        ("return n % bump(edit n);", "R002", "store `n` and `bump(edit n)` in a `let` each, in this order, and check the divisor before the division"),
         ("return less(5, bump(edit n));", "R012", "store `bump(edit n)` (`m`) in a `let`, and check `n < m` before the call, where `n` is `5`"),
-        ("return less(n, bump(edit n) - 5);", "R012", "store `n` (`n`) and `bump(edit n) - 5` (`m`) in a `let` each, and check `n < m` before the call"),
+        ("return less(n, bump(edit n) - 5);", "R012", "store `n` (`n`) and `bump(edit n) - 5` (`m`) in a `let` each, in this order, and check `n < m` before the call"),
     ]
     .into_iter()
     .enumerate()
@@ -223,6 +223,48 @@ fn a_fix_knows_edit() {
         assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
         assert!(!r.out.contains("requires n"), "{}", r.out);
     }
+}
+
+/// The bug is in a later part of the statement than an `edit` of the same variable. A
+/// check before the statement would come too early, so that `edit` goes first. What runs
+/// before a stored part is stored too if the order matters.
+#[test]
+fn a_fix_puts_an_earlier_edit_first() {
+    let tools = "fn next(edit n: Int) -> Int {\n  n = 9;\n  return 1;\n}\nfn zero(edit n: Int) -> Int {\n  n = 0;\n  return 1;\n}\nfn most(edit n: Int) -> Int {\n  n = 9223372036854775807;\n  return 1;\n}\n\
+        fn less(n: Int, m: Int) -> Int\n  requires n < m\n{\n  return m;\n}\nfn three(a: Int, b: Int, c: Int) -> Int {\n  return a;\n}\n\
+        fn say(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\nfn loud(take t: Text) -> Int\n  effects Console\n{\n  print(t);\n  return 0;\n}\nfn eat(take t: Text) -> Int {\n  return 0;\n}\n";
+    let huge = "100000000000000000000.0";
+    let to_int = format!("three(zero(edit n), to_int({huge} + to_float(n)), 1)");
+    for (i, (value, code, fix)) in [
+        ("next(edit n) + a[n]", "R003", "store `next(edit n)` in a `let` first, then check `n`"),
+        ("a[0] + three(1, n + next(edit n), a[n + 1])", "R003", "store `n + next(edit n)` in a `let` first, then check `n + 1`"),
+        // `m` does not matter, and `n` before the change does.
+        ("three(m, n, next(edit n) + a[n])", "R003", "store `n` and `next(edit n)` in a `let` each, in this order, then check `n`"),
+        ("three(a[n - n], a[0], next(edit m)) + 5 / (n - n)", "R002", "check `n - n != 0` before the division"),
+        ("zero(edit n) / n", "R002", "store `zero(edit n)` in a `let` first, then check `n != 0`"),
+        ("zero(edit n) + 7 % n", "R002", "store `zero(edit n)` in a `let` first, then check `n != 0`"),
+        ("most(edit n) * 0 + (n + 1)", "R001", "store `most(edit n) * 0` in a `let` first, then check the size of `n`"),
+        (&to_int, "R004", "store `zero(edit n)` in a `let` first, then check that `100000000000000000000.0 + to_float(n)` is a number inside the Int range before `to_int`"),
+        ("next(edit n) + less(n, 5)", "R012", "store `next(edit n)` in a `let` first, then check `n < m`, where `m` is `5`"),
+        ("next(edit m) + less(m, 5)", "R012", "store `next(edit m)` in a `let` first, then check `n < m`, where `n` is `m` and `m` is `5`"),
+        // Issue 45: these come before the stored part, and it takes what they read, or
+        // both print.
+        ("len(t) + 7 / eat(take t)", "R002", "store `len(t)` and `eat(take t)` in a `let` each, in this order, and check the divisor before the division"),
+        ("say(5) / loud(take t)", "R002", "store `say(5)` and `loud(take t)` in a `let` each, in this order, and check the divisor before the division"),
+        ("say(5) + 7 / loud(take t)", "R002", "store `say(5)` and `loud(take t)` in a `let` each, in this order, and check the divisor before the division"),
+        ("say(5) + 7 / eat(take t)", "R002", "store `eat(take t)` in a `let`, and check it before the division"),
+        ("less(say(5), loud(take t))", "R012", "store `say(5)` (`n`) and `loud(take t)` (`m`) in a `let` each, in this order, and check `n < m` before the call"),
+        ("say(5) + less(6, loud(take t))", "R012", "store `say(5)` and `loud(take t)` (`m`) in a `let` each, in this order, and check `n < m` before the call, where `n` is `6`"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = check_with(&format!("earlier-edit-{i}"), &format!("{tools}fn f(edit n: Int, edit m: Int, a: [Int; 4], take t: Text) -> Int\n  effects Console\n{{\n  m = 9;\n  n = 0;\n  if false {{\n    print(1);\n  }}\n  return {value};\n}}\n"), &["t.f"]);
+        assert_has(&r, 1, &[&format!("error {code}"), &format!("  fix       {fix}\n")]);
+    }
+    // The place of an assignment runs before the value.
+    let r = check("earlier-edit-place", &format!("{tools}fn f(edit a: [Int; 4]) {{\n  var n = 0;\n  a[next(edit n) - 1] = a[n];\n}}\n"));
+    assert_has(&r, 1, &["error R003", "  fix       store `next(edit n) - 1` in a `let` first, then check `n`\n"]);
 }
 
 /// Each function with an `edit` parameter gets inputs, and a broken `ensures` shows both
@@ -237,6 +279,10 @@ fn edit_parameters_get_inputs() {
     let again = vet(&dir, &replay.split(' ').collect::<Vec<_>>());
     assert_has(&again, 1, &["  value     n = 50\n"]);
     std::fs::remove_dir_all(&dir).expect("removable");
+    // Here nothing else shows `n`, which is 5 when the bug happens. `m` keeps its value.
+    let r = check("edit-input-only", "fn f(edit n: Int, m: Int) -> Int {\n  n = 5;\n  return 1 / (m - m);\n}\n");
+    assert_has(&r, 1, &["error R002", "  value     n (input of f) = 0\n", "  value     m = 0\n"]);
+    assert!(!r.out.contains("  value     n = "), "{}", r.out);
 }
 
 /// A `let` of the part alone is C016, so the fix copies it.

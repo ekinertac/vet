@@ -369,7 +369,12 @@ fn single_and_double_characters_have_a_fix() {
         ("if a | b { }", or, "if a || b { }"),
         ("match n { 1 | 2 => { } _ => { } }", or, "match n { 1 => { } 2 => { } _ => { } }"),
         ("g(&a);", "remove the `&`: Vet has no references, and a function gets a copy", "g(a);"),
-        ("g(&mut a);", "remove the `&mut`: Vet has no references, and a function gets a copy", "g(a);"),
+        // A change that the caller sees is `edit`.
+        ("g(&mut a);", "write `edit a`", "g(edit a);"),
+        ("g(1, &mut a.b[i + 1], 2);", "write `edit a.b[i + 1]`", "g(1, edit a.b[i + 1], 2);"),
+        ("g(h(&mut a[k(1, 2)]));", "write `edit a[k(1, 2)]`", "g(h(edit a[k(1, 2)]));"),
+        ("let c = &mut a;", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "let c = a;"),
+        ("g(P { x: &mut a });", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "g(P { x: a });"),
         ("let c = &a;", "remove the `&`: Vet has no references, and a function gets a copy", "let c = a;"),
     ] {
         let r = messages(&format!("fn f() {{ {wrong} }}"));
@@ -377,6 +382,16 @@ fn single_and_double_characters_have_a_fix() {
         ok(&format!("fn f() {{ {right} }}"));
     }
     assert_eq!(messages("fn f(a: &[Int; 3]) { }")[0].1.as_deref(), Some("remove the `&`: Vet has no references, and a function gets a copy"));
+    for (wrong, fix) in [
+        ("fn f(n: &mut Int) { }", "write `edit n: Int`"),
+        ("fn f(a: Int, board: &mut [Int; 3], b: Int) { }", "write `edit board: [Int; 3]`"),
+        ("fn f(\n  n: &mut Int\n) { }", "write `edit n: Int`"),
+        ("struct S { a: Int, n: &mut Int }", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`"),
+        ("fn f(a: Int) -> &mut Int { }", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`"),
+        ("fn f() { g(&mut ); }", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`"),
+    ] {
+        assert_eq!(messages(wrong)[0].1.as_deref(), Some(fix), "{wrong}");
+    }
     // A closure is neither.
     assert_eq!(messages("fn f() { g(|x| x + 1); }")[0].1, None);
 }

@@ -331,7 +331,7 @@ fn contract_cannot_take() {
 #[test]
 fn parameters_cannot_change() {
     one("fn f(take t: Text) {\n  t = \"a\";\n}\n", "C009", 2, "`t` is a parameter, so it cannot change", "write `var new_t = take t;`");
-    one("fn f(read t: Text) {\n  t = \"a\";\n}\n", "C009", 2, "`t` is a parameter, so it cannot change", "copy it first: `var new_t = copy(t);`");
+    one("fn f(read t: Text) {\n  t = \"a\";\n}\n", "C009", 2, "`t` is a parameter, so it cannot change", "declare `edit t: Text` to change it for the caller, or copy it first: `var new_t = copy(t);`");
 }
 
 /// The checks of ownership also run on a program with other mistakes, but not in a
@@ -780,10 +780,15 @@ fn edit_needs_a_var() {
     ok(&edits("  let x = bump(edit n2) + bump(edit xs[1]) + bump(edit u.age) + bump(edit users[n].age) + cut(edit users[0].name) + cut(edit a[2]);"));
     ok(&with_edits("fn f(edit t: Text, edit n: Int, edit l: Load) -> Int {\n  grow(edit t, \"a\");\n  return bump(edit n) + bump(edit l.sizes[n]) + cut(edit l.note);\n}\n"));
     one(&edits("  let x = 1;\n  let y = bump(edit x);"), "C009", 4, "`x` is declared with `let`, so it cannot change", "write `var x` on line 3");
-    one(&edits("  let x = bump(edit n);"), "C009", 3, "`n` is a parameter, so it cannot change", "copy it first: `var new_n = n;`");
+    // A copy alone would change nothing for the caller, and that is the usual aim.
+    one(&edits("  let x = bump(edit n);"), "C009", 3, "`n` is a parameter, so it cannot change", "declare `edit n: Int` to change it for the caller, or copy it first: `var new_n = n;`");
+    one("fn fill(board: [Int; 4]) {\n  board[0] = 1;\n}\n", "C009", 2, "`board` is a parameter, so it cannot change", "declare `edit board: [Int; 4]` to change it for the caller, or copy it first: `var new_board = board;`");
     // Row F3: this costs nothing.
     one(&with_edits("fn f(take out: Text) -> Int {\n  return cut(edit out);\n}\n"), "C009", 2, "`out` is a parameter, so it cannot change", "write `var new_out = take out;`");
-    one(&with_edits("fn f(read out: Load) -> Int {\n  return cut(edit out.note);\n}\n"), "C009", 2, "`out` is a parameter, so it cannot change", "copy it first: `var new_out = copy(out);`");
+    one(&with_edits("fn f(read out: Load) -> Int {\n  return cut(edit out.note);\n}\n"), "C009", 2, "`out` is a parameter, so it cannot change", "declare `edit out: Load` to change it for the caller, or copy it first: `var new_out = copy(out);`");
+    // The word is the first mistake, and with `edit` nothing else is wrong.
+    one("fn f(t: Text) {\n  t = \"a\";\n  append(edit t, \"b\");\n}\n", "C021", 1, "the owned parameter `t` needs a mode", "write `read t: ..` to look, `edit` to change it, or `take` to own it");
+    one("fn f(read n: Int) {\n  n = 1;\n}\n", "C021", 1, "`n` is plain, so it is copied", "remove `read`");
     let made = "this value is temporary, so a change of it has no effect";
     // The parser refuses the values that do not begin with a name.
     for value in ["make_user().age", "bump(edit n2)", "make_load().sizes[0]"] {
@@ -819,8 +824,21 @@ fn append_checks_its_arguments() {
     one(&edits("  append(edit u.name);"), "C003", 3, "`append` takes 2 arguments, found 1", "write `append(edit text, more)`");
     one(&edits("  let x = append(edit u.name, \"a\");"), "C003", 3, "this gives no value, because the function has no result type", "");
     one(&edits("  append(edit u.name, take u2);").replace("var n2", "var u2 = \"\"; var n2"), "C021", 3, "`append` only looks at `u2`, so `take` would throw it away", "remove `take`");
-    one(&edits("  let x = u.name + l.note;"), "C003", 3, "`+` works on `Int` and `Float`, not on `Text`", "write `append(edit u.name, l.note)`");
-    one(&edits("  let x = \"a\" + u.name;"), "C003", 3, "`+` works on `Int` and `Float`, not on `Text`", "store the first text in a `var` and write `append(edit .., u.name)`");
+    for (text, fix) in [
+        ("u.name = u.name + l.note;", "write `append(edit u.name, l.note)`"),
+        // Here `append` alone would change `u.name`, or do only a part of the work.
+        ("let x = u.name + l.note;", "write `var joined = copy(u.name); append(edit joined, l.note);` and use `joined`"),
+        ("l.note = u.name + l.note;", "write `var joined = copy(u.name); append(edit joined, l.note);` and use `joined`"),
+        // One report for all the texts, with one `joined`.
+        ("u.name = u.name + l.note + \"!\";", "write `var joined = copy(u.name); append(edit joined, l.note); append(edit joined, \"!\");` and use `joined`"),
+        ("let x = make() + u.name + \"-\" + l.note;", "write `var joined = make(); append(edit joined, u.name); append(edit joined, \"-\"); append(edit joined, l.note);` and use `joined`"),
+        ("u.name = to_text(len(u.name + l.note));", "write `var joined = copy(u.name); append(edit joined, l.note);` and use `joined`"),
+        // A made value needs no `copy`.
+        ("let x = \"a\" + u.name;", "write `var joined = \"a\"; append(edit joined, u.name);` and use `joined`"),
+        ("let x = make() + u.name;", "write `var joined = make(); append(edit joined, u.name);` and use `joined`"),
+    ] {
+        one(&edits(&format!("  {text}")), "C003", 3, "`+` works on `Int` and `Float`, not on `Text`", fix);
+    }
 }
 
 /// Rows H1c and H1g, and the other parts of O8.1.
@@ -832,10 +850,13 @@ fn edit_overlaps_another_argument() {
         ("grow(edit u.name, u.name);", "`edit u.name` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
         ("trim(edit x, eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
         ("trim(edit x, cut(edit x));", "`edit x` and `edit x` overlap in this call", LET_FIRST),
-        ("let y = mix(x, cut(edit x));", "`edit x` and `x` overlap in this call", LET_FIRST),
-        ("let y = mix(u.name, change_user(edit u));", "`edit u` and `u.name` overlap in this call", LET_FIRST),
+        // The function looks at `x` before the change, so the inner result cannot come first.
+        ("let y = mix(x, cut(edit x));", "`edit x` and `x` overlap in this call", "store `copy(x)` in a `let` first"),
+        ("let y = mix(u.name, change_user(edit u));", "`edit u` and `u.name` overlap in this call", "store `copy(u.name)` in a `let` first"),
+        ("let y = mix_last(cut(edit x), x);", "`edit x` and `x` overlap in this call", LET_FIRST),
         // For `edit` the type does not matter.
-        ("two(edit n2, edit n2);", "`edit n2` and `edit n2` overlap in this call", "pass `edit n2` once"),
+        ("two(edit n2, edit n2);", "`edit n2` and `edit n2` overlap in this call", "use two different variables"),
+        ("pay(edit u, edit u, 5);", "`edit u` and `edit u` overlap in this call", "use two different variables"),
         ("let y = plus(edit n2, bump(edit n2));", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
         ("let y = plus_first(bump(edit n2), edit n2);", "`edit n2` and `edit n2` overlap in this call", LET_FIRST),
         ("let y = all(edit xs, 1, bump(edit xs[0]));", "`edit xs[0]` and `edit xs` overlap in this call", LET_FIRST),
@@ -845,14 +866,18 @@ fn edit_overlaps_another_argument() {
         ("two(edit l.sizes[0], edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l.sizes[0]` overlap in this call", "pass `edit l.sizes` and both indexes"),
         ("let y = load_and(edit l, edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l` overlap in this call", "pass `edit l` once"),
     ] {
-        let more = "fn change_user(edit u: User) -> Int {\n  u.age = 1;\n  return 1;\n}\nfn plus(edit a: Int, b: Int) -> Int {\n  a = b;\n  return b;\n}\nfn plus_first(b: Int, edit a: Int) -> Int {\n  a = b;\n  return b;\n}\nfn load_and(edit l: Load, edit n: Int) -> Int {\n  l.note = \"\";\n  n = 1;\n  return n;\n}\n";
+        let more = "fn mix_last(n: Int, read t: Text) -> Int {\n  return n + len(t);\n}\nfn change_user(edit u: User) -> Int {\n  u.age = 1;\n  return 1;\n}\nfn plus(edit a: Int, b: Int) -> Int {\n  a = b;\n  return b;\n}\nfn plus_first(b: Int, edit a: Int) -> Int {\n  a = b;\n  return b;\n}\nfn load_and(edit l: Load, edit n: Int) -> Int {\n  l.note = \"\";\n  n = 1;\n  return n;\n}\n";
         one(&(edits(&format!("  var x = make();\n  {call}")) + more), "C018", 4, message, fix);
     }
 }
 
 #[test]
 fn edit_overlaps_an_operand() {
-    one(&edits("  let x = u.name == cut_and_give(edit u.name);").replace("var n2", "var n2").replace("fn bump", "fn cut_and_give(edit t: Text) -> Text {\n  t = \"\";\n  return \"\";\n}\nfn bump"), "C018", 3, "`edit u.name` and `u.name` overlap in this comparison", LET_FIRST);
+    let more = "fn cut_and_give(edit t: Text) -> Text {\n  t = \"\";\n  return \"\";\n}\n";
+    // `cut_and_give` in a `let` first would compare with the new value.
+    for (comparison, fix) in [("u.name == cut_and_give(edit u.name)", "store `copy(u.name)` in a `let` first"), ("cut_and_give(edit u.name) == u.name", LET_FIRST)] {
+        one(&(edits(&format!("  let x = {comparison};")) + more), "C018", 3, "`edit u.name` and `u.name` overlap in this comparison", fix);
+    }
     // A plain operand is read when its turn comes.
     ok(&edits("  let x = n2 + bump(edit n2); let y = u.age == bump(edit u.age); let z = len(u.name) + cut(edit u.name);"));
 }
