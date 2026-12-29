@@ -21,7 +21,7 @@ How a driver stays away from the names of the program:
   forgotten `pub` is no failure. The file is built as a library, so `main` is a normal
   function, and code under `#[cfg(test)]` is left out.
 - Vet has no modules, so each name of the driver has the token in it, also each local. The
-  `main` of the program gets another name.
+  `main` of the program gets another name, and the functions of the task become `pub`.
 """
 
 import json
@@ -286,10 +286,11 @@ def literal(language, task, type_, value, scope=""):
 # --- Drivers ---------------------------------------------------------------------------
 
 PYTHON_DRIVER = r'''
-import json, os, sys, types
+import decimal, json, numbers, os, sys, types
 
 # Before the program runs, which can change these modules.
 put, leave, dumps = os.write, os._exit, json.dumps
+NUMBERS = (numbers.Number, decimal.Decimal)
 with open("driver.json") as file:
     setup = json.load(file)
 MARK, STRUCTS, ENUMS = setup["mark"], setup["structs"], setup["enums"]
@@ -328,9 +329,11 @@ def tokens(type_, value):
             raise TypeError(f"the result has {value!r:.200} where a {type_} belongs")
         return [value.name]
     # Equal is what `==` says: `1 == True` and `3.0 == 3`. A test of the model sees no more.
-    if not isinstance(value, (int, float)) or value != int(value) or (type_ == "Bool" and value not in (0, 1)):
+    # `real`, because `int` does not take a complex number.
+    whole = int(value.real) if isinstance(value, NUMBERS) else None
+    if whole is None or value != whole or (type_ == "Bool" and whole not in (0, 1)):
         raise TypeError(f"the result has {value!r:.200} where a value of the type {type_} belongs")
-    return [("true" if value else "false") if type_ == "Bool" else str(int(value))]
+    return [("true" if whole else "false") if type_ == "Bool" else str(whole)]
 
 
 try:
@@ -474,6 +477,24 @@ def without_main(program, mark):
     return re.sub(pattern, lambda m: f"main_{mark}" if m[0] == "main" else m[0], program)
 
 
+def with_pub(program, task):
+    """A Vet program where the functions of the task are `pub`. A native program checks the
+    contracts of `pub` functions only, so a contract that is too strict would stay hidden.
+    Nothing else changes, also no line number."""
+    parts = []
+    done = 0
+    # The two tokens before the current one. A comment is no token.
+    before, last = None, None
+    for token in re.finditer(r'(?P<comment>//[^\n]*)|"(?:\\.|[^"\\\n])*"|\w+|\S', program):
+        if token["comment"]:
+            continue
+        if token[0] in task.functions and last and last[0] == "fn" and not (before and before[0] == "pub"):
+            parts += [program[done : last.start()], "pub "]
+            done = last.start()
+        before, last = last, token
+    return "".join([*parts, program[done:]])
+
+
 # --- Grading ---------------------------------------------------------------------------
 
 
@@ -516,7 +537,7 @@ class Driver:
         """Runs all cases from `first` on. Returns the results by number and how the run ended."""
         if self.language == "vet":
             # Vet programs have no input, so another first case needs another program.
-            text = without_main(self.program, self.mark) + "\n" + vet_driver(self.task, self.mark, first)
+            text = without_main(with_pub(self.program, self.task), self.mark) + "\n" + vet_driver(self.task, self.mark, first)
             (self.folder / "driver.vet").write_text(text)
             self.compile([str(run.VET), "build", "driver.vet", "-o", "driver"])
         command = [sys.executable, "-I", "driver.py", str(first)] if self.language == "python" else ["./driver", str(first)]

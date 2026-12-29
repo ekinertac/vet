@@ -340,6 +340,22 @@ class Sandbox(unittest.TestCase):
         got = self.python(f"print(open({str(run.TASKS / '01' / 'expected.txt')!r}).read())")
         self.assertIn("PermissionError", got["stderr"])
 
+    def test_no_read_in_the_folders_of_other_sessions(self):
+        """Sessions run at the same time, and the folder of a grading has the hidden inputs."""
+        with tempfile.TemporaryDirectory(prefix="agent-grade-") as other:
+            secret = Path(other).resolve() / "driver.json"
+            secret.write_text("hidden")
+            got = self.python(f"print(open({str(secret)!r}).read())")
+            self.assertIn("PermissionError", got["stderr"])
+            got = self.python(f"import os\nprint(os.listdir({str(secret.parent.parent)!r}))")
+            self.assertIn("PermissionError", got["stderr"])
+            rust = f'fn main() {{ println!("{{:?}}", std::fs::read_to_string("{secret}")); }}'
+            self.assertIn("PermissionDenied", run.run_program("rust", rust)[-1]["stdout"])
+            # A compiler can put a file into the program or into a message.
+            rust = f'fn main() {{ println!("{{}}", include_str!("{secret}")); }}'
+            (got,) = run.run_program("rust", rust)
+            self.assertIn("Operation not permitted", got["stderr"])
+
     def test_no_network(self):
         got = self.python("import socket\nsocket.create_connection(('1.1.1.1', 53), 3)")
         self.assertIn("PermissionError", got["stderr"])

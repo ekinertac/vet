@@ -65,7 +65,7 @@ NO_TESTS = {
 }
 # Increase this when a change in this file, `grade.py` or `run.py` changes what a model reads
 # or how a session is graded. Results with another number do not mix.
-HARNESS = 1
+HARNESS = 2
 REPLIES = 10
 
 SYSTEM = """You write functions in {language}.
@@ -156,16 +156,22 @@ def first_message(group, task):
     return f"{task.text.strip()}\n\n## Types and signatures\n\n```{language}\n{grade.signatures(language, task)}```\n"
 
 
+def as_file_text(program):
+    # JSON can hold half of a surrogate pair, which no file can.
+    return program.encode("utf-8", "replace").decode()
+
+
 class Session(run.Session):
     schema = SCHEMA
 
     def reply_in(self, output):
         program = output.get("program")
+        has_program = isinstance(program, str) and bool(program.strip())
         if output.get("action") == "finish":
-            return {"action": "finish"}
-        if output.get("action") == "test" and isinstance(program, str) and program.strip():
-            # JSON can hold half of a surrogate pair, which no file can.
-            return {"action": "test", "program": program.encode("utf-8", "replace").decode()}
+            # Only a tested program counts. The record shows how often a model expects more.
+            return {"action": "finish", **({"ignored_program": as_file_text(program)} if has_program else {})}
+        if output.get("action") == "test" and has_program:
+            return {"action": "test", "program": as_file_text(program)}
         return None
 
 
@@ -283,6 +289,7 @@ def run_session(command, model, task, group, number, results):
         finally:
             session.close()
     seconds = round(time.time() - started, 1)
+    ignored = replies[-1].get("ignored_program") if end == "finish" else None
     record = {
         "task": task.name,
         "group": group,
@@ -296,6 +303,8 @@ def run_session(command, model, task, group, number, results):
         "seconds": seconds,
         "had_tool_errors": tested["has_tool_errors"] if tested else None,
         "had_no_tests": tested["has_no_tests"] if tested else None,
+        "finish_had_program": ignored is not None,
+        "finish_changed_program": ignored is not None and ignored != tested["program"],
         "program": tested["program"] if tested else None,
         "result": grade_tested(group, tested, task),
         "replies": replies,
@@ -360,7 +369,7 @@ def summary(command, results):
     """The table for all sessions with a result."""
     records = [r for _, r in read_records(results)]
     lines = [
-        "task          group         sessions  no failure  failed cases  replies  tool errors  input tokens  output tokens"
+        "task          group         sessions  no failure  failed cases  not run  replies  tool errors  input tokens  output tokens"
         "  seconds  cost USD"
     ]
 
@@ -370,6 +379,7 @@ def summary(command, results):
         mean = lambda values: sum(values) / len(own)
         lines.append(
             f"{task:12}  {group:12}  {len(own):8}  {sum(grade.is_clean(r['result']) for r in own):10}  {share:12.1%}  "
+            f"{sum(r['result']['not_run'] for r in own):7}  "
             f"{mean(r['reply_count'] for r in own):7.1f}  {sum(bool(r['had_tool_errors']) for r in own):11}  "
             f"{mean(r['tokens']['input'] for r in own):12.0f}  {mean(r['tokens']['output'] for r in own):13.0f}  "
             f"{mean(r['seconds'] for r in own):7.0f}  {mean(r['cost_usd'] for r in own):8.4f}"
@@ -384,10 +394,13 @@ def summary(command, results):
     if records:
         with_bug = sum(not grade.is_clean(r["result"]) for r in records)
         lines.append(f"{with_bug} of {len(records)} sessions ({with_bug / len(records):.0%}) left a bug.")
+        sent, other = (sum(r[k] for r in records) for k in ("finish_had_program", "finish_changed_program"))
+        lines.append(f"{sent} sessions sent a program with `finish`, and in {other} it was not the tested one.")
         lines.append(f"All sessions together cost ${sum(r['cost_usd'] for r in records):.4f}.")
     lines += [
         "`no failure` counts sessions without a failed hidden case. Replies, tokens, seconds and cost are means for one session.",
         "`tool errors` counts sessions whose last test still had an error. Cases that did not run are not in `failed cases`.",
+        "`not run` counts the hidden cases that were left when a program had stopped too often.",
         "A Vet session carries the reference: about 5,500 more input tokens for each reply of the model.",
     ]
     for r in records:

@@ -179,6 +179,28 @@ class Sessions(unittest.TestCase):
         self.assertEqual((case["case"], case["function"], case["result"]["used"], case["expected"]["used"]), (5, "add", 0, 1))
         self.assertEqual(case["result"]["lines"][0], {"kind": "Food", "cents": 0, "count": 4})
 
+    def test_program_in_a_finish_reply_is_ignored_but_recorded(self):
+        good, bad = SOLUTIONS["python"], in_add("python", "    return basket\n")
+        for sent, is_changed in ((None, False), (bad, False), (good, True)):
+            r = self.session("python", [test(bad), FINISH if sent is None else {**FINISH, "program": sent}])
+            self.assertEqual((r["program"], r["result"]["failed_cases"]), (bad, 2))
+            self.assertEqual((r["finish_had_program"], r["finish_changed_program"]), (sent is not None, is_changed))
+            self.assertEqual(r["replies"][-1].get("ignored_program"), sent)
+            count = 0 if sent is None else 1
+            self.assertIn(
+                f"{count} sessions sent a program with `finish`, and in {int(is_changed)} it was not the tested one.",
+                self.start({}, "--summary")[1])
+        # Also when the reply is refused, where nothing was tested yet.
+        r = self.session("python", [{**FINISH, "program": good}, test(good), FINISH])
+        self.assertEqual((r["replies"][0]["ignored_program"], r["finish_had_program"]), (good, False))
+
+    def test_summary_shows_cases_that_did_not_run(self):
+        with mock.patch.multiple(grade, CASE_LIMIT=1, MAX_LATE=1):
+            self.session("python", [test(in_add("python", "    while True: pass\n")), FINISH])
+            rows = [line.split() for line in self.start({}, "--summary")[1].splitlines()]
+        # Four cases ran and one of them failed. Four did not run.
+        self.assertIn(["all", "python", "1", "0", "25.0%", "4"], [r[:6] for r in rows])
+
     def test_replies_without_an_action(self):
         r = self.session("python", [None, {"action": "test"}, {"action": "test", "program": " "}, test(SOLUTIONS["python"]), None, FINISH])
         self.assertEqual([x.get("failure") for x in r["replies"]], ["no program"] * 3 + [None, "no program", None])
@@ -289,11 +311,11 @@ class Sessions(unittest.TestCase):
         self.start({"rust": [test(bad), test(bad), test(bad), FINISH]}, "--groups", "rust", "--repeat", "2")
         text = self.start({}, "--summary")[1]
         rows = [line.split() for line in text.splitlines()]
-        # Task, group, sessions, no failure, failed cases, replies, tool errors.
-        self.assertIn(["all", "rust", "2", "1", "18.8%", "3.0", "0", "331", "15"], [r[:9] for r in rows])
+        # Task, group, sessions, no failure, failed cases, not run, replies, tool errors, tokens.
+        self.assertIn(["all", "rust", "2", "1", "18.8%", "0", "3.0", "0", "331", "15"], [r[:10] for r in rows])
         self.assertIn("1.5000", next(line for line in text.splitlines() if line.startswith("all           rust")))
         self.assertIn("All sessions together cost $4.0000.", text)
-        self.assertIn(["basket", "python", "1", "0", "100.0%", "2.0", "1"], [r[:7] for r in rows])
+        self.assertIn(["basket", "python", "1", "0", "100.0%", "0", "2.0", "1"], [r[:8] for r in rows])
         self.assertIn("2 of 3 sessions (67%) left a bug.", text)
         self.assertIn("basket-python-1: the file cannot be used", text)
 
@@ -454,6 +476,35 @@ class Grading(unittest.TestCase):
         program = changed("python", "return any(", "return int(any(").replace("[: basket.used])\n\n\ndef test", "[: basket.used]))\n\n\ndef test")
         self.assertEqual(self.failed("python", program), [])
         self.assertEqual(self.failed("python", changed("python", "    return result\n", "    return result / 1\n")), [])
+        for name in ("fractions.Fraction", "decimal.Decimal", "complex"):
+            with self.subTest(name=name):
+                code = "    import decimal, fractions\n    return {}(result){}\n"
+                self.assertEqual(self.failed("python", changed("python", "    return result\n", code.format(name, ""))), [])
+                # Case 0 has the result 0, and half of it is equal to it.
+                half = changed("python", "    return result\n", code.format(name, " / 2 + result % 2"))
+                self.assertEqual(self.failed("python", half), [1, 2])
+        self.assertEqual(self.failed("python", changed("python", "    return result\n", "    return str(result)\n")), [0, 1, 2])
+
+    def test_contracts_count_without_pub(self):
+        """Native Vet checks the contracts of `pub` functions only."""
+        strict = changed("vet", "  requires is_line(line)\n", "  requires is_line(line)\n  requires basket.used < 3\n")
+        forms = {
+            "pub": strict,
+            "no pub": strict.replace("pub fn add", "fn add"),
+            "comment inside": strict.replace("pub fn add", "fn // pub fn add\n  add"),
+            "pub on its own line": strict.replace("pub fn add", "pub // fn add\nfn add"),
+        }
+        for name, program in forms.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.failed("vet", program), [4], self.result)
+                self.assertIn("R012", self.result["failed"][0]["stop"])
+        self.assertEqual(self.failed("vet", SOLUTIONS["vet"].replace("pub fn", "fn")), [])
+
+    def test_only_the_functions_of_the_task_become_pub(self):
+        text = '// fn add(\nfn add(n: Int) {\n  print("fn add \\" fn add"); // fn add\n  add(1);\n}\nfn adder() {\n}\npub fn total() {\n}\n'
+        want = text.replace("\nfn add(", "\npub fn add(")
+        self.assertEqual(grade.with_pub(text, TASK), want)
+        self.assertEqual(grade.with_pub(want, TASK), want)
 
     def test_a_flood_of_output_blames_no_other_case(self):
         """Python only sees a failed write when the file is full, so its exit code is no help."""

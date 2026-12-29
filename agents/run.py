@@ -278,6 +278,8 @@ def sandbox_profile(folder, can_fork):
         "(deny file-write*)",
         f'(allow file-write* (subpath "{folder}") (literal "/dev/null"))',
         f'(deny file-read-data (subpath "{home}"))',
+        # Other sessions run at the same time, and their folders can have hidden inputs.
+        f'(deny file-read-data (subpath "{Path(tempfile.gettempdir()).resolve()}"))',
         f'(allow file-read-data (subpath "{folder}") {" ".join(tools)})',
     ])
 
