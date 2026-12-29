@@ -1,6 +1,6 @@
 # Milestone 2: memory
 
-Status: proposed 2026-12-29, not approved, except part 1. It extends [design.md](design.md). Every rule here is a proposal.
+Status: approved 2026-12-29. It extends [design.md](design.md). The plan of a part can still change details, such as names of functions, and says so.
 
 ## Goal
 
@@ -39,9 +39,9 @@ fn archive(take prices: List<Int>) -> Report
 
 **The price:** a function cannot return a view into a list. It returns an index, a range or a copy. This costs some speed in some programs.
 
-**Decision needed.** [design.md](design.md) says that the compiler infers which value a borrow comes from. That sentence expects returned views. There are two ways:
+**Why this way.** We compared two ways and chose the first one:
 
-| | Borrows only during a call (proposed) | Borrows can also be returned and stored |
+| | Borrows only during a call (chosen) | Borrows can also be returned and stored |
 | --- | --- | --- |
 | Rules for an agent | few, each error is local to one call | more, an error can come from a line far away |
 | Compiler | simple, also easy to port | much larger, and mistakes in it are memory bugs |
