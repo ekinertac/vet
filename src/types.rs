@@ -5,8 +5,9 @@
 // formatter already know, but no later stage (`not_yet`).
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
-// Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, and
-// `rules.rs`, which it runs on the result for C004 to C008 and C011.
+// Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
+// (names and calls of the built-in functions), and `rules.rs`, which it runs on the
+// result for C004 to C008 and C011.
 //
 // Constraints:
 // - Two passes: all declarations first, then contracts and bodies, so the order
@@ -23,6 +24,7 @@
 //   over type declarations has no such limit, so it uses its own stack.
 
 use crate::ast::*;
+use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::float_text;
 use crate::lexer::Span;
 use crate::report::Report;
@@ -39,23 +41,6 @@ const MAX_LEVELS: u32 = 200;
 const MAX_INT: u64 = i64::MAX as u64;
 
 const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
-/// All reserved names, also of functions that this version does not have yet. So a
-/// program needs no other names when they come.
-const FUNC_NAMES: [&str; 14] = [
-    "print", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
-];
-
-/// `None` also for a reserved name whose function does not exist yet.
-fn builtin(name: &str) -> Option<Builtin> {
-    Some(match name {
-        "print" => Builtin::Print,
-        "len" => Builtin::Len,
-        "sqrt" => Builtin::Sqrt,
-        "to_float" => Builtin::ToFloat,
-        "to_int" => Builtin::ToInt,
-        _ => return None,
-    })
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sym {
@@ -67,7 +52,7 @@ enum Sym {
 
 /// Which part of a function an expression belongs to.
 #[derive(Clone, Copy, PartialEq)]
-enum Part {
+pub(crate) enum Part {
     Requires,
     Ensures,
     Example,
@@ -93,9 +78,10 @@ struct Layout {
     levels: u32,
 }
 
-struct Checker<'a> {
-    ast: &'a Ast,
-    p: Program,
+/// The parts that `builtins.rs` uses are visible to it.
+pub(crate) struct Checker<'a> {
+    pub(crate) ast: &'a Ast,
+    pub(crate) p: Program,
     reports: Vec<Report>,
     arrays: HashMap<(TyId, u32), TyId>,
     names: HashMap<&'a str, (Sym, Span)>,
@@ -108,7 +94,7 @@ struct Checker<'a> {
     // State of the function being checked.
     func: usize,
     func_name: Option<String>,
-    part: Part,
+    pub(crate) part: Part,
     locals: Vec<Local>,
     // shortcut: searched from the end, fine under ~1k visible names; use a map if this grows.
     scope: Vec<LocalId>,
@@ -212,7 +198,7 @@ fn braces(fields: &[FieldDef]) -> String {
 }
 
 impl<'a> Checker<'a> {
-    fn report(&mut self, code: &'static str, message: String, at: Span, fix: Option<String>) {
+    pub(crate) fn report(&mut self, code: &'static str, message: String, at: Span, fix: Option<String>) {
         let mut r = Report::error(code, message, at, fix);
         r.func = self.func_name.clone();
         self.reports.push(r);
@@ -1156,7 +1142,7 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------ expressions
 
-    fn span(&self, id: typed::ExprId) -> Span {
+    pub(crate) fn span(&self, id: typed::ExprId) -> Span {
         self.ast.exprs[id as usize].span
     }
 
@@ -1168,14 +1154,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add(&mut self, kind: TExprKind, ty: TyId, span: Span) -> typed::ExprId {
+    pub(crate) fn add(&mut self, kind: TExprKind, ty: TyId, span: Span) -> typed::ExprId {
         self.p.exprs.push(TExpr { kind, ty, span });
         self.p.exprs.len() as typed::ExprId - 1
     }
 
     /// Stands for an expression with a mistake that already has a report.
     /// `inside` holds its checked parts, so no call in them gets lost.
-    fn hole(&mut self, ty: TyId, span: Span, inside: Vec<typed::ExprId>) -> typed::ExprId {
+    pub(crate) fn hole(&mut self, ty: TyId, span: Span, inside: Vec<typed::ExprId>) -> typed::ExprId {
         self.add(TExprKind::Hole(inside), ty, span)
     }
 
@@ -1184,7 +1170,7 @@ impl<'a> Checker<'a> {
     }
 
     /// An expression whose value is used, so it cannot be a call without result.
-    fn value(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
+    pub(crate) fn value(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
         let e = self.expr(id);
         let ty = self.ty(e);
         if ty == UNIT {
@@ -1199,7 +1185,7 @@ impl<'a> Checker<'a> {
     }
 
     /// C003 when the expression `id` has type `got` and not `want`.
-    fn expect(&mut self, id: typed::ExprId, got: TyId, want: TyId) {
+    pub(crate) fn expect(&mut self, id: typed::ExprId, got: TyId, want: TyId) {
         if got == want || got == UNKNOWN || want == UNKNOWN {
             return;
         }
@@ -1715,55 +1701,5 @@ impl<'a> Checker<'a> {
             return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
         }
         self.add(TExprKind::Call { func: f, args: values.into_iter().map(|(e, _)| e).collect() }, ret, at)
-    }
-
-    fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span) -> typed::ExprId {
-        let ret = match func {
-            Builtin::Print => UNIT,
-            Builtin::Len | Builtin::ToInt => INT,
-            Builtin::Sqrt | Builtin::ToFloat => FLOAT,
-        };
-        let [arg] = args else {
-            let mut inside = vec![];
-            for a in args {
-                if !matches!(self.ast.exprs[*a as usize].kind, ExprKind::Text(_)) {
-                    inside.push(self.value(*a).0);
-                }
-            }
-            self.report("C003", format!("`{name}` takes 1 argument, found {}", args.len()), at, None);
-            return self.hole(UNKNOWN, at, inside);
-        };
-        let arg = *arg;
-        let (e, ty) = match &self.ast.exprs[arg as usize].kind {
-            ExprKind::Text(t) if func == Builtin::Print => (self.add(TExprKind::Text(t.clone()), TEXT, self.span(arg)), TEXT),
-            _ => self.value(arg),
-        };
-        match func {
-            Builtin::Print => {
-                if !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN) {
-                    let message = format!("`print` takes an `Int`, a `Float`, a `Bool` or a text, not `{}`", self.p.type_name(ty));
-                    self.report("C003", message, self.span(arg), None);
-                }
-                if self.part != Part::Body {
-                    self.report("C012", "a contract cannot call `print`, because it has the effect `Console`".to_string(), at, None);
-                    return self.hole(UNKNOWN, at, vec![e]);
-                }
-            }
-            Builtin::Len => {
-                if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Array { .. }) {
-                    self.report("C003", format!("`len` takes an array, not `{}`", self.p.type_name(ty)), self.span(arg), None);
-                }
-            }
-            Builtin::Sqrt => self.expect(arg, ty, FLOAT),
-            Builtin::ToFloat | Builtin::ToInt => {
-                if ty == ret {
-                    let message = format!("this is already of type `{}`", self.p.type_name(ty));
-                    self.report("C003", message, self.span(arg), Some(format!("remove the call of `{name}`")));
-                } else {
-                    self.expect(arg, ty, if ret == INT { FLOAT } else { INT });
-                }
-            }
-        }
-        self.add(TExprKind::Builtin { func, args: vec![e] }, ret, at)
     }
 }

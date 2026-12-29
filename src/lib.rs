@@ -7,6 +7,7 @@ pub mod report;
 pub mod ast;
 pub mod parser;
 
+mod builtins;
 pub mod rules;
 pub mod typed;
 pub mod types;
