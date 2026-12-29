@@ -1,11 +1,12 @@
 // Helpers for the tests that run a program in both engines: native code must print,
 // return and report exactly what the interpreter does.
 //
-// Used by: `tests/native.rs` and `tests/lists.rs`.
+// Used by: `tests/native.rs`, `tests/lists.rs` and `tests/ownership.rs`.
 // Depends on: the `vet` binary, Clang, and the stages of the compiler.
 //
 // - `assert_same` runs one program in both engines and compares stdout, the bug
 //   report on stderr and the exit code.
+// - `build_cases` puts many cases into one native program, for tests with hundreds.
 // - Native code has no contracts on private functions and no `debug` contracts.
 //   `strip` removes them for the interpreter too, so both engines do the same.
 // - Warnings of Clang are errors here (`-Werror`). `VET_COUNT` makes a program that
@@ -19,8 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Condvar, Mutex};
 
+use vet::emit_c::emit_c;
 use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
+use vet::native::build_with;
 use vet::parser::parse;
 use vet::report::to_text;
 use vet::stack::on_big_stack;
@@ -128,6 +131,38 @@ pub fn expected(p: &Program, src: &Source, func: u32, args: Vec<Value>, steps: u
         Outcome::NotFinished => None,
         Outcome::Skipped => panic!("no input is skipped here"),
     }
+}
+
+/// Runs `work` for every item, each on its own thread. `Core` limits the builds.
+pub fn for_all<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    std::thread::scope(|s| {
+        let running: Vec<_> = items.iter().map(|item| s.spawn(|| work(item))).collect();
+        for r in running {
+            if let Err(panic) = r.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+}
+
+/// Builds many cases into one program, because each build costs much more than a run.
+/// `cases` are functions without parameters and result, and the source has a `main`.
+/// Without an argument the program runs the cases with the numbers in `batch`, and
+/// prints the number before each. With a number as the argument it runs only that case,
+/// for the ones that end with a bug: a bug ends the program.
+pub fn build_cases(src: &Source, cases: &[String], batch: &[usize], exe: &Path) -> Result<(), String> {
+    let c = emit_c(&program(src), src);
+    let (c, _) = c.rsplit_once("int main(void)").expect("the start of the program");
+    let names: Vec<String> = cases.iter().map(|name| format!("v_{name}")).collect();
+    let batch: String = batch.iter().map(|i| format!("{i}, ")).collect();
+    let c = format!(
+        "{c}static void (*const cases[])(void) = {{{}}};\nstatic const int batch[] = {{{batch}-1}};\nstatic int only = -1;\n\
+         static void selected(void) {{\n  if (only >= 0) {{\n    cases[only]();\n    return;\n  }}\n  for (int i = 0; batch[i] >= 0; i++) {{\n    \
+         vet_print_int(batch[i]);\n    cases[batch[i]]();\n  }}\n}}\n\
+         int main(int argc, char **argv) {{\n  if (argc > 1) only = atoi(argv[1]);\n  return vet_start(selected);\n}}\n",
+        names.join(", "),
+    );
+    build_with(&c, exe, &flags())
 }
 
 /// Runs the program with `vet run` and compares it with the interpreter. Returns

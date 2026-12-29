@@ -43,18 +43,6 @@ fn vet_files(dir: &str) -> Vec<PathBuf> {
     found
 }
 
-/// Runs `work` for every item, each on its own thread. `Core` limits the builds.
-fn for_all<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
-    std::thread::scope(|s| {
-        let running: Vec<_> = items.iter().map(|item| s.spawn(|| work(item))).collect();
-        for r in running {
-            if let Err(panic) = r.join() {
-                std::panic::resume_unwind(panic);
-            }
-        }
-    });
-}
-
 // ---------------------------------------------------------------- calls of single functions
 
 /// The value as a Vet expression that parses.
@@ -213,29 +201,16 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
     for i in 0..cases {
         let (out, err, status) = expected(&stripped, &src, index_of(&p, &format!("case_{i}")), vec![], 2 * STEPS).expect("the call finished before");
         if status == 0 {
-            batch.push(i.to_string());
+            batch.push(i);
             let _ = write!(want, "{i}\n{out}");
         } else {
             bugs.push((i, out, err));
         }
     }
-    // Without an argument the program runs all calls that end well. A bug ends the
-    // program, so each of the others needs its own run.
-    let c = emit_c(&p, &src);
-    let (c, _) = c.rsplit_once("int main(void)").expect("the start of the program");
-    let names: Vec<String> = (0..cases).map(|i| format!("v_case_{i}")).collect();
-    batch.push("-1".to_string());
-    let c = format!(
-        "{c}static void (*const cases[])(void) = {{{}}};\nstatic const int batch[] = {{{}}};\nstatic int only = -1;\n\
-         static void selected(void) {{\n  if (only >= 0) {{\n    cases[only]();\n    return;\n  }}\n  for (int i = 0; batch[i] >= 0; i++) {{\n    \
-         vet_print_int(batch[i]);\n    cases[batch[i]]();\n  }}\n}}\n\
-         int main(int argc, char **argv) {{\n  if (argc > 1) only = atoi(argv[1]);\n  return vet_start(selected);\n}}\n",
-        names.join(", "),
-        batch.join(", "),
-    );
+    let names: Vec<String> = (0..cases).map(|i| format!("case_{i}")).collect();
     let exe = folder(&format!("calls-{}-{name}", path.parent().and_then(Path::file_name).expect("a folder").to_string_lossy())).join("t");
     let _core = Core::take();
-    build_with(&c, &exe, &flags()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    build_cases(&src, &names, &batch, &exe).unwrap_or_else(|e| panic!("{name}: {e}"));
     let got = Command::new(&exe).output().expect("the program starts");
     assert_eq!((text(&got.stdout), text(&got.stderr), got.status.code()), (want, String::new(), Some(0)), "{name}");
     for (i, out, err) in &bugs {
