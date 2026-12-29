@@ -39,10 +39,11 @@ use crate::builtins::{builtin, FUNC_NAMES};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, other_name, unused_name, NULLS};
+use crate::parser::{bound, is_variant, other_name, second_match, NULLS};
 use crate::report::Report;
 use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
 /// The most bytes one type can use. `docs/reference.md` names it.
@@ -127,13 +128,16 @@ pub(crate) struct Checker<'a> {
     layouts: HashMap<TyId, Option<Layout>>,
     /// Unknown names that already have a report, so each gets only one.
     unknown: HashSet<String>,
-    /// The new names that the fixes for patterns give, each with its function. So two
-    /// fixes in one function do not give the same one.
-    proposed: Vec<(usize, String)>,
 
     // State of the function being checked.
     func: usize,
     func_name: Option<String>,
+    func_span: Span,
+    /// Each word in the text of the function, for `name_for`. Only the first fix that needs
+    /// a new name collects them.
+    words: OnceCell<HashSet<&'a str>>,
+    /// The number of the next name for a fix. The ones before it are used or given.
+    next_name: Cell<u32>,
     pub(crate) part: Part,
     locals: Vec<Local>,
     // shortcut: searched from the end, fine under ~1k visible names; use a map if this grows.
@@ -161,9 +165,11 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         names: HashMap::new(),
         layouts: HashMap::new(),
         unknown: HashSet::new(),
-        proposed: vec![],
         func: 0,
         func_name: None,
+        func_span: Span { start: 0, end: 0 },
+        words: OnceCell::new(),
+        next_name: Cell::new(0),
         part: Part::Body,
         locals: vec![],
         scope: vec![],
@@ -884,6 +890,9 @@ impl<'a> Checker<'a> {
         for (i, f) in decls.enumerate() {
             self.func = i;
             self.func_name = Some(f.name.name.clone());
+            self.func_span = f.span;
+            self.words = OnceCell::new();
+            self.next_name.set(0);
             self.locals.clear();
             self.scope.clear();
             self.c009.clear();
@@ -983,6 +992,10 @@ impl<'a> Checker<'a> {
         if let Some(message) = self.used(&name.name) {
             self.report("C010", message, name.span, Some(fix.to_string()));
         }
+        self.push_local(name, ty, is_var, hold)
+    }
+
+    fn push_local(&mut self, name: &Ident, ty: TyId, is_var: bool, hold: Hold) -> LocalId {
         let id = self.locals.len() as LocalId;
         self.locals.push(Local { name: name.name.clone(), span: name.span, ty, is_var, hold });
         self.scope.push(id);
@@ -1464,49 +1477,73 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            let free = self.name_for(&name.name, n.span);
-            let mut field = None;
-            if let Some((owner, fields)) = &def {
-                field = fields.iter().position(|f| f.name == n.name);
-                if field.is_none() {
-                    self.unknown_field(owner, fields, n, (names.len() == 1).then_some(&free));
-                }
-            }
-            let ty = match (&def, field) {
-                (Some((_, fields)), Some(i)) => fields[i].ty,
-                _ => UNKNOWN,
+            let (field, ty) = match &def {
+                Some((owner, fields)) => match fields.iter().position(|f| f.name == n.name) {
+                    Some(i) => (i as u32, fields[i].ty),
+                    None => {
+                        let fix = if let ([field], [_]) = (&fields[..], names) { Some(self.bind_only(&field.name, &name.name)) } else { None };
+                        self.unknown_field(owner, fields, n, fix);
+                        // No C010 for a used name: it is the same mistake.
+                        let local = self.push_local(name, UNKNOWN, false, hold);
+                        out.push(Bind { field: 0, local });
+                        continue;
+                    }
+                },
+                None => (0, UNKNOWN),
             };
-            let fix = if def.is_some() && field.is_none() { "choose another name".to_string() } else { other_name(&n.name, &free) };
-            if free != name.name {
-                self.proposed.push((self.func, free));
-            }
-            let local = self.add_local(name, ty, false, hold, &fix);
-            out.push(Bind { field: field.unwrap_or(0) as u32, local });
+            let free = self.new_name(&name.name);
+            let local = self.add_local(name, ty, false, hold, &other_name(&n.name, &free));
+            out.push(Bind { field, local });
         }
         out
     }
 
-    /// The name for a fix at `at`: the wanted one if a pattern can bind it here. Else one
-    /// that this function uses nowhere, so also not later in the case, and that no other
-    /// fix gives to it.
-    fn name_for(&self, wanted: &str, at: Span) -> String {
+    /// The fix for `{ it }` where the variant has only the field `field`: the writer wants
+    /// `it` as its name, or tests it for a variant.
+    fn bind_only(&self, field: &str, wanted: &str) -> String {
+        if is_variant(wanted) {
+            return second_match(field, &self.new_name(field));
+        }
+        let name = self.new_name(wanted);
+        let rest = if name == wanted { String::new() } else { format!(", and use `{name}` for `{wanted}`") };
+        format!("write `{}`{rest}", bound(field, &name))
+    }
+
+    /// `name_for`, where no other fix can give the same new name.
+    fn new_name(&self, wanted: &str) -> String {
+        let name = self.name_for(wanted);
+        if name != wanted {
+            self.next_name.set(self.next_name.get() + 1);
+        }
+        name
+    }
+
+    /// The name for a fix: the wanted one if a pattern can bind it here. Else the first of
+    /// `x`, `y`, `z`, `x1`, `x2` .. that this function uses nowhere, so also not later in
+    /// the case.
+    fn name_for(&self, wanted: &str) -> String {
         if self.used(wanted).is_none() {
             return wanted.to_string();
         }
-        let is_around = |s: Span| s.start <= at.start && at.end <= s.end;
-        let of = self.ast.items.iter().find_map(|i| if let Item::Fn(f) = i { Some(f.span).filter(|s| is_around(*s)) } else { None });
-        let text = of.map_or(&self.ast.text[..], |s| &self.ast.text[s.start as usize..s.end as usize]);
-        let words: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
-        unused_name(|n| words.contains(n) || self.used(n).is_some() || self.proposed.iter().any(|(f, p)| *f == self.func && p == n))
+        let ast = self.ast;
+        let text = &ast.text[self.func_span.start as usize..self.func_span.end as usize];
+        let words = self.words.get_or_init(|| text.split(|c: char| !c.is_alphanumeric() && c != '_').collect());
+        loop {
+            let name = match self.next_name.get() {
+                n @ 0..=2 => ["x", "y", "z"][n as usize].to_string(),
+                n => format!("x{}", n - 2),
+            };
+            if !words.contains(name.as_str()) && self.taken(&name).is_none() {
+                return name;
+            }
+            self.next_name.set(self.next_name.get() + 1);
+        }
     }
 
-    /// `bind` is the name that the only field of a pattern gets.
-    fn unknown_field(&mut self, owner: &str, fields: &[FieldDef], name: &Ident, bind: Option<&String>) {
+    /// `only` is the fix for the only field of a pattern.
+    fn unknown_field(&mut self, owner: &str, fields: &[FieldDef], name: &Ident, only: Option<String>) {
         let fix = similar(&name.name, fields.iter().map(|f| f.name.as_str()))
-            .or_else(|| match (fields, bind) {
-                ([field], Some(bind)) => Some(format!("write `{}`", bound(&field.name, bind))),
-                _ => None,
-            })
+            .or(only)
             .or_else(|| (!fields.is_empty()).then(|| format!("the fields are {}", list(fields.iter().map(|f| f.name.clone())))));
         self.unknown(format!("member {owner}.{}", name.name), format!("`{owner}` has no field `{}`", name.name), name.span, fix);
     }
@@ -1755,7 +1792,7 @@ impl<'a> Checker<'a> {
                 return format!("write `{open}{value}{close}`{declare}");
             }
         }
-        let name = self.name_for("value", self.span(id));
+        let name = self.name_for("value");
         let value = if !self.p.is_owned(inner) {
             name.clone()
         } else if place_name(self.ast, id) || self.part != Part::Body {

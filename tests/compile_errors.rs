@@ -587,6 +587,52 @@ fn a_name_in_a_pattern_must_be_new() {
     one(&around("", "", "width: a", "a"), "C002", 4);
 }
 
+/// The only field of a pattern has an unknown name, so the writer wanted a new name or a
+/// test. Each fix gives a program that compiles, and each mistake has one report.
+#[test]
+fn an_unknown_field_can_be_a_new_name() {
+    let around = |before: &str, pattern: &str, inside: &str| {
+        format!("enum Kind {{ Red, Blue {{ size: Int }}, Pair {{ a: Int, b: Int }} }}\nfn f(o: Option<Option<Int>>, k: Kind, q: Int) {{\n{before}match o {{ Option.Some {{ value }} => {{ }} _ => {{ }} }}\n  match {pattern} => {{ {inside} }} _ => {{ }} }}\n}}\n")
+    };
+    let second = "write `value`, and use a second `match` on `value` inside the case";
+    let none = "match value { Option.None => { } _ => { } }";
+    for (before, wrong, fix, right, inside) in [
+        ("", "o { Option.Some { it }", "write `value: it`", "o { Option.Some { value: it }", "if it == Option.None { }"),
+        ("", "o { Option.Some { wrong: it }", "write `value: it`", "o { Option.Some { value: it }", "if it == Option.None { }"),
+        ("", "o { Option.Some { None }", second, "o { Option.Some { value }", none),
+        ("", "o { Option.Some { nil }", second, "o { Option.Some { value }", none),
+        ("", "o { Option.Some { X }", second, "o { Option.Some { value }", none),
+        ("", "o { Option.Some { Kind }", second, "o { Option.Some { value }", none),
+        ("", "k { Kind.Blue { None }", "write `size`, and use a second `match` on `size` inside the case", "k { Kind.Blue { size }", "match size { 1 => { } _ => { } }"),
+        // The name for the fix is used already.
+        ("", "o { Option.Some { q }", "write `value: x`, and use `x` for `q`", "o { Option.Some { value: x }", "if x == Option.None { }"),
+        ("", "k { Kind.Blue { len }", "write `size: x`, and use `x` for `len`", "k { Kind.Blue { size: x }", "if x == q { }"),
+        ("let size = 1;\n", "k { Kind.Blue { None }", "write `size: x`, and use a second `match` on `x` inside the case", "k { Kind.Blue { size: x }", "match x { 1 => { } _ => { } }"),
+        // With more fields, nobody knows which one the writer means.
+        ("", "o { Option.Some { value: it, extra: y }", "the fields are `value`", "o { Option.Some { value: it }", ""),
+        ("", "o { Option.Some { extra: y, value: it }", "the fields are `value`", "o { Option.Some { value: it }", ""),
+        ("", "k { Kind.Pair { q }", "the fields are `a`, `b`", "k { Kind.Pair { a }", ""),
+    ] {
+        let text = around(before, wrong, "");
+        let r = errs(&text);
+        assert_eq!(r.iter().map(|r| (r.code, r.fix.as_deref().unwrap())).collect::<Vec<_>>(), [("C002", fix)], "{text}");
+        ok(&around(before, right, inside));
+    }
+}
+
+/// Each report needs a free name, and the search for it does not start again each time.
+#[test]
+fn many_used_names_in_one_function_are_fast() {
+    let case = "  match o { Option.Some { value } => { } _ => { } }\n";
+    let get = "  g(o);\n";
+    let start = std::time::Instant::now();
+    let r = errs(&format!("fn g(n: Int) {{\n}}\nfn f(o: Option<Int>, value: Int) {{\n{}{}}}\n", case.repeat(4_000), get.repeat(4_000)));
+    assert_eq!(r.len(), 8_000);
+    assert_eq!(r[3_999].fix.as_deref(), Some("write `value: x3997`, and use `x3997` for this field in the case"));
+    // With a new search for each report this took 68 seconds.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
 /// The proposed name is free for the whole case, also behind the pattern.
 #[test]
 fn nested_options_get_new_names() {
@@ -1123,28 +1169,22 @@ fn option_of_an_array_is_owned_like_its_elements() {
 }
 
 /// The fixes with a `match` where `value` is no free name. The function around the rows has
-/// the word `x`, so the first free name is `y`.
+/// the word `x`, so the first free name is `y`. The parser does not know the visible names:
+/// its fix keeps the name of the writer, and the next check gives a free one.
 #[test]
 fn a_fix_with_a_match_takes_a_free_name() {
     let get = "write `match opt { Option.Some { value: y } => y, Option.None => .. }`";
-    let and_owned = ", and for an owned value write `match take opt` and `take y`";
     let right = "  let value = 1;\n  int(match opt { Option.Some { value: y } => y, Option.None => 0 });";
+    let cases = |x: &str| format!("  match opt {{\n    Option.Some {{ value: {x} }} => {{\n      int({x});\n    }}\n    Option.None => {{\n    }}\n  }}");
     option_fixes(&[
         ("  let value = 1;\n  int(opt);", "C003", "expected `Int`, found `Option<Int>`", get, right),
-        ("  let value = 1;\n  int(opt.unwrap());", "C001", "only a function name can be called", &format!("{get}{and_owned}"), right),
+        (&cases("n"), "C010", "the name `n` is already used on line 19", "write `value: y`, and use `y` for this field in the case", &cases("y")),
         (
             "  let value = 1;\n  eat(text(1));",
             "C003",
             "expected `Text`, found `Option<Text>`",
             "write `match text(1) { Option.Some { value: y } => take y, Option.None => .. }`",
             "  let value = 1;\n  eat(match text(1) { Option.Some { value: y } => take y, Option.None => \"\" });",
-        ),
-        (
-            "  if let Some(n) = opt {\n    int(n);\n  }",
-            "C001",
-            "Vet has no `if let`",
-            "write `match opt { Option.Some { value: y } => { .. } Option.None => { .. } }`, and use `y` for `n`. To give an owned `y` away, write `match take opt` and `take y`",
-            "  match opt {\n    Option.Some { value: y } => {\n      int(y);\n    }\n    Option.None => {\n    }\n  }",
         ),
     ]);
 }
@@ -1175,6 +1215,9 @@ fn cases_of_an_option_from_other_languages() {
         (on("Option::Some { value: x }", "Option.None", "x"), "Vet has no `::`", rename),
         (on("Option::Some { value: x, }", "Option.None", "x"), "Vet has no `::`", rename),
         (on("Option<Int>.Some { value: x }", "Option.None", "x"), not, rename),
+        (on("Option::Some { value: _ }", "_", "1"), "Vet has no `::`", "write `Option.Some`"),
+        (on("Option::Some { value: _, }", "_", "1"), "Vet has no `::`", "write `Option.Some`"),
+        (on("Option.Some { value: _ }", "_", "1"), "`_` is not a name", "write `Option.Some`"),
         ("  if let Some(x) = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let Option::Some(x) = opt {\n    int(x);\n  } else {\n  }".to_string(), "Vet has no `if let`", get),
         ("  if let x = opt {\n    int(x);\n  }".to_string(), "Vet has no `if let`", get),
