@@ -290,11 +290,13 @@ fn loop_reference_fix(rest: &str) -> String {
     if items.is_empty() || items.contains('(') {
         return MUT_REFERENCE.to_string();
     }
+    // The lexer knows no names, but `grid[i]` shows that `i` is used.
+    let index = if items.contains("[i]") { "[j]`" } else { "[i]`" };
     if let Some(start) = part_bracket(items) {
         let range = &items[start + 1..items.len() - 1];
-        return ["loop over `", range, "` and change `", &items[..start], "[i]`"].concat();
+        return ["loop over `", range, "` and change `", &items[..start], index].concat();
     }
-    ["loop over `0..len(", items, ")` and change `", items, "[i]`"].concat()
+    ["loop over `0..len(", items, ")` and change `", items, index].concat()
 }
 
 const PART_REFERENCE: &str = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";

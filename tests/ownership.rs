@@ -1876,6 +1876,7 @@ fn loops_and_parts_from_other_languages() {
     for (wrong, code, fix, right) in [
         ("for x in &xs { set(edit n2, x); }", "C001", "remove the `&`: a loop only looks at its value", "for x in xs { set(edit n2, x); }"),
         ("for x in &mut xs[a[0]..n] { set(edit x, 1); }", "C001", "loop over `a[0]..n` and change `xs[i]`", "for i in a[0]..n { set(edit xs[i], 1); }"),
+        ("var g = list [xs]; for i in 0..1 { for x in &mut g[i] { set(edit x, 1); } }", "C001", "loop over `0..len(g[i])` and change `g[i][j]`", "var g = list [copy(xs)]; for i in 0..1 { for j in 0..len(g[i]) { set(edit g[i][j], 1); } }"),
         ("for x in &mut make_all() { }", "C001", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "for x in list [1] { }"),
         ("for x in &xs[1..3] { set(edit n2, x); }", "C001", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "for x in xs[1..3] { set(edit n2, x); }"),
         ("for x in &mut xs { set(edit x, 1); }", "C001", "loop over `0..len(xs)` and change `xs[i]`", "for i in 0..len(xs) { set(edit xs[i], 1); }"),
@@ -3297,6 +3298,15 @@ fn pair_packs(read some: List<Pack>, edit all: List<Pack>) -> Int
   all = make_packs(len(some) + 90);
   return show_packs(some);
 }
+fn two_bigs(n: Int) -> [Big; 2] {
+  return [make_big(n), make_big(n + 1)];
+}
+fn pair_two(read some: List<Big>, edit all: [Big; 2]) -> Int
+  effects Console
+{
+  all = two_bigs(len(some) + 90);
+  return show_bigs(some);
+}
 fn show_words_and(read some: List<Text>, n: Int) -> Int
   effects Console
 {
@@ -4521,6 +4531,8 @@ impl Writer {
                 1 => self.taken_base(ty)?,
                 2 if ty == WORDS => self.taken_base(NAMES)?,
                 3 if ty == WORDS => self.made(NAMES),
+                // Native code points into this array, and the interpreter copies it.
+                2 | 3 if ty == BIGS => format!("two_bigs({})", self.give(INT, 0)),
                 _ => self.made(ty),
             };
             self.shapes.insert("a part of a new list");
@@ -4583,6 +4595,12 @@ impl Writer {
 
     /// New elements for a list from a part or a copy of it, all accepted.
     fn renew_from_slice(&mut self, _: u32) -> Option<String> {
+        if self.one_in(5) {
+            self.names += 2;
+            let (q, z) = (format!("x{}", self.names - 1), format!("x{}", self.names));
+            let n = self.rng.below(50);
+            return Some(format!("var {q} = two_bigs({n});\nfor {z} in {q}[place({n})..2] {{\nshow_big({z});\n}}\n{q}[1] = {q}[0];\nshow_bigs({q}[0..2]);\n"));
+        }
         let (i, steps, ty) = self.list_to_change()?;
         self.shapes.insert("a new list from a part of the old one");
         let x = format!("{}{steps}", self.vars[i].name);
@@ -4604,6 +4622,18 @@ impl Writer {
     fn loop_and_change(&mut self, _: u32) -> Option<String> {
         if !self.one_in(4) {
             return None;
+        }
+        // A plain array owns nothing, but a part of it points into it.
+        if self.one_in(8) {
+            self.names += 1;
+            let q = format!("x{}", self.names);
+            let text = match self.rng.below(3) {
+                0 => format!("var {q} = two_bigs(3);\nfor z in {q}[0..2] {{\n{q}[1] = make_big(5);\nshow_big(z);\n}}\n"),
+                1 => format!("var {q} = two_bigs(3);\nfor z in {q}[0..2] {{\n{q} = two_bigs(5);\nshow_big(z);\n}}\n"),
+                _ => format!("var {q} = two_bigs(3);\nprint(pair_two({q}[0..2], edit {q}));\n"),
+            };
+            self.broken.push(text.clone());
+            return Some(text);
         }
         if self.one_in(6) {
             let fit: Vec<usize> = self.editable(NAMES, true).iter().filter(|f| f.1.is_empty()).map(|f| f.0).collect();
@@ -4649,7 +4679,8 @@ impl Writer {
             12 => format!("print(pair_{list}({part}, edit {x}));\n"),
             13 => format!("show_{list}({x}[0..reset_{list}(edit {x}) + 2]);\n"),
             14 => format!("push(edit {part}, {make}(5));\n"),
-            15 | 16 if ty != BIGS => format!("for z in {x} {{\nlet {new} = take z;\n{show}({new});\n}}\n"),
+            // The `break` leaves only one mistake: no round finds the name without a value.
+            15 | 16 if ty != BIGS => format!("for z in {x} {{\nlet {new} = take z;\n{show}({new});\nbreak;\n}}\n"),
             _ if ty == PACKS && !self.is_visible("name") => inside(&x, &format!("match z.mood {{\nState.Named {{ name }} => {{\n{x} = make_packs(5);\nprint(name);\n}}\n_ => {{\n}}\n}}\n")),
             _ => format!("for z in {x}[reset_{list}(edit {x})..2] {{\n{show}(z);\n}}\n"),
         };
