@@ -920,10 +920,52 @@ fn build_writes_where_it_is_told() {
     assert_eq!(vet(&dir, &["build", "sub/t.vet", "-o", "no/such/folder/t"]).status.code(), Some(2));
 }
 
+/// A `vet run` in a process group of its own. The end of the value kills the whole
+/// group, so a test that fails leaves no program behind.
+struct Group(std::process::Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = Command::new("sh").args(["-c", &format!("kill -KILL -{}", self.0.id())]).stderr(Stdio::null()).status();
+        let _ = self.0.wait();
+    }
+}
+
+/// The signal goes only to the process that the caller started, as a time limit does
+/// it. The program is in an endless loop then, and it must end too. As long as any
+/// process has the pipe open, stdout has no end, so its end shows that none is left.
+#[test]
+fn a_killed_run_leaves_nothing() {
+    use std::io::Read;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let dir = folder("killed");
+    // More than the buffer of the program, so the first part arrives before the loop.
+    let source = main_with("  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  while true {\n  }");
+    std::fs::write(dir.join("t.vet"), source).expect("writable");
+    for_all(&[("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)], |(name, number)| {
+        let tmp = dir.join(name);
+        std::fs::create_dir(&tmp).expect("a folder");
+        let mut command = vet_command(&dir, &["run", "t.vet"]);
+        command.env("TMPDIR", &tmp).process_group(0).stdout(Stdio::piped());
+        let mut run = Group(command.spawn().expect("vet runs"));
+        let mut out = run.0.stdout.take().expect("a pipe");
+        out.read_exact(&mut [0; 1 << 16]).expect("output");
+        let sent = Command::new("kill").args([format!("-{name}"), run.0.id().to_string()]).status().expect("kill runs");
+        assert!(sent.success());
+        let (send, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(out.read_to_end(&mut vec![]).is_ok()));
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "{name}: the program still runs");
+        assert_eq!(run.0.wait().expect("it ended").signal(), Some(*number));
+        let left: Vec<_> = std::fs::read_dir(&tmp).expect("readable").collect();
+        assert!(left.is_empty(), "{name} left {left:?}");
+    });
+}
+
 #[test]
 fn run_cleans_up() {
     let dir = folder("clean");
-    let tmp = dir.join("tmp");
+    // The program removes itself, so it holds this path as C text.
+    let tmp = dir.join("a \"b\" \\n ??' \u{e7}1");
     std::fs::create_dir(&tmp).expect("a folder");
     std::fs::write(dir.join("ok.vet"), main_with("  print(1);")).expect("writable");
     std::fs::write(dir.join("bug.vet"), main_with("  let zero = 0;\n  print(1 / zero);")).expect("writable");

@@ -9,7 +9,7 @@
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
 // found a file that would change), 2 wrong usage, a file that cannot be read or
 // written, or no Clang. With several files the worst code wins, and every file is
-// tried. After a successful build, `vet run` returns the code of the program.
+// tried. After a successful build, `vet run` becomes the program and so has its code.
 //
 // `vet run` and `vet build` do not run generated inputs. They print compile errors
 // to stderr, because stdout belongs to the program.
@@ -247,10 +247,9 @@ fn run_command(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(code) => return code,
     };
-    native::run(&c).unwrap_or_else(|message| {
-        eprintln!("vet: {message}");
-        2
-    })
+    // A program that starts takes the place of this process.
+    eprintln!("vet: {}", native::run(&c));
+    2
 }
 
 fn build_command(args: &[String]) -> i32 {
