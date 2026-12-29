@@ -154,6 +154,20 @@ Each milestone is a separate plan and must work before the next one starts.
 4. **Agent tools:** `show`, `replace` and `callers` by symbol name, packages and permissions.
 5. **Wider use:** tasks, WebAssembly and libraries.
 
+## Packages (milestone 4)
+
+Agreed on 2026-12-29, after a look at pnpm, uv, Go, Cargo and Zig. These are rules, not a finished design.
+
+1. **One global store.** Packages and build results are stored once for all projects, under the hash of their content. The store has a size limit and removes the entries that were not used for the longest time.
+2. **No package folder in the project.** A project holds only a small manifest and a lock file with exact versions and hashes. The compiler reads the store directly, so it needs no links.
+3. **No install or build scripts.** Fetching or building a package never runs its code. One case is still open: `vet check` runs code in the interpreter, so it must not give the code of a package real effects.
+4. **Only declared packages can be imported.** A package that arrives through another package is not visible.
+5. **A waiting time for new releases.** By default, a version is used only some time after it was published. The user can allow one version earlier, for example for a security correction.
+6. **Permissions for each package.** The manifest lists the effects that each package may use. The compiler already knows the effects of every function, so a package that needs a new effect does not compile until the user allows it.
+7. **No guessed names.** AI models invent package names, and attackers can register them. Adding a package first shows its age, use and effects. An unknown name is an error with the nearest known names, and is never installed silently.
+
+Still open: a central registry or URLs with hashes, how versions are chosen, the length of the waiting time, and how packages with C code fit rules 3 and 6.
+
 ## Bootstrapping
 
 The compiler moves from Rust to Vet while the language grows. The Rust compiler is stage 0.
