@@ -1,0 +1,152 @@
+// Counts the lines, words and bytes of the standard input, as `wc` does without a file.
+// `-l`, `-w` and `-c` choose the numbers. The order of the numbers is always the same.
+// Example: vet run wc.vet -l -w < report.txt
+struct Counts {
+  lines: Int,
+  words: Int,
+  bytes: Int,
+}
+
+struct Choice {
+  lines: Bool,
+  words: Bool,
+  bytes: Bool,
+}
+
+error UsageError {
+  Unknown { argument: Text },
+}
+
+// Space, and the numbers 9 to 13: tab, line end, vertical tab, form feed and return.
+fn is_space(byte: Int) -> Bool
+  example is_space(' ')
+  example is_space('\n')
+  example !is_space('a')
+{
+  return byte == ' ' || byte >= 9 && byte <= 13;
+}
+
+// A line is a `\n`, so a last line without one does not count.
+pub fn count(read input: Text) -> Counts
+  ensures result.bytes == len(input)
+  ensures result.lines >= 0 && result.lines <= result.bytes
+  ensures result.words >= 0 && result.words <= (result.bytes + 1) / 2
+  example count("") == (Counts { lines: 0, words: 0, bytes: 0 })
+  example count("one") == (Counts { lines: 0, words: 1, bytes: 3 })
+  example count(" a \t b\n\nc\n") == (Counts { lines: 3, words: 3, bytes: 10 })
+  example count("é ü\n") == (Counts { lines: 1, words: 2, bytes: 6 })
+{
+  var lines = 0;
+  var words = 0;
+  var in_word = false;
+  for i in 0..len(input) {
+    let byte = byte_at(input, i);
+    if byte == '\n' {
+      lines = lines + 1;
+    }
+    let is_letter = !is_space(byte);
+    if is_letter && !in_word {
+      words = words + 1;
+    }
+    in_word = is_letter;
+  }
+  return Counts { lines: lines, words: words, bytes: len(input) };
+}
+
+// Without an argument, all three numbers are chosen.
+fn choose(read args: List<Text>) -> Choice
+  errors UsageError
+  example choose(list []) == (Choice { lines: true, words: true, bytes: true })
+  example choose(list ["-c", "-l"]) == (Choice { lines: true, words: false, bytes: true })
+  example choose(list ["-l", "x"]) fails UsageError.Unknown
+{
+  if len(args) == 0 {
+    return Choice { lines: true, words: true, bytes: true };
+  }
+  var choice = Choice { lines: false, words: false, bytes: false };
+  for arg in args {
+    match arg {
+      "-l" => {
+        choice.lines = true;
+      }
+      "-w" => {
+        choice.words = true;
+      }
+      "-c" => {
+        choice.bytes = true;
+      }
+      _ => {
+        fail UsageError.Unknown { argument: copy(arg) };
+      }
+    }
+  }
+  return choice;
+}
+
+// Adds the number in a column of 8 characters, with at least one space in front.
+fn add_column(edit line: Text, number: Int) {
+  let digits = to_text(number);
+  for i in len(digits)..8 {
+    append(edit line, " ");
+  }
+  if len(digits) >= 8 {
+    append(edit line, " ");
+  }
+  append(edit line, digits);
+}
+
+fn report(counts: Counts, choice: Choice) -> Text
+  example report(
+    Counts { lines: 1, words: 20, bytes: 300 },
+    Choice { lines: true, words: true, bytes: true },
+  )
+    == "       1      20     300"
+  example report(
+    Counts { lines: 1, words: 20, bytes: 123456789 },
+    Choice { lines: false, words: false, bytes: true },
+  )
+    == " 123456789"
+{
+  var line = "";
+  if choice.lines {
+    add_column(edit line, counts.lines);
+  }
+  if choice.words {
+    add_column(edit line, counts.words);
+  }
+  if choice.bytes {
+    add_column(edit line, counts.bytes);
+  }
+  return line;
+}
+
+// Prints the numbers. The result is the exit code.
+fn run(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  errors UsageError
+{
+  let choice = choose(args)?;
+  print(report(count(input), choice));
+  return 0;
+}
+
+fn refuse(read argument: Text) -> Int
+  effects Console
+{
+  var message = "wc: unknown argument ";
+  append(edit message, argument);
+  print(message);
+  print("usage: wc [-l] [-w] [-c] < FILE");
+  return 1;
+}
+
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  ensures result <= 1
+  example main(list ["-l"], "a\n") == 0
+  example main(list ["-x"], "") == 1
+{
+  return run(args, input) catch {
+    UsageError.Unknown { argument } => refuse(argument),
+  };
+}

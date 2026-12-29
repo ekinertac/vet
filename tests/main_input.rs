@@ -316,3 +316,38 @@ fn examples_of_main_run() {
     let got = check("example-code", &right.replace("% 256", "+ 255"), &["t.vet", "--examples-only"]);
     assert!(got.0.starts_with("error R015"), "{}", got.0);
 }
+
+// ---------------------------------------------------------------- the tool `wc`
+
+/// The Vet program prints the same numbers as the `wc` of the system. `LC_ALL=C`, because
+/// with another setting `wc` also takes some characters above ASCII as spaces.
+#[test]
+fn wc_counts_like_the_real_one() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/programs/tools/wc.vet");
+    let code = std::fs::read_to_string(file).expect("readable");
+    let got = check("wc-check", &code, &["t.vet"]);
+    assert!(got.0.ends_with(": no problems\n") && got.2 == 0, "{}", got.0);
+    let program = build("wc", &code, "");
+    let long = "word é 語 😀\t\n".repeat(20_000);
+    let inputs = [
+        "", "\n", "\n\n\n", " ", "one", "one\n", "one two", "one  two   three\n", " start and end \n", "a\tb\t\tc\n", "\t\n \t", "a\x0bb\x0cc\rd\r\n", "é", "ü é\n", "語 文字\n", "😀😀 😀\n",
+        "é\u{a0}ü\u{3000}語\u{85}x\n", "a\0b \0\n", &long,
+    ];
+    let options: [&[&str]; 8] = [&[], &["-l"], &["-w"], &["-c"], &["-c", "-l"], &["-w", "-l"], &["-l", "-w", "-c"], &["-w", "-w"]];
+    for input in inputs {
+        for args in options {
+            let ours = ends(&program, args, input.as_bytes());
+            let real = end(&feed(Command::new("wc").args(args).env("LC_ALL", "C"), input.as_bytes()));
+            let start: String = input.chars().take(40).collect();
+            if cfg!(target_os = "macos") {
+                assert_eq!(ours, real, "{args:?} {start:?}");
+            } else {
+                // The GNU `wc` makes the columns as wide as the numbers need.
+                let numbers = |e: &End| e.0.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+                assert_eq!((numbers(&ours), ours.2), (numbers(&real), real.2), "{args:?} {start:?}");
+            }
+        }
+    }
+    let got = ends(&program, &["-l", "report.txt"], b"");
+    assert_eq!(got, ("wc: unknown argument report.txt\nusage: wc [-l] [-w] [-c] < FILE\n".to_string(), String::new(), 1));
+}

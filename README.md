@@ -27,7 +27,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 ## Language
 
-[docs/reference.md](docs/reference.md) is the complete language in fewer than 2,500 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+[docs/reference.md](docs/reference.md) is the complete language in about 3,400 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
 
 ## Results
 
@@ -48,6 +48,6 @@ The sieve is slower because Vet has no slices and checks each index, and because
 
 ## What is missing
 
-- Input, files and modules. A program is one file that works with numbers, texts, structs, enums, arrays and lists. A `for` loop cannot go over the elements of a list yet.
+- Files, stderr and modules. A program is one file. It gets its arguments and the standard input, and it prints lines. [programs/tools/wc.vet](programs/tools/wc.vet) is a small `wc`.
 - `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
 - Tested on macOS only.

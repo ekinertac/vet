@@ -94,17 +94,18 @@ fn normalizes_layout() {
 
 #[test]
 fn programs_are_formatted_and_keep_their_meaning() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/programs/ok");
-    let mut count = 0;
-    for entry in std::fs::read_dir(dir).expect("programs/ok exists") {
-        let path = entry.expect("a directory entry").path();
-        if path.extension().is_some_and(|e| e == "vet") {
-            let text = std::fs::read_to_string(&path).expect("readable");
-            assert_eq!(fmt_checked(&text), text, "{} is not in formatted form", path.display());
-            count += 1;
+    for dir in [concat!(env!("CARGO_MANIFEST_DIR"), "/programs/ok"), concat!(env!("CARGO_MANIFEST_DIR"), "/programs/tools")] {
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).expect("the folder exists") {
+            let path = entry.expect("a directory entry").path();
+            if path.extension().is_some_and(|e| e == "vet") {
+                let text = std::fs::read_to_string(&path).expect("readable");
+                assert_eq!(fmt_checked(&text), text, "{} is not in formatted form", path.display());
+                count += 1;
+            }
         }
+        assert!(count > 0, "no programs found in {dir}");
     }
-    assert!(count > 0, "no programs found in {dir}");
 }
 
 #[test]
