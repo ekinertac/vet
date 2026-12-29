@@ -565,6 +565,55 @@ fn edit_does_not_copy() {
     }
 }
 
+/// Nothing keeps a second owner of a list, so no operation copies all elements. Row by row:
+/// a call with `read` and with `edit`, an index, and a `match` whose names look into an
+/// element, which ends in each way. The time is compared only in `--release`.
+#[test]
+fn lists_are_not_quadratic() {
+    let text = "enum Item {\n  Empty,\n  Named { name: Text, sizes: List<Int> },\n}\nstruct Bag {\n  items: List<Item>,\n  sizes: List<Int>,\n}\n\
+        fn count(read items: List<Item>) -> Int {\n  return len(items);\n}\n\
+        fn add(edit items: List<Item>, n: Int)\n  requires n == 0 || match items[0] {\n    Item.Named { name, sizes } => len(name) > 0 && len(sizes) > 0,\n    Item.Empty => false,\n  }\n{\n  push(edit items, Item.Empty);\n}\n\
+        fn f(rounds: Int) -> Int {\n  var bag = Bag { items: list<Item> [], sizes: list<Int> [] };\n  push(edit bag.items, Item.Named { name: to_text(1), sizes: list<Int> [] });\n  var sum = 0;\n  \
+        for i in 0..rounds {\n    match bag.items[0] {\n      Item.Named { name, sizes } => {\n        sum = sum + len(name) + len(sizes) * 0;\n      }\n      Item.Empty => {\n      }\n    }\n    \
+        let kept = match bag.items[0] {\n      Item.Named { name, sizes } => len(sizes),\n      Item.Empty => 0,\n    };\n    \
+        for k in 0..2 {\n      match bag.items[0] {\n        Item.Named { name, sizes } => {\n          if k == 0 {\n            continue;\n          }\n          break;\n        }\n        Item.Empty => {\n        }\n      }\n    }\n    \
+        grow(edit bag.items[0], i);\n    push(edit bag.sizes, i);\n    sum = sum + bag.sizes[i] * 0 + count(bag.items) * 0;\n    add(edit bag.items, i);\n  }\n  return sum;\n}\n\
+        fn grow(edit item: Item, i: Int) {\n  match take item {\n    Item.Named { name, sizes } => {\n      var more = take sizes;\n      push(edit more, i);\n      item = Item.Named { name: take name, sizes: take more };\n    }\n    Item.Empty => {\n      item = Item.Empty;\n    }\n  }\n}\n";
+    const LIMIT: u64 = 100_000_000;
+    let p = program(text);
+    let index = p.funcs.iter().position(|f| f.name == "f").expect("`f`") as u32;
+    let run = |rounds: i64| {
+        let start = std::time::Instant::now();
+        let run = vet::interp::call_counted(&p, index, vec![input(rounds)], &Limits { steps: LIMIT, depth: MAX_DEPTH }, &mut String::new());
+        assert!(matches!(run.outcome, Outcome::Done(Value::Int(n, _)) if n == rounds), "{:?}", run.outcome);
+        (run.steps, start.elapsed())
+    };
+    let ((one, _), (two, _)) = (run(2_000), run(4_000));
+    assert!(two < one * 2 + 100, "{one} and {two} steps");
+    if !cfg!(debug_assertions) {
+        let time = |rounds: i64| (0..5).map(|_| run(rounds).1).min().expect("five times");
+        let (one, two) = (time(20_000), time(40_000));
+        assert!(two < 3 * one, "{one:?} and {two:?}");
+    }
+}
+
+/// `insert` and `remove` pay for the elements that they move, and `copy` and `==` for all.
+#[test]
+fn work_on_lists_costs_steps() {
+    let run = |body: &str, limit: u64| {
+        let text = format!("fn f() {{\n  var xs = list<Int> [];\n  for i in 0..16000 {{\n    push(edit xs, i);\n  }}\n  let ys = copy(xs);\n  for i in 0..100 {{\n    {body}\n  }}\n}}\n");
+        run_with(&text, "f", vec![], limit).0
+    };
+    // 16,000 rounds with a few steps each, and then 100 times 1,000.
+    for body in ["insert(edit xs, 0, 1);", "remove(edit xs, 0);", "let v = copy(xs);", "let v = xs == ys;"] {
+        assert!(matches!(run(body, 120_000), Outcome::NotFinished), "{body}");
+        assert!(matches!(run(body, 200_000), Outcome::Done(_)), "{body}");
+    }
+    for body in ["insert(edit xs, len(xs), 1);", "remove(edit xs, len(xs) - 1);", "push(edit xs, 1);", "pop(edit xs);", "let v = len(xs) + xs[5];", "xs[7] = i;"] {
+        assert!(matches!(run(body, 70_000), Outcome::Done(_)), "{body}");
+    }
+}
+
 #[test]
 fn a_wide_literal_costs_steps() {
     let items = vec!["0"; 1000].join(", ");
@@ -614,10 +663,10 @@ fn a_match_on_a_text_costs_steps() {
     }
 }
 
-/// `append` usually adds to the bytes in place. After a `match` that looked at the text,
-/// the name of the pattern still has them, so they are copied, and that costs steps.
+/// `append` adds to the bytes in place. After a `match` that looked at the text, the name of
+/// the pattern no longer has them, or each `append` would copy the whole text.
 #[test]
-fn append_to_shared_bytes_costs_steps() {
+fn a_look_keeps_no_second_owner() {
     let run = |look: &str| {
         let text = format!(
             "enum State {{\n  Named {{ name: Text }},\n}}\nfn f() -> Int {{\n  var s = State.Named {{ name: \"{}\" }};\n  for i in 0..100 {{\n    {look}\n    \
@@ -627,10 +676,29 @@ fn append_to_shared_bytes_costs_steps() {
         );
         run_with(&text, "f", vec![], 100_000).0
     };
-    let outcome = run("match s {\n      State.Named { name } => {\n      }\n    }");
-    assert!(matches!(outcome, Outcome::NotFinished), "{outcome:?}");
-    let outcome = run("");
-    assert!(matches!(outcome, Outcome::Done(Value::Int(200_100, _))), "{outcome:?}");
+    let once = |way: &str| format!("while true {{\n      match s {{\n        State.Named {{ name }} => {{\n          {way}\n        }}\n      }}\n    }}");
+    for look in [
+        String::new(),
+        "match s {\n      State.Named { name } => {\n      }\n    }".to_string(),
+        "let n = match s {\n      State.Named { name } => len(name),\n    };".to_string(),
+        once("break;"),
+        format!("for k in 0..2 {{\n      {}\n    }}", "match s {\n        State.Named { name } => {\n          continue;\n        }\n      }"),
+    ] {
+        let outcome = run(&look);
+        assert!(matches!(outcome, Outcome::Done(Value::Int(200_100, _))), "{outcome:?}\n{look}");
+    }
+}
+
+/// The names of a `requires` are for its report. When the body starts, they are gone.
+#[test]
+fn a_contract_keeps_no_second_owner() {
+    let text = format!(
+        "enum State {{\n  Named {{ name: Text }},\n}}\nfn add(edit s: State)\n  requires match s {{\n    State.Named {{ name }} => len(name) > 0,\n  }}\n{{\n  match take s {{\n    State.Named {{ name }} => {{\n      \
+         var t = take name;\n      append(edit t, \"y\");\n      s = State.Named {{ name: take t }};\n    }}\n  }}\n}}\nfn f() {{\n  var s = State.Named {{ name: \"{}\" }};\n  for i in 0..100 {{\n    add(edit s);\n  }}\n}}\n",
+        "x".repeat(200_000)
+    );
+    let outcome = run_with(&text, "f", vec![], 100_000).0;
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
 /// `created` is the last `append` that changed the text.

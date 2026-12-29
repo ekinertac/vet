@@ -607,7 +607,7 @@ fn a_type_that_holds_an_owned_one_is_owned() {
 
 #[test]
 fn struct_contains_itself() {
-    let fix = "keep the values in an array and store an `Int` index here";
+    let fix = "keep the values in a list and store an `Int` index here";
     one("fn f(read n: Node) -> Int {\n  return len(n.name);\n}\nstruct Node {\n  name: Text,\n  next: Node,\n}\n", "C013", 6, "`Node` contains itself: Node -> Node", fix);
     one("fn f(read b: B) {\n}\nstruct A {\n  b: [B; 2],\n}\nstruct B {\n  a: A,\n  t: Text,\n}\n", "C013", 7, "`A` contains itself: A -> B -> A", fix);
 }
@@ -1358,7 +1358,7 @@ fn loops_only_look_at_a_text() {
 /// What agents write from other languages. Each fix leads to a program that is right.
 #[test]
 fn text_has_no_index() {
-    let elements = "only an array has elements, found `Text`";
+    let elements = "only an array or a list has elements, found `Text`";
     let byte = "write `byte_at(t, n)` for a byte, or `t[n..n + 1]` for a part";
     one(&body("  let x = t[n];\n  return x;"), "C003", 2, elements, byte);
     ok(&body("  let x = byte_at(t, n);\n  return x;"));
@@ -1424,9 +1424,9 @@ fn text_part_cannot_be_edited() {
 fn push_checks_its_arguments() {
     let line = |line: &str| body(&format!("  {line}\n  return 1;"));
     ok(&line("push(edit t, 'a'); push(edit t, n); push(edit t, len(t)); push(edit t, byte_at(t, 0));"));
-    one(&line("push(edit t);"), "C003", 2, "`push` takes 2 arguments, found 1", "write `push(edit text, c)`");
-    one(&line("push(edit n2, 'a');").replace("  push", "  var n2 = 1; push"), "C003", 2, "`push` takes a text first, not `Int`", "");
-    one(&line("push(edit xs, 5);").replace("  push", "  var xs = [1, 2]; push"), "C003", 2, "`push` takes a text first, not `[Int; 2]`", "");
+    one(&line("push(edit t);"), "C003", 2, "`push` takes 2 arguments, found 1", "write `push(edit items, value)`, or `push(edit text, c)`");
+    one(&line("push(edit n2, 'a');").replace("  push", "  var n2 = 1; push"), "C003", 2, "`push` takes a list or a text first, not `Int`", "");
+    one(&line("push(edit xs, 5);").replace("  push", "  var xs = [1, 2]; push"), "C003", 2, "`push` takes a list or a text first, not `[Int; 2]`", "an array keeps its length: make it a list, such as `list [1, 2]`");
     one(&line("push(edit t, \"é\");"), "C003", 2, "expected `Int`, found `Text`", "write `'é'`");
     ok(&line("push(edit t, 'é');"));
     // A text of another length is no character.

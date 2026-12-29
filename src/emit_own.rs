@@ -25,7 +25,9 @@
 // How an owned value looks in C:
 // - A `Text` is a `vet_text`, and a look at one is a `vet_str`. A part of a text is only a
 //   look: it is in no list here, because it owns nothing.
-// - All other owned types are arrays, structs and enums with a text somewhere inside,
+// - A list of type N is an `LN`, and a look at one is a `V` with the pointer and the length.
+//   Both have `a` and `len`, so the code for an index is the same.
+// - All other owned types are arrays, structs and enums with one of these somewhere inside,
 //   laid out as the plain ones. A look is the place itself, which goes to a function as a
 //   pointer. `freeN` and `copyN` do the work for type N.
 // - A name of a pattern is a copy of the field without its bytes, also when it only
@@ -34,8 +36,15 @@
 // Constraints:
 // - A plain result must be ready before the first free, or it could read freed memory.
 //   So a number inside an owned value goes into a temporary (`settled`). A larger plain
-//   part stays a path, except in `return`: today it is never inside freed memory, because
-//   only the bytes of a text are. With lists, this must change.
+//   part can be an element of a list, so it is in memory that a free or a growth ends. It
+//   stays a path, because each reader copies it before that: `into` at once, `return`
+//   before its frees, a case into its names at the start, and `value_before` if a later part
+//   of the expression changes the variable. The temporaries of a statement live until its
+//   end.
+// - Growth moves all elements, so no pointer to an element may live next to a change of the
+//   list. `edit xs[0]` is such a pointer, and C018 refuses each `edit` or `take` of `xs` next
+//   to it. A name that looks at an owned element has a copy of its pointers, and the list
+//   cannot change in that case.
 // - Only this file and `Emitter::type_name` know how an owned type looks in C.
 
 use crate::emit_c::{sized, Emitter};
@@ -47,12 +56,20 @@ impl Emitter<'_> {
 
     /// The C parameter for a look at an owned value.
     pub(crate) fn look_param(&self, ty: TyId, name: &str) -> String {
-        if ty == TEXT { format!("vet_str {name}") } else { self.param(ty, name) }
+        match self.p.types[ty as usize] {
+            Ty::Text => format!("vet_str {name}"),
+            Ty::List { elem } => format!("V{elem} {name}"),
+            _ => self.param(ty, name),
+        }
     }
 
     /// Looks at the value in a C place. A plain value stays as it is.
     pub(crate) fn look_at(&self, ty: TyId, place: &str) -> String {
-        if ty == TEXT { format!("vet_look({place})") } else { place.to_string() }
+        match self.p.types[ty as usize] {
+            Ty::Text => format!("vet_look({place})"),
+            Ty::List { elem } => format!("(V{elem}){{{place}.a, {place}.len}}"),
+            _ => place.to_string(),
+        }
     }
 
     /// Looks at an owned variable. A `read` parameter is already a look.
@@ -105,17 +122,30 @@ impl Emitter<'_> {
     }
 
     pub(crate) fn copy_signature(&self, ty: TyId) -> String {
-        format!("static {} copy{ty}({}, const vet_site *site)", self.type_name(ty), self.param(ty, "x"))
+        format!("static {} copy{ty}({}, const vet_site *site)", self.type_name(ty), self.look_param(ty, "x"))
     }
 
     /// `freeN` and `copyN` for an owned type with parts.
     pub(crate) fn owner_functions(&mut self, ty: TyId) {
         let x = self.param_place(ty, "x");
+        let list = self.p.list_elem(ty);
         self.open(&format!("{} {{", self.free_signature(ty)));
         self.owned_parts(ty, &x, &|e, part, path| e.free_value(part, &format!("{x}{path}")));
+        if list.is_some() {
+            self.line("if (x.cap != 0) vet_free(x.a);");
+        }
         self.close("}");
         self.open(&format!("{} {{", self.copy_signature(ty)));
-        self.line(&format!("{} out = {x};", self.type_name(ty)));
+        match list {
+            None => self.line(&format!("{} out = {x};", self.type_name(ty))),
+            Some(elem) => {
+                self.line(&format!("if (x.len == 0) return {};", self.empty_list(ty)));
+                self.line(&format!("{} out = {{vet_alloc((size_t)x.len * sizeof *x.a, site), x.len, x.len}};", self.type_name(ty)));
+                if !self.p.is_owned(elem) {
+                    self.line("memcpy(out.a, x.a, (size_t)x.len * sizeof *x.a);");
+                }
+            }
+        }
         self.owned_parts(ty, &x, &|e, part, path| {
             let looked = e.look_at(part, &format!("{x}{path}"));
             let copy = e.copy_with(part, &looked, "site");
@@ -135,7 +165,10 @@ impl Emitter<'_> {
             }
         };
         match p.types[ty as usize] {
-            Ty::Array { elem, len } => {
+            // A list is owned also when its elements are plain.
+            Ty::List { elem } if !p.is_owned(elem) => {}
+            Ty::Array { .. } | Ty::List { .. } => {
+                let (elem, len) = self.elements(ty, x);
                 self.open(&format!("for (int64_t i = 0; i < {len}; i++) {{"));
                 write(self, elem, ".a[i]");
                 self.close("}");
@@ -154,6 +187,119 @@ impl Emitter<'_> {
             _ => unreachable!("a text has no parts, and other types are plain"),
         }
     }
+
+    // ------------------------------------------------------------ lists
+
+    /// Without memory, so nothing must be freed.
+    fn empty_list(&self, ty: TyId) -> String {
+        format!("({}){{(void *)vet_empty, 0, 0}}", self.type_name(ty))
+    }
+
+    /// `pushN`, `insertN` and `removeN`. The new element comes by value: it can be read from
+    /// this list, and more memory moves all elements.
+    pub(crate) fn list_functions(&mut self, ty: TyId, elem: TyId) {
+        let (list, item) = (self.type_name(ty), self.type_name(elem));
+        self.open(&format!("static void insert{ty}({list} *restrict l, int64_t i, {item} x, const vet_text_site *site, const vet_site *memory) {{"));
+        self.line("if (VET_RARE((uint64_t)i > (uint64_t)l->len)) vet_bug_insert(i, l->len, site);");
+        self.grow();
+        self.line("memmove(l->a + i + 1, l->a + i, (size_t)(l->len - i) * sizeof *l->a);");
+        self.line("l->a[i] = x;");
+        self.line("l->len += 1;");
+        self.close("}");
+        self.open(&format!("static void push{ty}({list} *restrict l, {item} x, const vet_site *memory) {{"));
+        self.grow();
+        self.line("l->a[l->len] = x;");
+        self.line("l->len += 1;");
+        self.close("}");
+        self.open(&format!("static {item} remove{ty}({list} *restrict l, int64_t i, const vet_text_site *site) {{"));
+        self.line("vet_at(i, l->len, site);");
+        self.line(&format!("{item} out = l->a[i];"));
+        self.line("l->len -= 1;");
+        self.line("memmove(l->a + i, l->a + i + 1, (size_t)(l->len - i) * sizeof *l->a);");
+        self.line("return out;");
+        self.close("}");
+    }
+
+    /// Makes room for one more element. A list with `cap` 0 is empty.
+    fn grow(&mut self) {
+        self.open("if (l->len == l->cap) {");
+        self.line("int64_t next = vet_next_cap(l->cap, l->len + 1);");
+        self.line("l->a = vet_grow(l->a, l->len, l->cap, next, sizeof *l->a, memory);");
+        self.line("l->cap = next;");
+        self.close("}");
+    }
+
+    /// A list literal. It is a temporary before its first element is ready, and `len` counts
+    /// the ones that are. So a `?` in an element frees exactly the elements before it.
+    pub(crate) fn list(&mut self, ty: TyId, items: &[ExprId], at: Span) -> String {
+        if items.is_empty() {
+            let empty = self.empty_list(ty);
+            return self.temp(ty, &empty);
+        }
+        let site = self.memory_site(at);
+        let (count, elem) = (items.len(), self.p.list_elem(ty).expect("the type of a list"));
+        let item = self.type_name(elem);
+        let list = self.owned_temp(ty, &format!("{{vet_alloc({count} * sizeof({item}), {site}), 0, {count}}}"));
+        if let Some(numbers) = self.constants(items) {
+            let table = self.table(|name| format!("{item} {name}[{count}]"), &format!("{{{numbers}}}"));
+            self.line(&format!("memcpy({list}.a, {table}, sizeof {table});"));
+            self.line(&format!("{list}.len = {count};"));
+            return list;
+        }
+        for (i, x) in items.iter().enumerate() {
+            self.into(*x, &format!("{list}.a[{i}]"));
+            self.line(&format!("{list}.len = {};", i + 1));
+        }
+        list
+    }
+
+    /// `push`, `pop`, `insert` and `remove`. `list` is the place of the list, its type, the
+    /// type of its elements and its source text. `args` are the other arguments. All of them
+    /// are ready before the list is read, because they can change it.
+    pub(crate) fn change_list(&mut self, id: ExprId, func: Builtin, (place, ty, elem, name): (&str, TyId, TyId, &str), args: &[ExprId]) -> String {
+        let e = &self.p.exprs[id as usize];
+        let given: Vec<String> = args.iter().enumerate().map(|(i, a)| self.value_before(*a, &args[i + 1..])).collect();
+        given.iter().for_each(|value| self.given(value));
+        match func {
+            Builtin::Push => {
+                let memory = self.memory_site(e.span);
+                self.line(&format!("push{ty}(&{place}, {}, {memory});", given[0]));
+                String::new()
+            }
+            Builtin::Insert => {
+                let (site, memory) = (self.length_site(e.span, name, &args[..1]), self.memory_site(e.span));
+                self.line(&format!("insert{ty}(&{place}, {}, {}, {site}, {memory});", given[0], given[1]));
+                String::new()
+            }
+            Builtin::Remove => {
+                let site = self.length_site(e.span, name, args);
+                let call = format!("remove{ty}(&{place}, {}, {site})", given[0]);
+                if self.p.is_owned(elem) { self.owned_temp(elem, &call) } else { self.temp(elem, &call) }
+            }
+            _ => {
+                let option = self.temp(e.ty, "{0}");
+                self.open(&format!("if ({place}.len > 0) {{"));
+                self.line(&format!("{place}.len -= 1;"));
+                self.line(&format!("{option}.tag = 1;"));
+                self.line(&format!("{option}.u.v_Some.v_value = {place}.a[{place}.len];"));
+                self.close("}");
+                if self.p.is_owned(e.ty) {
+                    self.alive.push((e.ty, option.clone()));
+                }
+                option
+            }
+        }
+    }
+
+    /// Whether the expression is a path through the elements of a list.
+    pub(crate) fn is_in_list(&self, id: ExprId) -> bool {
+        match self.p.exprs[id as usize].kind {
+            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => self.p.list_elem(self.p.exprs[base as usize].ty).is_some() || self.is_in_list(base),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------ texts
 
     /// `to_text` of a plain value.
     pub(crate) fn to_text(&mut self, ty: TyId, value: &str, at: Span) -> String {

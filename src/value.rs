@@ -12,8 +12,10 @@
 // - `Value` has no `==`, because that would compare origins. Use `same`.
 // - The functions here recurse over types, which have at most 200 levels.
 // - A `Value` has at most 32 bytes, because the interpreter moves values all the time.
-// - A clone of a text costs the same for each length, because it shares the bytes. So
-//   a `read` argument is a clone, and a part `t[a..b]` shares the bytes of `t` too.
+// - A clone of a text or a list costs the same for each length, because it shares the
+//   bytes or the elements. So a `read` argument is a clone, and a part `t[a..b]` shares
+//   the bytes of `t` too. A change of a shared one copies it first, so nothing may keep a
+//   clone longer than it needs it, or a loop with `push` would copy the list each time.
 
 use std::sync::Arc;
 
@@ -76,6 +78,32 @@ impl Chars {
     }
 }
 
+/// The elements of a list, shared by all clones.
+#[derive(Clone, Debug)]
+pub struct Items {
+    all: Arc<Vec<Value>>,
+}
+
+impl Items {
+    pub fn new(all: Vec<Value>) -> Items {
+        Items { all: Arc::new(all) }
+    }
+
+    pub fn as_slice(&self) -> &[Value] {
+        &self.all
+    }
+
+    /// The elements, to change them. Copies the `Vec` first if a clone still shares it.
+    pub fn change(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(&mut self.all)
+    }
+
+    /// Whether another value shares the elements, so that `change` copies them.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.all) > 1
+    }
+}
+
 /// The type is not stored: the typed tree knows it everywhere.
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -86,6 +114,8 @@ pub enum Value {
     /// function that changed its length.
     Text(Chars, Origin),
     Array(Vec<Value>),
+    /// The origin is the same as for a text.
+    List(Items, Origin),
     /// Fields in the order of the declaration.
     Struct(Vec<Value>),
     /// An enum or an error.
@@ -106,6 +136,7 @@ impl Value {
             (Value::Bool(a, _), Value::Bool(b, _)) => a == b,
             (Value::Text(a, _), Value::Text(b, _)) => a.as_str() == b.as_str(),
             (Value::Array(a), Value::Array(b)) | (Value::Struct(a), Value::Struct(b)) => all(a, b),
+            (Value::List(a, _), Value::List(b, _)) => all(a.as_slice(), b.as_slice()),
             (Value::Enum { variant: v, fields: a }, Value::Enum { variant: w, fields: b }) => v == w && all(a, b),
             (Value::Unit, Value::Unit) => true,
             _ => false,
@@ -116,14 +147,16 @@ impl Value {
     pub fn parts(&self) -> &[Value] {
         match self {
             Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => v,
+            Value::List(items, _) => items.as_slice(),
             _ => &[],
         }
     }
 
-    /// What a clone costs: 1 for each number or text, and 8 for each value with parts,
-    /// because the copy needs its own allocation there.
+    /// What a clone costs: 1 for each number, text or list, and 8 for each other value with
+    /// parts, because the copy needs its own allocation there.
     pub fn size(&self) -> u64 {
         match self {
+            Value::List(..) => 1,
             // The elements of an array of numbers all count 1.
             Value::Array(v) if v.first().is_some_and(|x| x.origin().is_some()) => 8 + v.len() as u64,
             _ if self.parts().is_empty() => 1,
@@ -131,20 +164,31 @@ impl Value {
         }
     }
 
+    /// `size` with the elements of all lists inside: what `copy` and `==` cost.
+    pub fn full_size(&self) -> u64 {
+        match self.parts() {
+            [] => 1,
+            // Without a look at each number of a long list.
+            [Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..), ..] if matches!(self, Value::Array(_) | Value::List(..)) => 8 + self.parts().len() as u64,
+            parts => 8 + parts.iter().map(Value::full_size).sum::<u64>(),
+        }
+    }
+
     /// The bytes of all texts inside, for the cost of a copy or a comparison.
     pub fn text_bytes(&self) -> usize {
         match self {
             Value::Text(t, _) => t.as_str().len(),
-            // Without a look at each element of an array of numbers.
-            Value::Array(v) if matches!(v.first(), Some(Value::Int(..) | Value::Float(..) | Value::Bool(..))) => 0,
+            // Without a look at each element of an array or a list of numbers.
+            Value::Array(_) | Value::List(..) if matches!(self.parts().first(), Some(Value::Int(..) | Value::Float(..) | Value::Bool(..))) => 0,
             _ => self.parts().iter().map(Value::text_bytes).sum(),
         }
     }
 
-    /// `copy` of Vet: each text in the result has bytes of its own.
+    /// `copy` of Vet: each text and list in the result has memory of its own.
     pub fn copied(&self) -> Value {
         let all = |parts: &[Value]| parts.iter().map(Value::copied).collect();
         match self {
+            Value::List(items, made) => Value::List(Items::new(all(items.as_slice())), *made),
             Value::Text(t, made) => Value::Text(Chars::new(t.as_str().to_string()), *made),
             Value::Array(v) => Value::Array(all(v)),
             Value::Struct(v) => Value::Struct(all(v)),
@@ -153,15 +197,20 @@ impl Value {
         }
     }
 
-    /// Whether nothing has moved out of this value. Only the debug build asks.
+    /// Whether nothing has moved out of this value. Only the debug build asks. No element
+    /// can move out of a list, and a look at each one would make a loop quadratic.
     pub fn is_whole(&self) -> bool {
-        !matches!(self, Value::Unit) && self.parts().iter().all(Value::is_whole)
+        match self {
+            Value::Unit => false,
+            Value::List(..) => true,
+            _ => self.parts().iter().all(Value::is_whole),
+        }
     }
 
-    /// The origin of a number, Bool or Text.
+    /// The origin of a number, Bool, Text or list.
     pub fn origin(&self) -> Option<Origin> {
         match self {
-            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) | Value::Text(_, o) => Some(*o),
+            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) | Value::Text(_, o) | Value::List(_, o) => Some(*o),
             _ => None,
         }
     }
@@ -177,7 +226,7 @@ pub fn value_text(p: &Program, ty: TyId, v: &Value) -> String {
     out
 }
 
-/// The most elements of one array that a report shows.
+/// The most elements of one array or list that a report shows.
 pub(crate) const SHOWN: usize = 8;
 
 /// The most numbers that the text of one value shows. Arrays inside arrays can be
@@ -187,8 +236,9 @@ pub(crate) const SHOWN_NUMBERS: u32 = 50;
 /// `left` is how many numbers the text may still show.
 fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut String) {
     match (v, p.types[ty as usize]) {
-        (Value::Array(items), Ty::Array { elem, .. }) => {
-            out.push('[');
+        (Value::Array(_) | Value::List(..), Ty::Array { elem, .. } | Ty::List { elem }) => {
+            let items = v.parts();
+            out.push_str(if matches!(v, Value::List(..)) { "list [" } else { "[" });
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");

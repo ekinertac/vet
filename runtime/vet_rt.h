@@ -1,5 +1,5 @@
 // C runtime of Vet programs: checked arithmetic, buffered output, bug reports, memory,
-// the functions of Text, and the large stack with its overflow check.
+// the functions of Text, the checks of lists, and the large stack with its overflow check.
 //
 // Used by: `src/emit_c.rs`, which puts this whole file in front of the C code it
 // writes. So generated C is one file that needs only Clang.
@@ -591,6 +591,36 @@ VET_STOP void vet_bug_cut(int64_t at, vet_str name, const vet_text_site *site) {
   vet_err_str(site->at);
   vet_err_line(name, at);
   vet_bug_end(site->end);
+}
+
+// The same reports for lists. `insert` can also put a value behind the last one.
+VET_STOP void vet_bug_at(int64_t index, int64_t len, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: index ", 18});
+  vet_err_int(index);
+  vet_err(" is outside a list of length ", 29);
+  vet_err_int(len);
+  vet_err("\n", 1);
+  vet_err_str(site->at);
+  vet_err_line(site->from, index);
+  vet_err_line(site->len, len);
+  vet_bug_end(site->end);
+}
+
+VET_STOP void vet_bug_insert(int64_t index, int64_t len, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: place ", 18});
+  vet_err_int(index);
+  vet_err(" is outside the places 0 to ", 28);
+  vet_err_int(len);
+  vet_err(" for `insert`\n", 14);
+  vet_err_str(site->at);
+  vet_err_line(site->from, index);
+  vet_err_line(site->len, len);
+  vet_bug_end(site->end);
+}
+
+VET_INLINE int64_t vet_at(int64_t index, int64_t len, const vet_text_site *site) {
+  if (VET_RARE((uint64_t)index >= (uint64_t)len)) vet_bug_at(index, len, site);
+  return index;
 }
 
 // Whether byte `at`, from 0 to the size, is in the middle of a character. Each byte that

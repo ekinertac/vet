@@ -50,6 +50,8 @@ use crate::report::Report;
 
 const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
+/// The parser does not know the type of the elements.
+const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
@@ -392,6 +394,7 @@ impl<'a> Parser<'a> {
                 Some((value, _)) => self.some_of("Option", value),
                 None => "write `Option.Some { value: .. }`".to_string(),
             },
+            (NamePlace::Value, ["Vec" | "List", "new" | "with_capacity" | "default"]) => EMPTY_LIST.to_string(),
             // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
             (NamePlace::Value, [.., ty, variant]) if has_variants(ty) && is_upper(variant) => {
                 if self.peek_at(n) == Some(&T::LParen) {
@@ -826,7 +829,14 @@ impl<'a> Parser<'a> {
                 }
                 Some(T::LBracket) => {
                     p.pos += 1;
+                    let elem_start = p.start();
                     let elem = p.ty()?;
+                    if p.at(&T::RBracket) {
+                        let mut r = p.expected(&show(&T::Semi));
+                        let elem = p.text(p.span_from(elem_start));
+                        r.fix = Some(format!("write `List<{elem}>`, or `[{elem}; 3]` with the right length"));
+                        return Err(r);
+                    }
                     p.expect(&T::Semi)?;
                     let len = p.array_len()?;
                     p.expect(&T::RBracket)?;
@@ -1642,10 +1652,33 @@ impl<'a> Parser<'a> {
             return Err(r);
         };
         self.expect(&T::LBracket)?;
-        let items = self.delimited(&T::RBracket, |p| p.expr())?;
+        let items = self.delimited(&T::RBracket, |p| p.list_item())?;
         self.no_types_as_values(&items)?;
         let span = self.span_from(start);
         self.mk(ExprKind::List { elem, items: items.clone() }, span, &items)
+    }
+
+    fn list_item(&mut self) -> R<ExprId> {
+        let item = self.expr()?;
+        if !self.at(&T::Semi) {
+            return Ok(item);
+        }
+        let at = self.here();
+        self.pos += 1;
+        let count = self.expr()?;
+        let (item, count) = (self.expr_text(item), self.expr_text(count));
+        let fix = format!("start with `var items = list<Int> [];` and the right type, then write `for i in 0..{count} {{ push(edit items, {item}); }}`");
+        Err(c001("this version of Vet cannot repeat a value in a list yet".to_string(), at, Some(fix)))
+    }
+
+    /// The report for `vec![1, 2]`, at the `!`.
+    fn vec_macro(&mut self, start: u32) -> R<Box<Report>> {
+        let close = if self.peek_at(1) == Some(&T::LParen) { T::RParen } else { T::RBracket };
+        self.pos += 2;
+        let items = self.delimited(&close, |p| p.list_item())?;
+        let items: Vec<&str> = items.iter().map(|i| self.expr_text(*i)).collect();
+        let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
+        Ok(c001("Vet has no macros".to_string(), self.span_from(start), Some(fix)))
     }
 
     /// A name, or a name with types such as `Option<Int>` before a `.`.
@@ -1665,6 +1698,9 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         self.no_double_colon(NamePlace::Value)?;
+        if name == "vec" && self.at(&T::Bang) && matches!(self.peek_at(1), Some(T::LBracket | T::LParen)) {
+            return Err(self.vec_macro(span.start)?);
+        }
         if self.at(&T::Lt) {
             if let Some(end) = self.type_args_end(0, 1) {
                 let types = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
@@ -1686,7 +1722,7 @@ impl<'a> Parser<'a> {
                         let at = Span { start: self.start(), end: self.toks[self.pos + 1].span.end };
                         let types = self.text(types);
                         let fix = match self.peek_at(2) {
-                            _ if name == "List" => format!("write `list{types} []`"),
+                            _ if name == "List" || name == "Vec" => format!("write `list{types} []`"),
                             Some(T::Ident(v)) if is_upper(v) && self.peek_at(3) == Some(&T::LParen) => match self.in_parentheses(3) {
                                 Some((value, _)) if name == "Option" && v == "Some" => self.some_of(&format!("{name}{types}"), value),
                                 _ => format!("write `{name}{types}.{v} {{ .. }}` with the name of each field"),
@@ -1760,13 +1796,19 @@ impl<'a> Parser<'a> {
             ("unwrap" | "unwrap_or_default", []) | ("expect", [_]) => unwrap(".."),
             ("unwrap_or", [other]) => unwrap(self.expr_text(*other)),
             ("len" | "length" | "size", []) => format!("write `len({x})`"),
-            ("is_empty", []) => format!("write `len({x}) == 0`"),
+            ("is_empty", []) => format!("write `{open}len({x}) == 0{close}`"),
             ("clone" | "copy", []) => format!("write `copy({x})`"),
             ("chars", []) => format!("write `for c in {x}`: a loop over a text gives its characters"),
             ("bytes" | "as_bytes", []) => format!("loop over `0..len({x})` and use `byte_at({x}, i)`"),
             ("push_str", [more]) => format!("write `append(edit {x}, {})`", self.expr_text(*more)),
-            // With another argument it can be a list.
-            ("push", [c]) if matches!(self.ast.exprs[*c as usize].kind, ExprKind::Char(_)) => format!("write `push(edit {x}, {})`", self.expr_text(*c)),
+            // The same for a list and a text.
+            ("push", [value]) => format!("write `push(edit {x}, {})`", self.expr_text(*value)),
+            ("append", [value]) => format!("write `push(edit {x}, {0})` for a list, or `append(edit {x}, {0})` for a text", self.expr_text(*value)),
+            ("pop", []) => format!("write `pop(edit {x})`"),
+            ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
+            ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
+            ("iter" | "into_iter" | "iter_mut", []) => format!("loop over `0..len({x})` and use `{x}[i]`"),
+            ("get", [i]) => format!("write `{x}[{0}]`, after a check that `{0}` is less than `len({x})`", self.expr_text(*i)),
             _ => return None,
         })
     }
@@ -1902,7 +1944,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let saved = std::mem::replace(&mut self.no_struct, false);
                 if self.at(&T::RBracket) {
-                    return Err(c001("an array needs at least one element".to_string(), self.span_from(start), None));
+                    return Err(c001("an array needs at least one element".to_string(), self.span_from(start), Some(EMPTY_LIST.to_string())));
                 }
                 let first = self.expr()?;
                 let id = if self.eat(&T::Semi) {

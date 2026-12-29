@@ -25,7 +25,9 @@
 //   a long literal or a printed text its length divided by the same. Otherwise a
 //   loop that copies a large array would run for minutes inside its step limit,
 //   and a loop that prints could fill the memory. Making, copying and comparing a
-//   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used.
+//   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used. For a
+//   list, `copy` and `==` cost `Value::full_size`, and `insert` and `remove` the elements
+//   that they move, divided by `COPY_PER_STEP`.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied. It is
 //   read when its turn comes, from left to right. An expression can change a variable
 //   with `take` and `edit`, and such a change after it does not change what it gave
@@ -36,7 +38,11 @@
 // - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
 //   the slot, or in the field of the struct there, and nothing reads it again. The debug
 //   build checks both. A name of a pattern has a part of the value or of a clone of it; to
-//   Rust both are the same.
+//   Rust both are the same. A clone shares its elements and bytes, so a later change of the
+//   looked-at value would copy them. That is why `Forget` clears such names at the end of
+//   the case. In a contract they stay until it holds, because a report shows them.
+// - The length of a list is known only when an index is checked. Nothing changes the list
+//   between the check and the use: O6 and O8 refuse it.
 // - `print` writes one line: the value and `\n`.
 
 use crate::ast::{BinOp, UnOp};
@@ -44,7 +50,7 @@ use crate::lexer::{one_line, Span};
 use crate::report::{Created, Report};
 use crate::rules::{children, has_edit};
 use crate::typed::*;
-use crate::value::{float_text, value_text, Chars, Origin, Value, INPUT};
+use crate::value::{float_text, value_text, Chars, Items, Origin, Value, INPUT};
 use std::collections::HashSet;
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
@@ -187,6 +193,10 @@ enum Task<'a> {
     Assign(StmtId),
     /// The value of a case is known, so the variables that end there can go.
     Free(&'a [OwnPath]),
+    /// The case of this pattern has ended: clear its names, see the header.
+    Forget(&'a TPattern),
+    /// All `requires` hold and the body starts.
+    Start,
     If(StmtId),
     /// Start the next round of a `while`.
     While(StmtId),
@@ -381,8 +391,8 @@ impl<'a> Machine<'a, '_> {
             }
             Task::CheckIndex(e) => {
                 let TExprKind::Index { base, index } = &self.expr(e).kind else { unreachable!("only an index") };
-                let base = self.expr(*base);
-                self.check_index(*index, base.ty, self.expr(e).span, || self.text(base.span))
+                let length = self.length(self.expr(*base).ty, || self.find(*base, 1));
+                self.check_index(*index, length, self.expr(e).span, || self.text(self.expr(*base).span))
             }
             Task::Load(e) => {
                 self.spend(1)?;
@@ -415,6 +425,15 @@ impl<'a> Machine<'a, '_> {
             }
             Task::Free(paths) => {
                 self.free(paths);
+                Ok(())
+            }
+            Task::Forget(pat) => {
+                self.forget(pat);
+                Ok(())
+            }
+            Task::Start => {
+                let (frame, f) = (self.frame(), self.func());
+                self.slots[frame.slots + f.params.len()..].fill(Value::Unit);
                 Ok(())
             }
             Task::Select(e) => {
@@ -460,7 +479,8 @@ impl<'a> Machine<'a, '_> {
                 let root = &self.func().locals[place.local as usize];
                 let before = n.checked_sub(1).map(|n| &place.steps[n as usize]);
                 let ty = before.map_or(root.ty, |s| s.ty);
-                self.check_index(index, ty, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span)))
+                let length = self.length(ty, || self.find_step(place, n as usize));
+                self.check_index(index, length, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span)))
             }
             Task::Assign(s) => {
                 let TStmtKind::Assign { place, frees, .. } = self.stmt(s) else { unreachable!("only an assignment") };
@@ -537,6 +557,7 @@ impl<'a> Machine<'a, '_> {
                 let ty = self.expr(*scrutinee).ty;
                 let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
                 self.bind(&arm.pat, &mut value);
+                self.forget_later(&arm.pat);
                 self.tasks.push(Task::Block(&arm.body));
                 Ok(())
             }
@@ -611,12 +632,15 @@ impl<'a> Machine<'a, '_> {
                         debug_assert!(matches!(text, Value::Text(..)), "the text of the loop is the last value");
                         break;
                     }
+                    Some(Task::Forget(pat)) => self.forget(pat),
                     _ => {}
                 }
             },
             TStmtKind::Continue => {
                 while !matches!(self.tasks.last(), Some(Task::While(_) | Task::Next { .. } | Task::NextChar { .. })) {
-                    self.tasks.pop();
+                    if let Some(Task::Forget(pat)) = self.tasks.pop() {
+                        self.forget(pat);
+                    }
                 }
             }
         }
@@ -655,12 +679,34 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
+    /// Clears the names of the pattern after its case. A plain value shares nothing.
+    fn forget_later(&mut self, pat: &'a TPattern) {
+        let TPatternKind::Variant { binds, .. } = &pat.kind else { return };
+        if binds.iter().any(|b| self.p.is_owned(self.func().locals[b.local as usize].ty)) {
+            self.tasks.push(Task::Forget(pat));
+        }
+    }
+
+    fn forget(&mut self, pat: &TPattern) {
+        let first = self.frame().tasks;
+        // The first tasks of a call show a contract, see `enter` and `finish`.
+        if matches!(self.tasks.get(first), Some(Task::Leave)) || matches!(self.tasks.get(first + 2), Some(Task::Start)) {
+            return;
+        }
+        let TPatternKind::Variant { binds, .. } = &pat.kind else { return };
+        for b in binds {
+            let slot = self.slot(b.local);
+            self.slots[slot] = Value::Unit;
+        }
+    }
+
     /// Goes on with the value of the arm that fits.
     fn select(&mut self, arms: &'a [TExprArm], ty: TyId, mut value: Value) -> Step {
         self.spend(1)?;
         self.spend_on_texts(arms.iter().map(|a| &a.pat), &value)?;
         let arm = arms.iter().find(|a| self.fits(&a.pat, ty, &value)).expect("the arms cover every case");
         self.bind(&arm.pat, &mut value);
+        self.forget_later(&arm.pat);
         if !arm.frees.is_empty() {
             self.tasks.push(Task::Free(&arm.frees));
         }
@@ -734,6 +780,9 @@ impl<'a> Machine<'a, '_> {
         self.frames.push(Frame { func, call, slots, tasks: self.tasks.len(), values: first, loans });
         self.tasks.push(Task::End);
         self.tasks.push(Task::Block(&f.body));
+        if !f.requires.is_empty() {
+            self.tasks.push(Task::Start);
+        }
         for (i, c) in f.requires.iter().enumerate().rev() {
             self.tasks.push(Task::Require(i as u32));
             self.tasks.push(Task::Eval(c.expr));
@@ -888,7 +937,7 @@ impl<'a> Machine<'a, '_> {
             }
             // Long lists cost more than the one step of `Apply` or `Enter`, or a
             // loop around a table of 1,000 numbers would hardly count.
-            TExprKind::Array(items) => {
+            TExprKind::Array(items) | TExprKind::List(items) => {
                 self.spend(items.len() as u64 / COPY_PER_STEP)?;
                 self.tasks.push(Task::Apply(id));
                 self.eval_all(items.iter().copied());
@@ -927,7 +976,7 @@ impl<'a> Machine<'a, '_> {
                     self.values.push(Value::Unit);
                 }
                 // The length is in the type, so the array is not copied.
-                (Builtin::Len, _) if self.expr(args[0]).ty != TEXT && self.path(args[0]).0 => {
+                (Builtin::Len, _) if matches!(self.p.types[self.expr(args[0]).ty as usize], Ty::Array { .. }) && self.path(args[0]).0 => {
                     self.tasks.push(Task::Len(id));
                     self.eval_path(args[0]);
                 }
@@ -960,6 +1009,7 @@ impl<'a> Machine<'a, '_> {
         let origin = self.origin(e.span);
         let value = match &e.kind {
             TExprKind::Array(items) => Value::Array(self.pop_many(items.len())),
+            TExprKind::List(items) => Value::List(Items::new(self.pop_many(items.len())), origin),
             TExprKind::Repeat { len, .. } => {
                 let elem = self.pop();
                 self.spend(elem.size() * *len as u64 / COPY_PER_STEP)?;
@@ -985,6 +1035,9 @@ impl<'a> Machine<'a, '_> {
                 let [end, start] = [self.pop(), self.pop()];
                 let Value::Text(text, made) = self.pop() else { unreachable!("only a text has parts") };
                 self.part_of_text(id, *base, &text, made, [(*from, start), (*to, end)])?
+            }
+            TExprKind::Builtin { func: func @ (Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove), args } if self.p.list_elem(self.expr(args[0]).ty).is_some() => {
+                self.change_list(id, *func, args)?
             }
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
                 (Builtin::ByteAt, index) => {
@@ -1017,11 +1070,12 @@ impl<'a> Machine<'a, '_> {
                 }
                 (Builtin::Copy, value) => {
                     self.spend_bytes(value.text_bytes())?;
-                    self.spend(value.size() / COPY_PER_STEP)?;
+                    self.spend(value.full_size() / COPY_PER_STEP)?;
                     value.copied()
                 }
                 (Builtin::ToText, value) => Value::Text(Chars::new(number_text(&value)), origin),
                 (Builtin::Len, Value::Text(t, _)) => Value::Int(t.as_str().len() as i64, origin),
+                (Builtin::Len, Value::List(items, _)) => Value::Int(items.as_slice().len() as i64, origin),
                 (Builtin::Len, _) => {
                     self.push_len(id, args[0]);
                     return Ok(());
@@ -1057,7 +1111,7 @@ impl<'a> Machine<'a, '_> {
         });
         if from < 0 || from > to || to > all.len() as i64 {
             let (mut values, _) = self.operands(&ends);
-            self.add_length(&mut values, base, all.len());
+            self.add_length(&mut values, self.expr(base).span, all.len());
             // The end that is too large, or the start that is wrong or behind the end.
             let wrong = if to > all.len() as i64 { end } else { start };
             return Err(self.bug("R003", format!("part {from}..{to} is outside a text of length {}", all.len()), at, values, Some(wrong)));
@@ -1078,13 +1132,13 @@ impl<'a> Machine<'a, '_> {
             return Ok(Value::Int(*byte as i64, self.origin(self.expr(id).span)));
         }
         let (mut values, _) = self.operands(&[(args[1], index)]);
-        self.add_length(&mut values, args[0], all.len());
+        self.add_length(&mut values, self.expr(args[0]).span, all.len());
         Err(self.bug("R003", format!("index {i} is outside a text of length {}", all.len()), self.expr(id).span, values, Some(made)))
     }
 
-    /// The line for the length of the text `of`, which an index or a part missed.
-    fn add_length(&self, values: &mut Vec<(String, String)>, of: ExprId, len: usize) {
-        let name = format!("len({})", self.text(self.expr(of).span));
+    /// The line for the length of the text or list at `of`, which an index or a part missed.
+    fn add_length(&self, values: &mut Vec<(String, String)>, of: Span, len: usize) {
+        let name = format!("len({})", self.text(of));
         // In `t[0..len(t)]` an end can have the same name.
         if values.iter().all(|(n, _)| *n != name) {
             values.push((name, len.to_string()));
@@ -1108,6 +1162,52 @@ impl<'a> Machine<'a, '_> {
         Ok(())
     }
 
+    /// `push`, `pop`, `insert` and `remove` of a list. The last values are the indexes of the
+    /// place that the first argument edits, and then the other arguments.
+    fn change_list(&mut self, id: ExprId, func: Builtin, args: &[ExprId]) -> Result<Value, Box<Outcome>> {
+        let TExprKind::Edit { place, .. } = &self.expr(args[0]).kind else { unreachable!("the first argument is an `edit`") };
+        let mut given = self.pop_many(args.len() - 1);
+        let indexes = self.pop_indexes(place);
+        let slot = self.slot(place.local);
+        let Value::List(items, made) = part(&mut self.slots[slot], place, &indexes) else { unreachable!("the checker allows only a list here") };
+        let (len, made, is_shared) = (items.as_slice().len(), *made, items.is_shared());
+        // `insert` can also put a value behind the last one.
+        let end = if func == Builtin::Insert { len + 1 } else { len };
+        let mut at = len;
+        if matches!(func, Builtin::Insert | Builtin::Remove) {
+            let Value::Int(i, chosen) = given[0] else { unreachable!("an index is an Int") };
+            if !(0..end as i64).contains(&i) {
+                let (mut values, _) = self.operands(&[(args[1], given[0].clone())]);
+                self.add_length(&mut values, place.span, len);
+                let message = match func {
+                    Builtin::Insert => format!("place {i} is outside the places 0 to {len} for `insert`"),
+                    _ => format!("index {i} is outside a list of length {len}"),
+                };
+                let origin = if self.is_literal(args[1]) { made } else { chosen };
+                return Err(self.bug("R003", message, self.expr(id).span, values, Some(origin)));
+            }
+            at = i as usize;
+        }
+        self.spend((len - at + if is_shared { len } else { 0 }) as u64 / COPY_PER_STEP)?;
+        let origin = self.origin(self.expr(id).span);
+        let Value::List(items, made) = part(&mut self.slots[slot], place, &indexes) else { unreachable!("it was a list") };
+        let all = items.change();
+        let result = match func {
+            Builtin::Push | Builtin::Insert => {
+                all.insert(at, given.pop().expect("the new element"));
+                Value::Unit
+            }
+            Builtin::Remove => all.remove(at),
+            // The variants of an `Option` in the order of its declaration.
+            _ => match all.pop() {
+                None => return Ok(Value::Enum { variant: 0, fields: vec![] }),
+                Some(value) => Value::Enum { variant: 1, fields: vec![value] },
+            },
+        };
+        *made = origin;
+        Ok(result)
+    }
+
     /// Field values as evaluated, put into the order of the declaration.
     fn pop_fields(&mut self, fields: &[FieldValue]) -> Vec<Value> {
         let given = self.pop_many(fields.len());
@@ -1123,7 +1223,7 @@ impl<'a> Machine<'a, '_> {
         let value = match (op, &a.1, &b.1) {
             (BinOp::Eq | BinOp::Ne, x, y) => {
                 self.spend_bytes(x.text_bytes())?;
-                self.spend(x.size() / COPY_PER_STEP)?;
+                self.spend(x.full_size() / COPY_PER_STEP)?;
                 Value::Bool(x.same(y) == (op == BinOp::Eq), origin)
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x, _), Value::Int(y, _)) => Value::Bool(compare(op, x, y), origin),
@@ -1207,10 +1307,9 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// Copies the value that a path names. The indexes are on the value stack.
-    fn load(&mut self, id: ExprId) -> Step {
-        let (in_slot, indexes) = self.path(id);
-        let first = self.values.len() - indexes;
+    /// The value that a path names. Its indexes are on the value stack, below `above` others.
+    fn find(&self, id: ExprId, above: usize) -> &Value {
+        let first = self.values.len() - above - self.path(id).1;
         let result = self.result_slot();
         let base = self.frame().slots;
         let from = |root: &TExprKind| match root {
@@ -1218,7 +1317,26 @@ impl<'a> Machine<'a, '_> {
             TExprKind::Result => &self.slots[result],
             _ => &self.values[first - 1],
         };
-        let found = follow(self.p, id, &from, &mut self.values[first..].iter());
+        follow(self.p, id, &from, &mut self.values[first..].iter())
+    }
+
+    /// The value before step `n` of a place. The index of that step is the last value, and
+    /// the ones of the steps before it are below.
+    fn find_step(&self, place: &Place, n: usize) -> &Value {
+        let steps = &place.steps[..n];
+        let count = steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
+        let mut indexes = self.values[self.values.len() - 1 - count..].iter();
+        steps.iter().fold(&self.slots[self.slot(place.local)], |value, step| match step.kind {
+            StepKind::Field(f) => &value.parts()[f as usize],
+            _ => &value.parts()[position(indexes.next().expect("one for each index step"))],
+        })
+    }
+
+    /// Copies the value that a path names. The indexes are on the value stack.
+    fn load(&mut self, id: ExprId) -> Step {
+        let (in_slot, indexes) = self.path(id);
+        let first = self.values.len() - indexes;
+        let found = self.find(id, 0);
         debug_assert!(!matches!(found, Value::Unit), "`{}` has no value", self.text(self.expr(id).span));
         // Not `spend`, because `found` still borrows the machine. The check comes
         // before the copy, so a copy never costs more than the limit allows.
@@ -1232,11 +1350,20 @@ impl<'a> Machine<'a, '_> {
         Ok(())
     }
 
-    /// R003 when the last value is not an index of an array of type `ty`. `array`
-    /// gives the source text of the array.
-    fn check_index(&self, index: ExprId, ty: TyId, at: Span, array: impl Fn() -> String) -> Step {
+    /// The length of an array or a list of type `ty`, and where the list got it. `value`
+    /// finds the list.
+    fn length<'v>(&'v self, ty: TyId, value: impl Fn() -> &'v Value) -> (usize, Option<Origin>) {
+        if let Ty::Array { len, .. } = self.p.types[ty as usize] {
+            return (len as usize, None);
+        }
+        let list = value();
+        (list.parts().len(), list.origin())
+    }
+
+    /// R003 when the last value is not an index of an array or a list of this `length`.
+    /// `array` gives its source text.
+    fn check_index(&self, index: ExprId, (len, list): (usize, Option<Origin>), at: Span, array: impl Fn() -> String) -> Step {
         let Some(Value::Int(i, made)) = self.values.last() else { unreachable!("an index is an Int") };
-        let Ty::Array { len, .. } = self.p.types[ty as usize] else { unreachable!("only an array has an index") };
         if (0..len as i64).contains(i) {
             return Ok(());
         }
@@ -1246,7 +1373,10 @@ impl<'a> Machine<'a, '_> {
         if values.iter().all(|(n, _)| *n != name) {
             values.push((name, len.to_string()));
         }
-        Err(self.bug("R003", format!("index {i} is outside an array of length {len}"), at, values, Some(*made)))
+        let what = if list.is_some() { "a list" } else { "an array" };
+        // The reader sees a literal. What is not clear then is why the list is so short.
+        let origin = list.filter(|_| self.is_literal(index)).unwrap_or(*made);
+        Err(self.bug("R003", format!("index {i} is outside {what} of length {len}"), at, values, Some(origin)))
     }
 
     // ------------------------------------------------------------ reports
@@ -1346,12 +1476,14 @@ impl<'a> Machine<'a, '_> {
     }
 
     /// The origin of a number. For a larger value: the origin of its first part,
-    /// if all parts were made on the same line.
+    /// if all parts were made on the same line. A list stands for its elements.
     fn common_origin(&self, value: &Value) -> Option<Origin> {
         let mut first: Option<Origin> = None;
         let mut rest = vec![value];
         while let Some(v) = rest.pop() {
-            rest.extend(v.parts().iter().rev());
+            if !matches!(v, Value::List(..)) {
+                rest.extend(v.parts().iter().rev());
+            }
             let Some(o) = v.origin() else { continue };
             match first {
                 None => first = Some(o),
@@ -1429,6 +1561,7 @@ fn part<'v>(root: &'v mut Value, place: &Place, indexes: &[usize]) -> &'v mut Va
         target = match (&step.kind, target) {
             (StepKind::Field(f), Value::Struct(fields)) => &mut fields[*f as usize],
             (StepKind::Index(_), Value::Array(items)) => &mut items[*indexes.next().expect("one for each index step")],
+            (StepKind::Index(_), Value::List(items, _)) => &mut items.change()[*indexes.next().expect("one for each index step")],
             (_, other) => unreachable!("the checker allows no such place: {other:?}"),
         };
     }

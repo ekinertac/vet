@@ -19,8 +19,11 @@
 //   next to an `edit` of the same variable, before or after it. For a `take`, `len(t)`
 //   and each number inside an owned value always go into a temporary. A larger plain
 //   part of an owned value stays a path: a `take` leaves the bytes of the variable as
-//   they are, and only texts are elsewhere. Lists will need more. Owned values need
+//   they are. But the elements of a list are elsewhere, and the new owner can free or move
+//   them, so for a path through a list `value_before` counts a `take` too. Owned values need
 //   nothing here, because `own.rs` refuses a call that changes one and looks at it (C018).
+//   The other two readers of a path are the end of a statement, which frees made values, and
+//   `return`, which frees variables: `emit_own.rs` tells what they need.
 // - The parts of an array, struct or variant go into their place one after the other
 //   (`into`), and each index into a temporary, so for these O10 needs nothing.
 // - `value` of an owned expression returns the place of a value that waits for an
@@ -41,13 +44,15 @@
 // Names in C:
 //   v_NAME        function, field or variant of the user
 //   v3_NAME       local with the number 3, so equal names in two blocks stay apart
+//   L7, V5        the list with the type number 7, and a look at a list of type 5
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
 //   i3            where the next character starts, in a loop over a text
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
-//                 `free5` and `copy5` if it is owned
+//                 `free5` and `copy5` if it is owned, `push7`, `insert7` and `remove7` for
+//                 a list
 //
 // Constraints:
 // - Native code has only the contracts of `pub` functions, without `debug`.
@@ -91,6 +96,9 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
             if p.is_owned(ty) {
                 let _ = writeln!(prototypes, "{};\n{};", e.free_signature(ty), e.copy_signature(ty));
                 e.owner_functions(ty);
+            }
+            if let Some(elem) = p.list_elem(ty) {
+                e.list_functions(ty, elem);
             }
         }
     }
@@ -261,6 +269,7 @@ impl<'a> Emitter<'a> {
             Ty::Text => "vet_text".to_string(),
             Ty::Unit => "void".to_string(),
             Ty::Array { .. } => format!("T{ty}"),
+            Ty::List { .. } => format!("L{ty}"),
             Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].name),
             // No C name can have the `<` of `Option<Int>`, and the number already tells the
             // copies apart.
@@ -275,9 +284,9 @@ impl<'a> Emitter<'a> {
     }
 
     /// True for a type whose values are passed as a pointer. Two registers hold the
-    /// others.
+    /// others, and a list needs only three.
     fn by_pointer(&self, ty: TyId) -> bool {
-        !self.is_simple(ty) && self.p.sizes[ty as usize] > 16
+        !self.is_simple(ty) && self.p.list_elem(ty).is_none() && self.p.sizes[ty as usize] > 16
     }
 
     pub(crate) fn param(&self, ty: TyId, name: &str) -> String {
@@ -329,6 +338,11 @@ impl<'a> Emitter<'a> {
                 self.define(elem, done, out);
                 format!("  {} a[{len}];\n", self.type_name(elem))
             }
+            Ty::List { elem } => {
+                self.define(elem, done, out);
+                let _ = writeln!(out, "typedef struct {{\n  {} *a;\n  int64_t len;\n}} V{elem};", self.type_name(elem));
+                format!("  {} *a;\n  int64_t len;\n  int64_t cap;\n", self.type_name(elem))
+            }
             Ty::Struct(s) => fields(&p.structs[s as usize].fields, "  ", done, out),
             Ty::Enum(e) | Ty::Error(e) => {
                 let mut variants = String::new();
@@ -357,10 +371,19 @@ impl<'a> Emitter<'a> {
     }
 
     fn equality_signature(&mut self, ty: TyId) -> String {
-        format!("static bool eq{ty}({}, {})", self.param(ty, "x"), self.param(ty, "y"))
+        format!("static bool eq{ty}({}, {})", self.look_param(ty, "x"), self.look_param(ty, "y"))
     }
 
-    /// `eqN`: `==` of Vet for arrays, structs and enums. Not `memcmp`, because of
+    /// The type of the elements of the array or list in the place `x`, and their number in C.
+    pub(crate) fn elements(&self, ty: TyId, x: &str) -> (TyId, String) {
+        match self.p.types[ty as usize] {
+            Ty::Array { elem, len } => (elem, len.to_string()),
+            Ty::List { elem } => (elem, format!("{x}.len")),
+            _ => unreachable!("only an array or a list has elements"),
+        }
+    }
+
+    /// `eqN`: `==` of Vet for arrays, lists, structs and enums. Not `memcmp`, because of
     /// nan, -0.0, gaps, and the unused bytes of a variant.
     fn equality(&mut self, ty: TyId) {
         let p = self.p;
@@ -375,7 +398,11 @@ impl<'a> Emitter<'a> {
             }
         };
         match p.types[ty as usize] {
-            Ty::Array { elem, len } => {
+            Ty::Array { .. } | Ty::List { .. } => {
+                let (elem, len) = self.elements(ty, &x);
+                if p.list_elem(ty).is_some() {
+                    self.line("if (x.len != y.len) return false;");
+                }
                 let same = self.same(elem, &self.look_at(elem, &format!("{x}.a[i]")), &self.look_at(elem, &format!("{y}.a[i]")));
                 self.open(&format!("for (int64_t i = 0; i < {len}; i++) {{"));
                 self.line(&format!("if (!({same})) return false;"));
@@ -414,7 +441,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn show_signature(&mut self, ty: TyId) -> String {
-        format!("static __attribute__((cold)) void show{ty}({}, int *left)", self.param(ty, "x"))
+        format!("static __attribute__((cold)) void show{ty}({}, int *left)", self.look_param(ty, "x"))
     }
 
     /// `showN`: the same text as `write_value` in `value.rs`.
@@ -441,8 +468,9 @@ impl<'a> Emitter<'a> {
             e.line("vet_err(\" }\", 2);");
         };
         match p.types[ty as usize] {
-            Ty::Array { elem, len } => {
-                self.line("vet_err(\"[\", 1);");
+            Ty::Array { .. } | Ty::List { .. } => {
+                let (elem, len) = self.elements(ty, &x);
+                self.line(if p.list_elem(ty).is_some() { "vet_err(\"list [\", 6);" } else { "vet_err(\"[\", 1);" });
                 self.open(&format!("for (int64_t i = 0; i < {len}; i++) {{"));
                 self.line("if (i > 0) vet_err(\", \", 2);");
                 self.open(&format!("if (i == {SHOWN} || *left == 0) {{"));
@@ -533,10 +561,14 @@ impl<'a> Emitter<'a> {
         self.int_site("R001", message, id, operands)
     }
 
-    /// The checked index of an array of type `array`, whose source text is `name`.
-    fn index(&mut self, index: ExprId, array: TyId, name: &str, at: Span) -> String {
+    /// The checked index of an array or a list of type `array` in the C place `of`, whose
+    /// source text is `name`.
+    fn index(&mut self, index: ExprId, array: TyId, of: &str, name: &str, at: Span) -> String {
         let value = self.value(index);
-        let Ty::Array { len, .. } = self.p.types[array as usize] else { unreachable!("only an array has an index") };
+        let Ty::Array { len, .. } = self.p.types[array as usize] else {
+            let site = self.length_site(at, name, &[index]);
+            return self.temp(INT, &format!("vet_at({value}, {of}.len, {site})"));
+        };
         let head = self.head("R003", format!("index {NUMBER} is outside an array of length {len}"), at);
         let line = self.operand_line(index);
         let len_line = value_line(&format!("len({name})"));
@@ -549,15 +581,21 @@ impl<'a> Emitter<'a> {
         self.temp(INT, &format!("vet_index({value}, {len}, {site})"))
     }
 
-    /// The site of a part or of `byte_at`: the checked `ends` of the text `of`. The runtime
-    /// has the messages.
+    /// `length_site` of a part or of `byte_at`: the checked `ends` of the text `of`.
     fn text_site(&mut self, id: ExprId, of: ExprId, ends: &[ExprId]) -> String {
-        let head = self.head("R003", String::new(), self.span(id));
+        let name = self.text(self.span(of));
+        self.length_site(self.span(id), &name, ends)
+    }
+
+    /// The site of an operation at `at` that checks `ends` against the length of a text or a
+    /// list with the source text `of`. The runtime has the messages.
+    pub(crate) fn length_site(&mut self, at: Span, of: &str, ends: &[ExprId]) -> String {
+        let head = self.head("R003", String::new(), at);
         let place = head.split_once('\n').map_or("", |(_, rest)| rest);
         let from = self.operand_line(ends[0]);
         // As in `int_site`.
         let to = ends.get(1).map(|e| (*e, self.operand_line(*e))).filter(|(e, to)| *to != from || has_edit(self.p, *e)).map_or(String::new(), |(_, to)| to);
-        let len = value_line(&format!("len({})", self.text(self.span(of))));
+        let len = value_line(&format!("len({of})"));
         // In `t[0..len(t)]` an end has the same name.
         let len = if len == from || len == to { String::new() } else { len };
         let parts: Vec<String> = [place, &from, &to, &len, &self.blame()].iter().map(|s| format!("{{{}}}", sized(&visible(s)))).collect();
@@ -1059,7 +1097,7 @@ impl<'a> Emitter<'a> {
                     let _ = write!(target, ".v_{}", self.p.field(ty, f).name);
                 }
                 StepKind::Index(index) => {
-                    let i = self.index(index, ty, &name, step.span);
+                    let i = self.index(index, ty, &target, &name, step.span);
                     let _ = write!(target, ".a[{i}]");
                 }
                 StepKind::Part(..) => unreachable!("a part never changes"),
@@ -1354,13 +1392,14 @@ impl<'a> Emitter<'a> {
     }
 
     /// `value` of an expression that Vet runs before the expressions `later`. Rule O10: if
-    /// one of them edits the variable that the value still reads, the value is read now.
-    /// A `take` needs no care here, see the top of this file.
-    fn value_before(&mut self, id: ExprId, later: &[ExprId]) -> String {
+    /// one of them edits the variable that the value still reads, the value is read now. The
+    /// same for a `take` if the value is in a list, because the new owner can free it.
+    pub(crate) fn value_before(&mut self, id: ExprId, later: &[ExprId]) -> String {
         let value = self.value(id);
         let Some(local) = self.path_of(id, &value) else { return value };
-        let is_edited = later.iter().flat_map(|l| changes(self.p, *l, false)).any(|c| c.is_edit && c.place.local == local);
-        if is_edited { self.temp(self.p.exprs[id as usize].ty, &value) } else { value }
+        let ends = self.is_in_list(id);
+        let is_changed = later.iter().flat_map(|l| changes(self.p, *l, false)).any(|c| (c.is_edit || ends) && c.place.local == local);
+        if is_changed { self.temp(self.p.exprs[id as usize].ty, &value) } else { value }
     }
 
     /// Writes the code that computes the expression, and returns C text for its
@@ -1384,7 +1423,7 @@ impl<'a> Emitter<'a> {
             TExprKind::Index { base, index } => {
                 let place = self.whole(*base);
                 let name = self.text(self.span(*base));
-                let i = self.index(*index, p.exprs[*base as usize].ty, &name, e.span);
+                let i = self.index(*index, p.exprs[*base as usize].ty, &place, &name, e.span);
                 self.settled(id, format!("{place}.a[{i}]"))
             }
             TExprKind::Array(_) | TExprKind::Repeat { .. } | TExprKind::Struct { .. } | TExprKind::Variant { .. } | TExprKind::Match { .. } | TExprKind::Catch { .. } => {
@@ -1402,6 +1441,7 @@ impl<'a> Emitter<'a> {
                 name
             }
             TExprKind::Text(text) => format!("vet_literal({})", sized(text)),
+            TExprKind::List(items) => self.list(e.ty, items, e.span),
             // The variable keeps its bytes in C, but `own.rs` lets nothing use it now.
             TExprKind::Take(x) => {
                 let place = self.value(*x);
@@ -1456,8 +1496,12 @@ impl<'a> Emitter<'a> {
                     self.line(&format!("vet_print_text({});", sized(&format!("{text}\n"))));
                     return String::new();
                 }
-                if let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind {
-                    let place = self.place(place).0;
+                if let TExprKind::Edit { place: changed, .. } = &p.exprs[args[0] as usize].kind {
+                    let (place, ty) = self.place(changed);
+                    if let Some(elem) = p.list_elem(ty) {
+                        let name = self.text(changed.span);
+                        return self.change_list(id, *func, (&place, ty, elem, &name), &args[1..]);
+                    }
                     let line = if *func == Builtin::Push {
                         let c = self.value(args[1]);
                         let head = self.head("R010", format!("{NUMBER} is not the number of a character"), e.span);
@@ -1474,7 +1518,7 @@ impl<'a> Emitter<'a> {
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Append | Builtin::Push => unreachable!("the first argument is an `edit`"),
+                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
                         let site = self.text_site(id, args[0], &args[1..]);
@@ -1500,6 +1544,7 @@ impl<'a> Emitter<'a> {
                         self.line(&format!("vet_print_{name}({v});"));
                         String::new()
                     }
+                    Builtin::Len if p.list_elem(ty).is_some() => self.temp(INT, &format!("({v}).len")),
                     Builtin::Len => {
                         let Ty::Array { len, .. } = p.types[ty as usize] else { unreachable!("only an array has `len`") };
                         int_text(len as i64)
@@ -1549,7 +1594,7 @@ impl<'a> Emitter<'a> {
 
     /// Writes the code that puts the expression into the C place `dest`. The
     /// expression must not read `dest`. An empty `dest` drops a call without result.
-    fn into(&mut self, id: ExprId, dest: &str) {
+    pub(crate) fn into(&mut self, id: ExprId, dest: &str) {
         let p = self.p;
         let e = &p.exprs[id as usize];
         if p.is_owned(e.ty) {
@@ -1575,8 +1620,8 @@ impl<'a> Emitter<'a> {
         match &e.kind {
             TExprKind::Array(items) => {
                 if let Some(table) = self.constants(items) {
-                    let (ty, name) = (self.type_name(e.ty), format!("k{}", self.number()));
-                    let _ = writeln!(self.data, "static const {ty} {name} = {{{{{table}}}}};");
+                    let ty = self.type_name(e.ty);
+                    let name = self.table(|name| format!("{ty} {name}"), &format!("{{{{{table}}}}}"));
                     return self.line(&format!("{dest} = {name};"));
                 }
                 for (i, item) in items.iter().enumerate() {
@@ -1643,10 +1688,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The elements of a longer array literal if all are numbers or Bools as written.
+    /// A new table in the program file for the elements of a literal.
+    pub(crate) fn table(&mut self, declared: impl Fn(&str) -> String, elements: &str) -> String {
+        let name = format!("k{}", self.number());
+        let _ = writeln!(self.data, "static const {} = {elements};", declared(&name));
+        name
+    }
+
+    /// The elements of a longer array or list literal if all are numbers or Bools as written.
     /// A table in the program file is faster than an assignment for each element, for
     /// Clang and for the program.
-    fn constants(&mut self, items: &[ExprId]) -> Option<String> {
+    pub(crate) fn constants(&mut self, items: &[ExprId]) -> Option<String> {
         if items.len() < 4 || !items.iter().all(|i| matches!(self.p.exprs[*i as usize].kind, TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_))) {
             return None;
         }

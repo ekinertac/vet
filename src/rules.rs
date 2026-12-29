@@ -152,7 +152,7 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
 pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     match &p.exprs[id as usize].kind {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result => vec![],
-        TExprKind::Array(items) | TExprKind::Hole(items) => items.clone(),
+        TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Hole(items) => items.clone(),
         TExprKind::Repeat { elem, .. } => vec![*elem],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
         TExprKind::Unary { operand, .. } => vec![*operand],

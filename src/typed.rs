@@ -14,13 +14,14 @@
 //   or the type `UNKNOWN`. They exist only while a program with errors is
 //   checked; then `check_types` returns the reports and not the program.
 // - Every array has at least one element, every struct a field and every enum a
-//   variant (the parser refuses the others). A type has at most 200 levels, so
-//   recursion over types is safe.
+//   variant (the parser refuses the others). A list can be empty. A type has at most 200
+//   levels, also through lists, so recursion over types is safe.
 // - Evaluation is left to right. Fields of a struct literal are kept in source
 //   order for this reason, each with its field number. An assignment evaluates
 //   and range-checks each index of its place from left to right, then
 //   evaluates the value, then stores. An `Edit` finds its place when its turn comes,
-//   and the called function gets it when all arguments are there. A `Part` evaluates its
+//   and the called function gets it when all arguments are there. `insert` and `remove`
+//   check their index only then, because an argument can change the list. A `Part` evaluates its
 //   text, `from` and `to`, and then checks the range and both cuts.
 // - Each owned value (`Program::owned`) has one owner at each point. `own.rs` checks
 //   that and then writes into the tree where values are freed: `TStmtKind::Free`,
@@ -53,12 +54,14 @@ pub enum Ty {
     Int,
     Float,
     Bool,
-    /// Owned, and so is each type that holds one.
+    /// Owned, as a list is, and so is each type that holds one of them.
     Text,
     /// The result of a function without `->`. No local, field or argument has it.
     Unit,
     /// `len` is at least 1.
     Array { elem: TyId, len: u32 },
+    /// Always owned, also with plain elements.
+    List { elem: TyId },
     /// Index into `Program::structs`.
     Struct(u32),
     /// Index into `Program::enums`.
@@ -315,7 +318,7 @@ pub struct TExpr {
 pub enum Builtin {
     /// One `Int`, `Float`, `Bool` or `Text`. Needs the Console effect.
     Print,
-    /// The elements of an array or the bytes of a text. The argument is still
+    /// The elements of an array or a list, or the bytes of a text. The argument is still
     /// evaluated.
     Len,
     Sqrt,
@@ -328,8 +331,15 @@ pub enum Builtin {
     /// Puts the second text after the first one, which is an `Edit`. Gives no value.
     Append,
     /// Puts the character with this number after the text, which is an `Edit`. Gives no
-    /// value. R010 if no character has the number.
+    /// value. R010 if no character has the number. Or puts the value after the last
+    /// element of a list.
     Push,
+    /// Moves the last element out of a list, as an `Option`: `None` if the list is empty.
+    Pop,
+    /// Puts a value before the element with this index, or at the end. Gives no value.
+    Insert,
+    /// Moves the element with this index out of a list. The later ones move one place.
+    Remove,
     /// One byte of a text, as an `Int` from 0 to 255. The second argument is its index.
     ByteAt,
 }
@@ -339,7 +349,9 @@ impl Builtin {
     pub fn holds(self) -> &'static [Hold] {
         match self {
             Builtin::Append => &[Hold::Edit, Hold::Look],
-            Builtin::Push => &[Hold::Edit, Hold::Own],
+            Builtin::Push | Builtin::Remove => &[Hold::Edit, Hold::Own],
+            Builtin::Pop => &[Hold::Edit],
+            Builtin::Insert => &[Hold::Edit, Hold::Own, Hold::Own],
             Builtin::ByteAt => &[Hold::Look, Hold::Own],
             _ => &[Hold::Look],
         }
@@ -357,6 +369,8 @@ pub enum TExprKind {
     /// The returned value, only inside `ensures`.
     Result,
     Array(Vec<ExprId>),
+    /// The elements of a new list, maybe none.
+    List(Vec<ExprId>),
     /// `elem` is evaluated once. `len` is at least 1.
     Repeat { elem: ExprId, len: u32 },
     /// All fields of the struct, in source order.
@@ -370,6 +384,7 @@ pub enum TExprKind {
     Binary { op: BinOp, lhs: ExprId, rhs: ExprId, frees: Vec<OwnPath> },
     /// `base` is a struct.
     Field { base: ExprId, field: u32 },
+    /// `base` is an array or a list.
     Index { base: ExprId, index: ExprId },
     /// `base[from..to]` of a text: the bytes from `from` to before `to`. The value looks
     /// into the base and never owns anything, so it stands only where a value is looked at.
@@ -455,6 +470,14 @@ impl Program {
         !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
     }
 
+    /// The type of the elements, if this is a list.
+    pub fn list_elem(&self, ty: TyId) -> Option<TyId> {
+        match self.types.get(ty as usize) {
+            Some(Ty::List { elem }) => Some(*elem),
+            _ => None,
+        }
+    }
+
     /// A field of a type that is a struct.
     pub fn field(&self, ty: TyId, field: u32) -> &FieldDef {
         let Ty::Struct(s) = self.types[ty as usize] else { unreachable!("only a struct has fields") };
@@ -471,6 +494,7 @@ impl Program {
             Some(Ty::Text) => "Text".to_string(),
             Some(Ty::Unit) => "nothing".to_string(),
             Some(Ty::Array { elem, len }) => format!("[{}; {len}]", self.type_name(*elem)),
+            Some(Ty::List { elem }) => format!("List<{}>", self.type_name(*elem)),
             Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
             Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
         }

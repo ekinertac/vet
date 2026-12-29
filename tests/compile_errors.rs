@@ -830,25 +830,18 @@ fn typed_tree_resolves_places_and_locals() {
 #[test]
 fn new_forms_are_refused() {
     for (text, line, what) in [
-        ("fn f(edit a: List<Int>) {\n}\n", 1, "lists"),
-        ("fn f(a: List<Int>) {\n}\n", 1, "lists"),
-        ("struct S {\n  a: [List<Int>; 2],\n}\n", 2, "lists"),
-        ("fn f(a: List) {\n}\n", 1, "lists"),
-        ("fn f(a: Option<List<Int>>) {\n}\n", 1, "lists"),
-        ("fn f(edit n: Int) {\n  var m = n;\n  pop(edit m);\n}\n", 3, "function `pop`"),
-        ("fn f() {\n  let a = list [1, 2];\n}\n", 2, "lists"),
-        ("fn f() {\n  let a = list<Int> [];\n}\n", 2, "lists"),
         ("fn f(a: [Int; 3]) {\n  let b = a[0..2];\n}\n", 2, "parts of arrays"),
-        ("fn f() {\n  let a = Option<List<Int>>.None.x;\n}\n", 2, "lists"),
+        ("fn f(read a: List<Int>) {\n  let b = copy(a[0..2]);\n}\n", 2, "parts of lists"),
         ("fn f(a: [Int; 3]) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
-        ("fn f(n: Int) {\n  insert(n, 1);\n}\n", 2, "function `insert`"),
-        ("fn f(n: Int) -> Int {\n  return pop(n) + remove(n, 0);\n}\n", 2, "function `pop`"),
+        ("fn f(read a: List<Int>) -> Int {\n  var sum = 0;\n  for x in a {\n    sum = sum + x;\n  }\n  return sum;\n}\n", 3, "`for` over elements"),
+        ("fn f(edit a: List<Int>) {\n  swap(edit a, 0, 1);\n}\n", 2, "function `swap`"),
+        ("fn f(edit a: List<Int>, n: Int) {\n  swap(edit a, 0, 1);\n  let b = copy(a[0..n]);\n}\n", 2, "function `swap`"),
     ] {
         let r = errs(text);
         let found = r.iter().find(|r| r.message == format!("this version of Vet has no {what} yet")).unwrap_or_else(|| panic!("{r:#?}\n{text}"));
         assert_eq!((found.code, Source::new("t.vet", text).line_col(found.at.start).0), ("C001", line), "{text}");
         // One text holds more than one form.
-        let forms = if text.contains("remove") { 2 } else { 1 };
+        let forms = if text.contains("n: Int)") { 2 } else { 1 };
         assert_eq!(r.len(), forms, "{r:#?}\n{text}");
         // The whole command: exit code 1, and the later stages do not run.
         let file = std::env::temp_dir().join(format!("vet-new-forms-{}.vet", std::process::id()));
@@ -859,18 +852,19 @@ fn new_forms_are_refused() {
         std::fs::remove_file(&file).expect("removable");
     }
     // One report for each form, not for each use.
-    one("fn f(a: List<Int>, b: List<Int>) -> List<Int> {\n  return list [1];\n}\n", "C001", 1);
+    one("fn f(edit a: List<Int>) {\n  swap(edit a, 0, 1);\n  swap(edit a, 1, 2);\n}\n", "C001", 2);
 }
 
 /// The mistakes inside a refused form still get their reports, and calls in it count.
 #[test]
 fn refused_forms_keep_their_parts() {
-    assert_eq!(codes("fn f() {\n  let a = list [\n    b,\n  ];\n}\n"), [("C001", 2), ("C002", 3)]);
+    assert_eq!(codes("fn f() {\n  swap(\n    b, 1, 2);\n}\n"), [("C001", 2), ("C002", 3)]);
     assert_eq!(codes("fn f(a: [Int; 2]) {\n  let b = a[0..\n    true];\n}\n"), [("C001", 2), ("C003", 3)]);
+    assert_eq!(codes("fn f(read a: List<Int>) {\n  let b = copy(a[0..\n    true]);\n}\n"), [("C001", 2), ("C003", 3)]);
     assert_eq!(codes("fn f() {\n  for x in list [1] {\n    y = 1;\n  }\n}\n"), [("C001", 2), ("C002", 3)]);
     let program = "error E {\n  A,\n}\nfn g() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int\n  errors E\n{\n  return take(g()?);\n}\nfn take(n: Int) -> Int {\n  return n;\n}\n";
     ok(program);
-    one(&program.replace("take(g()?)", "pop(g()?)"), "C001", 12);
+    one(&program.replace("take(g()?)", "swap(g()?)"), "C001", 12);
 }
 
 #[test]
@@ -1281,7 +1275,7 @@ fn new_names_are_reserved() {
     one("fn f(old: Int) {\n}\n", "C010", 1);
     ok("enum E { A { old: Int } }\nfn f(e: E) -> Int {\n  let old = 1;\n  return old;\n}\nfn g(e: E) -> Int {\n  return match e {\n    E.A { old } => old,\n  };\n}\n");
     // No advice to use a function that does not exist yet.
-    assert_eq!(one(&body("  insetr(n);"), "C002", 2).fix, None);
+    assert_eq!(one(&body("  swpa(n);"), "C002", 2).fix, None);
 }
 
 /// The question whether a name is a byte must end, also when a `let` names itself.

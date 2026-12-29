@@ -940,7 +940,7 @@ fn a_variant_is_not_called() {
         ("fn f() { let a = Option.None(); }", message, "write `Option.None`", "fn f() { let a = Option.None; }"),
         ("fn f() { let a = Shape.Box(1, 2); }", message, "write `Shape.Box { .. }` with the name of each field", "fn f() { let a = Shape.Box { a: 1, b: 2 }; }"),
     ]);
-    assert_eq!(assert_c001("fn f() { xs.push(1); }").fix, None);
+    assert_eq!(assert_c001("fn f() { xs.sort(1); }").fix, None);
 }
 
 #[test]

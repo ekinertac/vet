@@ -26,11 +26,13 @@
 // - Types go one way: `expr` gets the type that its position wants, and only
 //   `Option.None` and `Option.Some` read it. `None` is a position that wants nothing
 //   (C019 for `Option.None`), and `UNKNOWN` one whose type a mistake hides (silence).
+//   `list []` reads it in the same way.
 //   The wish never decides what is right: `expect` does that, after the value is known.
-// - `Option<Int>` is a copy of a generic enum (`enum_copy`), made when it is first used.
-//   So a program without `Option` keeps the numbers of its types. Copies have no entry in
-//   `layouts` and no place in the search for types that contain themselves: both look
-//   through them, as through arrays.
+// - `Option<Int>` is a copy of a generic enum (`enum_copy`), made when it is first used, and
+//   so is each `List<Int>` (`list_of`). So a program without them keeps the numbers of its
+//   types. Copies and lists have no entry in `layouts` and no place in the search for types
+//   that contain themselves: both look through them, as through arrays. A list has a
+//   fixed size, so its elements get a check of their own (`sized`).
 // - Recursion follows the syntax tree, whose height the parser limits. The walk
 //   over type declarations has no such limit, so it uses its own stack.
 
@@ -66,6 +68,8 @@ const OPTION: u32 = 0;
 const OPTION_VARIANTS: [&str; 2] = ["None", "Some"];
 /// The fix for C019. The right type is not known, so the text says that it is an example.
 const NONE_WITH_TYPE: &str = "write `Option<Int>.None` with the right type";
+/// The same for a list without elements.
+const LIST_WITH_TYPE: &str = "write `list<Int> []` with the right type";
 const OPTION_FORMS: &str = "write `Option.None` or `Option.Some { value: .. }`";
 const OR_OPTION: &str = "if this can be missing, give it the type `Option<";
 
@@ -120,6 +124,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) p: Program,
     reports: Vec<Report>,
     arrays: HashMap<(TyId, u32), TyId>,
+    /// The list type for each type of elements.
+    lists: HashMap<TyId, TyId>,
     /// The copies of generic enums, by enum and types.
     copies: HashMap<(u32, Vec<TyId>), TyId>,
     names: HashMap<&'a str, (Sym, Span)>,
@@ -161,6 +167,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         },
         reports: vec![],
         arrays: HashMap::new(),
+        lists: HashMap::new(),
         copies: HashMap::new(),
         names: HashMap::new(),
         layouts: HashMap::new(),
@@ -303,10 +310,11 @@ impl<'a> Checker<'a> {
             Some(t) => Some(format!("write `{t}`")),
             // `Some { value: 1 }`: nothing else has the name of a type and is no type.
             None if name == "Some" => Some("write `Option.Some { .. }`".to_string()),
-            None if matches!(name, "Optional" | "Maybe" | "Nullable") => {
+            None if matches!(name, "Optional" | "Maybe" | "Nullable" | "Vec" | "Vector" | "ArrayList" | "Array") => {
                 let types = self.source_of(at).split_once('<').map_or("..>", |(_, types)| types).to_string();
-                let more = if types == "..>" { " with the type of the value" } else { "" };
-                Some(format!("write `Option<{types}`{more}"))
+                let (generic, what) = if matches!(name, "Optional" | "Maybe" | "Nullable") { ("Option", "value") } else { ("List", "elements") };
+                let more = if types == "..>" { format!(" with the type of the {what}") } else { String::new() };
+                Some(format!("write `{generic}<{types}`{more}"))
             }
             None => {
                 let own = self.p.structs.iter().map(|s| s.name.as_str()).chain(self.p.enums.iter().map(|e| e.name.as_str()));
@@ -465,8 +473,10 @@ impl<'a> Checker<'a> {
                     "Bool" => BOOL,
                     "Text" => TEXT,
                     "List" => {
-                        self.not_yet("lists", t.span);
-                        UNKNOWN
+                        return match self.one_type("List", args, t.span) {
+                            UNKNOWN => UNKNOWN,
+                            elem => self.list_of(elem),
+                        }
                     }
                     "Option" => return self.option_type(args, t.span),
                     _ => match self.sym(n) {
@@ -505,15 +515,37 @@ impl<'a> Checker<'a> {
 
     /// `Option<..>` as written, `UNKNOWN` after a mistake.
     fn option_type(&mut self, args: &[TypeId], at: Span) -> TyId {
+        match self.one_type("Option", args, at) {
+            UNKNOWN => UNKNOWN,
+            arg => self.option_of(arg),
+        }
+    }
+
+    pub(crate) fn option_of(&mut self, inner: TyId) -> TyId {
+        self.enum_copy(OPTION, &[inner])
+    }
+
+    /// The type between `<` and `>` after `name`, `UNKNOWN` after a mistake.
+    fn one_type(&mut self, name: &str, args: &[TypeId], at: Span) -> TyId {
         let [arg] = args else {
-            let message = format!("`Option` needs one type, found {}", args.len());
-            self.report("C003", message, at, Some("write `Option<Int>` with the right type".to_string()));
+            let message = format!("`{name}` needs one type, found {}", args.len());
+            self.report("C003", message, at, Some(format!("write `{name}<Int>` with the right type")));
             return UNKNOWN;
         };
-        match self.resolve(*arg) {
-            UNKNOWN => UNKNOWN,
-            arg => self.enum_copy(OPTION, &[arg]),
+        self.resolve(*arg)
+    }
+
+    /// The type of a list, without a check of its elements. Makes it when the program uses
+    /// it for the first time.
+    fn list_of(&mut self, elem: TyId) -> TyId {
+        if let Some(ty) = self.lists.get(&elem) {
+            return *ty;
         }
+        let ty = self.p.types.len() as TyId;
+        self.p.types.push(Ty::List { elem });
+        self.p.owned.push(true);
+        self.lists.insert(elem, ty);
+        ty
     }
 
     /// The copy of the generic enum `generic` for these types, without a check of its
@@ -603,6 +635,8 @@ impl<'a> Checker<'a> {
                 let e = self.layout(*elem)?;
                 Some(Layout { size: e.size.saturating_mul(*len as u64), align: e.align, levels: e.levels + 1 })
             }
+            // As a text: a pointer and two numbers.
+            Ty::List { elem } => Some(Layout { size: 24, align: 8, levels: self.layout(*elem)?.levels + 1 }),
             Ty::Enum(e) if !self.p.enums[*e as usize].args.is_empty() => {
                 let mut fields = Layout { size: 0, align: 4, levels: 1 };
                 for f in self.p.enums[*e as usize].variants.iter().flat_map(|v| &v.fields) {
@@ -619,7 +653,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The type of an array or a written type, `UNKNOWN` after a C013.
-    fn sized(&mut self, ty: TyId, at: Span) -> TyId {
+    pub(crate) fn sized(&mut self, ty: TyId, at: Span) -> TyId {
         // A refused type has no layout, and its report exists.
         let Some(layout) = self.layout(ty) else { return ty };
         if layout.levels > MAX_LEVELS {
@@ -634,7 +668,24 @@ impl<'a> Checker<'a> {
             self.too_large(&self.p.type_name(ty), elem, at);
             return UNKNOWN;
         }
+        // The size of a list says nothing about its elements.
+        let mut inner = ty;
+        while let Some(next) = self.inside(inner) {
+            let is_list = self.p.list_elem(inner).is_some();
+            inner = next;
+            if is_list {
+                return if self.sized(inner, at) == UNKNOWN { UNKNOWN } else { ty };
+            }
+        }
         ty
+    }
+
+    /// The type of what an array, a list or an `Option` holds.
+    fn inside(&self, ty: TyId) -> Option<TyId> {
+        match self.p.types.get(ty as usize) {
+            Some(Ty::Array { elem, .. } | Ty::List { elem }) => Some(*elem),
+            _ => self.inside_option(ty),
+        }
     }
 
     /// Fields placed one after another. `None` if one of them is refused.
@@ -683,8 +734,8 @@ impl<'a> Checker<'a> {
         Some(layout)
     }
 
-    /// The declared structs, enums and errors that `ty` holds directly, in arrays or in an
-    /// `Option`, each with the field of `ty` where it is.
+    /// The declared structs, enums and errors that `ty` holds directly, in arrays, in lists or
+    /// in an `Option`, each with the field of `ty` where it is.
     fn parts(&self, ty: TyId) -> Vec<(TyId, Span)> {
         let fields: Vec<&FieldDef> = match self.p.types[ty as usize] {
             Ty::Struct(i) => self.p.structs[i as usize].fields.iter().collect(),
@@ -694,10 +745,7 @@ impl<'a> Checker<'a> {
         let mut out = vec![];
         for f in fields {
             let mut t = f.ty;
-            while let Some(inner) = match self.p.types.get(t as usize) {
-                Some(Ty::Array { elem, .. }) => Some(*elem),
-                _ => self.inside_option(t),
-            } {
+            while let Some(inner) = self.inside(t) {
                 t = inner;
             }
             if matches!(self.p.types.get(t as usize), Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_))) {
@@ -741,7 +789,7 @@ impl<'a> Checker<'a> {
                                 "C013",
                                 format!("`{}` contains itself: {}", path[0], path.join(" -> ")),
                                 span,
-                                Some("keep the values in an array and store an `Int` index here".to_string()),
+                                Some("keep the values in a list and store an `Int` index here".to_string()),
                             );
                         }
                     } else if !self.layouts.contains_key(&part) {
@@ -1144,7 +1192,7 @@ impl<'a> Checker<'a> {
         if ty == UNKNOWN {
             return;
         }
-        if matches!(self.p.types[ty as usize], Ty::Array { .. }) {
+        if matches!(self.p.types[ty as usize], Ty::Array { .. } | Ty::List { .. }) {
             let fix = format!("loop over `0..len({})` and use the index", self.source(items));
             return self.not_yet_but("`for` over elements", at, Some(fix));
         }
@@ -1633,7 +1681,7 @@ impl<'a> Checker<'a> {
 
     /// `expect` for a position that keeps the value `e`. The fix for a missing or needless
     /// `Option` says also how the value moves, so `own.rs` must not report that again.
-    fn expect_kept(&mut self, id: typed::ExprId, e: typed::ExprId, got: TyId, want: TyId) {
+    pub(crate) fn expect_kept(&mut self, id: typed::ExprId, e: typed::ExprId, got: TyId, want: TyId) {
         self.expect(id, got, want);
         if self.inside_option(want) == Some(got) || self.inside_option(got) == Some(want) {
             self.p.exprs[e as usize].ty = UNKNOWN;
@@ -1751,8 +1799,33 @@ impl<'a> Checker<'a> {
             _ if self.inside_option(want) == Some(got) => Some(self.wrapped(id, got, false)),
             _ if self.inside_option(got) == Some(want) => Some(self.unwrapped(id, want)),
             (_, BOOL, _) if self.inside_option(got).is_some() => Some(format!("write `{} != Option.None`", self.source(id))),
-            _ => None,
+            _ => self.between_array_and_list(id, got, want),
         }
+    }
+
+    /// How to turn an array into a list, or a list literal into an array.
+    fn between_array_and_list(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
+        let kind = &self.ast.exprs[id as usize].kind;
+        if let (ExprKind::List { items, .. }, Some(Ty::Array { elem, len })) = (kind, self.p.types.get(want as usize)) {
+            let items: Vec<String> = items.iter().map(|i| self.source(*i)).collect();
+            let is_same = self.p.list_elem(got) == Some(*elem) && items.len() == *len as usize;
+            return is_same.then(|| format!("write `[{}]`", items.join(", ")));
+        }
+        let elem = self.p.list_elem(want)?;
+        let Some(Ty::Array { elem: inside, len }) = self.p.types.get(got as usize) else { return None };
+        if *inside != elem {
+            return None;
+        }
+        let source = self.source(id);
+        let element = match kind {
+            ExprKind::Array(_) => return Some(format!("write `list {source}`")),
+            // Each round makes the value again, so it must be one that does nothing.
+            ExprKind::Repeat { elem: x, .. } if !self.source(*x).contains('(') => self.source(*x),
+            _ if !place_name(self.ast, id) => return None,
+            _ if self.p.is_owned(elem) => format!("copy({source}[i])"),
+            _ => format!("{source}[i]"),
+        };
+        Some(format!("write `var items = list<{}> [];` and `for i in 0..{len} {{ push(edit items, {element}); }}` before it, and use `items`", self.p.type_name(elem)))
     }
 
     /// How to put the value `id` into an `Option`. `is_operand` is for a place where a
@@ -1888,17 +1961,37 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Edit(x) => self.edit(*x, at, want),
             ExprKind::List { elem, items } => {
-                self.not_yet("lists", at);
-                if let Some(ty) = elem {
-                    self.resolve(*ty);
+                // The written type decides, so each element is compared with it.
+                let written = elem.map(|t| self.resolve(t));
+                let (inside, found) = self.elements(items, written.or(self.want_of_elements(want)));
+                let elem = match written.unwrap_or(found) {
+                    UNKNOWN if items.is_empty() && written.is_none() => match self.want_of_elements(want) {
+                        None => {
+                            self.report("C019", "the element type of this list is not known".to_string(), at, Some(LIST_WITH_TYPE.to_string()));
+                            UNKNOWN
+                        }
+                        Some(elem) => elem,
+                    },
+                    elem => elem,
+                };
+                for (item, e) in items.iter().zip(&inside) {
+                    self.expect_kept(*item, *e, self.value_ty(*e), elem);
                 }
-                let inside = self.values_of_mistake(items.iter().copied());
-                self.hole(UNKNOWN, at, inside)
+                if elem == UNKNOWN {
+                    return self.hole(UNKNOWN, at, inside);
+                }
+                let ty = self.list_of(elem);
+                match self.sized(ty, at) {
+                    UNKNOWN => self.hole(UNKNOWN, at, inside),
+                    ty => self.add(TExprKind::List(inside), ty, at),
+                }
             }
             ExprKind::Part { base, from, to } => {
                 let (b, ty) = self.value(*base, None);
                 if ty != UNKNOWN && matches!(self.p.types[ty as usize], Ty::Array { .. }) {
                     self.not_yet("parts of arrays", at);
+                } else if self.p.list_elem(ty).is_some() {
+                    self.not_yet("parts of lists", at);
                 } else if !matches!(ty, TEXT | UNKNOWN) {
                     self.report("C003", format!("only a text has parts, found `{}`", self.p.type_name(ty)), self.span(*base), None);
                 }
@@ -1911,23 +2004,13 @@ impl<'a> Checker<'a> {
             // The parser puts it only before a `.`, and `Field` handles it there.
             ExprKind::TypedName { name, .. } => self.name(&name.name, at, want),
             ExprKind::Array(items) => {
-                let mut wish = self.want_of_elements(want);
-                let mut items_ty = vec![];
-                for item in items {
-                    let (e, ty) = self.value(*item, wish);
-                    items_ty.push((e, ty));
-                    // The first element that has a type gives it to the later ones.
-                    if matches!(wish, None | Some(UNKNOWN)) {
-                        wish = Some(ty);
-                    }
-                }
-                let elem = items_ty.iter().map(|(_, t)| *t).find(|t| *t != UNKNOWN).unwrap_or(UNKNOWN);
-                for (item, (e, t)) in items.iter().zip(&items_ty) {
-                    self.expect_kept(*item, *e, *t, elem);
+                let (inside, elem) = self.elements(items, self.want_of_elements(want));
+                for (item, e) in items.iter().zip(&inside) {
+                    self.expect_kept(*item, *e, self.value_ty(*e), elem);
                 }
                 let ty = self.array(elem, items.len() as u64, at);
                 let ty = self.sized(ty, at);
-                self.add(TExprKind::Array(items_ty.into_iter().map(|(e, _)| e).collect()), ty, at)
+                self.add(TExprKind::Array(inside), ty, at)
             }
             ExprKind::Repeat { elem, len } => {
                 let (e, t) = self.value(*elem, self.want_of_elements(want));
@@ -2022,12 +2105,36 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// What the elements of an array want, when the array should have the type `want`.
+    /// The elements of a literal, and the type of the first one that has a type.
+    fn elements(&mut self, items: &[typed::ExprId], mut wish: Option<TyId>) -> (Vec<typed::ExprId>, TyId) {
+        let mut out = vec![];
+        let mut elem = UNKNOWN;
+        for item in items {
+            let (e, ty) = self.value(*item, wish);
+            out.push(e);
+            // The first element that has a type gives it to the later ones.
+            if matches!(wish, None | Some(UNKNOWN)) {
+                wish = Some(ty);
+            }
+            if elem == UNKNOWN {
+                elem = ty;
+            }
+        }
+        (out, elem)
+    }
+
+    /// The type of an expression that `value` has checked.
+    fn value_ty(&self, e: typed::ExprId) -> TyId {
+        Some(self.ty(e)).filter(|ty| *ty != UNIT).unwrap_or(UNKNOWN)
+    }
+
+    /// What the elements of an array or a list want, when the whole should have the type
+    /// `want`.
     fn want_of_elements(&self, want: Option<TyId>) -> Option<TyId> {
         match self.p.types.get(want? as usize) {
             None => want,
-            Some(Ty::Array { elem, .. }) => Some(*elem),
-            // The array is the mistake, so its elements give their own types.
+            Some(Ty::Array { elem, .. } | Ty::List { elem }) => Some(*elem),
+            // The whole is the mistake, so its elements give their own types.
             Some(_) => None,
         }
     }
@@ -2091,7 +2198,10 @@ impl<'a> Checker<'a> {
             (ExprKind::Call { .. }, TExprKind::Call { .. }) => true,
             (ExprKind::Call { callee, .. }, TExprKind::Builtin { .. }) => {
                 let message = format!("`{}` cannot fail, so `{word}` has nothing to handle", callee.name);
-                self.report("C003", message, at, Some(format!("remove the `{word}`")));
+                // In Rust, `?` takes the value out of an `Option` such as that of `pop`.
+                let inner = self.inside_option(self.ty(checked)).filter(|_| word == "?");
+                let fix = inner.map_or_else(|| format!("remove the `{word}`"), |inner| self.unwrapped(id, inner));
+                self.report("C003", message, at, Some(fix));
                 false
             }
             // A mistake that has its report.
@@ -2171,7 +2281,7 @@ impl<'a> Checker<'a> {
                 self.unknown_field(&type_name, &fields, name, None);
                 return None;
             }
-            Ty::Array { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
+            Ty::Array { .. } | Ty::List { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
             Ty::Enum(_) if name.name == "value" && self.inside_option(ty).is_some() => self.inside_option(ty).map(|inner| self.unwrapped(base, inner)),
             Ty::Enum(_) | Ty::Error(_) => Some("read the fields of a variant with `match`".to_string()),
             _ => None,
@@ -2185,11 +2295,11 @@ impl<'a> Checker<'a> {
         if ty == UNKNOWN {
             return None;
         }
-        if let Ty::Array { elem, .. } = self.p.types[ty as usize] {
+        if let Ty::Array { elem, .. } | Ty::List { elem } = self.p.types[ty as usize] {
             return Some(elem);
         }
         let fix = for_text.filter(|_| ty == TEXT);
-        self.report("C003", format!("only an array has elements, found `{}`", self.p.type_name(ty)), self.span(base), fix);
+        self.report("C003", format!("only an array or a list has elements, found `{}`", self.p.type_name(ty)), self.span(base), fix);
         None
     }
 

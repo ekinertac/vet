@@ -7,8 +7,11 @@
 //
 // Constraints:
 // - C012 for `print` is found here and not in `rules.rs`, see `types.rs`.
-// - No function here keeps an argument: each looks at it, and `append` and `push` change
-//   their first one. `own.rs` checks the words with `Builtin::holds`.
+// - `append`, `push`, `pop`, `insert` and `remove` change their first argument, `push` and
+//   `insert` keep the value, and all other arguments are only looked at. `own.rs` checks the
+//   words with `Builtin::holds`.
+// - `push` works on a list and on a text. The type of its first argument decides, also in
+//   the later stages.
 
 use crate::ast::ExprKind;
 use crate::lexer::Span;
@@ -22,18 +25,21 @@ pub(crate) const FUNC_NAMES: [&str; 14] = [
 ];
 
 /// Name, function, result type, and what the argument can be, for messages. The
-/// result of `copy` has the type of its argument, so its entry here is not used.
-/// `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 10] = [
+/// results of `copy`, `pop` and `remove` follow from the argument, so their entries here are
+/// not used. `Builtin::holds` has the number of arguments and the word for each.
+const TABLE: [(&str, Builtin, TyId, &str); 13] = [
     ("print", Builtin::Print, UNIT, "an `Int`, a `Float`, a `Bool` or a text"),
-    ("len", Builtin::Len, INT, "an array or a text"),
+    ("len", Builtin::Len, INT, "an array, a list or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
     ("to_float", Builtin::ToFloat, FLOAT, "an `Int`"),
     ("to_int", Builtin::ToInt, INT, "a `Float`"),
-    ("copy", Builtin::Copy, UNKNOWN, "a text, or a value with a text inside"),
+    ("copy", Builtin::Copy, UNKNOWN, "an owned value"),
     ("to_text", Builtin::ToText, TEXT, "an `Int`, a `Float` or a `Bool`"),
     ("append", Builtin::Append, UNIT, "two texts"),
-    ("push", Builtin::Push, UNIT, "a text first"),
+    ("push", Builtin::Push, UNIT, "a list or a text first"),
+    ("pop", Builtin::Pop, UNKNOWN, "a list"),
+    ("insert", Builtin::Insert, UNIT, "a list first"),
+    ("remove", Builtin::Remove, UNKNOWN, "a list first"),
     ("byte_at", Builtin::ByteAt, INT, "a text first"),
 ];
 
@@ -55,7 +61,10 @@ impl Checker<'_> {
             let inside = self.values_of_mistake(args.iter().copied());
             let fix = match func {
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
-                Builtin::Push => Some("write `push(edit text, c)`".to_string()),
+                Builtin::Push => Some("write `push(edit items, value)`, or `push(edit text, c)`".to_string()),
+                Builtin::Pop => Some("write `pop(edit items)`".to_string()),
+                Builtin::Insert => Some("write `insert(edit items, i, value)`".to_string()),
+                Builtin::Remove => Some("write `remove(edit items, i)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
                 _ => None,
             };
@@ -65,8 +74,8 @@ impl Checker<'_> {
         if func == Builtin::Append {
             return self.append_call(args, at);
         }
-        if func == Builtin::Push {
-            return self.push_call(args, at);
+        if matches!(func, Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove) {
+            return self.list_call(func, name, args, at);
         }
         if func == Builtin::ByteAt {
             let (text, ty) = self.value(args[0], Some(TEXT));
@@ -102,7 +111,7 @@ impl Checker<'_> {
                 }
                 is_wrong
             }
-            Builtin::Len => !matches!(ty, TEXT | UNKNOWN) && !matches!(self.p.types[ty as usize], Ty::Array { .. }),
+            Builtin::Len => !matches!(ty, TEXT | UNKNOWN) && !matches!(self.p.types[ty as usize], Ty::Array { .. } | Ty::List { .. }),
             Builtin::Sqrt => {
                 self.expect(arg, ty, FLOAT);
                 false
@@ -126,7 +135,7 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
-            Builtin::Append | Builtin::Push | Builtin::ByteAt => unreachable!("they have two arguments"),
+            Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt => unreachable!("they have their own functions"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
@@ -143,17 +152,54 @@ impl Checker<'_> {
         } else {
             self.expect(args[1], ty, TEXT);
         }
-        self.change_call(Builtin::Append, args, vec![text, more], at)
+        self.change_call(Builtin::Append, UNIT, args, vec![text, more], at)
+    }
+
+    /// The functions that change the length of a list. `push` also works on a text.
+    fn list_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let (items, ty) = self.value(args[0], None);
+        if func == Builtin::Push && matches!(ty, TEXT | UNKNOWN) {
+            return self.push_character(items, ty, args, at);
+        }
+        let Some(elem) = self.p.list_elem(ty) else {
+            let mut inside = vec![items];
+            inside.extend(self.values_of_mistake(args[1..].iter().copied()));
+            if ty != UNKNOWN {
+                self.wrong_argument(name, if func == Builtin::Push { "a list or a text first" } else { "a list" }, args[0], ty);
+            }
+            return self.hole(UNKNOWN, at, inside);
+        };
+        let mut values = vec![items];
+        if matches!(func, Builtin::Insert | Builtin::Remove) {
+            values.push(self.wanted(args[1], INT));
+        }
+        if let (Builtin::Push | Builtin::Insert, Some(value)) = (func, args.last()) {
+            let (e, got) = self.value(*value, Some(elem));
+            self.expect_kept(*value, e, got, elem);
+            values.push(e);
+        }
+        let ret = match func {
+            Builtin::Pop => {
+                let ty = self.option_of(elem);
+                self.sized(ty, at)
+            }
+            Builtin::Remove => elem,
+            _ => UNIT,
+        };
+        if ret == UNKNOWN {
+            return self.hole(UNKNOWN, at, values);
+        }
+        self.change_call(func, ret, args, values, at)
     }
 
     /// `push(edit text, c)`. Whether `c` is the number of a character is known only when the
     /// program runs (R010).
-    fn push_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
-        let (text, ty) = self.value(args[0], Some(TEXT));
-        if !matches!(ty, TEXT | UNKNOWN) {
-            self.wrong_argument("push", "a text first", args[0], ty);
+    fn push_character(&mut self, text: typed::ExprId, ty: TyId, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        // Without the type of the first argument, nobody knows what the second one must be.
+        let (c, got) = self.value(args[1], Some(if ty == TEXT { INT } else { UNKNOWN }));
+        if ty == UNKNOWN {
+            return self.hole(UNKNOWN, at, vec![text, c]);
         }
-        let (c, got) = self.value(args[1], Some(INT));
         match self.convert(args[1], got, INT) {
             // A text that is no literal of one character.
             None if got == TEXT && ty == TEXT => {
@@ -164,16 +210,16 @@ impl Checker<'_> {
             }
             _ => self.expect(args[1], got, INT),
         }
-        self.change_call(Builtin::Push, args, vec![text, c], at)
+        self.change_call(Builtin::Push, UNIT, args, vec![text, c], at)
     }
 
-    /// The call of a function that changes its first argument and gives no value.
-    fn change_call(&mut self, func: Builtin, args: &[typed::ExprId], values: Vec<typed::ExprId>, at: Span) -> typed::ExprId {
+    /// The call of a function that changes its first argument.
+    fn change_call(&mut self, func: Builtin, ret: TyId, args: &[typed::ExprId], values: Vec<typed::ExprId>, at: Span) -> typed::ExprId {
         if matches!(self.part, Part::Requires | Part::Ensures) {
             self.no_change(builtin_name(func), args[0], at);
             return self.hole(UNKNOWN, at, values);
         }
-        self.add(TExprKind::Builtin { func, args: values }, UNIT, at)
+        self.add(TExprKind::Builtin { func, args: values }, ret, at)
     }
 
     /// C012 for a call in a contract that changes the argument `arg`. An argument with
@@ -186,15 +232,18 @@ impl Checker<'_> {
 
     fn wrong_argument(&mut self, name: &str, takes: &str, arg: typed::ExprId, ty: TyId) {
         // Only when the function takes the value inside.
-        let fix = self.inside_option(ty).filter(|inner| match name {
-            "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. }),
+        let inner = self.inside_option(ty).filter(|inner| match name {
+            "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. } | Ty::List { .. }),
             "byte_at" => *inner == TEXT,
             // The text inside a value that `match` took apart is no longer in the variable.
-            "push" => false,
+            "push" | "pop" | "insert" | "remove" => false,
             "to_text" => matches!(*inner, INT | FLOAT | BOOL),
             _ => matches!(*inner, INT | FLOAT | BOOL | TEXT),
         });
-        let fix = fix.map(|inner| self.unwrapped(arg, inner));
+        let mut fix = inner.map(|inner| self.unwrapped(arg, inner));
+        if matches!((name, &self.p.types[ty as usize]), ("push" | "pop" | "insert" | "remove", Ty::Array { .. })) {
+            fix = Some("an array keeps its length: make it a list, such as `list [1, 2]`".to_string());
+        }
         self.report("C003", format!("`{name}` takes {takes}, not `{}`", self.p.type_name(ty)), self.span(arg), fix);
     }
 }

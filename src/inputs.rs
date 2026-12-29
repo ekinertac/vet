@@ -10,8 +10,10 @@
 // - The same program and seed give the same values on every computer. So there is
 //   no clock, no `HashMap` order and no hash function of the standard library.
 // - A token is input from outside. `decode` never trusts a count: it asks for one
-//   value after the other, as many as the types need, so a token cannot make it
-//   use more memory than the largest argument.
+//   value after the other, as many as the types need, and `LONGEST` limits texts and
+//   lists. So a few bytes cannot make it use all memory.
+// - A list has few elements, but lists of lists would still grow without end, so an
+//   input with `MOST_VALUES` values gets only empty lists after that.
 // - A generated Float is finite and inside the 32-bit range in both ranges. A nan
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these
@@ -22,7 +24,7 @@
 
 use crate::lexer::Span;
 use crate::typed::*;
-use crate::value::{Chars, Value, NOWHERE};
+use crate::value::{Chars, Items, Value, NOWHERE};
 
 fn int(n: i64) -> Value {
     Value::Int(n, NOWHERE)
@@ -38,6 +40,10 @@ fn bool_value(b: bool) -> Value {
 
 fn text(t: String) -> Value {
     Value::Text(Chars::new(t), NOWHERE)
+}
+
+fn list(items: Vec<Value>) -> Value {
+    Value::List(Items::new(items), NOWHERE)
 }
 
 /// SplitMix64: small, fast, and good for any seed.
@@ -173,7 +179,7 @@ pub fn function_at(p: &Program, span: Span) -> Option<u32> {
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
     let turns = [rng.below(1 << 32) as usize; 3];
-    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns, is_related: false, earlier: vec![], rng: Rng::new(rng.next()) };
+    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, turns, is_related: false, earlier: vec![], made: 0, rng: Rng::new(rng.next()) };
     inputs.value(ty, range)
 }
 
@@ -189,12 +195,17 @@ pub struct Inputs<'a> {
     is_related: bool,
     /// The Ints of a related input so far.
     earlier: Vec<i64>,
+    /// The number of values in this input so far.
+    made: u32,
     rng: Rng,
 }
 
+/// The values in one input after which every list is empty.
+const MOST_VALUES: u32 = 5_000;
+
 impl<'a> Inputs<'a> {
     pub fn new(p: &'a Program, literals: &'a Literals, func: u32, rng: Rng) -> Inputs<'a> {
-        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], is_related: false, earlier: vec![], rng }
+        Inputs { p, own: &literals.own[func as usize], all: &literals.all, turns: [0; 3], is_related: false, earlier: vec![], made: 0, rng }
     }
 
     /// Arguments for the function.
@@ -210,6 +221,7 @@ impl<'a> Inputs<'a> {
     pub fn args(&mut self, func: u32, range: Range, is_related: bool) -> Vec<Value> {
         self.is_related = is_related;
         self.earlier.clear();
+        self.made = 0;
         let shared = if is_related && self.rng.below(3) < 2 { Some(self.int(range)) } else { None };
         let mut args = vec![];
         for l in &self.p.funcs[func as usize].params {
@@ -222,6 +234,7 @@ impl<'a> Inputs<'a> {
     }
 
     fn value(&mut self, ty: TyId, range: Range) -> Value {
+        self.made += 1;
         match self.p.types[ty as usize] {
             Ty::Int if self.is_related => {
                 let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
@@ -232,7 +245,8 @@ impl<'a> Inputs<'a> {
             Ty::Int => int(self.int(range)),
             Ty::Float => float(self.float(range)),
             Ty::Bool => bool_value(self.rng.below(2) == 1),
-            Ty::Array { elem, len } => self.array(elem, len, range),
+            Ty::Array { elem, len } => Value::Array(self.array(elem, len, range)),
+            Ty::List { elem } => list(self.list(elem, range)),
             Ty::Struct(s) => Value::Struct(self.fields(&self.p.structs[s as usize].fields, range)),
             Ty::Enum(e) | Ty::Error(e) => {
                 let variants = &self.p.enums[e as usize].variants;
@@ -254,13 +268,30 @@ impl<'a> Inputs<'a> {
         fields.iter().map(|f| self.value(f.ty, range)).collect()
     }
 
-    fn array(&mut self, elem: TyId, len: u32, range: Range) -> Value {
+    /// 0 to 4 elements.
+    fn list(&mut self, elem: TyId, range: Range) -> Vec<Value> {
+        let len = self.rng.below(5) as u32;
+        if len == 0 || self.made > MOST_VALUES {
+            return vec![];
+        }
+        if !self.p.is_owned(elem) {
+            return self.array(elem, len, range);
+        }
+        // Without the copies that `array` makes, because copies of copies have no limit.
+        let mut items = vec![];
+        while items.len() < len as usize && self.made <= MOST_VALUES {
+            items.push(self.value(elem, range));
+        }
+        items
+    }
+
+    fn array(&mut self, elem: TyId, len: u32, range: Range) -> Vec<Value> {
         // Equal elements and ascending order are common conditions that random
         // elements almost never meet.
         match self.rng.below(8) {
             0 => {
                 let one = self.value(elem, range);
-                return Value::Array(vec![one; len as usize]);
+                return vec![one; len as usize];
             }
             1 | 2 if matches!(elem, INT | FLOAT) => {
                 let mut items: Vec<Value> = (0..len).map(|_| self.value(elem, range)).collect();
@@ -269,11 +300,11 @@ impl<'a> Inputs<'a> {
                     (Value::Float(a, _), Value::Float(b, _)) => a.total_cmp(b),
                     _ => unreachable!("only numbers"),
                 });
-                return Value::Array(items);
+                return items;
             }
             _ => {}
         }
-        Value::Array((0..len).map(|_| self.value(elem, range)).collect())
+        (0..len).map(|_| self.value(elem, range)).collect()
     }
 
     fn int(&mut self, range: Range) -> i64 {
@@ -380,6 +411,7 @@ fn zero(p: &Program, ty: TyId) -> Value {
         Ty::Float => float(0.0),
         Ty::Bool => bool_value(false),
         Ty::Array { elem, len } => Value::Array(vec![zero(p, elem); len as usize]),
+        Ty::List { .. } => list(vec![]),
         Ty::Struct(s) => Value::Struct(fields(&p.structs[s as usize].fields)),
         Ty::Enum(e) | Ty::Error(e) => Value::Enum { variant: 0, fields: fields(&p.enums[e as usize].variants[0].fields) },
         Ty::Text => text(String::new()),
@@ -394,6 +426,7 @@ fn is_zero(v: &Value) -> bool {
         Value::Float(f, _) => f.to_bits() == 0,
         Value::Bool(b, _) => !b,
         Value::Text(t, _) => t.as_str().is_empty(),
+        Value::List(items, _) => items.as_slice().is_empty(),
         Value::Enum { variant, .. } if *variant != 0 => false,
         _ => v.parts().iter().all(is_zero),
     }
@@ -455,6 +488,7 @@ impl Shrinker<'_, '_> {
     fn at(&mut self, path: &[usize]) -> &mut Value {
         path[1..].iter().fold(&mut self.args[path[0]], |v, i| match v {
             Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => &mut v[*i],
+            Value::List(items, _) => &mut items.change()[*i],
             other => unreachable!("no parts in {other:?}"),
         })
     }
@@ -504,6 +538,12 @@ impl Shrinker<'_, '_> {
         }
         match self.p.types[ty as usize] {
             Ty::Array { elem, len } => self.elements(path, elem, 0, len as usize),
+            Ty::List { elem } => {
+                let mut shorter = self.items(path).clone();
+                while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, list(shorter.clone())) {}
+                let len = self.items(path).len();
+                self.elements(path, elem, 0, len);
+            }
             Ty::Struct(s) => self.fields(path, &self.p.structs[s as usize].fields),
             Ty::Enum(e) | Ty::Error(e) => {
                 let Value::Enum { variant, .. } = *self.at(path) else { unreachable!("an enum") };
@@ -528,7 +568,7 @@ impl Shrinker<'_, '_> {
         }
     }
 
-    /// Sets halves of the array to zero, then quarters, down to one element. With
+    /// Sets halves of the array or list to zero, then quarters, down to one element. With
     /// one try for each element, a long array would use up all tries.
     fn elements(&mut self, path: &mut Vec<usize>, elem: TyId, from: usize, to: usize) {
         if to - from == 1 {
@@ -561,7 +601,8 @@ impl Shrinker<'_, '_> {
     fn items(&mut self, path: &[usize]) -> &mut Vec<Value> {
         match self.at(path) {
             Value::Array(items) => items,
-            other => unreachable!("not an array: {other:?}"),
+            Value::List(items, _) => items.change(),
+            other => unreachable!("not an array or a list: {other:?}"),
         }
     }
 
@@ -655,8 +696,9 @@ impl Shrinker<'_, '_> {
 
 const PREFIX: &str = "r1_";
 
-/// The most bytes of one text in a token. `vet check` never makes such a long one.
-const LONGEST_TEXT: u64 = 10_000;
+/// The most bytes of one text, and the most elements of all lists, in a token. `vet check`
+/// never makes so many.
+const LONGEST: u64 = 10_000;
 
 /// FNV-1a, folded to 16 bits.
 fn hash(bytes: &[u8]) -> [u8; 2] {
@@ -698,6 +740,11 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
             describe(p, elem, seen, out);
             out.push_str(&format!(";{len}]"));
         }
+        Ty::List { elem } => {
+            out.push_str("list[");
+            describe(p, elem, seen, out);
+            out.push(']');
+        }
         Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => {
             out.push_str(&p.type_name(ty));
             // Once is enough. Structs that use a struct twice would double the
@@ -723,8 +770,8 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
 }
 
 /// An Int is a zigzag varint, a Float is 01 and 8 bytes, `true` is 01, an enum is the
-/// number of its variant and then its fields, and a text is a varint with the number
-/// of its bytes and then the bytes. The zero of a text is the empty one. Any number of zeros in a row
+/// number of its variant and then its fields, and a text or a list is a varint with the
+/// number of its bytes or elements and then these. The zero of both is the empty one. Any number of zeros in a row
 /// is 00 and a varint count; no other value begins with 00.
 struct Writer {
     bytes: Vec<u8>,
@@ -777,6 +824,11 @@ impl Writer {
                     self.bytes.extend(t.as_str().bytes());
                 }
             }
+            Value::List(items, _) => {
+                if !self.is_zero(items.as_slice().is_empty()) {
+                    self.varint(items.as_slice().len() as u64);
+                }
+            }
             Value::Enum { variant, .. } => {
                 if !self.is_zero(*variant == 0) {
                     self.varint(*variant as u64);
@@ -804,7 +856,7 @@ pub fn decode(p: &Program, func: u32, token: &str) -> Result<Vec<Value>, String>
     if bytes[..2] != types_hash(p, func) {
         return Err(format!("the parameters of `{}` changed after this token was made; run `vet check` without `--replay` to get a new one", f.name));
     }
-    let mut r = Reader { p, bytes: &bytes[2..], zeros: 0 };
+    let mut r = Reader { p, bytes: &bytes[2..], zeros: 0, elements: 0 };
     let args = f.params.iter().map(|l| r.value(l.ty)).collect::<Result<_, _>>()?;
     if !r.bytes.is_empty() || r.zeros > 0 {
         return Err(format!("it holds more values than `{}` has parameters", f.name));
@@ -836,6 +888,8 @@ struct Reader<'a> {
     bytes: &'a [u8],
     /// Zeros of the current run that are not used yet.
     zeros: u64,
+    /// The elements of all lists so far.
+    elements: u64,
 }
 
 impl Reader<'_> {
@@ -917,6 +971,19 @@ impl Reader<'_> {
                 }
                 Value::Array(items)
             }
+            Ty::List { .. } if self.zero()? => list(vec![]),
+            Ty::List { elem } => {
+                let count = self.varint()?;
+                self.elements = self.elements.saturating_add(count);
+                if self.elements > LONGEST {
+                    return Err(format!("it holds lists with {} elements, and the limit is {LONGEST}", self.elements));
+                }
+                let mut items = vec![];
+                for _ in 0..count {
+                    items.push(self.value(elem)?);
+                }
+                list(items)
+            }
             Ty::Struct(s) => Value::Struct(self.fields(&self.p.structs[s as usize].fields)?),
             Ty::Enum(e) | Ty::Error(e) => {
                 let def = &self.p.enums[e as usize];
@@ -934,8 +1001,8 @@ impl Reader<'_> {
 
     fn text(&mut self) -> Result<String, String> {
         let count = self.varint()?;
-        if count > LONGEST_TEXT {
-            return Err(format!("it holds a text of {count} bytes, and the limit is {LONGEST_TEXT}"));
+        if count > LONGEST {
+            return Err(format!("it holds a text of {count} bytes, and the limit is {LONGEST}"));
         }
         let mut bytes = vec![];
         for _ in 0..count {
@@ -995,6 +1062,12 @@ mod tests {
             ("read a: Text", [&[0x91, 0x4e][..], &[b'a'; 10_001]].concat(), "the limit is 10000"),
             ("read a: Text", huge.to_vec(), "the limit is 10000"),
             ("read a: Text", vec![1, b'a', b'b'], "more values"),
+            ("read a: List<Int>", vec![1, 2, 2], "more values"),
+            ("read a: List<Int>", vec![2, 0x80], "not complete"),
+            ("read a: List<Int>", vec![0x91, 0x4e], "the limit is 10000"),
+            ("read a: List<Int>", huge.to_vec(), "the limit is 10000"),
+            // 200 lists with 100 elements.
+            ("read a: List<List<Int>>", [&[0xc8, 0x01][..], &[[100, 0, 100]; 200].concat()].concat(), "the limit is 10000"),
         ] {
             let e = read(params, &bytes).expect_err(params);
             assert!(e.contains(message), "{params} {bytes:?}: {e}");
@@ -1002,6 +1075,42 @@ mod tests {
         assert!(read("a: Int, b: Int", &run(&[1])).is_ok());
         assert!(matches!(read("a: Int", &huge).as_deref(), Ok([Value::Int(i64::MIN, _)])));
         assert!(read("read a: Text", &[&[0x90, 0x4e][..], &[b'a'; 10_000]].concat()).is_ok());
+        assert!(matches!(read("read a: List<Int>", &[0x90, 0x4e]).as_deref(), Ok([Value::List(items, _)]) if items.as_slice().len() == 10_000));
+    }
+
+    /// All lengths come, a token keeps them, and a smaller input is shorter.
+    #[test]
+    fn lists_as_inputs() {
+        let p = program("read a: List<Int>, take b: List<List<Text>>, n: Int");
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        let mut lengths = [false; 5];
+        for _ in 0..200 {
+            let args = inputs.args(0, Range::Small, false);
+            let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
+            assert!(args.iter().zip(&back).all(|(a, b)| a.same(b)), "{args:?} {back:?}");
+            lengths[args[0].parts().len()] = true;
+        }
+        assert_eq!(lengths, [true; 5]);
+
+        let numbers = |n: &[i64]| list(n.iter().map(|n| int(*n)).collect());
+        let words = list(vec![list(vec![]), list(vec![text("ab".to_string()), text("b".to_string())])]);
+        let needs = &mut |args: &[Value]| args[0].parts().len() > 1 && args[1].parts().iter().any(|l| !l.parts().is_empty());
+        let small = shrink(&p, 0, vec![numbers(&[7, 8, 9, 10]), words, int(3)], needs);
+        assert!(small[0].same(&numbers(&[0, 0])) && small[1].same(&list(vec![list(vec![]), list(vec![text(String::new())])])) && is_zero(&small[2]), "{small:?}");
+    }
+
+    /// Each level would double the input without `MOST_VALUES`.
+    #[test]
+    fn deep_lists_stay_small() {
+        let p = program(&format!("read a: {}Int{}", "List<".repeat(60), ">".repeat(60)));
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        for _ in 0..50 {
+            let args = inputs.args(0, Range::Small, false);
+            assert!(args[0].full_size() < 100_000);
+            assert!(decode(&p, 0, &encode(&p, 0, &args)).is_ok());
+        }
     }
 
     #[test]

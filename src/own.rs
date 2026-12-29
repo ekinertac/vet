@@ -16,7 +16,8 @@
 //
 // Values with parts: after `take s.a`, the variable `s` is partly gone. Its other fields
 // can be used, `s` cannot, and each end of `s` frees only what is left (`rest`). An element
-// cannot be taken, because an index is not known here. A `Place` names a part, and
+// cannot be taken, because an index is not known here: `remove` and `pop` move one out of a
+// list and leave a whole list. A `Place` names a part, and
 // `overlaps` compares two. The names of a `match` own the parts of a made value, and look
 // into any other: then `readings` holds the place, which cannot change until the case
 // ends. The same is true for a `for` over a text until its last round.
@@ -30,8 +31,9 @@
 // overlap count for an `edit` of a plain value too, because the C output passes a
 // `restrict` pointer. An `edit` in a nested call is over before the outer call gets its
 // value, so `overlap` allows it next to an `edit` of the same variable. Both engines rely on
-// that order: they find the outer place after all other arguments. The same `changes` tells
-// the C output what to read early.
+// that order: they find the outer place after all other arguments. A place with an index is
+// not found again, so a nested change of the same list stays wrong there: it can move all
+// elements. The same `changes` tells the C output what to read early.
 //
 // Constraints:
 // - A mistake here is a double free, a leak or a use of freed memory in a native
@@ -311,7 +313,7 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
     let call = if matches!(e.kind, TExprKind::Call { .. } | TExprKind::Builtin { .. }) { Some(e.span) } else { call };
     for (i, c) in children(p, id).into_iter().enumerate() {
         let keeps = match &e.kind {
-            TExprKind::Array(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
+            TExprKind::Array(_) | TExprKind::List(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
             TExprKind::Call { func, .. } => p.funcs[*func as usize].params.get(i).is_some_and(|l| l.hold == Hold::Own),
             // The first one is what the cases look at.
             TExprKind::Match { .. } | TExprKind::Catch { .. } => i > 0,
@@ -1243,7 +1245,7 @@ impl Owner<'_> {
         match &mut kind {
             TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Result => {}
             TExprKind::Local(_) => unreachable!("a variable is a place"),
-            TExprKind::Array(items) => items.iter().for_each(|i| self.give(*i)),
+            TExprKind::Array(items) | TExprKind::List(items) => items.iter().for_each(|i| self.give(*i)),
             TExprKind::Repeat { elem, .. } => self.give(*elem),
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().for_each(|f| self.give(f.value)),
             TExprKind::Unary { operand, .. } => self.walk(*operand),
