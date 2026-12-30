@@ -453,6 +453,11 @@ fn calls_of_the_standard_library_name_the_form_of_main() {
         assert_eq!((r.len(), r[0].0.as_str()), (1, "Vet has no `::`"), "{value}");
         assert!(r[0].1.as_ref().is_some_and(|fix| fix.contains(form)), "{value}: {:?}", r[0].1);
     }
+    for (value, form) in [("env.args()", "`read args: List<Text>`"), ("os.env.args()", "`read args: List<Text>`"), ("sys.exit(1)", "`return 1;` in `main`"), ("process.exit(1)", "`-> Int`")] {
+        let r = messages(&format!("fn main() {{ let a = {value}; }}"));
+        assert_eq!((r.len(), r[0].0.as_str()), (1, "only a function name can be called"), "{value}");
+        assert!(r[0].1.as_ref().is_some_and(|fix| fix.contains(form)), "{value}: {:?}", r[0].1);
+    }
     // A type of the program with such a name is still meant.
     let r = messages("enum ExitCode { SUCCESS, FAILURE }\nfn f() { let a = ExitCode::SUCCESS; }");
     assert_eq!(r[0].1.as_deref(), Some("write `ExitCode.SUCCESS`"));

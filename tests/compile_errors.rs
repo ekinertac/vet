@@ -319,7 +319,6 @@ fn c015_fixes_can_be_applied() {
         ("take input: Text", input),
         ("read input: List<Text>", input),
         ("read stdin: Text", input),
-        ("read text: Text", input),
     ] {
         let program = |param: &str| format!("fn main({param}) {{\n}}\n");
         let fix = one(&program(wrong), "C015", 1).fix.expect("a fix");
@@ -328,7 +327,7 @@ fn c015_fixes_can_be_applied() {
         ok(&program(form));
     }
     // A new name is a second change, so the fix says it.
-    one_fix("fn main(read text: Text) {\n  let n = len(text);\n}\n", "C015", 1, "use the name `input`");
+    one_fix("fn main(read stdin: Text) {\n  let n = len(stdin);\n}\n", "C015", 1, "use the name `input`");
     // No parameter of `main` is left for these.
     for text in [
         "fn main(argc: Int, read args: List<Text>) {\n}\n",
@@ -341,7 +340,77 @@ fn c015_fixes_can_be_applied() {
         one_fix(&format!("fn main() -> {ret} {{\n}}\n"), "C015", 1, "write `-> Int`");
     }
     // The unknown type is still reported where it is not a part of `main`.
-    assert_eq!(codes("fn main(args: Vec<String>) {\n}\nfn f(read t: String) {\n}\n"), vec![("C015", 1), ("C002", 3)]);
+    for ty in ["Vec<String>", "String"] {
+        assert_eq!(codes(&format!("fn main(args: {ty}) {{\n}}\nfn f(read t: {ty}) {{\n}}\n")), vec![("C015", 1), ("C002", 3)]);
+    }
+}
+
+/// `path: Text` can mean an argument or the content of the input, and the type does not tell.
+#[test]
+fn an_unknown_parameter_of_main_gets_both_forms() {
+    for param in ["path: Text", "read path: Text", "path: String", "n: Int", "read files: List<Text>"] {
+        let fix = one(&format!("fn main({param}) {{\n}}\n"), "C015", 1).fix.expect("a fix");
+        for part in ["`read args: List<Text>` for the arguments", "`read input: Text` for the content of the standard input"] {
+            assert!(fix.contains(part), "{param}: {fix}");
+        }
+    }
+    ok("fn main(read args: List<Text>, read input: Text) {\n  let path = copy(args[0]);\n}\n");
+    // A second one cannot get a name that the first one can take.
+    let two = errs("fn main(read a: Text, read b: Text) {\n  let n = len(a) + len(b);\n}\n");
+    let fixes: Vec<&str> = two.iter().map(|r| r.fix.as_deref().unwrap_or("")).collect();
+    assert!(fixes.len() == 2 && fixes[0].starts_with("write ") && fixes[1].starts_with("remove `b`"), "{fixes:?}");
+    let two = errs("fn main(read argv: List<Text>, read arguments: List<Text>) {\n}\n");
+    assert!(two.len() == 2 && two[1].fix.as_deref().is_some_and(|f| f.starts_with("remove `arguments`")), "{two:?}");
+    one_fix("fn main(read args: List<Text>, read args: List<Text>) {\n}\n", "C010", 1, "remove this parameter");
+}
+
+/// `main` needs the names, so the other item gets a new one.
+#[test]
+fn the_parameters_of_main_keep_their_names() {
+    let main = "fn main(read args: List<Text>, read input: Text) {\n}\n";
+    for (item, renamed, what) in [
+        ("fn input() {\n}\n", "fn read_it() {\n}\n", "input"),
+        ("struct args {\n  a: Int,\n}\n", "struct Arguments {\n  a: Int,\n}\n", "args"),
+        ("enum input {\n  A,\n}\n", "enum Input {\n  A,\n}\n", "input"),
+    ] {
+        let line = item.lines().count() as u32 + 1;
+        one_fix(&format!("{item}{main}"), "C010", line, &format!("rename `{what}` on line 1"));
+        ok(&format!("{renamed}{main}"));
+    }
+    // Any other function can take another name.
+    one_fix("fn input() {\n}\nfn f(input: Int) {\n}\n", "C010", 3, "choose another name");
+}
+
+/// In C, Python and Node, `argv` starts with the program, and in Node also with `node`. A fix
+/// that gives only the new name would move each argument by one, without a report.
+#[test]
+fn foreign_arguments_name_the_new_index() {
+    let argv = "`argv[1]` is `args[0]`";
+    let argc = "`len(args)`, which does not count the program name";
+    one_fix("fn main(read argv: List<Text>) {\n  let a = copy(argv[1]);\n}\n", "C015", 1, argv);
+    ok("fn main(read args: List<Text>) {\n  let a = copy(args[0]);\n}\n");
+    one_fix("fn main(argc: Int, read args: List<Text>) {\n  let n = argc;\n}\n", "C015", 1, argc);
+    let both = errs("fn main(argc: Int, argv: List<Text>) {\n}\n");
+    assert!(both.len() == 2 && both[0].fix.as_ref().is_some_and(|f| f.contains(argc)) && both[1].fix.as_ref().is_some_and(|f| f.contains(argv)), "{both:?}");
+    for params in ["", "read args: List<Text>"] {
+        for (value, fix) in [("argv[1]", argv), ("argc", argc), ("sys.argv[1]", "`sys.argv[1]` is `args[0]`"), ("process.argv[2]", "`process.argv[2]` is `args[0]`")] {
+            let text = format!("fn main({params}) {{\n  let a = {value};\n}}\n");
+            let got = one(&text, "C002", 2).fix.expect("a fix");
+            // Only a `main` without the parameter must get it.
+            assert!(got.contains(fix) && got.contains("give `main` the parameter") == params.is_empty(), "{value}: {got}");
+        }
+    }
+    ok("fn main(read args: List<Text>) {\n  let a = len(args);\n}\n");
+}
+
+/// `main` can already have the result, and then only the `return` is missing.
+#[test]
+fn exit_becomes_a_return() {
+    one_fix("fn main() -> Int {\n  exit(3);\n  return 0;\n}\n", "C002", 2, "write `return 3;`");
+    ok("fn main() -> Int {\n  if true {\n    return 3;\n  }\n  return 0;\n}\n");
+    let far = one("fn f() {\n  exit(3);\n}\nfn main() -> Int {\n  return 0;\n}\n", "C002", 2).fix.expect("a fix");
+    assert!(far.contains("give the code to `main`") && far.contains("`return 3;`"), "{far}");
+    one_fix("fn main() {\n  exit(3);\n}\n", "C002", 2, "`-> Int`");
 }
 
 /// Nobody checks the caller of `main`, so `vet check` would only skip the inputs that break

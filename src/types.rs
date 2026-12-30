@@ -820,9 +820,9 @@ impl<'a> Checker<'a> {
             self.func_name = Some(f.name.name.clone());
             let is_main = f.name.name == "main";
             let mut params = vec![];
-            for p in &f.params {
+            for (n, p) in f.params.iter().enumerate() {
                 params.push(if is_main {
-                    self.main_param(p, &f.params)
+                    self.main_param(n, &f.params)
                 } else {
                     let ty = self.written(p.ty);
                     self.param(p, ty)
@@ -936,36 +936,41 @@ impl<'a> Checker<'a> {
         UNKNOWN
     }
 
-    /// A parameter of `main`. After a mistake it gets the type that the writer means, so the
-    /// body has no reports about it.
-    fn main_param(&mut self, p: &Param, all: &[Param]) -> Local {
+    /// The parameter `n` of `main`. After a mistake it gets the type that the writer means, so
+    /// the body has no reports about it.
+    fn main_param(&mut self, n: usize, all: &[Param]) -> Local {
         const ARGS: &str = "read args: List<Text>";
         const INPUT: &str = "read input: Text";
+        let p = &all[n];
         let ty = self.written_in_main(p.ty);
         let texts = self.list_of(TEXT);
         let name = p.name.name.as_str();
         if p.mode == Mode::Read && [("args", texts), ("input", TEXT)].contains(&(name, ty)) {
             return self.param(p, ty);
         }
-        let source = self.source_of(self.ast.types[p.ty as usize].span);
-        // The type tells what an unknown name means.
-        let means_args = match name {
-            "args" | "argv" | "arguments" => Some(true),
-            "input" | "stdin" => Some(false),
-            _ if ty == texts || ["Vec<", "List<", "[", "Array<"].iter().any(|start| source.starts_with(start)) => Some(true),
-            _ if ty == TEXT || foreign_type(source.as_str()) == Some("Text") => Some(false),
+        // Only the name tells the meaning: a `path: Text` is an argument and not the input.
+        let meaning = |name: &str| match name {
+            "args" | "argv" | "arguments" => Some(("args", ARGS, texts)),
+            "input" | "stdin" => Some(("input", INPUT, TEXT)),
             _ => None,
         };
-        let right = |is_args: bool| if is_args { ("args", ARGS, texts) } else { ("input", INPUT, TEXT) };
         // Two parameters cannot get the same name.
-        let right = means_args.map(right).filter(|(wanted, ..)| name == *wanted || all.iter().all(|other| other.name.name != *wanted));
+        let right = meaning(name).filter(|(wanted, ..)| {
+            name == *wanted || !all.iter().enumerate().any(|(i, other)| other.name.name == *wanted || i < n && meaning(&other.name.name).is_some_and(|(earlier, ..)| earlier == *wanted))
+        });
+        let both = |join: &str| format!("`{ARGS}` for the arguments {join} `{INPUT}` for the content of the standard input");
+        let is_alone = all.iter().enumerate().all(|(i, other)| i == n || i > n && meaning(&other.name.name).is_none());
         let fix = match right {
             Some((wanted, form, _)) if name == wanted => format!("write `{form}`"),
+            Some((wanted, form, _)) if name == "argv" => format!("write `{form}`, and use the name `{wanted}` in `main`: it has no program name, so `argv[1]` is `args[0]`"),
             Some((wanted, form, _)) => format!("write `{form}`, and use the name `{wanted}` in `main`"),
-            None => format!("remove `{name}`: `main` can have only `{ARGS}` and `{INPUT}`"),
+            None if name == "argc" => format!("remove `argc`, declare `{ARGS}`, and use `len(args)`, which does not count the program name"),
+            None if is_alone => format!("write {}", both("or")),
+            None => format!("remove `{name}`: `main` can have only {}", both("and")),
         };
         self.report("C015", format!("`main` cannot have the parameter `{}`", self.source_of(p.span)), p.span, Some(fix));
-        let (ty, hold) = right.map_or((ty, Hold::Own), |(_, _, ty)| (ty, Hold::Look));
+        let ty = right.map_or(ty, |(_, _, ty)| ty);
+        let hold = if [texts, TEXT].contains(&ty) { Hold::Look } else { Hold::Own };
         Local { name: p.name.name.clone(), span: p.name.span, ty, is_var: false, hold }
     }
 
@@ -996,13 +1001,42 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The advice for the names of C, Python and Node for the arguments. They count the name of
+    /// the program, so `args` alone would move each argument by one without a report.
+    /// `behind` is the source after the name.
+    fn of_argv(&self, name: &str, behind: &str) -> Option<String> {
+        let is_argv = behind.strip_prefix(".argv").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        let what = match name {
+            "argc" => "`len(args)`, which does not count the program name",
+            "argv" => "`args`, which has no program name, so `argv[1]` is `args[0]`",
+            "sys" if is_argv => "`args`, which has no program name, so `sys.argv[1]` is `args[0]`",
+            "process" if is_argv => "`args`, which has no names of programs, so `process.argv[2]` is `args[0]`",
+            _ => return None,
+        };
+        Some(if self.is_local("args") {
+            format!("use {what}")
+        } else {
+            format!("give `main` the parameter `read args: List<Text>`, and use {what}; another function gets it from its caller")
+        })
+    }
+
+    /// The advice for `exit(code)`.
+    fn of_exit(&self, args: &[typed::ExprId]) -> String {
+        let main = self.p.funcs.iter().position(|f| f.name == "main" && f.ret == INT);
+        let code = args.first().map_or("1".to_string(), |code| self.source(*code));
+        match main {
+            Some(main) if main == self.func => format!("write `return {code};`"),
+            Some(_) => format!("give the code to `main`, and end the program there with `return {code};`"),
+            None => CODE_OF_MAIN.to_string(),
+        }
+    }
+
     /// The advice for a name or a function of another language that gives the arguments or
-    /// the input, or ends the program.
-    fn of_main(name: &str, is_call: bool) -> Option<&'static str> {
+    /// the input.
+    fn of_main(name: &str) -> Option<&'static str> {
         match name {
-            "args" | "argv" | "arguments" | "get_args" => Some(ARGS_OF_MAIN),
+            "args" | "arguments" | "get_args" => Some(ARGS_OF_MAIN),
             "input" | "stdin" | "read_line" | "readline" | "read_input" | "read_stdin" | "read_to_string" | "read_all" | "getline" | "gets" => Some(INPUT_OF_MAIN),
-            "exit" | "abort" | "quit" if is_call => Some(CODE_OF_MAIN),
             _ => None,
         }
     }
@@ -1034,7 +1068,13 @@ impl<'a> Checker<'a> {
                 if let Some(message) = reserved {
                     self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
                 }
-                let id = self.add_local(&p.name, ty, false, hold, "choose another name");
+                // C015 fixes the names of these two, so the other item must give way.
+                let fix = match self.names.get(p.name.name.as_str()) {
+                    _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
+                    Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, self.ast.line_of(span.start)),
+                    None => "remove this parameter".to_string(),
+                };
+                let id = self.add_local(&p.name, ty, false, hold, &fix);
                 // With the right word it can perhaps change, so the C021 comes alone.
                 // Only this can put a C021 on a whole parameter before the bodies.
                 if self.reports.iter().any(|r| r.code == "C021" && r.at == p.span) {
@@ -2457,7 +2497,10 @@ impl<'a> Checker<'a> {
                     self.report("C002", format!("unknown name `{n}`"), at, fix);
                 }
                 None => {
-                    let fix = similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())).or_else(|| Self::of_main(n, false).map(str::to_string));
+                    let behind = self.ast.text.get(at.end as usize..).unwrap_or("");
+                    let fix = self.of_argv(n, behind);
+                    let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())));
+                    let fix = fix.or_else(|| Self::of_main(n).map(str::to_string));
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
                 }
             }
@@ -2796,7 +2839,10 @@ impl<'a> Checker<'a> {
                 }
                 None => {
                     let fix = similar(name, FUNC_NAMES.into_iter().filter(|n| builtin(n).is_some()).chain(self.p.funcs.iter().map(|f| f.name.as_str())));
-                    let fix = fix.or_else(|| Self::of_main(name, true).map(str::to_string));
+                    let fix = fix.or_else(|| match name.as_str() {
+                        "exit" | "abort" | "quit" => Some(self.of_exit(args)),
+                        _ => Self::of_main(name).map(str::to_string),
+                    });
                     self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);
                 }
             }

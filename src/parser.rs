@@ -57,7 +57,7 @@ const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty 
 /// these are the parameters and the result of `main`.
 pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name; another function gets it from its caller";
 pub(crate) const INPUT_OF_MAIN: &str = "give `main` the parameter `read input: Text`, and use `input`, which has the whole standard input; another function gets it from its caller";
-pub(crate) const CODE_OF_MAIN: &str = "give `main` the result `-> Int`, and end the program with a `return` in `main`, such as `return 1;`";
+pub(crate) const CODE_OF_MAIN: &str = "end the program with a `return` of the exit code, such as `return 1;` in `main`, which needs the result `-> Int`";
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
@@ -2064,6 +2064,8 @@ impl<'a> Parser<'a> {
             format!("write `match {x} {{ Option.Some {{ value }} => value, Option.None => {other} }}`, and for an owned value write {}", self.for_owned(base, "value"))
         };
         Some(match (name, args) {
+            ("args", []) if x == "env" || x.ends_with(".env") => ARGS_OF_MAIN.to_string(),
+            ("exit", _) if matches!(x, "sys" | "process" | "os") => CODE_OF_MAIN.to_string(),
             ("is_some", []) => format!("write `{open}{x} != Option.None{close}`"),
             ("is_none", []) => format!("write `{open}{x} == Option.None{close}`"),
             ("unwrap" | "unwrap_or_default", []) | ("expect", [_]) => unwrap(".."),
