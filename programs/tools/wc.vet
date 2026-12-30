@@ -136,8 +136,8 @@ fn refuse(read argument: Text) -> Int
 {
   var message = "wc: unknown argument ";
   append(edit message, argument);
-  print(message);
-  print("usage: wc [-l] [-w] [-c] < FILE");
+  print_error(message);
+  print_error("usage: wc [-l] [-w] [-c] < FILE");
   return 1;
 }
 

@@ -6,19 +6,18 @@
 // ones that do not parse.
 // Depends on: `tests/common/mod.rs`, the `vet` binary, Clang, `sh`, and `wc` for the last part.
 //
-// - `ends` runs a built program and gives stdout, stderr and the exit code. `VET_COUNT` is on,
-//   so a program that does not free `args` and `input` exits with 102.
+// - `VET_COUNT` is on in `build`, so a program that does not free `args` and `input` exits
+//   with 102.
 // - `fake_read` puts a function in the place of `read`, for what a real pipe does only
 //   sometimes.
 
 mod common;
 
 use std::ffi::{CString, OsString};
-use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use common::*;
 use vet::lexer::Source;
@@ -39,37 +38,6 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 }
 ";
 
-type End = (String, String, i32);
-
-fn end(o: &Output) -> End {
-    (text(&o.stdout), text(&o.stderr), o.status.code().expect("no signal"))
-}
-
-/// Runs a command with these bytes as its standard input.
-fn feed(command: &mut Command, input: &[u8]) -> Output {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("it starts");
-    let mut pipe = child.stdin.take().expect("a pipe");
-    std::thread::scope(|s| {
-        // A program that reads nothing closes the pipe.
-        s.spawn(move || pipe.write_all(input));
-        child.wait_with_output().expect("it ends")
-    })
-}
-
-/// Builds the program. `more` are flags for Clang.
-fn build(name: &str, code: &str, more: &str) -> PathBuf {
-    let dir = folder(name);
-    std::fs::write(dir.join("t.vet"), code).expect("writable");
-    let _core = Core::take();
-    let made = vet_command(&dir, &["build", "t.vet", "-o", "t"]).env("VET_CFLAGS", format!("{} {more}", flags())).output().expect("vet runs");
-    assert_eq!(end(&made), (String::new(), String::new(), 0), "{code}");
-    dir.join("t")
-}
-
-fn ends(program: &Path, args: &[&str], input: &[u8]) -> End {
-    end(&feed(Command::new(program).args(args), input))
-}
-
 /// The end of the program in native code, after a check that the interpreter agrees.
 fn same(name: &str, code: &str, args: &[&str], input: &str) -> End {
     let program_file = build(name, code, "");
@@ -85,10 +53,6 @@ fn same(name: &str, code: &str, args: &[&str], input: &str) -> End {
     let want = expected(&p, &src, main, values.collect(), 1_000_000).expect("the program finishes");
     assert_eq!(got, want, "native code and the interpreter differ for {name}");
     got
-}
-
-fn sh(program: &Path, script: &str) -> End {
-    end(&Command::new("sh").current_dir(program.parent().expect("a folder")).args(["-c", script]).output().expect("sh runs"))
 }
 
 // ---------------------------------------------------------------- arguments and input
@@ -378,6 +342,11 @@ fn wc_counts_like_the_real_one() {
             }
         }
     }
-    let got = ends(&program, &["-l", "report.txt"], b"");
-    assert_eq!(got, ("wc: unknown argument report.txt\nusage: wc [-l] [-w] [-c] < FILE\n".to_string(), String::new(), 1));
+    // A wrong option: both use only the standard error, each with its own words.
+    let ours = ends(&program, &["-z"], b"one\n");
+    assert_eq!(ours.1, "wc: unknown argument -z\nusage: wc [-l] [-w] [-c] < FILE\n");
+    let real = end(&feed(Command::new("wc").arg("-z").env("LC_ALL", "C"), b"one\n"));
+    assert!(real.1.starts_with("wc: "), "{real:?}");
+    assert_eq!((ours.0.as_str(), ours.2), (real.0.as_str(), real.2));
+    assert_eq!((ours.0.as_str(), ours.2), ("", 1));
 }
