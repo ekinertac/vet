@@ -862,6 +862,9 @@ impl Drop for Group {
 /// limit is far below that, or the end of the loop would look like a killed program, and
 /// far above the milliseconds of a kill, because a busy computer once needed over 10 s.
 /// Each round needs the number of the round before, so Clang cannot make it shorter.
+/// No HUP and no INT: `nohup`, and a shell that starts a command with `&`, let it ignore
+/// them, each child inherits that, and std cannot undo it. A Vet program handles only the
+/// signals of a bad memory access, so every other one that ends it tests the same.
 #[test]
 fn a_killed_run_leaves_nothing() {
     use std::io::Read;
@@ -872,7 +875,7 @@ fn a_killed_run_leaves_nothing() {
         "  for i in 0..9000 {\n    print(\"1234567\");\n  }\n  var x = 1;\n  for i in 0..100000000000 {\n    x = (x * 48271 + 11) % 2147483647;\n  }\n  print(x);",
     );
     std::fs::write(dir.join("t.vet"), source).expect("writable");
-    for_all(&[("HUP", 1), ("INT", 2), ("KILL", 9), ("TERM", 15)], |(name, number)| {
+    for_all(&[("KILL", 9), ("TERM", 15)], |(name, number)| {
         let tmp = dir.join(name);
         std::fs::create_dir(&tmp).expect("a folder");
         let mut command = vet_command(&dir, &["run", "t.vet"]);
