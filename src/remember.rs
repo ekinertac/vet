@@ -3,7 +3,9 @@
 //
 // Called by: `verify.rs`, for the generated inputs of each function. `cli.rs` opens the store.
 // Depends on: `cache.rs` for the folder and safe writing, `verify.rs` (`Found`), `report.rs`
-// (`Kept`), `typed.rs` (`Program::items`), `parallel.rs`, and `build.rs` for the version.
+// (`Kept`), `typed.rs` (`Program::items`), `files.rs` (`Use`), `parallel.rs`, and `build.rs` for
+// the version.
+// Related: `tests/store.rs` for one file and `tests/store_files.rs` for several.
 //
 // What a result depends on, and so what its key holds:
 // - The behaviour hash of the function: its text, each type and constant that it names, and the
@@ -12,6 +14,9 @@
 //   The arguments themselves and not the code that made them, so another caller changes
 //   nothing if it passes the same.
 // - The version of Vet, which is in the name of the index.
+// - Only for a result with reports of a program with several files: the names that the files give
+//   each other, and their paths. See `names_in_files`. A result without a report has no text, so
+//   a new `use` line or a moved file runs only the functions with reports again.
 //
 // What is not remembered: the examples run in each check, because they give those arguments. All
 // that looks at the whole program is made new each time from the results: one report for equal
@@ -21,13 +26,13 @@
 // - A dependency too many costs time, and a missing one gives a wrong report. So a function
 //   depends on everything whose name stands anywhere in its text, also as the name of a field
 //   or in a comment. No stage of the compiler can read a name that is not there.
+// - Two files can declare the same name, and a prefix can lead to another file tomorrow. So a
+//   name of another file counts with its prefix and with the hash of what stands there now.
 // - Nothing from an index is trusted: each count and each place is checked, and an entry that is
 //   not right is like one that is missing. `Cache` finds damage of the file before that.
 // - There is one index for each start file, because a file for each function would take longer
 //   to read than all the rest. Two `vet check` at the same time can lose results of each
 //   other, because the last one to write wins. That only costs time.
-// - Only for a program with one file: a dependency is found by its name alone, and two files can
-//   declare the same name. `cli.rs` opens no store for a program with several files.
 // - Nothing tells the user that a result was remembered.
 
 use std::borrow::Cow;
@@ -41,6 +46,7 @@ use crate::lexer::{one_line, Span};
 use crate::parallel;
 use crate::report::{Created, Kept, Report, Severity};
 use crate::typed::Program;
+use crate::uses::AT_THE_TOP;
 use crate::value::Value;
 use crate::verify::Found;
 
@@ -53,33 +59,68 @@ pub type Ran = (Vec<Found>, u64);
 // ---------------------------------------------------------------- behaviour
 
 /// A declaration while the hashes are made.
-struct Node {
+struct Node<'a> {
     /// The hash of what it says itself.
     own: u128,
-    /// The declarations that it names.
+    /// The declarations of its own file that it names.
     names: Vec<u32>,
+    /// Those of other files, with the prefix that it writes. The files can have equal names, so
+    /// the hash of `l.step` and `r.step` must say which one is which.
+    others: Vec<(&'a str, u32)>,
 }
 
-/// The declared names in a text, each once.
-fn names(text: &str, all: &HashMap<&str, u32>) -> Vec<u32> {
+/// What the names in one file mean.
+#[derive(Default)]
+struct Scope<'a> {
+    /// Its declarations, by their places in `Program::items`.
+    own: HashMap<&'a str, u32>,
+    /// The file of each prefix.
+    files: HashMap<&'a str, usize>,
+}
+
+/// The first place from `i` on that is no space and no comment. The parser takes both between
+/// a prefix and its name.
+fn behind_spaces(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        match bytes.get(i..).unwrap_or_default() {
+            [b' ' | b'\t' | b'\r' | b'\n', ..] => i += 1,
+            [b'/', b'/', ..] => i += bytes[i..].iter().take_while(|b| **b != b'\n').count(),
+            _ => return i,
+        }
+    }
+}
+
+/// The declared names in a text of the file `file`, each once: those of its own file and, with
+/// their prefix, those of others.
+fn names<'a>(text: &'a str, file: usize, scopes: &[Scope]) -> (Vec<u32>, Vec<(&'a str, u32)>) {
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = text.as_bytes();
-    let (mut found, mut i) = (vec![], 0);
+    let word = |start: usize| &text[start..start + bytes[start..].iter().take_while(|b| is_word(**b)).count()];
+    let scope = &scopes[file];
+    let (mut found, mut others, mut i) = (vec![], vec![], 0);
     while i < bytes.len() {
         // Only one digit at a time: for the lexer, `1foo` is `1` and `foo`.
         if !is_word(bytes[i]) || bytes[i].is_ascii_digit() {
             i += 1;
             continue;
         }
-        let start = i;
-        while i < bytes.len() && is_word(bytes[i]) {
-            i += 1;
+        let name = word(i);
+        i += name.len();
+        found.extend(scope.own.get(name));
+        // The search goes on directly behind the prefix, so the name also counts as one of its
+        // own file. That is one too many, and never one too few.
+        if let Some(other) = scope.files.get(name) {
+            let dot = behind_spaces(bytes, i);
+            if bytes.get(dot) == Some(&b'.') {
+                others.extend(scopes[*other].own.get(word(behind_spaces(bytes, dot + 1))).map(|n| (name, *n)));
+            }
         }
-        found.extend(all.get(&text[start..i]));
     }
     found.sort_unstable();
     found.dedup();
-    found
+    others.sort_unstable();
+    others.dedup();
+    (found, others)
 }
 
 /// The behaviour hash of each declared function: two programs in which it is equal give the same
@@ -89,23 +130,32 @@ fn names(text: &str, all: &HashMap<&str, u32>) -> Vec<u32> {
 /// there runs all users again. A copy of a function with type parameters needs no entry: its
 /// text is that of the declared one, and the types come from its callers.
 pub fn behaviours(p: &Program, jobs: usize) -> Vec<u128> {
-    let all: HashMap<&str, u32> = p.items.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i as u32)).collect();
-    let functions: Vec<u32> = p.funcs[..p.declared as usize].iter().map(|f| all[f.name.as_str()]).collect();
+    // A tree without files is like one file.
+    let mut scopes: Vec<Scope> = vec![];
+    scopes.resize_with(p.files.len().max(1), Scope::default);
+    for (scope, file) in scopes.iter_mut().zip(&p.files) {
+        scope.files = file.uses.iter().filter_map(|u| Some((u.prefix.as_str(), u.file? as usize))).collect();
+    }
+    for (i, (name, at)) in p.items.iter().enumerate() {
+        scopes[p.file_at(at.start) as usize].own.insert(name, i as u32);
+    }
+    let functions: Vec<u32> = p.funcs[..p.declared as usize].iter().map(|f| scopes[p.file_at(f.span.start) as usize].own[f.name.as_str()]).collect();
     let mut is_function = vec![false; p.items.len()];
     functions.iter().for_each(|f| is_function[*f as usize] = true);
     let nodes = parallel::map(jobs, p.items.len(), |i| {
         let (name, at) = &p.items[i];
         let text = &p.text[at.start as usize..at.end as usize];
         if let Some(c) = p.const_named(name, *at) {
-            return Node { own: hash(&[b"const", name.as_bytes(), format!("{:?} {}", c.value, c.is_char).as_bytes()]), names: vec![] };
+            return Node { own: hash(&[b"const", name.as_bytes(), format!("{:?} {}", c.value, c.is_char).as_bytes()]), names: vec![], others: vec![] };
         }
-        let mut names = names(text, &all);
+        let (mut names, mut others) = names(text, p.file_at(at.start) as usize, &scopes);
         if is_function[i] {
-            return Node { own: hash(&[b"fn", text.as_bytes()]), names };
+            return Node { own: hash(&[b"fn", text.as_bytes()]), names, others };
         }
         // A field can have the name of a function, but no type needs one.
         names.retain(|n| !is_function[*n as usize]);
-        Node { own: hash(&[b"type", one_line(text).as_bytes()]), names }
+        others.retain(|(_, n)| !is_function[*n as usize]);
+        Node { own: hash(&[b"type", one_line(text).as_bytes()]), names, others }
     });
     let all = with_names(&nodes);
     functions.into_iter().map(|f| all[f as usize]).collect()
@@ -137,7 +187,9 @@ fn with_names(nodes: &[Node]) -> Vec<u128> {
                 is_open[n] = true;
                 open.push(n);
             }
-            if let Some(name) = nodes[n].names.get(i).map(|name| *name as usize) {
+            let Node { names, others, .. } = &nodes[n];
+            let name = names.get(i).or_else(|| others.get(i - names.len()).map(|(_, name)| name));
+            if let Some(name) = name.map(|name| *name as usize) {
                 if order[name] == NEW {
                     path.push((name, 0));
                 } else if is_open[name] {
@@ -162,7 +214,8 @@ fn with_names(nodes: &[Node]) -> Vec<u128> {
 }
 
 /// Hashes one circle, which is mostly a single node. The hashes are sorted, because the place of
-/// a function in the file is no part of what it does. Each one holds its name.
+/// a function in the file is no part of what it does. Each one holds its name. A circle is always
+/// inside one file, so a prefix means the same for all of it.
 fn finish(nodes: &[Node], circle: &[usize], is_open: &[bool], done: &mut [u128]) {
     let bytes = |mut hashes: Vec<u128>| -> Vec<u8> {
         hashes.sort_unstable();
@@ -171,10 +224,24 @@ fn finish(nodes: &[Node], circle: &[usize], is_open: &[bool], done: &mut [u128])
     };
     let own = bytes(circle.iter().map(|m| nodes[*m].own).collect());
     let others = bytes(circle.iter().flat_map(|m| &nodes[*m].names).map(|n| *n as usize).filter(|n| !is_open[*n]).map(|n| done[n]).collect());
-    let together = hash(&[&own, &others]).to_le_bytes();
+    let far = bytes(circle.iter().flat_map(|m| &nodes[*m].others).map(|(prefix, n)| hash(&[prefix.as_bytes(), &done[*n as usize].to_le_bytes()])).collect());
+    let together = hash(&[&own, &others, &far]).to_le_bytes();
     for m in circle {
         done[*m] = hash(&[&together, &nodes[*m].own.to_le_bytes()]);
     }
+}
+
+/// For each file a hash of all that the names in a report about its functions depend on: its path as
+/// the command shows it, its prefixes, and the same of each file that it uses. A report writes
+/// `p.Token`, `part.Token` or `a/part.Token` for one type, and no function says which.
+fn names_in_files(p: &Program) -> Vec<u128> {
+    let mut all: Vec<u128> = vec![];
+    for file in &p.files {
+        // A used file stands before its users.
+        let uses: Vec<u8> = file.uses.iter().flat_map(|u| hash(&[u.prefix.as_bytes(), &u.file.map_or(0, |f| all[f as usize]).to_le_bytes()]).to_le_bytes()).collect();
+        all.push(hash(&[file.path().as_bytes(), &uses]));
+    }
+    all
 }
 
 // ---------------------------------------------------------------- the key
@@ -254,7 +321,8 @@ fn write_result((found, ran): &Ran) -> Option<Vec<u8>> {
         let Report { code, severity, message, at, func, values, types, created, output, blame, fix, replay } = report;
         debug_assert!(CODES.contains(code), "{code} is not in the list");
         // Only an example has an output to compare, and examples are not remembered.
-        if *from_example || !output.is_empty() {
+        // A new `use` line has a name that is free in the whole file, and no key holds that text.
+        if *from_example || !output.is_empty() || fix.as_ref().is_some_and(|fix| fix.contains(AT_THE_TOP)) {
             return None;
         }
         out.push(CODES.iter().position(|c| c == code)? as u8);
@@ -400,8 +468,9 @@ impl<'a> Index<'a> {
         Index { entries, places }
     }
 
-    fn get(&self, key: u128) -> Option<&'a [u8]> {
-        self.places.get(&key).map(|i| self.entries[*i].1)
+    /// The entry of the first key that has one.
+    fn first(&self, keys: [u128; 2]) -> Option<(u128, &'a [u8])> {
+        keys.iter().find_map(|key| self.places.get(key)).map(|i| self.entries[*i])
     }
 }
 
@@ -415,16 +484,22 @@ impl<'a> Store<'a> {
     /// The result of each function in `funcs`, remembered or from `run`. `calls` has the
     /// arguments from examples for each function of the program.
     pub(crate) fn results(&self, p: &Program, funcs: Range<u32>, seed: u64, calls: &[Vec<Vec<Value>>], jobs: usize, run: impl Fn(u32) -> Ran + Sync) -> Vec<Ran> {
-        assert!(p.files.len() < 2, "two files can have equal names");
         let behaviours = behaviours(p, jobs);
-        let keys: Vec<u128> = funcs.clone().map(|f| key_of(behaviours[f as usize], seed, &calls[f as usize])).collect();
+        // A program with one file has no names of other files, and all its results have one key.
+        let names = if p.files.len() < 2 { vec![] } else { names_in_files(p) };
+        // The key of a result without a report, and of one with reports.
+        let keys: Vec<[u128; 2]> = funcs.clone().map(|f| {
+            let key = key_of(behaviours[f as usize], seed, &calls[f as usize]);
+            let file = p.file_at(p.funcs[f as usize].span.start) as usize;
+            [key, names.get(file).map_or(key, |names| hash(&[&key.to_le_bytes(), &names.to_le_bytes()]))]
+        }).collect();
         let bytes = self.cache.get(&self.name).unwrap_or_default();
         let index = Index::new(&bytes);
         let (starts, size) = (p.function_starts(), p.text.len() as u32);
         // The new ones also have the bytes for the index.
         let results = parallel::map(jobs, keys.len(), |i| {
             let func = funcs.start + i as u32;
-            let known = index.get(keys[i]).and_then(|bytes| Reader(bytes).result(func, &starts, size));
+            let known = index.first(keys[i]).and_then(|(_, bytes)| Reader(bytes).result(func, &starts, size));
             known.map(|result| (result, None)).unwrap_or_else(|| {
                 let result = run(func);
                 let bytes = write_result(&result);
@@ -432,11 +507,11 @@ impl<'a> Store<'a> {
             })
         });
         let ran = |i: usize| results[i].1.is_some();
-        *self.ran.borrow_mut() = (0..keys.len()).filter(|i| ran(*i)).map(|i| p.funcs[funcs.start as usize + i].name.clone()).collect();
+        *self.ran.borrow_mut() = (0..keys.len()).filter(|i| ran(*i)).map(|i| p.full_name(&p.funcs[funcs.start as usize + i]).into_owned()).collect();
         if (0..keys.len()).any(ran) {
-            let now = keys.iter().zip(&results).filter_map(|(key, (_, new))| match new {
-                Some(new) => Some((*key, new.as_deref()?)),
-                None => Some((*key, index.get(*key)?)),
+            let now = keys.iter().zip(&results).filter_map(|(keys, ((found, _), new))| match new {
+                Some(new) => Some((keys[usize::from(!found.is_empty())], new.as_deref()?)),
+                None => index.first(*keys),
             });
             self.write(now, &index, KEPT * p.declared as usize);
         }
@@ -479,9 +554,14 @@ mod tests {
 
     #[test]
     fn names_are_found_as_the_lexer_reads_them() {
-        let all = HashMap::from([("foo", 0), ("_a1", 1), ("b", 2)]);
-        for (text, found) in [("1foo", &[0][..]), ("12_a1 b", &[1, 2]), ("foo1 xfoo foo_", &[]), ("(foo)", &[0])] {
-            assert_eq!(names(text, &all), found, "{text}");
+        let own = HashMap::from([("foo", 0), ("_a1", 1), ("b", 2)]);
+        let scopes = [Scope { own, files: HashMap::from([("l", 1), ("r", 2)]) }, Scope { own: HashMap::from([("foo", 3), ("c", 4)]), ..Scope::default() }, Scope { own: HashMap::from([("foo", 5)]), ..Scope::default() }];
+        for (text, found) in [("1foo", &[0][..]), ("12_a1 b", &[1, 2]), ("foo1 xfoo foo_", &[]), ("(foo)", &[0]), ("c", &[]), ("b.c", &[2])] {
+            assert_eq!(names(text, 0, &scopes), (found.to_vec(), vec![]), "{text}");
         }
+        for (text, found) in [("l.c", &[("l", 4)][..]), ("l.c(l.c, r.c)", &[("l", 4)]), ("l // x.\n\t.// y\r\n c", &[("l", 4)]), ("l c", &[]), ("l", &[]), ("l //", &[]), ("l.", &[]), ("x.l.c", &[("l", 4)]), ("xl.c", &[])] {
+            assert_eq!(names(text, 0, &scopes), (vec![], found.to_vec()), "{text}");
+        }
+        assert_eq!(names("r.foo+l.foo", 0, &scopes), (vec![0], vec![("l", 3), ("r", 5)]));
     }
 }

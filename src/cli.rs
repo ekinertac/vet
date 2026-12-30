@@ -4,8 +4,8 @@
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
 // Depends on: `files.rs` (`load`: FILE and all files that it uses), `lexer.rs` (`Source`),
 // `parser.rs` (`parse`, `dump`: `vet fmt` needs only the file itself), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results, only for a
-// program with one file), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
+// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `quick.rs`
+// (`run` and `build --quick`), `emit_c.rs` and
 // `native.rs` (`run --release` and `build`), `format.rs` and `report.rs`.
 //
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
@@ -195,61 +195,83 @@ fn check_command(args: &[String]) -> i32 {
     let Some((file, only)) = split_target(target) else {
         return usage(format!("`{target}` is not a .vet file or a function in one"));
     };
-    let Some(bytes) = read(&file) else { return 2 };
-    let is_replay = replay.is_some();
     // Without a known number of cores, one at a time always works.
     let jobs = jobs.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZeroUsize::get);
+    let (printed, _) = check_file(CheckOptions { file, seed, only, replay, examples_only, jobs }, json, Cache::open);
+    // A reader such as `head` can close the output early. That is not an error.
+    let _ = std::io::stdout().write_all(printed.out.as_bytes());
+    let _ = std::io::stderr().write_all(printed.err.as_bytes());
+    printed.code
+}
+
+/// What a command writes, and its exit code.
+#[derive(Debug, Default, PartialEq)]
+pub struct Printed {
+    pub out: String,
+    pub err: String,
+    pub code: i32,
+}
+
+/// What a check did, only for tests: the user never sees that a result was remembered.
+#[derive(Debug, Default)]
+pub struct Work {
+    /// The functions that got generated inputs, by `Program::full_name`.
+    pub ran: Vec<String>,
+}
+
+/// `vet check` of `opts.file`. `cache` opens the store, and only if this check can use one.
+pub fn check_file(opts: CheckOptions, json: bool, cache: impl FnOnce() -> Cache) -> (Printed, Work) {
+    let (is_replay, examples_only) = (opts.replay.is_some(), opts.examples_only);
+    let file = opts.file.clone();
+    let wrong = |message: String| Printed { err: format!("vet: {message}\n"), code: 2, ..Printed::default() };
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) => return (wrong(cannot_read(&file, &e)), Work::default()),
+    };
     let (src, ast) = load(&file, bytes);
+    let mut work = Work::default();
     let checked = ast.and_then(|ast| check_types(&ast)).map(|p| {
-        // The first two run no generated inputs that a store could have. And a store finds
-        // declarations by their names alone, which two files can both have.
-        let cache = if is_replay || examples_only || p.files.len() > 1 { None } else { Some(Cache::open()) };
+        // These two run no generated inputs that a store could have.
+        let cache = if is_replay || examples_only { None } else { Some(cache()) };
         let store = cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
-        verify_with(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }, store.as_ref())
+        let checked = verify_with(&p, &opts, store.as_ref());
+        work.ran = store.map_or(vec![], |store| store.ran.take());
+        checked
     });
-    match checked {
+    let printed = match checked {
         Ok(Ok(checked)) => {
-            print_reports(&checked.reports, &src, json);
+            let mut printed = Printed { out: texts_of(&checked.reports, &src, json), err: String::new(), code: exit_code(&checked.reports) };
             // A replay that finds the bug prints its report and nothing else.
             if checked.gone.is_some() || !is_replay {
-                print_end(&checked, examples_only, json);
+                add_end(&checked, examples_only, json, &mut printed);
             }
-            exit_code(&checked.reports)
+            printed
         }
-        Ok(Err(message)) => {
-            eprintln!("vet: {message}");
-            2
-        }
+        Ok(Err(message)) => wrong(message),
         // With compile errors no code runs.
-        Err(reports) => {
-            print_reports(&reports, &src, json);
-            1
-        }
-    }
+        Err(reports) => Printed { out: texts_of(&reports, &src, json), err: String::new(), code: 1 },
+    };
+    (printed, work)
 }
 
 fn exit_code(reports: &[Report]) -> i32 {
     reports.iter().any(|r| r.severity == Severity::Error) as i32
 }
 
-/// A reader such as `head` can close the output early. That is not an error.
-fn print(text: &str) {
-    let _ = std::io::stdout().write_all(text.as_bytes());
-}
-
-fn print_reports(reports: &[Report], src: &Source, json: bool) {
+fn texts_of(reports: &[Report], src: &Source, json: bool) -> String {
     let texts: Vec<String> = reports.iter().map(|r| if json { to_json(r, src) } else { to_text(r, src) }).collect();
-    print(&texts.join(if json { "" } else { "\n" }));
+    texts.join(if json { "" } else { "\n" })
 }
 
 /// The last line when there is no error: what was checked, or how a replay ended.
-fn print_end(checked: &Checked, examples_only: bool, json: bool) {
+fn add_end(checked: &Checked, examples_only: bool, json: bool, printed: &mut Printed) {
     if let Some(gone) = &checked.gone {
         // Not a report, so it does not belong into the JSON lines.
-        if json { eprintln!("{gone}") } else { print(&format!("{gone}\n")) }
+        let place = if json { &mut printed.err } else { &mut printed.out };
+        place.push_str(&format!("{gone}\n"));
         return;
     }
-    if json || exit_code(&checked.reports) != 0 {
+    if json || printed.code != 0 {
         return;
     }
     let plural = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
@@ -261,12 +283,16 @@ fn print_end(checked: &Checked, examples_only: bool, json: bool) {
     };
     let types = checked.types.as_ref().map_or(String::new(), |types| format!(" (generic functions with {types})"));
     let files = if checked.files < 2 { String::new() } else { format!(" in {} files", checked.files) };
-    print(&format!("{space}checked {}{files} with {with}: {found}{types}\n", plural(checked.functions as u64, "function")));
+    printed.out.push_str(&format!("{space}checked {}{files} with {with}: {found}{types}\n", plural(checked.functions as u64, "function")));
+}
+
+fn cannot_read(path: &str, e: &std::io::Error) -> String {
+    format!("cannot read {path}: {e}")
 }
 
 /// The bytes of a file, or `None` after a message.
 fn read(path: &str) -> Option<Vec<u8>> {
-    std::fs::read(path).map_err(|e| eprintln!("vet: cannot read {path}: {e}")).ok()
+    std::fs::read(path).map_err(|e| eprintln!("vet: {}", cannot_read(path, &e))).ok()
 }
 
 // -------------------------------------------------------------------- run, build

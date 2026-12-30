@@ -1063,15 +1063,15 @@ fn a_report_about_another_file_has_its_places() {
     assert_eq!([field(&one, "at"), field(&one, "created")], ["lib.share, line 6: 100 / token.n", "user.zero, line 4: made = l.Token { n: n - n }"]);
 }
 
-/// `vet check` remembers results by the names of declarations, which two files can both have. So
-/// it remembers nothing for a program with several files, and a change in one of them counts.
+/// `vet check` remembers results by the names of declarations, which two files can both have. A
+/// change in one of them counts. `tests/store_files.rs` has the other cases.
 #[test]
 fn a_change_in_one_of_two_files_with_equal_names_counts() {
     let part = |divisor: &str| format!("const BASE = 1;\n\nfn low(n: Int) -> Int {{\n  return {divisor};\n}}\n\npub fn share(n: Int) -> Int {{\n  return 100 / low(n) + BASE;\n}}\n");
     let (right, wrong) = (part("7"), part("n % 3"));
     let main = "use a;\nuse b;\n\nfn f() -> Int {\n  return a.share(1) + b.share(1);\n}\n";
     let dir = place("two-changed", &[("a.vet", &right), ("b.vet", &right), ("main.vet", main)]);
-    let entries = || std::fs::read_dir(dir.join("cache")).map_or(0, |all| all.count());
+    let entries = || std::fs::read_dir(dir.join("cache/vet-cache")).map_or(0, |all| all.flatten().filter(|e| e.path().extension().is_some_and(|e| e == "vet-part")).count());
     let run = |target: &str| {
         let (out, err, code) = end(&vet(&dir, &["check", target]));
         assert_eq!(err, "");
@@ -1086,10 +1086,10 @@ fn a_change_in_one_of_two_files_with_equal_names_counts() {
             assert_eq!((code, field(&out, "at")), (1, format!("{want}.share, line 8: 100 / low(n)")), "{out}");
         }
     }
-    assert_eq!(entries(), 0, "a program with several files has no store");
-    // Alone, a file has one, and the next check gives the same.
+    assert_eq!(entries(), 1, "one index for the start file");
+    // Alone, a file has its own.
     let first = run("b.vet");
-    assert!(first.1 == 1 && entries() > 0);
+    assert!(first.1 == 1 && entries() == 2);
     assert_eq!(run("b.vet"), first);
 }
 

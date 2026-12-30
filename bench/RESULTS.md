@@ -170,13 +170,29 @@ Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/fi
 
 | Change | 10,631 lines in 23 files | 109,728 lines in 206 files | 1,103,696 lines in 2,042 files |
 | --- | --- | --- | --- |
-| first check | 170 | 1,572 | 15,196 |
-| body of a function that 10 others reach | 172 | 1,579 | 15,175 |
-| a new line | 171 | 1,591 | 15,135 |
-| signature of a function with 20 callers | 170 | 1,594 | 15,621 |
-| nothing | 173 | 1,586 | 15,026 |
+| no store | 185 | 1,557 | 14,899 |
+| first check, with an empty store | 168 | 1,565 | 15,314 |
+| body of a function that 10 others reach | 54 | 160 | 1,285 |
+| a new line | 53 | 159 | 1,284 |
+| signature of a function with 20 callers | 82 | 262 | 1,393 |
+| nothing | 13 | 99 | 1,098 |
 
-`vet check` remembers nothing for a program with several files, so each check is like the first one.
+The 168 is the median of 15 other runs. In the run of this table that check was the first start of a new `vet`, and macOS looks for malware in each new program file, so it took 616 ms.
+
+`vet check` remembers the results of functions that did not change. It still reads, parses and checks the types of all files, and that is the time of the last row. Before, it remembered nothing for a program with several files, and each row was like the first one: 15,175 ms for a changed body in the largest program.
+
+Where the time goes after one changed body, in milliseconds, measured inside the compiler with one run each:
+
+| Part | 10,631 lines | 109,728 lines | 1,103,696 lines |
+| --- | --- | --- | --- |
+| read, split into tokens and parse all files | 4 | 38 | 388 |
+| names, types and ownership of all files | 4 | 41 | 523 |
+| hashes of all functions | 1 | 5 | 51 |
+| numbers and texts of the source for the inputs | 1 | 8 | 135 |
+| the runs, the index and the rest of the check | 41 | 51 | 88 |
+| free the memory | 1 | 7 | 68 |
+
+The runs do not depend on the size of the program. Three of the 11 functions call 8 others in each of their 250 runs and need about 20 ms with small numbers alone, and one function runs on one core. So a change in the small program costs more than its size suggests. The other rows grow with the program, and only a check that does not read the files without a change could remove them.
 
 The same program in Rust, once as one crate with a module for each file, and once with a crate for each folder. Cargo works on whole crates, so both forms are fair in their own way: a program of this size normally has several.
 

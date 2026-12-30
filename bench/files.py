@@ -23,7 +23,8 @@
 #   adds a parameter to a function that 20 others call, in about 20 files. `line` adds a line
 #   above a function. `none` changes nothing. Each run has a new number, so no result fits.
 # - Only the files that change are written, because both tools look at the times of files.
-# - The first round of each kind only warms up. The last output is compared with that of a
+# - The first round of each kind only warms up, except when one alone takes longer than `ENOUGH`.
+#   The last output is compared with that of a
 #   check without a store.
 # - Everything is in one temporary folder that is deleted at the end.
 #
