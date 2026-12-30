@@ -156,6 +156,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => vec![],
         TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Hole(items) => items.clone(),
         TExprKind::Repeat { elem, .. } => vec![*elem],
+        TExprKind::ListRepeat { elem, count } => vec![*elem, *count],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
         TExprKind::Unary { operand, .. } => vec![*operand],
         TExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -171,9 +172,13 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     }
 }
 
-/// Nothing can change a part `x[a..b]`, so the place of an assignment or an `edit` has none.
+/// The indexes in a place and the ends of its part, in the order in which they are evaluated.
 fn place_indexes(place: &Place) -> impl Iterator<Item = ExprId> + '_ {
-    place.steps.iter().filter_map(|s| if let StepKind::Index(i) = s.kind { Some(i) } else { None })
+    place.steps.iter().flat_map(|s| match s.kind {
+        StepKind::Index(i) => vec![i],
+        StepKind::Part(from, to) => vec![from, to],
+        StepKind::Field(_) => vec![],
+    })
 }
 
 /// Whether the expression reads, takes or edits the variable. The variable of an `Edit`

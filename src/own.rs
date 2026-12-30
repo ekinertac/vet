@@ -20,7 +20,7 @@
 // list and leave a whole list. A `Place` names a part, and
 // `overlaps` compares two. The names of a `match` own the parts of a made value, and look
 // into any other: then `readings` holds the place, which cannot change until the case
-// ends. The same is true for a `for` over a text or a list until its last round. Its name
+// ends. The same is true for a `for` over a text, a list or an array until its last round. Its name
 // looks into an owned element, so it is freed by nobody, and it cannot be given away.
 //
 // A part `x[a..b]` is a view into a text, a list or an array that something else owns, and
@@ -36,7 +36,11 @@
 // value, so `overlap` allows it next to an `edit` of the same variable. Both engines rely on
 // that order: they find the outer place after all other arguments. A place with an index is
 // not found again, so a nested change of the same list stays wrong there: it can move all
-// elements. The same `changes` tells the C output what to read early.
+// elements. The same is true for a part, whose ends are checked when its turn comes. The same
+// `changes` tells the C output what to read early.
+//
+// A run (`Hold::EditRun`) is an `edit` parameter that can be a part of a list. Its elements
+// follow the rules of an `edit` list, but it is never gone, because nothing can take it.
 //
 // Constraints:
 // - A mistake here is a double free, a leak or a use of freed memory in a native
@@ -280,6 +284,8 @@ pub(crate) struct Change {
     /// The innermost call around it, also of a built-in function, if it is inside the
     /// expression.
     pub call: Option<Span>,
+    /// An `edit` for a run, which cannot change how many elements there are.
+    pub is_run: bool,
 }
 
 /// Everything in an expression that changes a variable. The rules about overlap (O8)
@@ -295,10 +301,11 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
     let e = &p.exprs[id as usize];
     match &e.kind {
         TExprKind::Take(x) => {
-            out.extend(owned_place(p, *x).map(|place| Change { place, is_edit: false, at: e.span, call }));
+            out.extend(owned_place(p, *x).map(|place| Change { place, is_edit: false, at: e.span, call, is_run: false }));
             return;
         }
-        TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call }),
+        // The call around it says whether it is for a run.
+        TExprKind::Edit { place, .. } => out.push(Change { place: place.clone(), is_edit: true, at: e.span, call, is_run: false }),
         // `(take u).name` gets a C016 where the value is kept, and its fix has no `take`.
         // So this `take` does not count, or one mistake would give two reports. The indexes
         // and ends count: in `f((take t)[0..cut(edit u)], u)` they change another argument.
@@ -324,14 +331,24 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
     }
     let call = if matches!(e.kind, TExprKind::Call { .. } | TExprKind::Builtin { .. }) { Some(e.span) } else { call };
     for (i, c) in children(p, id).into_iter().enumerate() {
+        let hold = match &e.kind {
+            TExprKind::Call { func, .. } => p.funcs[*func as usize].params.get(i).map(|l| l.hold),
+            TExprKind::Builtin { func, .. } => func.holds().get(i).copied(),
+            _ => None,
+        };
         let keeps = match &e.kind {
             TExprKind::Array(_) | TExprKind::List(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
-            TExprKind::Call { func, .. } => p.funcs[*func as usize].params.get(i).is_some_and(|l| l.hold == Hold::Own),
+            TExprKind::Call { .. } => hold == Some(Hold::Own),
             // The first one is what the cases look at.
             TExprKind::Match { .. } | TExprKind::Catch { .. } => i > 0,
             _ => false,
         };
+        let first = out.len();
         find_changes(p, c, keeps, call, out);
+        // An `edit` comes before the changes in its indexes.
+        if hold == Some(Hold::EditRun) && matches!(p.exprs[c as usize].kind, TExprKind::Edit { .. }) {
+            out[first].is_run = true;
+        }
     }
 }
 
@@ -347,8 +364,8 @@ enum Use {
 
 fn use_of(p: &Program, id: ExprId, hold: Hold) -> Use {
     match (hold, &p.exprs[id as usize].kind) {
-        (Hold::Edit, TExprKind::Edit { .. }) => Use::Edit,
-        (Hold::Edit, _) | (_, TExprKind::Edit { .. }) | (Hold::Look, TExprKind::Take(_)) => Use::Wrong,
+        (Hold::Edit | Hold::EditRun, TExprKind::Edit { .. }) => Use::Edit,
+        (Hold::Edit | Hold::EditRun, _) | (_, TExprKind::Edit { .. }) | (Hold::Look, TExprKind::Take(_)) => Use::Wrong,
         (Hold::Look, _) => Use::Look,
         (Hold::Own, _) => Use::Keep,
     }
@@ -465,10 +482,19 @@ impl Owner<'_> {
 
     /// The fix for two `edit` arguments of one call.
     fn one_edit(&self, a: &Place, b: &Place) -> String {
-        let is_index = |s: &PlaceStep| matches!(s.kind, StepKind::Index(_));
-        if let Some(i) = a.steps.iter().zip(&b.steps).position(|(x, y)| is_index(x) && is_index(y)) {
+        let index = |s: &PlaceStep| if let StepKind::Index(i) = s.kind { Some(i) } else { None };
+        let is_field = |s: &PlaceStep| matches!(s.kind, StepKind::Field(_));
+        if let Some(i) = a.steps.iter().zip(&b.steps).position(|(x, y)| !is_field(x) && !is_field(y)) {
             let before = Place { local: a.local, steps: a.steps[..i].to_vec(), span: i.checked_sub(1).map_or(a.span, |last| a.steps[last].span) };
-            return format!("pass `edit {}` and both indexes", self.place_text(&before));
+            let name = self.place_text(&before);
+            let (Some(x), Some(y)) = (index(&a.steps[i]), index(&b.steps[i])) else {
+                return format!("pass `edit {name}` once, and tell the function where the parts are");
+            };
+            // `a` stands behind `b` in the call. Two owned elements usually trade places.
+            let [first, second] = [y, x].map(|e| self.source(self.p.exprs[e as usize].span));
+            let is_whole = a.steps.len() == i + 1 && b.steps.len() == i + 1 && self.p.is_owned(a.steps[i].ty);
+            let swap = if is_whole { format!(", or use `swap(edit {name}, {first}, {second})`") } else { String::new() };
+            return format!("pass `edit {name}` and both indexes{swap}");
         }
         // One `edit` cannot stand for two parameters of the same type.
         if a.steps.len() == b.steps.len() {
@@ -774,12 +800,15 @@ impl Owner<'_> {
         let (changed, read) = (self.place_text(place), self.place_text(&r.place));
         let what = if changed == read { "it".to_string() } else { format!("`{read}`") };
         let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, self.line(r.at));
+        // An array with plain elements has no `copy`, because a `let` copies it.
+        let is_plain = !self.p.is_owned(self.p.place_ty(&self.p.funcs[self.func].locals, &r.place));
         // `match take x` leaves `x` without a value, so it is a C017 if something uses
         // `x` before the next assignment.
         let can_take = self.can_take(&r.place);
         let fix = match by {
             By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
             _ if r.is_indexed => format!("loop over `0..len({read})` and use the index"),
+            _ if r.is_loop && is_plain => format!("store `{read}` in a `let` before the loop, and loop over that"),
             _ if r.is_loop => format!("loop over `copy({read})`"),
             By::Edit => format!("write `match copy({read})`"),
             By::Value(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
@@ -800,7 +829,7 @@ impl Owner<'_> {
     }
 
     /// Whether each index of the list stays right in all rounds: these statements change only
-    /// elements of it, or `push` to it. Everything else can make the list shorter or move its
+    /// elements of it, also through a run, or `push` to it. Everything else can make the list shorter or move its
     /// elements. A `take` does not count, because its fix is a `copy`.
     fn keeps_elements(&self, list: &Place, stmts: &[StmtId]) -> bool {
         let is_inside = |place: &Place| !overlaps(place, list) || place.steps.len() > list.steps.len();
@@ -809,21 +838,26 @@ impl Owner<'_> {
             let (exprs, blocks) = parts(self.p, *s);
             let is_target_right = !matches!(&self.p.stmts[*s as usize].kind, TStmtKind::Assign { place, .. } if !is_inside(place));
             is_target_right
-                && exprs.iter().flat_map(|e| changes(self.p, *e, false)).all(|c| !c.is_edit || is_inside(&c.place) || is_push(&c))
+                && exprs.iter().flat_map(|e| changes(self.p, *e, false)).all(|c| !c.is_edit || is_inside(&c.place) || is_push(&c) || c.is_run && c.place.steps.len() == list.steps.len())
                 && blocks.iter().all(|b| self.keeps_elements(list, b))
         })
     }
 
-    /// Walks the indexes of a target or an `edit` from left to right. Returns whether
-    /// there is one.
+    /// Walks the indexes and the ends of a part in a target or an `edit` from left to right.
+    /// Returns whether there is an index.
     fn indexes(&mut self, place: &Place) -> bool {
         let mut before = Place { local: place.local, steps: vec![], span: place.span };
         let mut has_index = false;
         for step in &place.steps {
-            if let StepKind::Index(i) = step.kind {
-                has_index = true;
-                self.walk(i);
-                self.taken_inside(i, false, &before, "index");
+            let (ends, what) = match step.kind {
+                StepKind::Index(i) => (vec![i], "index"),
+                StepKind::Part(from, to) => (vec![from, to], "part"),
+                StepKind::Field(_) => (vec![], ""),
+            };
+            has_index |= what == "index";
+            for end in ends {
+                self.walk(end);
+                self.taken_inside(end, false, &before, what);
             }
             before.steps.push(step.clone());
             before.span = step.span;
@@ -1128,12 +1162,14 @@ impl Owner<'_> {
         };
         let l = place.local;
         let name = self.name(l);
-        if self.local(l).hold == Hold::Look {
+        // A run is no list that could be moved: it can be a part of one, or an array.
+        let is_run = self.local(l).hold == Hold::EditRun;
+        if self.local(l).hold == Hold::Look || is_run && place.steps.is_empty() {
             let is_param = (l as usize) < self.p.funcs[self.func].params.len();
             let (why, more) = if is_param {
                 // The parameters of `main` have only one form.
-                let is_main = self.p.funcs[self.func].name == "main";
-                ("belongs to the caller", if is_main { String::new() } else { ", or declare the parameter with `take`".to_string() })
+                let has_no_take = is_run || self.p.funcs[self.func].name == "main";
+                ("belongs to the caller", if has_no_take { String::new() } else { ", or declare the parameter with `take`".to_string() })
             } else {
                 let of = self.readings.iter().find(|r| r.names.contains(&l)).filter(|r| self.can_take(&r.place));
                 let more = of.map_or(String::new(), |r| {
@@ -1213,7 +1249,7 @@ impl Owner<'_> {
                 continue;
             }
             match (how, hold) {
-                (Use::Wrong, Hold::Edit) => self.needs_edit(a, name),
+                (Use::Wrong, Hold::Edit | Hold::EditRun) => self.needs_edit(a, name, *hold == Hold::EditRun),
                 // The parameter can have the type `T`, and then the value decides.
                 (Use::Wrong, _) if matches!(self.p.exprs[a as usize].kind, TExprKind::Edit { .. }) => {
                     let takes = *hold == Hold::Own && self.p.is_owned(*ty) && self.p.is_owned(self.p.exprs[a as usize].ty);
@@ -1221,19 +1257,24 @@ impl Owner<'_> {
                 }
                 (Use::Wrong | Use::Look, _) => self.look(a, name),
                 (Use::Keep, _) => self.give(a),
-                (Use::Edit, _) => self.walk(a),
+                (Use::Edit, _) => {
+                    // `types.rs` refuses it: the function could change the length.
+                    debug_assert!(*hold == Hold::EditRun || self.shared_place(a, how).is_none_or(|place| !place.steps.is_empty() || self.local(place.local).hold != Hold::EditRun));
+                    self.walk(a);
+                }
             }
         }
         self.calls.pop();
         self.forget(&found);
     }
 
-    /// C021 for an argument without the word `edit`.
-    fn needs_edit(&mut self, id: ExprId, name: &str) {
+    /// C021 for an argument without the word `edit`. Only a parameter that is a run takes a
+    /// part.
+    fn needs_edit(&mut self, id: ExprId, name: &str, is_run: bool) {
         // `edit` replaces the wrong word.
         let x = if let TExprKind::Take(x) = self.p.exprs[id as usize].kind { x } else { id };
         let text = self.source(self.p.exprs[x as usize].span);
-        let fix = if matches!(self.p.exprs[x as usize].kind, TExprKind::Part { .. }) {
+        let fix = if !is_run && matches!(self.p.exprs[x as usize].kind, TExprKind::Part { .. }) {
             format!("store `copy({text})` in a `var` first, and pass that with `edit`")
         } else if self.part != Part::Body || place_of(self.p, x).is_some() {
             format!("write `edit {text}`")
@@ -1309,6 +1350,10 @@ impl Owner<'_> {
             TExprKind::Local(_) => unreachable!("a variable is a place"),
             TExprKind::Array(items) | TExprKind::List(items) => items.iter().for_each(|i| self.give(*i)),
             TExprKind::Repeat { elem, .. } => self.give(*elem),
+            TExprKind::ListRepeat { elem, count } => {
+                self.give(*elem);
+                self.walk(*count);
+            }
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().for_each(|f| self.give(f.value)),
             TExprKind::Unary { operand, .. } => self.walk(*operand),
             TExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs, frees } => {

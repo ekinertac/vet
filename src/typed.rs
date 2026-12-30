@@ -219,12 +219,21 @@ pub enum Hold {
     /// An `edit` parameter. The place belongs to the caller. The function can change it,
     /// also when the type is plain, and an owned value must be there at each way out.
     Edit,
+    /// An `edit` parameter with the type `[T]`: a run of elements of a list or an array that
+    /// belongs to the caller. The function can change the elements and never how many there
+    /// are. Its `Local::ty` is `List<T>`, so everything that looks at a list works on it.
+    EditRun,
 }
 
 impl Local {
-    /// Whether an assignment and `edit` work on it.
+    /// Whether an assignment and `edit` work on it, or for a run on its elements.
     pub fn can_change(&self) -> bool {
-        self.is_var || self.hold == Hold::Edit
+        self.is_var || self.is_edit()
+    }
+
+    /// Whether the value belongs to the caller, who sees each change.
+    pub fn is_edit(&self) -> bool {
+        matches!(self.hold, Hold::Edit | Hold::EditRun)
     }
 }
 
@@ -337,7 +346,7 @@ pub enum TStmtKind {
     While { cond: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     /// `start` and `end` are evaluated once. `end` is not included.
     For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
-    /// `items` is a text or a list, which the loop looks at once, at its start. The local is
+    /// `items` is a text, a list or an array, which the loop looks at once, at its start. The local is
     /// the number of each character in turn, or each element. It owns nothing.
     ForEach { local: LocalId, items: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
@@ -352,8 +361,8 @@ pub enum TStmtKind {
 }
 
 /// The target of an assignment or an `Edit`: a `var` or an `edit` parameter, then fields
-/// and elements of it. `own.rs` also describes what an expression looks at with it, and
-/// only there a step can be a `Part`.
+/// and elements of it. An `Edit` for a run can end with one `Part`. `own.rs` also describes
+/// what an expression looks at with it, where more steps can be parts.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub local: LocalId,
@@ -376,6 +385,17 @@ pub enum StepKind {
     Index(ExprId),
     /// Only fields and indexes come before it, and other parts.
     Part(ExprId, ExprId),
+}
+
+impl StepKind {
+    /// How many Ints the step needs when the program runs.
+    pub fn values(&self) -> usize {
+        match self {
+            StepKind::Field(_) => 0,
+            StepKind::Index(_) => 1,
+            StepKind::Part(..) => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -434,6 +454,9 @@ pub enum Builtin {
     Remove,
     /// One byte of a text, as an `Int` from 0 to 255. The second argument is its index.
     ByteAt,
+    /// Exchanges the two elements with these indexes, which can be equal. The first argument
+    /// is an `Edit` for a run. Gives no value.
+    Swap,
 }
 
 impl Builtin {
@@ -445,6 +468,7 @@ impl Builtin {
             Builtin::Pop => &[Hold::Edit],
             Builtin::Insert => &[Hold::Edit, Hold::Own, Hold::Own],
             Builtin::ByteAt => &[Hold::Look, Hold::Own],
+            Builtin::Swap => &[Hold::EditRun, Hold::Own, Hold::Own],
             _ => &[Hold::Look],
         }
     }
@@ -468,6 +492,9 @@ pub enum TExprKind {
     List(Vec<ExprId>),
     /// `elem` is evaluated once. `len` is at least 1.
     Repeat { elem: ExprId, len: u32 },
+    /// A new list with `count` times the plain value `elem`, which is evaluated once and
+    /// first. R009 if `count` is below 0.
+    ListRepeat { elem: ExprId, count: ExprId },
     /// All fields of the struct, in source order.
     Struct { id: u32, fields: Vec<FieldValue> },
     /// An enum or error value. `id` is an index into `Program::enums`.
@@ -490,9 +517,10 @@ pub enum TExprKind {
     /// `take x` or `take x.a`: the value moves out of the variable, or out of one field of
     /// it. The operand is a `Local` with only `Field`s around it.
     Take(ExprId),
-    /// `edit x.y`, only as an argument for a parameter with `Hold::Edit`. The called
-    /// function changes the place itself. With `init`, which exists only in an example,
-    /// the place is a hidden variable that first gets this value.
+    /// `edit x.y`, only as an argument for a parameter with `Hold::Edit` or `Hold::EditRun`.
+    /// The called function changes the place itself. For a run the place can be an array or a
+    /// part, and the type of the expression is `List<T>` also then. With `init`, which exists
+    /// only in an example, the place is a hidden variable that first gets this value.
     Edit { place: Place, init: Option<ExprId> },
     /// `call?`. The operand is always a `Call`. `frees` is for the error.
     Try { call: ExprId, frees: Vec<OwnPath> },
@@ -572,6 +600,27 @@ impl Program {
             Some(Ty::List { elem }) => Some(*elem),
             _ => None,
         }
+    }
+
+    /// The type of the elements of a list or an array.
+    pub fn elem(&self, ty: TyId) -> Option<TyId> {
+        match self.types.get(ty as usize) {
+            Some(Ty::List { elem } | Ty::Array { elem, .. }) => Some(*elem),
+            _ => None,
+        }
+    }
+
+    /// The type that a parameter has in the source.
+    pub fn param_type_name(&self, param: &Local) -> String {
+        match self.list_elem(param.ty).filter(|_| param.hold == Hold::EditRun) {
+            Some(elem) => format!("[{}]", self.type_name(elem)),
+            None => self.type_name(param.ty),
+        }
+    }
+
+    /// The type of the value in a place. `locals` are those of its function.
+    pub fn place_ty(&self, locals: &[Local], place: &Place) -> TyId {
+        place.steps.last().map_or(locals[place.local as usize].ty, |s| s.ty)
     }
 
     /// The declaration with type parameters that this type is a copy of, and its types.

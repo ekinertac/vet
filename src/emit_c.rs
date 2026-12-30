@@ -36,7 +36,7 @@
 //   change such a parameter, and the caller waits, so nobody sees the difference.
 // - An `edit` parameter is a pointer to the variable of the caller for each type, also for
 //   an Int. `place` writes the argument, and never a temporary, which would lose the
-//   change. Nothing reads the value before the call, because a nested call in another
+//   change. A `[T]` is a `V` by value instead, which points to the elements of the caller. Nothing reads the value before the call, because a nested call in another
 //   argument can change it first. All pointers are `restrict`: no two arguments of a call
 //   have the same value, because of C018 and the temporaries above. A mistake there shows
 //   only in optimized code, and no sanitizer finds it.
@@ -51,7 +51,7 @@
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
 //   i3            where the next character starts, in a loop over a text, or the index of
-//                 the element, in a loop over a list
+//                 the element, in a loop over a list or an array
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned, `grow7`, `push7`, `insert7` and `remove7` for
@@ -83,7 +83,7 @@ const RUNTIME: &str = include_str!("../runtime/vet_rt.h");
 /// Stands for a number that is known only when the program runs. No message that
 /// has such a number holds source text, so the first mark is never from the source. It
 /// is no hidden character, because `to_text` replaces those.
-const NUMBER: char = '\u{ffff}';
+pub(crate) const NUMBER: char = '\u{ffff}';
 
 /// The C text of a program that `check_types` returned. `src` is its source; the
 /// file name in it appears in bug reports. Without a `main` in the program, the C
@@ -543,7 +543,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The start of the value line of an operand. Empty for a literal.
-    fn operand_line(&self, e: ExprId) -> String {
+    pub(crate) fn operand_line(&self, e: ExprId) -> String {
         if is_literal(self.p, e) { String::new() } else { value_line(&self.text(self.span(e))) }
     }
 
@@ -618,8 +618,8 @@ impl<'a> Emitter<'a> {
     /// `base` is: until the end of the statement for a value that is made here, and else
     /// `own.rs` lets nobody change the variable before the last use (C018).
     pub(crate) fn part(&mut self, id: ExprId, base: ExprId, from: ExprId, to: ExprId) -> String {
-        if let Some(elem) = self.p.list_elem(self.p.exprs[id as usize].ty) {
-            return self.part_of_list(id, elem, base, from, to);
+        if self.p.exprs[id as usize].ty != TEXT {
+            return self.part_of_list(id, base, from, to);
         }
         // `x = copy((take x)[1..2])` gives `x` a new value before the old text ends.
         let is_taken = matches!(self.p.exprs[base as usize].kind, TExprKind::Take(_));
@@ -633,21 +633,27 @@ impl<'a> Emitter<'a> {
     /// The same for a list or an array. It points to their elements, so nothing is copied. The
     /// elements of a list are in memory that only its owner frees or moves. The ones of an
     /// array are in the variable, in the temporary of a made value, or in the list around it.
-    fn part_of_list(&mut self, id: ExprId, elem: TyId, base: ExprId, from: ExprId, to: ExprId) -> String {
+    fn part_of_list(&mut self, id: ExprId, base: ExprId, from: ExprId, to: ExprId) -> String {
         let place = self.whole(base);
-        let (len, is_list) = match self.p.types[self.p.exprs[base as usize].ty as usize] {
-            Ty::Array { len, .. } => (len.to_string(), false),
-            _ => (format!("{place}.len"), true),
-        };
+        let name = self.text(self.span(base));
+        self.window((&place, self.p.exprs[base as usize].ty, &name), from, to, self.span(id))
+    }
+
+    /// A temporary for the elements `from..to` of the list or array in the C place `place`, with
+    /// its type and its source text. `at` is the place of the whole part.
+    fn window(&mut self, (place, ty, name): (&str, TyId, &str), from: ExprId, to: ExprId, at: Span) -> String {
+        let (elem, len) = self.elements(ty, place);
+        let is_list = self.p.list_elem(ty).is_some();
         let start = self.value_before(from, &[to]);
         let end = self.value(to);
-        let site = self.text_site(id, base, &[from, to]);
+        let site = self.length_site(at, name, &[from, to]);
         let first = self.temp(INT, &format!("vet_items({start}, {end}, {len}, {is_list}, {site})"));
-        let name = format!("t{}", self.number());
-        // The cast is for an array that came as a `const` pointer. Nobody writes to a look.
+        let part = format!("t{}", self.number());
+        // The cast is for an array that came as a `const` pointer. Nobody writes to a look, and
+        // an `edit` cannot have such an array.
         let item = self.type_name(elem);
-        self.line(&format!("V{elem} {name} = {{({item} *){place}.a + {first}, {end} - {first}}};"));
-        name
+        self.line(&format!("V{elem} {part} = {{({item} *){place}.a + {first}, {end} - {first}}};"));
+        part
     }
 
     /// A new temporary with a look at a text.
@@ -782,6 +788,9 @@ impl<'a> Emitter<'a> {
                 Hold::Own => self.param(l.ty, &name),
                 // `restrict` is true because of rule O8 and the copies in `call`.
                 Hold::Edit => format!("{} *restrict {name}", self.type_name(l.ty)),
+                // The function changes the elements and never the length, so it needs no way
+                // back to the list of the caller.
+                Hold::EditRun => self.look_param(l.ty, &name),
             }
         }).collect()
     }
@@ -1045,13 +1054,20 @@ impl<'a> Emitter<'a> {
             }
             TStmtKind::ForEach { local, items, body, exit_frees } if p.exprs[*items as usize].ty != TEXT => {
                 // As for a text: one look for all rounds, because the body cannot change the
-                // list (C018). So no round needs a check of the index.
+                // list or the array (C018). So no round needs a check of the index.
                 let looked = self.look(*items);
-                let elem = p.list_elem(p.exprs[*items as usize].ty).expect("a loop goes over a text or a list");
-                let (list, at) = (format!("t{}", self.number()), format!("i{}", self.number()));
-                self.line(&format!("V{elem} {list} = {looked};"));
-                let (name, item) = (self.local(*local), self.type_name(elem));
-                self.open(&format!("for (int64_t {at} = 0; {at} < {list}.len; {at}++) {{"));
+                let ty = p.exprs[*items as usize].ty;
+                let (name, at) = (self.local(*local), format!("i{}", self.number()));
+                let (list, (elem, len)) = if let Some(elem) = p.list_elem(ty) {
+                    let list = format!("t{}", self.number());
+                    self.line(&format!("V{elem} {list} = {looked};"));
+                    (list.clone(), (elem, format!("{list}.len")))
+                } else {
+                    let found = self.elements(ty, &looked);
+                    (looked, found)
+                };
+                let item = self.type_name(elem);
+                self.open(&format!("for (int64_t {at} = 0; {at} < {len}; {at}++) {{"));
                 self.line(&format!("{item} {name} = {list}.a[{at}];"));
                 self.loop_body(body, exit_frees);
                 self.free_down_to(alive);
@@ -1210,7 +1226,9 @@ impl<'a> Emitter<'a> {
         1 + self.p.funcs[self.func as usize].errors.iter().position(|e| *e == id).expect("the checker knows the errors of a function")
     }
 
-    /// The C place of an assignment or an `edit`, and its type. Its indexes are ready.
+    /// The C place of an assignment or an `edit`, and its type. Its indexes are ready. For a
+    /// part, it is a temporary with a `V`: no other argument can change the list or its
+    /// elements then (C018), and one of them can change a variable in the ends.
     fn place(&mut self, place: &Place) -> (String, TyId) {
         let root = &self.p.funcs[self.func as usize].locals[place.local as usize];
         let mut target = self.local(place.local);
@@ -1224,7 +1242,7 @@ impl<'a> Emitter<'a> {
                     let i = self.index(index, ty, &target, &name, step.span);
                     let _ = write!(target, ".a[{i}]");
                 }
-                StepKind::Part(..) => unreachable!("a part never changes"),
+                StepKind::Part(from, to) => target = self.window((&target, ty, &name), from, to, step.span),
             }
             ty = step.ty;
             name = self.text(step.span);
@@ -1242,7 +1260,7 @@ impl<'a> Emitter<'a> {
         // or the function returns. But the caller sees the target of an `edit` parameter
         // after an error, so a value with a `?` is built elsewhere too.
         let is_owned = self.p.is_owned(ty);
-        let is_seen = self.p.funcs[self.func as usize].locals[place.local as usize].hold == Hold::Edit && self.can_leave(value);
+        let is_seen = self.p.funcs[self.func as usize].locals[place.local as usize].is_edit() && self.can_leave(value);
         if !self.is_simple(ty) && !is_owned && !is_seen && !uses_local(self.p, value, place.local) {
             return self.into(value, &target);
         }
@@ -1438,9 +1456,10 @@ impl<'a> Emitter<'a> {
         let edited: Vec<LocalId> = args.iter().filter_map(|a| if let TExprKind::Edit { place, .. } = &p.exprs[*a as usize].kind { Some(place.local) } else { None }).collect();
         for (i, (a, l)) in args.iter().zip(&f.params).enumerate() {
             if let TExprKind::Edit { place, .. } = &p.exprs[*a as usize].kind {
-                // The place itself: a temporary would lose the change.
-                let place = self.place(place).0;
-                given.push(format!("&{place}"));
+                // The place itself: a temporary would lose the change. The text for a run reads
+                // `a` and `len` in the call, because another argument can still make the list grow.
+                let (place, ty) = self.place(place);
+                given.push(if l.hold == Hold::EditRun { self.run(&place, ty) } else { format!("&{place}") });
                 continue;
             }
             let looks = p.is_owned(l.ty) && l.hold == Hold::Look;
@@ -1569,6 +1588,7 @@ impl<'a> Emitter<'a> {
             }
             TExprKind::Text(text) => format!("vet_literal({})", sized(text)),
             TExprKind::List(items) => self.list(e.ty, items, e.span),
+            TExprKind::ListRepeat { elem, count } => self.repeated_list(id, *elem, *count),
             // The variable keeps its bytes in C, but `own.rs` lets nothing use it now.
             TExprKind::Take(x) => {
                 let place = self.value(*x);
@@ -1629,6 +1649,11 @@ impl<'a> Emitter<'a> {
                 }
                 if let TExprKind::Edit { place: changed, .. } = &p.exprs[args[0] as usize].kind {
                     let (place, ty) = self.place(changed);
+                    if *func == Builtin::Swap {
+                        let name = self.text(changed.span);
+                        self.swap(id, (&place, ty, &name), args[1], args[2]);
+                        return String::new();
+                    }
                     if let Some(elem) = p.list_elem(ty) {
                         let name = self.text(changed.span);
                         return self.change_list(id, *func, (&place, ty, elem, &name), &args[1..]);
@@ -1649,7 +1674,7 @@ impl<'a> Emitter<'a> {
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove => unreachable!("the first argument is an `edit`"),
+                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::Swap => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
                         let site = self.text_site(id, args[0], &args[1..]);

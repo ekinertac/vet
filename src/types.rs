@@ -1,8 +1,8 @@
 // Type checker: resolves every name and type of a syntax tree and builds the
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015, C019,
-// C020 (in `copies.rs`), C021 for a parameter with a wrong or missing mode, and C001 for
-// the two syntax rules that need context (`break` outside a loop, empty braces on a plain
-// variant) and for the function `swap`, whose name is reserved for a later version.
+// C020 (in `copies.rs`), C021 for a parameter with a wrong or missing mode and for a change
+// of the length of a run or a part, and C001 for the two syntax rules that need context
+// (`break` outside a loop, empty braces on a plain variant).
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
@@ -35,6 +35,10 @@
 //   copies, because a type such as `A<A<A<..>>>` could go on without an end. It looks
 //   through arrays and lists, and into the types between `<` and `>`: each parameter stands
 //   in some field, so these are parts too.
+// - The type `[T]` of an `edit` parameter is `List<T>` in the typed tree, and `Hold::EditRun`
+//   is the only difference. An `edit` of an array or a part for it has the type `List<T>`
+//   too, so `infer.rs` sees one type for all of them. Whatever could change the length of a
+//   run is refused in `edit` and for an assignment: only another run and `swap` take one.
 // - A list has a fixed size, so `Layout::largest` tells what its elements need.
 // - Recursion follows the syntax tree, whose height the parser limits. The walk
 //   over type declarations has no such limit, so it uses its own stack.
@@ -44,7 +48,7 @@ use crate::builtins::{builtin, FUNC_NAMES};
 use crate::copies::Copies;
 use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
-use crate::infer::{Generic, MAX_NAME, OPTION};
+use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
@@ -113,6 +117,18 @@ struct Seen {
     bools: HashSet<bool>,
     texts: HashSet<String>,
     variants: HashSet<(u32, u32)>,
+}
+
+/// What changes a place.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Change {
+    Assign,
+    /// An `edit` for a parameter `[T]` or for `swap`. It keeps the length.
+    Run,
+    /// An `edit` for this parameter of a declared function, which is a whole list.
+    List { function: u32, param: u32 },
+    /// Any other `edit`. It can change the length.
+    Edit,
 }
 
 /// What the limits for one type (C013) need to know. Sizes are in bytes, laid
@@ -600,7 +616,7 @@ impl<'a> Checker<'a> {
     pub(crate) fn names_type(&self, id: TypeId, name: &str) -> bool {
         match &self.ast.types[id as usize].kind {
             TypeKind::Named { name: n, args } => n == name || args.iter().any(|a| self.names_type(*a, name)),
-            TypeKind::Array { elem, .. } => self.names_type(*elem, name),
+            TypeKind::Array { elem, .. } | TypeKind::Run(elem) => self.names_type(*elem, name),
         }
     }
 
@@ -615,7 +631,7 @@ impl<'a> Checker<'a> {
                 };
                 args.len() < count || args.iter().any(|a| self.needs_types(*a))
             }
-            TypeKind::Array { elem, .. } => self.needs_types(*elem),
+            TypeKind::Array { elem, .. } | TypeKind::Run(elem) => self.needs_types(*elem),
         }
     }
 
@@ -708,6 +724,10 @@ impl<'a> Checker<'a> {
                 let elem = self.resolve(*elem);
                 self.array(elem, *len, t.span)
             }
+            TypeKind::Run(elem) => match self.resolve(*elem) {
+                UNKNOWN => UNKNOWN,
+                elem => self.list_of(elem),
+            },
         }
     }
 
@@ -1107,6 +1127,7 @@ impl<'a> Checker<'a> {
         let (name, word) = (&p.name.name, p.mode.word());
         let is_owned = self.p.is_owned(ty);
         let hold = match p.mode {
+            Mode::Edit if matches!(self.ast.types[p.ty as usize].kind, TypeKind::Run(_)) => Hold::EditRun,
             Mode::Edit => Hold::Edit,
             Mode::None if is_owned => {
                 let fix = format!("write `read {name}: ..` to look, `edit` to change it, or `take` to own it");
@@ -1551,7 +1572,16 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let mut inside = vec![];
-                let place = self.place(*target, false, &mut inside);
+                let place = self.place(*target, Change::Assign, &mut inside);
+                let is_run = |(place, _): &(Place, TyId)| place.steps.is_empty() && self.locals[place.local as usize].hold == Hold::EditRun;
+                let place = if place.as_ref().is_some_and(is_run) {
+                    let name = self.source(*target);
+                    let list = self.p.type_name(self.type_of_local(&name).unwrap_or(UNKNOWN));
+                    self.fixed_length(&name, self.span(*target), format!("change its elements, such as `{name}[0]`, or declare `edit {name}: {list}`"));
+                    None
+                } else {
+                    place
+                };
                 let (v, got) = self.value(*value, Some(place.as_ref().map_or(UNKNOWN, |(_, ty)| *ty)));
                 match place {
                     Some((place, want)) => {
@@ -1587,17 +1617,13 @@ impl<'a> Checker<'a> {
             }
             StmtKind::ForEach { var, items, body } => {
                 let (mut over, ty) = self.value(*items, None);
-                let elem = self.p.list_elem(ty);
-                if ty != TEXT && elem.is_none() {
+                let elem = if ty == TEXT { Some(INT) } else { self.p.elem(ty) };
+                if elem.is_none() {
                     self.no_loop_over(*items, ty);
                     // The rules still see the items and the body.
                     over = self.hole(UNKNOWN, s.span, vec![over]);
                 }
-                let inside = match self.p.types.get(ty as usize) {
-                    Some(Ty::Text) => INT,
-                    Some(Ty::Array { elem, .. }) => *elem,
-                    _ => elem.unwrap_or(UNKNOWN),
-                };
+                let inside = elem.unwrap_or(UNKNOWN);
                 let mark = self.scope.len();
                 let local = self.add_local(var, inside, false, Hold::Look, "choose another name");
                 self.over.insert(local, (*items, ty));
@@ -1663,26 +1689,13 @@ impl<'a> Checker<'a> {
         self.p.stmts.len() as typed::StmtId - 1
     }
 
-    /// The report for `for x in items` on a value that is no text and no list.
+    /// The report for `for x in items` on a value without elements.
     fn no_loop_over(&mut self, items: typed::ExprId, ty: TyId) {
         if ty == UNKNOWN {
             return;
         }
-        let message = format!("`for` goes over a list, a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
-        let fix = match self.p.types[ty as usize] {
-            Ty::Int => Some(format!("write `0..{}`", self.source(items))),
-            Ty::Array { .. } => Some(match &self.ast.exprs[items as usize].kind {
-                ExprKind::Array(_) => format!("write `list {}`", self.source(items)),
-                _ => match self.all_of(items) {
-                    Some(all) => format!("write `{all}`"),
-                    None => {
-                        let name = self.new_name("items");
-                        format!("write `let {name} = {};` before it, and loop over `{name}[0..len({name})]`", self.source(items))
-                    }
-                },
-            }),
-            _ => None,
-        };
+        let message = format!("`for` goes over a list, an array, a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
+        let fix = (ty == INT).then(|| format!("write `0..{}`", self.source(items)));
         self.report("C003", message, self.span(items), fix);
     }
 
@@ -1725,7 +1738,7 @@ impl<'a> Checker<'a> {
 
     /// The target of an assignment or an `edit`, and its type. `None` after a mistake.
     /// `inside` gets every expression in it, for the hole that replaces it then.
-    fn place(&mut self, id: typed::ExprId, is_edit: bool, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
+    fn place(&mut self, id: typed::ExprId, change: Change, inside: &mut Vec<typed::ExprId>) -> Option<(Place, TyId)> {
         let ast = self.ast;
         let e = &ast.exprs[id as usize];
         let (base, step) = match &e.kind {
@@ -1740,30 +1753,44 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
             // Only for an `edit`: the parser refuses a part as the target of an assignment.
+            ExprKind::Part { base, from, to } if change == Change::Run => {
+                let place = self.place(*base, change, inside);
+                let [from, to] = [from, to].map(|end| self.wanted(*end, INT));
+                inside.extend([from, to]);
+                let (mut place, ty) = place?;
+                if ty == TEXT {
+                    self.no_change_of_part(id, ty, change);
+                    return None;
+                }
+                let ty = match self.p.elem(ty) {
+                    Some(UNKNOWN) => return None,
+                    Some(elem) => self.list_of(elem),
+                    None => {
+                        self.no_parts(*base, ty);
+                        return None;
+                    }
+                };
+                place.steps.push(PlaceStep { kind: StepKind::Part(from, to), ty, span: e.span });
+                place.span = e.span;
+                return Some((place, ty));
+            }
             ExprKind::Part { .. } => {
                 let part = self.expr(id, None);
                 inside.push(part);
                 // With another type it has its report already.
                 if let TExprKind::Part { base, .. } = self.p.exprs[part as usize].kind {
-                    let what = match self.p.types[self.ty(base) as usize] {
-                        Ty::Text => "a text",
-                        Ty::List { .. } => "a list",
-                        _ => "an array",
-                    };
-                    let text = self.source(id);
-                    let fix = format!("store `copy({text})` in a `var` first, and pass that with `edit`");
-                    self.report("C021", format!("`{text}` is a part of {what}, so it cannot change"), e.span, Some(fix));
+                    self.no_change_of_part(id, self.ty(base), change);
                 }
                 return None;
             }
             _ => {
                 inside.push(self.expr(id, Some(UNKNOWN)));
-                let change = if is_edit { "a change of it" } else { "an assignment to it" };
+                let change = if change == Change::Assign { "an assignment to it" } else { "a change of it" };
                 self.report("C009", format!("this value is temporary, so {change} has no effect"), e.span, Some("store it in a `var` first".to_string()));
                 return None;
             }
         };
-        let place = self.place(base, is_edit, inside);
+        let place = self.place(base, change, inside);
         let (kind, ty) = match step {
             ExprKind::Index { index, .. } => {
                 // The index is checked also when the base is wrong.
@@ -1782,6 +1809,42 @@ impl<'a> Checker<'a> {
         place.steps.push(PlaceStep { kind, ty, span: e.span });
         place.span = e.span;
         Some((place, ty))
+    }
+
+    /// C021 for an `edit` of the part `id` of a value with the type `base`.
+    fn no_change_of_part(&mut self, id: typed::ExprId, base: TyId, change: Change) {
+        let (what, end) = match self.p.types[base as usize] {
+            Ty::Text => ("a text", "so it cannot change"),
+            Ty::List { .. } => ("a list", "so its length cannot change"),
+            _ => ("an array", "so its length cannot change"),
+        };
+        let text = self.source(id);
+        let copy = format!("store `copy({text})` in a `var` first, and pass that with `edit`");
+        let fix = match (base, change) {
+            (TEXT, _) => copy,
+            // A change of the copy does not reach the list, so the other way comes first.
+            (_, Change::List { function, param }) => format!("{}, {copy}", self.keeps_length(function, param)),
+            _ => copy,
+        };
+        self.report("C021", format!("`{text}` is a part of {what}, {end}"), self.span(id), Some(fix));
+    }
+
+    /// The start of a fix for a call that gives a run to the parameter `param`, which is a
+    /// whole list, of the declared function `function`.
+    fn keeps_length(&self, function: u32, param: u32) -> String {
+        let function = &self.p.funcs[function as usize];
+        let param = &function.params[param as usize];
+        let elem = self.p.list_elem(param.ty).expect("only a list has this fix");
+        format!("if `{}` keeps the length, declare `edit {}: [{}]` in it. If not", function.name, param.name, self.p.type_name(elem))
+    }
+
+    fn fixed_length(&mut self, name: &str, at: Span, fix: String) {
+        self.report("C021", format!("`{name}` has a fixed length here"), at, Some(fix));
+    }
+
+    /// C003 for `n[0..1]`, where `n` has the type `ty`.
+    fn no_parts(&mut self, n: typed::ExprId, ty: TyId) {
+        self.report("C003", format!("only an array, a list or a text has parts, found `{}`", self.p.type_name(ty)), self.span(n), None);
     }
 
     /// Whether a `let` or `var` declares the local, and not a parameter, a loop
@@ -2266,6 +2329,29 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `expect_argument` and `infer_from` for an argument that `run_argument` has checked.
+    /// `wanted` is the `List<T>` of the parameter, and `known` as in `infer_from`.
+    pub(crate) fn expect_run(&mut self, id: typed::ExprId, e: typed::ExprId, wanted: TyId, known: &mut Vec<Option<TyId>>) {
+        let got = self.value_ty(e);
+        let before = known.clone();
+        if matches(&self.p, wanted, got, known) {
+            return;
+        }
+        known.clone_from(&before);
+        let mut shown = before;
+        self.keep_open(wanted, &mut shown);
+        let shown = self.substitute(wanted, &shown, self.span(id)).filter(|ty| *ty != UNKNOWN).unwrap_or(wanted);
+        let elem = self.p.list_elem(shown).expect("a run is a list");
+        // The writer sees `[Text; 2]` and not the list that stands for it.
+        let found = match &self.p.exprs[e as usize].kind {
+            TExprKind::Edit { place, init: None } => self.p.place_ty(&self.locals, place),
+            _ => got,
+        };
+        let message = format!("expected `[{}]`, found `{}`{}", self.p.type_name(elem), self.p.type_name(found), self.after_cut(shown, got));
+        self.report("C003", message, self.span(id), None);
+        self.p.exprs[e as usize].ty = UNKNOWN;
+    }
+
     /// Whether the Int is a character or a byte: a literal, the name of a loop over a text,
     /// or a byte. Only used for reports, so a search is fast enough.
     fn is_character(&self, id: typed::ExprId) -> bool {
@@ -2419,24 +2505,22 @@ impl<'a> Checker<'a> {
             let is_same = self.p.list_elem(got) == Some(*elem) && items.len() == *len as usize;
             return is_same.then(|| format!("write `[{}]`", items.join(", ")));
         }
+        if let (ExprKind::ListRepeat { value, count, .. }, Some(Ty::Array { elem, len })) = (kind, self.p.types.get(want as usize)) {
+            let is_same = self.p.list_elem(got) == Some(*elem) && matches!(self.ast.exprs[*count as usize].kind, ExprKind::Int(n) if n == *len as u64);
+            return is_same.then(|| format!("write `[{}; {len}]`", self.source(*value)));
+        }
         let elem = self.p.list_elem(want)?;
         if self.p.list_elem(elem).is_some() && matches!(kind, ExprKind::Array(_)) {
             return self.lists_in_lists(id, want).map(|text| format!("write `{text}`"));
         }
-        let Some(Ty::Array { elem: inside, len }) = self.p.types.get(got as usize) else { return None };
+        let Some(Ty::Array { elem: inside, .. }) = self.p.types.get(got as usize) else { return None };
         if *inside != elem {
             return None;
         }
         let source = self.source(id);
         let part = |all: String| if looks { all } else { format!("copy({all})") };
         Some(match kind {
-            ExprKind::Array(_) => format!("write `list {source}`"),
-            // Each round makes the value again, so it must be one that does nothing.
-            ExprKind::Repeat { elem: x, .. } if !self.source(*x).contains('(') => {
-                let (ty, x) = (self.p.type_name(elem), self.source(*x));
-                let (i, items) = (self.new_name("i"), self.new_name("items"));
-                format!("write `var {items} = list<{ty}> [];` and `for {i} in 0..{len} {{ push(edit {items}, {x}); }}` before it, and use `{items}`")
-            }
+            ExprKind::Array(_) | ExprKind::Repeat { .. } => format!("write `list {source}`"),
             _ => match self.all_of(id) {
                 Some(all) => format!("write `{}`", part(all)),
                 None => {
@@ -2451,7 +2535,11 @@ impl<'a> Checker<'a> {
     /// in the type `want`. `None` for any other expression.
     fn lists_in_lists(&self, id: typed::ExprId, want: TyId) -> Option<String> {
         let elem = self.p.list_elem(want)?;
-        let (ExprKind::Array(items) | ExprKind::List { elem: None, items }) = &self.ast.exprs[id as usize].kind else { return None };
+        let kind = &self.ast.exprs[id as usize].kind;
+        if matches!(kind, ExprKind::Repeat { .. }) && self.p.list_elem(elem).is_none() {
+            return Some(format!("list {}", self.source(id)));
+        }
+        let (ExprKind::Array(items) | ExprKind::List { elem: None, items }) = kind else { return None };
         let items: Vec<String> = items.iter().map(|i| self.lists_in_lists(*i, elem).unwrap_or_else(|| self.source(*i))).collect();
         Some(format!("list [{}]", items.join(", ")))
     }
@@ -2574,7 +2662,7 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, id: typed::ExprId, want: Option<TyId>) -> typed::ExprId {
         // Only these pass the type that they must have to a value inside. The parameters of
         // a call, for example, have declared types.
-        let passes = matches!(self.ast.exprs[id as usize].kind, ExprKind::List { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } | ExprKind::StructLit { .. } | ExprKind::Match { .. });
+        let passes = matches!(self.ast.exprs[id as usize].kind, ExprKind::List { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } | ExprKind::ListRepeat { .. } | ExprKind::StructLit { .. } | ExprKind::Match { .. });
         let by = self.typed_by.filter(|_| passes);
         self.with_type_by(by, |c| c.expr_inside(id, want))
     }
@@ -2608,7 +2696,7 @@ impl<'a> Checker<'a> {
                 }
                 if self.is_plain_copy(ty) { e } else { self.add(TExprKind::Take(e), ty, at) }
             }
-            ExprKind::Edit(x) => self.edit(*x, at, want),
+            ExprKind::Edit(x) => self.edit(*x, at, want, Change::Edit),
             // `foreign_output` reports it and never asks for its value.
             ExprKind::Named { .. } => self.hole(UNKNOWN, at, vec![]),
             ExprKind::List { elem, items } => {
@@ -2656,7 +2744,7 @@ impl<'a> Checker<'a> {
                     Some(Ty::Array { elem: UNKNOWN, .. }) | None => UNKNOWN,
                     Some(Ty::Array { elem, .. }) => self.list_of(*elem),
                     Some(_) => {
-                        self.report("C003", format!("only an array, a list or a text has parts, found `{}`", self.p.type_name(ty)), self.span(*base), None);
+                        self.no_parts(*base, ty);
                         UNKNOWN
                     }
                 };
@@ -2685,6 +2773,31 @@ impl<'a> Checker<'a> {
                 match self.sized(ty, at) {
                     UNKNOWN => self.hole(UNKNOWN, at, vec![e]),
                     ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
+                }
+            }
+            ExprKind::ListRepeat { elem, value, count } => {
+                let written = elem.map(|t| self.resolve(t));
+                if written.is_some() {
+                    self.typed_by = None;
+                }
+                let (v, found) = self.value(*value, written.or(self.want_of_elements(want)));
+                if let Some(elem) = written {
+                    self.expect_kept(*value, v, found, elem);
+                }
+                let n = self.with_type_by(None, |c| c.wanted(*count, INT));
+                let elem = written.unwrap_or(found);
+                if elem == UNKNOWN {
+                    return self.hole(UNKNOWN, at, vec![v, n]);
+                }
+                if self.p.is_owned(elem) {
+                    let fix = self.repeated_in_a_loop(*value, v, *count, elem);
+                    self.report("C003", "an owned value cannot be repeated".to_string(), at, Some(fix));
+                    return self.hole(UNKNOWN, at, vec![v, n]);
+                }
+                let ty = self.list_of(elem);
+                match self.sized(ty, at) {
+                    UNKNOWN => self.hole(UNKNOWN, at, vec![v, n]),
+                    ty => self.add(TExprKind::ListRepeat { elem: v, count: n }, ty, at),
                 }
             }
             ExprKind::StructLit { path, args, fields } => self.struct_lit(path, args, fields, at, want),
@@ -2765,6 +2878,21 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The fix for `list [x; n]` with an owned `x`, which is `value` in the tree.
+    fn repeated_in_a_loop(&self, x: typed::ExprId, value: typed::ExprId, n: typed::ExprId, elem: TyId) -> String {
+        // Each round makes the value again, so a change in it would come many times. A contract
+        // has no place for a loop.
+        let taken = if let ExprKind::Take(inner) = self.ast.exprs[x as usize].kind { Some(inner) } else { None };
+        if self.part != Part::Body || taken.is_none() && !changes(&self.p, value, false).is_empty() {
+            return "make each element on its own, and put it into the list with `push`".to_string();
+        }
+        let x = taken.unwrap_or(x);
+        let source = self.source(x);
+        let one = if place_name(self.ast, x) || matches!(self.ast.exprs[x as usize].kind, ExprKind::Part { .. }) { format!("copy({source})") } else { source };
+        let (i, items) = (self.new_name("i"), self.new_name("items"));
+        format!("write `var {items} = list<{}> [];` and `for {i} in 0..{} {{ push(edit {items}, {one}); }}` before it, and use `{items}`", self.p.type_name(elem), self.source(n))
+    }
+
     /// The elements of a literal, the type of the first one that has a type, and `typed_by`
     /// for the comparison with it.
     fn elements(&mut self, items: &[typed::ExprId], mut wish: Option<TyId>) -> (Vec<typed::ExprId>, TyId, Option<Option<typed::ExprId>>) {
@@ -2820,11 +2948,17 @@ impl<'a> Checker<'a> {
 
     /// `edit x`. The parser allows it only as an argument, and `own.rs` checks that the
     /// parameter wants it.
-    fn edit(&mut self, x: typed::ExprId, at: Span, want: Option<TyId>) -> typed::ExprId {
+    fn edit(&mut self, x: typed::ExprId, at: Span, want: Option<TyId>, change: Change) -> typed::ExprId {
+        // A run takes a list, an array and a part, and all of them have the type of a list.
+        let lent = |c: &mut Self, ty: TyId| match c.p.elem(ty).filter(|elem| change == Change::Run && *elem != UNKNOWN) {
+            Some(elem) => c.list_of(elem),
+            None => ty,
+        };
         match self.part {
             Part::Requires | Part::Ensures => {
                 let (e, ty) = self.value(x, want);
                 self.report("C012", "a contract cannot change a value".to_string(), at, None);
+                let ty = lent(self, ty);
                 self.hole(ty, at, vec![e])
             }
             // An example has no variable, so each value gets a hidden one. Nothing can
@@ -2833,15 +2967,57 @@ impl<'a> Checker<'a> {
                 let (init, ty) = self.value(x, want);
                 let local = self.locals.len() as LocalId;
                 self.locals.push(Local { name: String::new(), span: at, ty, is_var: true, hold: Hold::Own });
+                let ty = lent(self, ty);
                 self.add(TExprKind::Edit { place: Place { local, steps: vec![], span: self.span(x) }, init: Some(init) }, ty, at)
             }
             Part::Body => {
                 let mut inside = vec![];
-                match self.place(x, true, &mut inside) {
-                    Some((place, ty)) => self.add(TExprKind::Edit { place, init: None }, ty, at),
-                    None => self.hole(UNKNOWN, at, inside),
+                let Some((place, ty)) = self.place(x, change, &mut inside) else { return self.hole(UNKNOWN, at, inside) };
+                // A list of a list has another type, and its length can change.
+                let is_run = place.steps.is_empty() && self.locals[place.local as usize].hold == Hold::EditRun;
+                if is_run && change != Change::Run && want.is_none_or(|want| want == UNKNOWN || want == ty) {
+                    let name = self.source(x);
+                    let declare = format!("declare `edit {name}: {}`", self.p.type_name(ty));
+                    let fix = match change {
+                        Change::List { function, param } => format!("{}, {declare}", self.keeps_length(function, param)),
+                        _ => declare,
+                    };
+                    self.fixed_length(&name, self.span(x), fix);
+                    return self.hole(UNKNOWN, at, inside);
                 }
+                let ty = lent(self, ty);
+                self.add(TExprKind::Edit { place, init: None }, ty, at)
             }
+        }
+    }
+
+    /// The argument `id` for a run, and its type. `want` as in `expr`.
+    pub(crate) fn run_argument(&mut self, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
+        if let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind {
+            let e = self.edit(x, self.span(id), want, Change::Run);
+            return (e, self.ty(e));
+        }
+        let (e, ty) = self.value(id, want);
+        // The missing `edit` is the only mistake of an array here. `own.rs` reports it.
+        if let Some(elem) = self.p.elem(ty).filter(|elem| *elem != UNKNOWN) {
+            let ty = self.list_of(elem);
+            self.p.exprs[e as usize].ty = ty;
+            return (e, ty);
+        }
+        (e, ty)
+    }
+
+    /// The argument number `n` of a call of the declared function `f`, and its type. `want`
+    /// as in `expr`: `None` also when nothing is known about the type of the parameter.
+    pub(crate) fn argument(&mut self, f: u32, n: usize, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
+        let param = &self.p.funcs[f as usize].params[n];
+        match (param.hold, &self.ast.exprs[id as usize].kind) {
+            (Hold::EditRun, _) => self.run_argument(id, want),
+            (Hold::Edit, ExprKind::Edit(x)) if self.p.list_elem(param.ty).is_some() => {
+                let e = self.edit(*x, self.span(id), want, Change::List { function: f, param: n as u32 });
+                (e, self.ty(e))
+            }
+            _ => self.value(id, want),
         }
     }
 
@@ -3351,14 +3527,6 @@ impl<'a> Checker<'a> {
         if let Some(b) = builtin(name) {
             return self.builtin_call(b, name, args, at, want);
         }
-        if FUNC_NAMES.contains(&name.as_str()) {
-            // The name is reserved for a later version. Once, and not for each call.
-            if self.unknown.insert(format!("not yet {name}")) {
-                self.report("C001", format!("this version of Vet has no function `{name}` yet"), callee.span, None);
-            }
-            let inside = self.values_of_mistake(args.iter().copied());
-            return self.hole(UNKNOWN, at, inside);
-        }
         if !self.is_declared(name) && form(name).is_some() {
             let message = format!("unknown function `{name}`");
             return self.foreign_output(Refused { code: "C002", message, call: at, mark: callee.span }, name, args);
@@ -3377,7 +3545,7 @@ impl<'a> Checker<'a> {
             }
             Some(f) => {
                 let wants: Vec<TyId> = self.p.funcs[f as usize].params.iter().map(|p| p.ty).collect();
-                args.iter().zip(wants).map(|(a, want)| self.value(*a, Some(want))).collect()
+                args.iter().zip(wants).enumerate().map(|(n, (a, want))| self.argument(f, n, *a, Some(want))).collect()
             }
             // Nobody knows which argument is meant for which parameter.
             None => args.iter().map(|a| self.value(*a, Some(UNKNOWN))).collect(),
@@ -3405,7 +3573,7 @@ impl<'a> Checker<'a> {
                     self.report("C002", "unknown function `Some`".to_string(), callee.span, Some(fix));
                 }
                 None => {
-                    let fix = similar(name, FUNC_NAMES.into_iter().filter(|n| builtin(n).is_some()).chain(self.p.funcs.iter().map(|f| f.name.as_str())));
+                    let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().map(|f| f.name.as_str())));
                     let fix = fix.or_else(|| match name.as_str() {
                         "exit" | "abort" | "quit" => Some(self.of_exit(args)),
                         "before" | "pre" | "prev" | "previous" | "original" | "Old" if self.part == Part::Ensures => Some(USE_OLD.to_string()),
@@ -3428,17 +3596,20 @@ impl<'a> Checker<'a> {
         let (prints, fails) = (func.uses_console, !func.errors.is_empty());
         if params.len() != values.len() {
             let mode = |l: &Local| match l.hold {
-                Hold::Edit => "edit ",
+                Hold::Edit | Hold::EditRun => "edit ",
                 _ if !self.p.is_owned(l.ty) => "",
                 Hold::Look => "read ",
                 Hold::Own => "take ",
             };
-            let shape = params.iter().map(|p| format!("{}{}: {}", mode(p), p.name, self.p.type_name(p.ty))).collect::<Vec<_>>().join(", ");
+            let shape = params.iter().map(|p| format!("{}{}: {}", mode(p), p.name, self.p.param_type_name(p))).collect::<Vec<_>>().join(", ");
             let message = format!("`{name}` takes {}, found {}", plural(params.len(), "argument"), values.len());
             self.report("C003", message, at, Some(format!("the signature is `{name}({shape})`")));
         } else if !has_type_params {
             for ((arg, (e, got)), p) in args.iter().zip(&values).zip(&params) {
-                self.expect_argument(*arg, *e, *got, p.ty, p.hold == Hold::Look);
+                match p.hold {
+                    Hold::EditRun => self.expect_run(*arg, *e, p.ty, &mut vec![]),
+                    hold => self.expect_argument(*arg, *e, *got, p.ty, hold == Hold::Look),
+                }
             }
         }
         let problem = match self.part {
@@ -3454,7 +3625,7 @@ impl<'a> Checker<'a> {
             return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
         }
         if matches!(self.part, Part::Requires | Part::Ensures) {
-            if let Some((arg, _)) = args.iter().zip(&params).find(|(_, p)| p.hold == Hold::Edit) {
+            if let Some((arg, _)) = args.iter().zip(&params).find(|(_, p)| p.is_edit()) {
                 self.no_change(name, *arg, at);
                 return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
             }

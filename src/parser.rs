@@ -62,6 +62,7 @@ const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 /// The parser does not know the type of the elements.
 const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
+const ARRAY_LENGTH: &str = "the length of an array is a number";
 /// The advice for a call that reads the arguments or the input, or ends the program. In Vet
 /// these are the parameters and the result of `main`.
 pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name, so the first argument is `args[0]`; another function gets it from its caller";
@@ -349,6 +350,8 @@ struct Parser<'a> {
     no_struct: bool,
     /// Inside an `example`, where `edit` can stand before a made value.
     in_example: bool,
+    /// The token where a type `[T]` can start: right behind the name of an `edit` parameter.
+    run_at: Option<usize>,
     ast: Ast,
     /// Height of each expression, parallel to `ast.exprs`.
     heights: Vec<u32>,
@@ -367,6 +370,7 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
         depth: 0,
         no_struct: false,
         in_example: false,
+        run_at: None,
         ast: Ast { text: src.text.clone(), ..Ast::default() },
         heights: Vec::new(),
         reports: Vec::new(),
@@ -1157,6 +1161,7 @@ impl<'a> Parser<'a> {
         }
         let name = self.ident()?;
         self.expect(&T::Colon)?;
+        self.run_at = (mode == Mode::Edit).then_some(self.pos);
         let ty = self.ty()?;
         Ok(Param { mode, name, ty, span: self.span_from(start) })
     }
@@ -1419,19 +1424,27 @@ impl<'a> Parser<'a> {
                     TypeKind::Named { name: n, args }
                 }
                 Some(T::LBracket) => {
+                    let can_be_run = p.run_at == Some(p.pos);
                     p.pos += 1;
                     let elem_start = p.start();
                     let elem = p.ty()?;
-                    if p.at(&T::RBracket) {
-                        let mut r = p.expected(&show(&T::Semi));
-                        let elem = p.text(p.span_from(elem_start));
-                        r.fix = Some(format!("write `List<{elem}>`, or `[{elem}; 3]` with the right length"));
-                        return Err(r);
+                    let elem_text = p.text(p.span_from(elem_start)).to_string();
+                    if p.eat(&T::RBracket) {
+                        if !can_be_run {
+                            let message = format!("`[{elem_text}]` has no length, so only an `edit` parameter can have this type");
+                            return Err(c001(message, p.span_from(start), Some(format!("write `List<{elem_text}>`"))));
+                        }
+                        TypeKind::Run(elem)
+                    } else {
+                        p.expect(&T::Semi)?;
+                        if !matches!(p.peek(), None | Some(T::Int(_) | T::RBracket)) {
+                            let any = if can_be_run { format!("[{elem_text}]") } else { format!("List<{elem_text}>") };
+                            return Err(c001(ARRAY_LENGTH.to_string(), p.here(), Some(format!("write `{any}` for any length"))));
+                        }
+                        let len = p.array_len()?;
+                        p.expect(&T::RBracket)?;
+                        TypeKind::Array { elem, len }
                     }
-                    p.expect(&T::Semi)?;
-                    let len = p.array_len()?;
-                    p.expect(&T::RBracket)?;
-                    TypeKind::Array { elem, len }
                 }
                 _ => {
                     p.no_double_colon(NamePlace::Type)?;
@@ -1713,12 +1726,23 @@ impl<'a> Parser<'a> {
                 Ok(self.push_stmt(kind, start))
             }
             _ => {
+                let first = self.pos;
+                if self.at(&T::LParen) {
+                    if let Some(r) = self.two_assignments(first) {
+                        return Err(r);
+                    }
+                }
                 let e = self.expr()?;
                 let espan = self.ast.exprs[e as usize].span;
+                if self.at(&T::Comma) {
+                    if let Some(r) = self.two_assignments(first) {
+                        return Err(r);
+                    }
+                }
                 if self.eat(&T::Eq) {
                     if !self.is_place(e) {
                         let is_part = matches!(self.ast.exprs[e as usize].kind, ExprKind::Part { .. });
-                        let fix = if is_part { "a part only looks at a value: build the new value and assign it to the whole variable" } else { "assign to a name, a field or an element" };
+                        let fix = if is_part { "change its elements one by one, or build a new value and assign it to the whole variable" } else { "assign to a name, a field or an element" };
                         return Err(c001("cannot assign to this expression".to_string(), espan, Some(fix.to_string())));
                     }
                     let value = self.expr()?;
@@ -1737,6 +1761,40 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// The report for `xs[i], xs[j] = xs[j], xs[i];` and `(a, b) = (b, a);` of other languages,
+    /// for the statement that starts at the token `first`. `None` for everything else.
+    fn two_assignments(&self, first: usize) -> Option<Box<Report>> {
+        let all = &self.toks[first..];
+        let end = find_outside(all, |t| t[0].kind == T::Semi)?;
+        let equal = find_outside(&all[..end], |t| t[0].kind == T::Eq)?;
+        let pair = |mut side: &'a [Token]| {
+            if let [Token { kind: T::LParen, .. }, inside @ .., Token { kind: T::RParen, .. }] = side {
+                if closing(inside).is_none() {
+                    side = inside;
+                }
+            }
+            let comma = find_outside(side, |t| t[0].kind == T::Comma)?;
+            Some((&side[..comma], &side[comma + 1..]))
+        };
+        let (a, b) = pair(&all[..equal])?;
+        let (c, d) = pair(&all[equal + 1..end]).unwrap_or_default();
+        // `xs[i]` as `xs` and `i`.
+        let element = |tokens: &'a [Token]| {
+            let mut open = 0;
+            let bracket = tokens.iter().rposition(|t| {
+                open += i32::from(t.kind == T::RBracket) - i32::from(t.kind == T::LBracket);
+                open == 0
+            })?;
+            let is_element = tokens.last().is_some_and(|t| t.kind == T::RBracket) && bracket > 0;
+            is_element.then(|| (self.text_of(&tokens[..bracket]), self.text_of(&tokens[bracket + 1..tokens.len() - 1])))
+        };
+        let fix = match (element(a), element(b)) {
+            (Some((xs, i)), Some((ys, j))) if xs == ys && self.text_of(a) == self.text_of(d) && self.text_of(b) == self.text_of(c) => format!("write `swap(edit {xs}, {i}, {j})`"),
+            _ => "write one assignment for each, and store a value that is needed later in a `let` first".to_string(),
+        };
+        Some(c001("an assignment has one target".to_string(), self.span_from(all[0].span.start), Some(fix)))
     }
 
     /// A call, or a call followed by `?` or `catch`.
@@ -2463,7 +2521,7 @@ impl<'a> Parser<'a> {
         Err(c001("nothing can be read from a part".to_string(), self.here(), Some(fix)))
     }
 
-    /// `list [a, b]` or `list<T> [a, b]`, at the `list`.
+    /// `list [a, b]`, `list [a; n]`, or one of them with `list<T>`, at the `list`.
     fn list(&mut self) -> R<ExprId> {
         let start = self.start();
         self.pos += 1;
@@ -2479,32 +2537,50 @@ impl<'a> Parser<'a> {
             return Err(r);
         };
         self.expect(&T::LBracket)?;
-        let items = self.delimited(&T::RBracket, |p| p.list_item())?;
+        let (items, count) = self.list_items(&T::RBracket)?;
         self.no_types_as_values(&items)?;
         let span = self.span_from(start);
-        self.mk(ExprKind::List { elem, items: items.clone() }, span, &items)
+        match count {
+            Some(count) => self.mk(ExprKind::ListRepeat { elem, value: items[0], count }, span, &[items[0], count]),
+            None => self.mk(ExprKind::List { elem, items: items.clone() }, span, &items),
+        }
     }
 
-    fn list_item(&mut self) -> R<ExprId> {
-        let item = self.expr()?;
-        if !self.at(&T::Semi) {
-            return Ok(item);
+    /// The elements up to `close`, or the one value and the number of `value; count`. The
+    /// opening token is already consumed.
+    fn list_items(&mut self, close: &T) -> R<(Vec<ExprId>, Option<ExprId>)> {
+        let mut count = None;
+        let mut is_first = true;
+        let items = self.delimited(close, |p| {
+            let item = p.expr()?;
+            if is_first && p.eat(&T::Semi) {
+                count = Some(p.expr()?);
+                if !p.at(close) {
+                    return Err(p.expected(&show(close)));
+                }
+            }
+            is_first = false;
+            Ok(item)
+        })?;
+        Ok((items, count))
+    }
+
+    /// What to write in place of the list of another language, behind its last bracket.
+    fn right_list(&self, items: &[ExprId], count: Option<ExprId>) -> String {
+        let texts: Vec<&str> = items.iter().map(|i| self.expr_text(*i)).collect();
+        match count {
+            Some(count) => format!("write `list [{}; {}]`", texts[0], self.expr_text(count)),
+            None if items.is_empty() => EMPTY_LIST.to_string(),
+            None => format!("write `list [{}]`", texts.join(", ")),
         }
-        let at = self.here();
-        self.pos += 1;
-        let count = self.expr()?;
-        let (item, count) = (self.expr_text(item), self.expr_text(count));
-        let fix = format!("start with `var items = list<Int> [];` and the right type, then write `for i in 0..{count} {{ push(edit items, {item}); }}`");
-        Err(c001("this version of Vet cannot repeat a value in a list yet".to_string(), at, Some(fix)))
     }
 
     /// The report for `vec![1, 2]`, at the `!`.
     fn vec_macro(&mut self, start: u32) -> R<Box<Report>> {
         let close = if self.peek_at(1) == Some(&T::LParen) { T::RParen } else { T::RBracket };
         self.pos += 2;
-        let items = self.delimited(&close, |p| p.list_item())?;
-        let items: Vec<&str> = items.iter().map(|i| self.expr_text(*i)).collect();
-        let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
+        let (items, count) = self.list_items(&close)?;
+        let fix = self.right_list(&items, count);
         Ok(c001("Vet has no macros".to_string(), self.span_from(start), Some(fix)))
     }
 
@@ -2538,9 +2614,8 @@ impl<'a> Parser<'a> {
         if name == "List" && (self.at(&T::LBracket) || self.at(&T::LBrace) && self.peek_at(1) == Some(&T::RBrace) && !self.no_struct) {
             let close = if self.eat(&T::LBracket) { T::RBracket } else { T::RBrace };
             self.pos += usize::from(close == T::RBrace);
-            let items = self.delimited(&close, |p| p.list_item())?;
-            let items: Vec<&str> = items.iter().map(|i| self.expr_text(*i)).collect();
-            let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
+            let (items, count) = self.list_items(&close)?;
+            let fix = self.right_list(&items, count);
             return Err(c001("`List` is a type, not a value".to_string(), span, Some(fix)));
         }
         // `f[Int](1)` of Go. No value of a Vet program can be called.
@@ -2571,7 +2646,7 @@ impl<'a> Parser<'a> {
                         self.pos += end;
                         let start = self.start();
                         self.pos += 1;
-                        self.delimited(&T::RBracket, |p| p.expr())?;
+                        self.list_items(&T::RBracket)?;
                         let items = self.text(self.span_from(start));
                         let fix = format!("write `list{} {items}`", self.text(types));
                         let ty = Span { start: span.start, end: types.end };
@@ -2688,6 +2763,7 @@ impl<'a> Parser<'a> {
             ("pop", []) => format!("write `pop(edit {x})`"),
             ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
             ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
+            ("swap", [i, j]) => format!("write `swap(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*j)),
             ("iter" | "into_iter" | "iter_mut", []) if name != "iter_mut" || self.is_before_rev() => {
                 let start = self.ast.exprs[base as usize].span.start;
                 let first = self.toks[..self.pos].partition_point(|t| t.span.start < start);
@@ -2875,7 +2951,17 @@ impl<'a> Parser<'a> {
             Some(T::List) => self.list(),
             Some(T::Ident(n)) if n == "take" && self.is_value(1) => self.take(),
             // `argument` and `param` read these two words at their right places.
-            Some(T::Ident(n)) if n == "edit" && self.is_value(1) => Err(misplaced_edit(span, "remove `edit`")),
+            Some(T::Ident(n)) if n == "edit" && self.is_value(1) => {
+                self.pos += 1;
+                // Without the word, the writer would get a copy whose changes nobody sees.
+                match self.postfix().map(|e| (e, &self.ast.exprs[e as usize].kind)) {
+                    Ok((e, ExprKind::Part { base, .. })) => {
+                        let fix = format!("write `edit {}` as an argument of a call, or change `{}` by its indexes", self.expr_text(e), self.expr_text(*base));
+                        Err(misplaced_edit(span, &fix))
+                    }
+                    _ => Err(misplaced_edit(span, "remove `edit`")),
+                }
+            }
             Some(T::Ident(n)) if n == "read" && self.is_value(1) => {
                 let message = "`read` stands only before a parameter, and a call has no word for it";
                 Err(report("C021", message.to_string(), span, Some("remove `read`".to_string())))
@@ -2898,6 +2984,13 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.expr()?;
                 let id = if self.eat(&T::Semi) {
+                    let is_number = matches!(self.peek(), Some(T::Int(_))) && self.peek_at(1) == Some(&T::RBracket);
+                    if !is_number && !matches!(self.peek(), None | Some(T::RBracket)) {
+                        let at = self.here();
+                        let len = self.expr()?;
+                        self.expect(&T::RBracket)?;
+                        return Err(c001(ARRAY_LENGTH.to_string(), at, Some(self.right_list(&[first], Some(len)))));
+                    }
                     let len = self.array_len()?;
                     self.expect(&T::RBracket)?;
                     let span = self.span_from(start);
@@ -2941,6 +3034,7 @@ fn ty_str(ast: &Ast, t: TypeId) -> String {
     match &ast.types[t as usize].kind {
         TypeKind::Named { name, args } => name.clone() + &args_str(ast, args),
         TypeKind::Array { elem, len } => format!("[{}; {}]", ty_str(ast, *elem), len),
+        TypeKind::Run(elem) => format!("[{}]", ty_str(ast, *elem)),
     }
 }
 
@@ -3003,6 +3097,10 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::List { elem, items } => {
             let elem = elem.map_or(String::new(), |t| format!("<{}>", ty_str(ast, t)));
             format!("(list{elem}{})", list(items))
+        }
+        ExprKind::ListRepeat { elem, value, count } => {
+            let elem = elem.map_or(String::new(), |t| format!("<{}>", ty_str(ast, t)));
+            format!("(listrepeat{elem} {} {})", e(*value), e(*count))
         }
         ExprKind::Repeat { elem, len } => format!("(repeat {} {})", e(*elem), len),
         ExprKind::StructLit { path, args, fields } => {

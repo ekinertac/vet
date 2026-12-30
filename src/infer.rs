@@ -324,7 +324,7 @@ impl Checker<'_> {
     }
 
     /// Lets each parameter in `ty` that is not known stand for itself.
-    fn keep_open(&self, ty: TyId, known: &mut [Option<TyId>]) {
+    pub(crate) fn keep_open(&self, ty: TyId, known: &mut [Option<TyId>]) {
         match self.p.types[ty as usize] {
             Ty::Param(i) => {
                 known[self.p.params[i as usize].place as usize].get_or_insert(ty);

@@ -235,6 +235,9 @@ pub enum TypeKind {
     Named { name: String, args: Vec<TypeId> },
     /// `[T; N]`. `len` is the number literal as written, never 0.
     Array { elem: TypeId, len: u64 },
+    /// `[T]`, a run of elements whose number only the caller knows. Stands only directly
+    /// behind the name of an `edit` parameter.
+    Run(TypeId),
 }
 
 // ---------------------------------------------------------------- statements
@@ -401,6 +404,8 @@ pub enum ExprKind {
     Array(Vec<ExprId>),
     /// `list [a, b]` or `list<Int> []`. `elem` is the type between `<` and `>`.
     List { elem: Option<TypeId>, items: Vec<ExprId> },
+    /// `list [value; count]` or `list<Int> [value; count]`.
+    ListRepeat { elem: Option<TypeId>, value: ExprId, count: ExprId },
     /// `[elem; len]`, `len` is never 0.
     Repeat { elem: ExprId, len: u64 },
     /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names). `args`

@@ -401,7 +401,7 @@ impl<'a> Checker<'a> {
             let whole = self.substitute(p.ty, &known, at);
             let guess: Vec<Option<TyId>> = known.iter().zip(&hint).map(|(known, hint)| known.or(*hint)).collect();
             let wish = whole.or_else(|| self.substitute(p.ty, &guess, at)).or(hidden);
-            let (e, got) = self.value(*arg, wish);
+            let (e, got) = self.argument(f, n, *arg, wish);
             values.push((e, got));
             // This one could fix the type of a later `list []`, so that has no report.
             if got == UNKNOWN {
@@ -410,6 +410,7 @@ impl<'a> Checker<'a> {
             let (reports, before) = (self.reports.len(), known.clone());
             let looks = p.hold == Hold::Look;
             match whole {
+                _ if p.hold == Hold::EditRun => self.expect_run(*arg, e, whole.unwrap_or(p.ty), &mut known),
                 Some(ty) => self.expect_argument(*arg, e, got, ty, looks),
                 None => self.infer_from(*arg, e, p.ty, &mut known, looks),
             }

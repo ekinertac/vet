@@ -1154,7 +1154,7 @@ fn edit_overlaps_another_argument() {
         ("trim(edit x, cut(edit x) + eat(take x));", "`take x` and `edit x` overlap in this call", "write `eat(copy(x))`"),
         ("trim(edit u.name, eat_user(take u));", "`take u` and `edit u.name` overlap in this call", "write `eat_user(copy(u))`"),
         // Two elements.
-        ("pay(edit users[0], edit users[1], 5);", "`edit users[1]` and `edit users[0]` overlap in this call", "pass `edit users` and both indexes"),
+        ("pay(edit users[0], edit users[1], 5);", "`edit users[1]` and `edit users[0]` overlap in this call", "pass `edit users` and both indexes, or use `swap(edit users, 0, 1)`"),
         ("two(edit xs[n], edit xs[1]);", "`edit xs[1]` and `edit xs[n]` overlap in this call", "pass `edit xs` and both indexes"),
         ("two(edit l.sizes[0], edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l.sizes[0]` overlap in this call", "pass `edit l.sizes` and both indexes"),
         ("let y = load_and(edit l, edit l.sizes[1]);", "`edit l.sizes[1]` and `edit l` overlap in this call", "pass `edit l` once"),
@@ -1455,7 +1455,7 @@ fn loops_only_look_at_a_text() {
     ok(&body("  for c in t {\n  }\n  return len(t);"));
     one(&body("  for c in t {\n    c = 1;\n  }\n  return 1;"), "C009", 3, "`c` is set by a loop or a pattern, so it cannot change", "copy it first: `var new_c = c;`");
     one(&body("  let x = eat(take t);\n  for c in t {\n  }\n  return 1;"), "C017", 3, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
-    let goes_over = "`for` goes over a list, a text or a range such as `0..10`, not over";
+    let goes_over = "`for` goes over a list, an array, a text or a range such as `0..10`, not over";
     one(&body("  for i in n {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..n`");
     one(&body("  for i in len(t) {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..len(t)`");
     one(&body("  for i in ok {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Bool`"), "");
@@ -1721,6 +1721,11 @@ fn count(read xs: List<Int>) -> Int {
 fn rows(read all: List<List<Int>>) -> Int {
   return len(all);
 }
+fn zero(edit items: [Int]) {
+  for i in 0..len(items) {
+    items[i] = 0;
+  }
+}
 fn count_users(read us: List<User>) -> Int {
   return len(us);
 }
@@ -1894,8 +1899,6 @@ fn lists_from_other_languages() {
         ("var v = Vec<Int>::new();", "C001", "write `list<Int> []`", "var v = list<Int> []; push(edit v, 1);"),
         ("let v = vec![1, 2];", "C001", "write `list [1, 2]`", "let v = list [1, 2]; let k = len(v);"),
         ("let v = vec!(1, n);", "C001", "write `list [1, n]`", "let v = list [1, n]; let k = len(v);"),
-        ("let v = list [0; n];", "C001", "start with `var items = list<Int> [];` and the right type, then write `for i in 0..n { push(edit items, 0); }`", "var items = list<Int> []; for i in 0..n { push(edit items, 0); }"),
-        ("let v = vec![0; n];", "C001", "start with `var items = list<Int> [];` and the right type, then write `for i in 0..n { push(edit items, 0); }`", "var items = list<Int> []; for i in 0..n { push(edit items, 0); }"),
         ("xs = [1, 2];", "C003", "write `list [1, 2]`", "xs = list [1, 2];"),
         ("if xs == [1, 2] { }", "C003", "write `list [1, 2]`", "if xs == list [1, 2] { }"),
         ("if [1, 2] != xs { }", "C003", "write `list [1, 2]`", "if list [1, 2] != xs { }"),
@@ -1905,7 +1908,6 @@ fn lists_from_other_languages() {
         ("let k = count([1, 2]);", "C003", "write `list [1, 2]`", "let k = count(list [1, 2]);"),
         ("let a = [1, 2]; let k = count(a);", "C003", "write `a[0..len(a)]`", "let a = [1, 2]; let k = count(a[0..len(a)]);"),
         ("let a = [make(), make()]; ss = a;", "C003", "write `copy(a[0..len(a)])`", "let a = [make(), make()]; ss = copy(a[0..len(a)]);"),
-        ("xs = [n; 4];","C003", "write `var items = list<Int> [];` and `for i in 0..4 { push(edit items, n); }` before it, and use `items`", "var items = list<Int> []; for i in 0..4 { push(edit items, n); } xs = take items;"),
         ("xs.push(4);", "C001", "write `push(edit xs, 4)`", "push(edit xs, 4);"),
         ("b.sizes.push(n + 1);", "C001", "write `push(edit b.sizes, n + 1)`", "push(edit b.sizes, n + 1);"),
         ("let k = xs.len();", "C001", "write `len(xs)`", "let k = len(xs);"),
@@ -1931,7 +1933,6 @@ fn lists_from_other_languages() {
         ("append(edit xs, list [3, 4]);", "C003", "write `let items = list [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = list [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
         ("append(edit xs, [3, 4]);", "C003", "write `let items = [3, 4];` and `for i in 0..len(items) { push(edit xs, items[i]); }`", "let items = [3, 4]; for i in 0..len(items) { push(edit xs, items[i]); }"),
         ("for i in 0..2 { append(edit xs, b.sizes); }", "C003", "write `for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); }`", "for i in 0..2 { for x in 0..len(b.sizes) { push(edit xs, b.sizes[x]); } }"),
-        ("let items = n; for i in 0..2 { xs = [items; 2]; }", "C003", "write `var y = list<Int> [];` and `for x in 0..2 { push(edit y, items); }` before it, and use `y`", "let items = n; for i in 0..2 { var y = list<Int> []; for x in 0..2 { push(edit y, items); } xs = take y; }"),
         ("append(edit ss, make());", "C003", "write `push(edit ss, make())`", "push(edit ss, make());"),
         ("append(edit ss, ss[0]);", "C003", "write `push(edit ss, copy(ss[0]))`", "push(edit ss, copy(ss[0]));"),
         ("let t = make(); append(edit ss, t);", "C003", "write `push(edit ss, copy(t))`", "let t = make(); push(edit ss, copy(t));"),
@@ -1966,7 +1967,7 @@ fn lists_from_other_languages() {
     // The types of a function.
     for (wrong, code, fix, right) in [
         ("read v: Vec<Int>", "C002", "write `List<Int>`", "read v: List<Int>"),
-        ("read v: [Int]", "C001", "write `List<Int>`, or `[Int; 3]` with the right length", "read v: List<Int>"),
+        ("read v: [Int]", "C001", "write `List<Int>`", "read v: List<Int>"),
         ("v: List<Int>", "C021", "write `read v: ..` to look, `edit` to change it, or `take` to own it", "read v: List<Int>"),
         // Then the report is the one of the row above.
         ("v: &List<Int>", "C001", "remove the `&`: Vet has no references, and a call never copies a text or a list", "read v: List<Int>"),
@@ -2049,13 +2050,7 @@ fn loops_and_parts_from_other_languages() {
         ("let k = count(xs[..=n]);", "C001", "write `0..n + 1`: the end is behind the last one", "let k = count(xs[0..n + 1]);"),
         ("let k = count(xs[1..=n - 1]);", "C001", "write `1..n - 1 + 1`: the end is behind the last one", "let k = count(xs[1..n - 1 + 1]);"),
         ("for i in 1..=n { }", "C001", "write `1..n + 1`: the end is behind the last one", "for i in 1..n + 1 { }"),
-        ("for x in a { set(edit n2, x); }", "C003", "write `a[0..len(a)]`", "for x in a[0..len(a)] { set(edit n2, x); }"),
-        ("for t in ts { let l = len(t); }", "C003", "write `ts[0..len(ts)]`", "for t in ts[0..len(ts)] { let l = len(t); }"),
-        ("for t in take ts { let l = len(t); }", "C003", "write `ts[0..len(ts)]`", "for t in ts[0..len(ts)] { let l = len(t); }"),
-        ("for x in [1, 2, 3] { set(edit n2, x); }", "C003", "write `list [1, 2, 3]`", "for x in list [1, 2, 3] { set(edit n2, x); }"),
-        ("for x in [n; 3] { set(edit n2, x); }", "C003", "write `let items = [n; 3];` before it, and loop over `items[0..len(items)]`", "let items = [n; 3]; for x in items[0..len(items)] { set(edit n2, x); }"),
-        ("for x in fixed() { set(edit n2, x); }", "C003", "write `let items = fixed();` before it, and loop over `items[0..len(items)]`", "let items = fixed(); for x in items[0..len(items)] { set(edit n2, x); }"),
-        ("let items = n; for x in fixed() { set(edit n2, x); }", "C003", "write `let y = fixed();` before it, and loop over `y[0..len(y)]`", "let y = fixed(); for x in y[0..len(y)] { set(edit n2, x); }"),
+        ("for t in take ts { let l = len(t); }", "C021", "remove `take`", "for t in ts { let l = len(t); }"),
         ("for x in n { }", "C003", "write `0..n`", "for x in 0..n { }"),
         ("for x in us[0] { }", "C003", "", ""),
         ("for w in take ss { let l = len(w); }", "C021", "remove `take`", "for w in ss { let l = len(w); }"),
@@ -2064,7 +2059,7 @@ fn loops_and_parts_from_other_languages() {
         ("let k = eat_list(xs[0..2]);", "C016", "write `copy(xs[0..2])`", "let k = eat_list(copy(xs[0..2]));"),
         ("let k = eat_list(take xs[0..2]);", "C021", "write `copy(xs[0..2])`", "let k = eat_list(copy(xs[0..2]));"),
         ("let k = xs[0..2][1];", "C001", "read from the whole value, or store `copy(xs[0..2])` in a `let` first", "let part = copy(xs[0..2]); let k = part[1];"),
-        ("xs[0..1] = list [4];", "C001", "a part only looks at a value: build the new value and assign it to the whole variable", "xs = list [4, xs[1]];"),
+        ("xs[0..1] = list [4];", "C001", "change its elements one by one, or build a new value and assign it to the whole variable", "xs = list [4, xs[1]];"),
         ("let k = us[0].age[0..1];", "C003", "", ""),
     ] {
         let program = |line: &str| lists(&format!("  var n2 = 0; var a = [1, 2, 3]; let ts = [make(), make()];\n  {line}")) + "fn fixed() -> [Int; 3] {\n  return [1, 2, 3];\n}\n";
@@ -2115,6 +2110,13 @@ fn list_cannot_change_in_its_own_loop() {
         ("xs[0..n]", "push(edit xs, x);", "xs", copy("xs[0..n]"), "for x in copy(xs[0..n]) { push(edit xs, x); }"),
         ("xs[0..n]", "pop(edit xs);", "xs", copy("xs[0..n]"), "for x in copy(xs[0..n]) { pop(edit xs); }"),
         ("a[1..3]", "a[0] = x;", "a[0]", copy("a[1..3]"), "for x in copy(a[1..3]) { a[0] = x; }"),
+        ("a", "a[0] = x;", "a[0]", index("a"), "for i in 0..len(a) { a[0] = a[i]; }"),
+        ("a", "swap(edit a, 0, x);", "a", index("a"), "for i in 0..len(a) { swap(edit a, 0, a[i]); }"),
+        // A plain array has no `copy`.
+        ("a", "a = [x, x, x];", "a", "store `a` in a `let` before the loop, and loop over that".to_string(), "let all = a; for x in all { a = [x, x, x]; }"),
+        ("xs", "swap(edit xs, 0, x);", "xs", USE_INDEX.to_string(), "for i in 0..len(xs) { swap(edit xs, 0, xs[i]); }"),
+        ("xs", "zero(edit xs[0..1]);", "xs[0..1]", USE_INDEX.to_string(), "for i in 0..len(xs) { zero(edit xs[0..1]); }"),
+        ("xs", "zero(edit xs);", "xs", USE_INDEX.to_string(), "for i in 0..len(xs) { zero(edit xs); }"),
         // Three steps and more.
         ("bags[0].rows", "push(edit bags[0].rows, make_user());", "bags[0].rows", index("bags[0].rows"), "for i in 0..len(bags[0].rows) { push(edit bags[0].rows, make_user()); }"),
         ("bags[0].rows", "bags[0].rows[0].age = 1;", "bags[0].rows[0].age", index("bags[0].rows"), "for i in 0..len(bags[0].rows) { bags[0].rows[0].age = 1; }"),
@@ -2212,12 +2214,15 @@ fn the_name_of_an_element_only_looks() {
 #[test]
 fn list_part_cannot_be_edited() {
     let program = |line: &str| lists(&format!("  var a = [1, 2, 3];\n  {line}"));
-    for (wrong, part, what, right) in [
-        ("let k = grow(edit xs[0..2]);", "xs[0..2]", "a list", "var part = copy(xs[0..2]); let k = grow(edit part);"),
-        ("let k = grow(edit a[0..2]);", "a[0..2]", "an array", "var part = copy(a[0..2]); let k = grow(edit part);"),
-        ("push(edit b.sizes[0..n], 1);", "b.sizes[0..n]", "a list", "var part = copy(b.sizes[0..n]); push(edit part, 1);"),
+    // The change of a copy does not reach the list, so the fix first names the way that does.
+    let keep = |part: &str| format!("if `grow` keeps the length, declare `edit xs: [Int]` in it. If not, store `copy({part})` in a `var` first, and pass that with `edit`");
+    let store = |part: &str| format!("store `copy({part})` in a `var` first, and pass that with `edit`");
+    for (wrong, part, what, fix, right) in [
+        ("let k = grow(edit xs[0..2]);", "xs[0..2]", "a list", keep("xs[0..2]"), "var part = copy(xs[0..2]); let k = grow(edit part);"),
+        ("let k = grow(edit a[0..2]);", "a[0..2]", "an array", keep("a[0..2]"), "var part = copy(a[0..2]); let k = grow(edit part);"),
+        ("push(edit b.sizes[0..n], 1);", "b.sizes[0..n]", "a list", store("b.sizes[0..n]"), "var part = copy(b.sizes[0..n]); push(edit part, 1);"),
     ] {
-        one(&program(wrong), "C021", 3, &format!("`{part}` is a part of {what}, so it cannot change"), &format!("store `copy({part})` in a `var` first, and pass that with `edit`"));
+        one(&program(wrong), "C021", 3, &format!("`{part}` is a part of {what}, so its length cannot change"), &fix);
         ok(&program(right));
     }
     one(&program("push(xs[0..2], 1);"), "C021", 3, "`push` changes `xs[0..2]`", "store `copy(xs[0..2])` in a `var` first, and pass that with `edit`");
@@ -2255,12 +2260,11 @@ fn a_change_ends_a_part_of_a_list() {
     }
 }
 
-/// C003, rows F2 and F6: an array is not a list, and its part is. Each fix keeps the
-/// position in mind: only a copy can be kept.
+/// C003, row F2: an array is not a list, and its part is. Each fix keeps the position in
+/// mind: only a copy can be kept.
 #[test]
-fn array_in_a_loop() {
+fn array_for_a_list() {
     let program = |line: &str| lists(&format!("  let board = [1, 2, 3]; let ws = [make(), make()];\n  {line}")) + "fn fixed() -> [Int; 3] {\n  return [1, 2, 3];\n}\n";
-    one(&program("for x in board { }"), "C003", 3, "`for` goes over a list, a text or a range such as `0..10`, not over `[Int; 3]`", "write `board[0..len(board)]`");
     let expected = "expected `List<Int>`, found `[Int; 3]`";
     let stored = "write `let items = fixed();` before it, and `items[0..len(items)]` here";
     for (wrong, message, fix, right) in [
@@ -2324,17 +2328,251 @@ fn struct_contains_itself_through_a_list() {
     ok("struct Node {\n  next: List<Int>,\n}\nstruct Tree {\n  nodes: List<Node>,\n}\nfn add(edit t: Tree, parent: Int) {\n  push(edit t.nodes, Node { next: list [] });\n  push(edit t.nodes[parent].next, len(t.nodes) - 1);\n}\n");
 }
 
-/// The forms of later tasks have a clear message, and no other report hides it.
+/// Functions with a run, for the tests of this part.
+const RUN_TOOLS: &str = "\
+fn two(edit a: [Int], edit b: [Int]) {
+  a[0] = b[0];
+}
+fn replace<T>(edit x: T, take next: T) {
+  x = take next;
+}
+fn add_word(edit all: List<Text>) {
+  push(edit all, make());
+}
+fn turn<T>(edit items: [T]) {
+  for i in 0..len(items) / 2 {
+    swap(edit items, i, len(items) - 1 - i);
+  }
+}
+";
+
+fn run_program(text: &str) -> String {
+    format!("{text}{TYPES}{LIST_TOOLS}{RUN_TOOLS}")
+}
+
+/// O9: the elements of a run can change, and its length cannot.
 #[test]
-fn later_forms_of_lists_are_refused() {
-    for (wrong, message) in [
-        ("let v = list [0; 5];", "this version of Vet cannot repeat a value in a list yet"),
-        ("swap(edit xs, 0, 1);", "this version of Vet has no function `swap` yet"),
+fn fixed_length() {
+    let program = |line: &str| run_program(&format!("fn f(edit items: [Int], n: Int) -> Int {{\n  {line}\n  return n;\n}}\n"));
+    let list = "declare `edit items: List<Int>`";
+    let one_of = |callee: &str, param: &str| format!("if `{callee}` keeps the length, declare `edit {param}: [Int]` in it. If not, declare `edit items: List<Int>`");
+    for (wrong, fix) in [
+        ("push(edit items, 1);", list.to_string()),
+        ("let k = pop(edit items);", list.to_string()),
+        ("insert(edit items, 0, 1);", list.to_string()),
+        ("let k = remove(edit items, 0);", list.to_string()),
+        ("items = list [1];", "change its elements, such as `items[0]`, or declare `edit items: List<Int>`".to_string()),
+        ("let k = grow(edit items);", one_of("grow", "xs")),
+        ("replace(edit items, list [1]);", list.to_string()),
+        ("if n > 0 { let k = 1 + grow(edit items); }", one_of("grow", "xs")),
     ] {
-        let text = lists(&format!("  {wrong}"));
-        let r = parse(&Source::new("t.vet", &text)).err().unwrap_or_else(|| check(&text));
-        assert_eq!((r[0].code, r[0].message.as_str()), ("C001", message), "{wrong}");
+        one(&program(wrong), "C021", 2, "`items` has a fixed length here", &fix);
+        let right = wrong.to_string();
+        ok(&run_program(&format!("fn f(edit items: List<Int>, n: Int) -> Int {{\n  {right}\n  return n;\n}}\n")));
     }
+    // Without `edit`, the report is the usual one, and its fix leads to the one above.
+    one(&program("push(items, 1);"), "C021", 2, "`push` changes `items`", "write `edit items`");
+    one(&program("let k = eat_list(take items);"), "C021", 2, "`items` belongs to the caller", "write `copy(items)`");
+    one(&program("let k = eat_list(items);"), "C016", 2, &is_owned("items"), "write `copy(items)`");
+    for right in [
+        "items[0] = 1; items[n] = items[n] + 1; set(edit items[1], 2);",
+        "zero(edit items); zero(edit items[0..n]); swap(edit items, 0, n); turn(edit items[1..len(items)]);",
+        "let k = count(items) + count(items[0..1]) + len(items); let part = copy(items); let j = eat_list(copy(items));",
+        "for x in items { let k = x; } for x in items[0..n] { let k = x; }",
+        "replace(edit items[0], 4); if items == list [1] { return items[0]; }",
+    ] {
+        ok(&program(right));
+    }
+    // Elements that own memory, also in a list of lists: only the outer length is fixed.
+    let nested = |line: &str| run_program(&format!("fn f(edit items: [List<Int>], edit us: [User]) {{\n  {line}\n}}\n"));
+    ok(&nested("push(edit items[0], 1); items[1] = list [2]; us[0] = make_user(); rename(edit us[0].name, 2); zero(edit items[0][0..1]);"));
+    one(&nested("let u = us[0];"), "C016", 2, &is_owned("us[0]"), "write `copy(us[0])`");
+    // A generic run.
+    one(&run_program("fn f<T>(edit items: [T], take x: T) {\n  push(edit items, take x);\n}\n"), "C021", 2, "`items` has a fixed length here", "declare `edit items: List<T>`");
+}
+
+/// The type `[T]` stands only directly behind an `edit` parameter.
+#[test]
+fn run_only_for_edit() {
+    let run = |elem: &str| format!("`[{elem}]` has no length, so only an `edit` parameter can have this type");
+    let want = |elem: &str| format!("write `List<{elem}>`");
+    for (wrong, elem) in [
+        ("fn f(read v: [Int]) {\n}\n", "Int"),
+        ("fn f(v: [Int]) {\n}\n", "Int"),
+        ("fn f(take v: [Text]) {\n}\n", "Text"),
+        ("fn f() -> [Int] {\n}\n", "Int"),
+        ("struct S {\n  v: [Int],\n}\n", "Int"),
+        ("enum S {\n  A { v: [List<Int>] },\n}\n", "List<Int>"),
+        ("fn f(edit v: List<[Int]>) {\n}\n", "Int"),
+        ("fn f(edit v: [[Int]]) {\n}\n", "Int"),
+        ("fn f(edit v: [[Int]; 3]) {\n}\n", "Int"),
+        ("fn f<T>(edit v: Option<[T]>) {\n}\n", "T"),
+        ("fn f() {\n  let v = list<[Int]> [];\n}\n", "Int"),
+    ] {
+        let r = parse(&Source::new("t.vet", wrong)).err().unwrap_or_default();
+        assert_eq!(r.iter().map(|r| (r.code, r.message.clone(), r.fix.clone())).collect::<Vec<_>>(), [("C001", run(elem), Some(want(elem)))], "{wrong}");
+    }
+    ok("fn f(edit v: [Int], edit w: [List<Text>], edit x: [[Int; 3]]) {\n}\n");
+    // A length must be a number.
+    for (wrong, fix) in [
+        ("fn f(edit v: [Int; n]) {\n}\n", "write `[Int]` for any length"),
+        ("fn f(v: [Int; N]) {\n}\n", "write `List<Int>` for any length"),
+        ("fn f(n: Int) {\n  let v = [0; n];\n}\n", "write `list [0; n]`"),
+        ("fn f(n: Int) {\n  let v = [n + 1; n * 2 + 1];\n}\n", "write `list [n + 1; n * 2 + 1]`"),
+        ("fn f(n: Int) {\n  let v = [0; len(a[0..2])];\n}\n", "write `list [0; len(a[0..2])]`"),
+    ] {
+        assert_eq!(first(wrong), ("C001", fix.to_string()), "{wrong}");
+    }
+}
+
+/// What can go to a run, and the words for what cannot.
+#[test]
+fn arguments_for_a_run() {
+    let program = |line: &str| run_program(&format!("fn f(n: Int, a0: [Int; 3], take c0: List<List<Int>>, take b0: Bag) {{\n  var a = a0; var c = take c0; var b = take b0; var xs = list [1]; var ts = [make(), make()]; var t = make(); let k0 = list [1];\n  {line}\n}}\n"));
+    for right in [
+        "zero(edit a); zero(edit a[0..2]); zero(edit xs); zero(edit xs[n..len(xs)]); zero(edit c[0]); zero(edit c[n][0..1]); zero(edit b.sizes); zero(edit b.sizes[0..n]);",
+        "turn(edit a); turn(edit ts); turn(edit ts[0..1]); turn(edit c); turn(edit c[0]); turn(edit b.rows); turn(edit xs[0..1]);",
+        "swap(edit a, 0, n); swap(edit ts, 0, 1); swap(edit c, n, n); swap(edit c[0], 0, 1); swap(edit xs[0..n], 0, 1); swap(edit b.rows, 0, len(b.rows) - 1);",
+        "zero(edit xs[xs[0]..len(xs)]); swap(edit xs, xs[0], count(xs)); two(edit xs, edit a); two(edit b.sizes, edit c[0]);",
+    ] {
+        ok(&program(right));
+    }
+    for (wrong, code, message, fix) in [
+        ("zero(xs);", "C021", "`zero` changes `xs`", "write `edit xs`"),
+        ("zero(a[0..2]);", "C021", "`zero` changes `a[0..2]`", "write `edit a[0..2]`"),
+        ("swap(xs, 0, 1);", "C021", "`swap` changes `xs`", "write `edit xs`"),
+        ("swap(a[0..n], 0, 1);", "C021", "`swap` changes `a[0..n]`", "write `edit a[0..n]`"),
+        ("zero(edit k0);", "C009", "`k0` is declared with `let`, so it cannot change", "write `var k0` on line 2"),
+        ("zero(edit k0[0..1]);", "C009", "`k0` is declared with `let`, so it cannot change", "write `var k0` on line 2"),
+        ("zero(edit a0[0..1]);", "C009", "`a0` is a parameter, so it cannot change", "declare `edit a0: [Int; 3]` to change it for the caller, or copy it first: `var new_a0 = a0;`"),
+        ("swap(edit k0, 0, 0);", "C009", "`k0` is declared with `let`, so it cannot change", "write `var k0` on line 2"),
+        ("zero(edit ts);", "C003", "expected `[Int]`, found `[Text; 2]`", ""),
+        ("zero(edit c);", "C003", "expected `[Int]`, found `List<List<Int>>`", ""),
+        ("zero(edit c[0..1]);", "C003", "expected `[Int]`, found `List<List<Int>>`", ""),
+        ("zero(edit t);", "C003", "expected `[Int]`, found `Text`", ""),
+        ("turn(edit t);", "C003", "expected `[T]`, found `Text`", ""),
+        ("zero(edit t[0..1]);", "C021", "`t[0..1]` is a part of a text, so it cannot change", "store `copy(t[0..1])` in a `var` first, and pass that with `edit`"),
+        ("append(edit t[0..1], t);", "C021", "`t[0..1]` is a part of a text, so it cannot change", "store `copy(t[0..1])` in a `var` first, and pass that with `edit`"),
+        ("swap(edit t, 0, 1);", "C003", "`swap` takes a list or an array, not `Text`", ""),
+        ("swap(edit xs, 0);", "C003", "`swap` takes 3 arguments, found 2", "write `swap(edit items, i, j)`"),
+        ("swap(edit xs[0], edit xs[n + 1]);", "C003", "`swap` takes 3 arguments, found 2", "write `swap(edit xs, 0, n + 1)`"),
+        ("swap(edit xs, 0, true);", "C003", "expected `Int`, found `Bool`", ""),
+        ("let k = swap(edit xs, 0, 1);", "C003", "this gives no value, because the function has no result type", ""),
+    ] {
+        let r = parse(&Source::new("t.vet", &program(wrong))).err().unwrap_or_else(|| check(&program(wrong)));
+        assert_eq!(r.first().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))), Some((code, message, fix)), "{wrong}: {r:#?}");
+    }
+}
+
+/// O8: two parts of one list always count as the same bytes.
+#[test]
+fn two_parts_overlap() {
+    let program = |line: &str| lists(&format!("  var a = [1, 2, 3];\n  {line}")) + RUN_TOOLS;
+    let both = |of: &str| format!("pass `edit {of}` once, and tell the function where the parts are");
+    for (wrong, message, fix) in [
+        ("two(edit xs[0..2], edit xs[2..4]);", "`edit xs[2..4]` and `edit xs[0..2]` overlap in this call", both("xs")),
+        ("two(edit a[0..1], edit a[1..3]);", "`edit a[1..3]` and `edit a[0..1]` overlap in this call", both("a")),
+        ("two(edit b.sizes[0..n], edit b.sizes);", "`edit b.sizes` and `edit b.sizes[0..n]` overlap in this call", "pass `edit b.sizes` once".to_string()),
+        ("two(edit xs, edit xs);", "`edit xs` and `edit xs` overlap in this call", "use two different variables".to_string()),
+        ("replace(edit us[0], edit us[1]);", "`edit us[1]` and `edit us[0]` overlap in this call", "pass `edit us` and both indexes, or use `swap(edit us, 0, 1)`".to_string()),
+        ("trade(edit xs[0], edit xs[n]);", "`edit xs[n]` and `edit xs[0]` overlap in this call", "pass `edit xs` and both indexes".to_string()),
+    ] {
+        // The second parameter of `replace` is no `edit`, so this row has another function.
+        let text = program(&wrong.replace("replace(", "exchange(")) + "fn exchange<T>(edit x: T, edit y: T) {\n}\n";
+        one(&text, "C018", 3, message, &fix);
+    }
+    // A look at the list next to its change.
+    let cut = "fn cut_by(edit items: [Int], read by: List<Int>) {\n}\n";
+    one(&(program("cut_by(edit xs[0..1], xs[1..2]);") + cut), "C018", 3, "`edit xs[0..1]` and `xs[1..2]` overlap in this call", "store `copy(xs[1..2])` in a `let` first");
+    one(&(program("cut_by(edit xs[0..1], xs);") + cut), "C018", 3, "`edit xs[0..1]` and `xs` overlap in this call", "store `copy(xs)` in a `let` first");
+}
+
+/// O8.3: the ends are read first, and the list must stay where it is.
+#[test]
+fn bounds_of_an_edited_part_change_the_list() {
+    let program = |line: &str| lists(&format!("  var a = [1, 2, 3];\n  {line}")) + "fn first_of(edit a: [Int]) -> Int {\n  return a[0];\n}\nfn fill(edit items: [Int], n: Int) {\n  items[0] = n;\n}\n";
+    // The whole list is lent only after the other arguments.
+    ok(&program("fill(edit xs, grow(edit xs)); swap(edit xs, 0, grow(edit xs));"));
+    for (wrong, message, right) in [
+        ("zero(edit xs[0..grow(edit xs)]);", "`edit xs` and `xs` overlap in this part", "let k = grow(edit xs); zero(edit xs[0..k]);"),
+        ("zero(edit xs[remove(edit xs, 0)..1]);", "`edit xs` and `xs` overlap in this part", "let k = remove(edit xs, 0); zero(edit xs[k..1]);"),
+        ("zero(edit a[0..first_of(edit a)]);", "`edit a` and `a` overlap in this part", "let k = first_of(edit a); zero(edit a[0..k]);"),
+        ("fill(edit xs[0..1], grow(edit xs));", "`edit xs` and `edit xs[0..1]` overlap in this call", "let k = grow(edit xs); fill(edit xs[0..1], k);"),
+        ("swap(edit xs[0..1], 0, grow(edit xs));", "`edit xs` and `edit xs[0..1]` overlap in this call", "let k = grow(edit xs); swap(edit xs[0..1], 0, k);"),
+        ("swap(edit xs, 0, eat_list(take xs));", "`take xs` and `edit xs` overlap in this call", "let k = eat_list(copy(xs)); swap(edit xs, 0, k);"),
+    ] {
+        let r = check(&program(wrong));
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str())).collect::<Vec<_>>(), [("C018", message)], "{wrong}");
+        if !wrong.contains("take") {
+            assert_eq!(r[0].fix.as_deref(), Some(LET_FIRST), "{wrong}");
+        }
+        ok(&program(right));
+    }
+}
+
+/// O2: `list [x; n]` copies a plain value. An owned one gets a loop, which the fix names with
+/// the type and a free name.
+#[test]
+fn repeat_of_an_owned_value() {
+    let message = "an owned value cannot be repeated";
+    for (wrong, fix, right) in [
+        ("let v = list [make(); 3];", "write `var items = list<Text> [];` and `for i in 0..3 { push(edit items, make()); }` before it, and use `items`", "var items = list<Text> []; for i in 0..3 { push(edit items, make()); }"),
+        ("ss = list [\"a\"; n + 1];", "write `var items = list<Text> [];` and `for i in 0..n + 1 { push(edit items, \"a\"); }` before it, and use `items`", "var items = list<Text> []; for i in 0..n + 1 { push(edit items, \"a\"); } ss = take items;"),
+        ("let v = list [ss[0]; n];", "write `var items = list<Text> [];` and `for i in 0..n { push(edit items, copy(ss[0])); }` before it, and use `items`", "var items = list<Text> []; for i in 0..n { push(edit items, copy(ss[0])); }"),
+        ("let t = make(); let v = list [take t; n];", "write `var items = list<Text> [];` and `for i in 0..n { push(edit items, copy(t)); }` before it, and use `items`", "let t = make(); var items = list<Text> []; for i in 0..n { push(edit items, copy(t)); }"),
+        ("let items = 1; let v = list [list [0; n]; n];", "write `var x = list<List<Int>> [];` and `for i in 0..n { push(edit x, list [0; n]); }` before it, and use `x`", "let items = 1; var x = list<List<Int>> []; for i in 0..n { push(edit x, list [0; n]); }"),
+    ] {
+        one(&lists(&format!("  {wrong}")), "C003", 2, message, fix);
+        ok(&lists(&format!("  {right}")));
+    }
+    for right in ["let v = list [0; n]; let w = list<Int> [n; len(v)]; xs = list [1; 0];", "let v = list [[0; 3]; n]; let k = count(list [2; n]);", "for x in list [n; 3] { }", "var g = list [Option.Some { value: 1 }; n]; g[0] = Option.None;"] {
+        ok(&lists(&format!("  {right}")));
+    }
+    one(&lists("  let v = list [0; true];"), "C003", 2, "expected `Int`, found `Bool`", "");
+    one(&lists("  xs = list [true; n];"), "C003", 2, "expected `List<Int>`, found `List<Bool>`", "");
+    one("fn f<T>(read x: T, n: Int) -> List<T> {\n  return list [x; n];\n}\n", "C003", 2, message, "write `var items = list<T> [];` and `for i in 0..n { push(edit items, copy(x)); }` before it, and use `items`");
+}
+
+/// What an agent writes for these forms from Rust, Python, Go and C++. The last column
+/// follows the fix, and it compiles.
+#[test]
+fn runs_from_other_languages() {
+    let mut wrong_fixes = vec![];
+    for (wrong, code, fix, right) in [
+        ("zero(&mut xs[0..n]);", "C001", "write `edit xs[0..n]`", "zero(edit xs[0..n]);"),
+        ("zero(&mut xs);", "C001", "write `edit xs`", "zero(edit xs);"),
+        ("zero(edit xs[..n]);", "C001", "write `xs[0..n]`", "zero(edit xs[0..n]);"),
+        ("zero(edit xs[1..]);", "C001", "write `xs[1..len(xs)]`", "zero(edit xs[1..len(xs)]);"),
+        ("zero(edit xs[..]);", "C001", "write `xs[0..len(xs)]`", "zero(edit xs[0..len(xs)]);"),
+        ("zero(edit xs[1:n]);", "C001", "write `xs[1..n]`", "zero(edit xs[1..n]);"),
+        ("xs.swap(0, n);", "C001", "write `swap(edit xs, 0, n)`", "swap(edit xs, 0, n);"),
+        ("b.rows.swap(0, 1);", "C001", "write `swap(edit b.rows, 0, 1)`", "swap(edit b.rows, 0, 1);"),
+        ("xs[0], xs[n + 1] = xs[n + 1], xs[0];", "C001", "write `swap(edit xs, 0, n + 1)`", "swap(edit xs, 0, n + 1);"),
+        ("b.rows[0], b.rows[1] = b.rows[1], b.rows[0];", "C001", "write `swap(edit b.rows, 0, 1)`", "swap(edit b.rows, 0, 1);"),
+        ("(xs[0], xs[1]) = (xs[1], xs[0]);", "C001", "write `swap(edit xs, 0, 1)`", "swap(edit xs, 0, 1);"),
+        ("xs[0], xs[1] = xs[1], xs[2];", "C001", "write one assignment for each, and store a value that is needed later in a `let` first", "let k = xs[2]; xs[0] = xs[1]; xs[1] = k;"),
+        ("swap(&mut xs[0], &mut xs[1]);", "C001", "write `edit xs[0]`", "swap(edit xs, 0, 1);"),
+        ("let part = edit xs[0..2];", "C021", "write `edit xs[0..2]` as an argument of a call, or change `xs` by its indexes", "zero(edit xs[0..2]);"),
+        ("var part = &mut xs[0..2];", "C001", "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`", "zero(edit xs[0..2]);"),
+        ("let v = vec![0; n];", "C001", "write `list [0; n]`", "let v = list [0; n];"),
+        ("let v = vec!(0; n);", "C001", "write `list [0; n]`", "let v = list [0; n];"),
+        ("let v = List [0; n];", "C001", "write `list [0; n]`", "let v = list [0; n];"),
+        ("let v = [0; n];", "C001", "write `list [0; n]`", "let v = list [0; n];"),
+        ("xs = [n; 4];", "C003", "write `list [n; 4]`", "xs = list [n; 4];"),
+        ("let k = count([0; 4]);", "C003", "write `list [0; 4]`", "let k = count(list [0; 4]);"),
+    ] {
+        let got = first(&lists(&format!("  {wrong}")));
+        if got != (code, fix.to_string()) {
+            wrong_fixes.push(format!("{wrong}\n   got {got:?}\n  want {:?}", (code, fix)));
+        }
+        let r = first(&lists(&format!("  {right}")));
+        if !r.0.is_empty() {
+            wrong_fixes.push(format!("the right form `{right}` gives {r:?}"));
+        }
+    }
+    assert!(wrong_fixes.is_empty(), "{}", wrong_fixes.join("\n"));
+    assert_eq!(first("fn f(items: &mut [Int]) {\n  items[0] = 1;\n}\n"), ("C001", "write `edit items: [Int]`".to_string()));
+    assert_eq!(first("fn f(items: &[Int]) {\n}\n"), ("C001", "remove the `&`: Vet has no references, and a call never copies a text or a list".to_string()));
 }
 
 /// The words before the first argument of the functions that change a list.
@@ -5922,7 +6160,7 @@ impl Writer {
             let ty = Some(self.any_type()).filter(|ty| *ty != INT || hold == Hold::Edit).unwrap_or(TEXT);
             let hold = if is_plain(ty) && hold == Hold::Look { Hold::Own } else { hold };
             let word = match hold {
-                Hold::Edit => "edit ",
+                Hold::Edit | Hold::EditRun => "edit ",
                 _ if is_plain(ty) => "",
                 Hold::Look => "read ",
                 Hold::Own => "take ",

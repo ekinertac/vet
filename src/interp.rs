@@ -18,7 +18,8 @@
 // Constraints:
 // - Every expression leaves exactly one value on the value stack, also a call
 //   without a result (`Value::Unit`). `?` and `catch` rely on this. Only an `Edit`
-//   leaves the indexes of its place, because its value moves later, see `lend`.
+//   leaves the indexes of its place and the ends of its part, because its value moves
+//   later, see `lend`.
 // - Evaluation is left to right, see `typed.rs`.
 // - All steps are counted by `spend`. A statement, an operation and a loop round
 //   cost 1. A copy costs its `Value::size` divided by `COPY_PER_STEP` as well, and
@@ -36,7 +37,9 @@
 //   (rule O10 of `docs/plan-ownership.md`). The C output must do the same.
 // - The value of an `edit` argument moves into the slot of the parameter when the call
 //   starts, and back when it ends (`Loan`). Nothing reads the caller's place in between:
-//   the caller waits, and rule O8 refuses every other way to the value.
+//   the caller waits, and rule O8 refuses every other way to the value. For a run the whole
+//   list or array moves, and only covers less while the call runs. So each edited part costs
+//   the same, whatever the length is.
 // - `own.rs` decides where a value ends. A `take` and a `Free` leave `Value::Unit` in
 //   the slot, or in the field of the struct there, and nothing reads it again. The debug
 //   build checks both. A name of a pattern has a part of the value or of a clone of it; to
@@ -240,7 +243,7 @@ enum Task<'a> {
     Block(&'a [StmtId]),
     Drop,
     Store(LocalId),
-    /// The index of this step of the place is known: check its range.
+    /// The index of this step of the place is known, or both ends of the part: check the range.
     CheckStep(&'a Place, u32),
     /// The indexes and the value of an assignment are known.
     Assign(StmtId),
@@ -260,7 +263,7 @@ enum Task<'a> {
     /// Start the round of a `for` over a text with the character at byte `at`. The text
     /// stays the last value until the loop ends.
     NextChar { stmt: StmtId, at: u32 },
-    /// The same for a `for` over a list, with element `at`.
+    /// The same for a `for` over a list or an array, with element `at`.
     NextElement { stmt: StmtId, at: u32 },
     Match(StmtId),
     Return(StmtId),
@@ -292,8 +295,17 @@ struct Loan<'a> {
     /// The first slot of the caller, and the place in it.
     slots: usize,
     place: &'a Place,
-    /// The indexes of the place, from left to right.
+    /// The indexes of the place, from left to right, and then the ends of its part.
     indexes: Vec<usize>,
+    /// Only for a parameter that is a run.
+    run: Option<LentRun>,
+}
+
+/// How a run becomes the value of the caller again.
+struct LentRun {
+    is_array: bool,
+    /// For an edited part: what the value covered before. See `Items::narrow`.
+    before: Option<(u32, u32)>,
 }
 
 /// `Err` ends the run.
@@ -537,12 +549,23 @@ impl<'a> Machine<'a, '_> {
             }
             Task::CheckStep(place, n) => {
                 let step = &place.steps[n as usize];
-                let StepKind::Index(index) = step.kind else { unreachable!("only an index") };
                 let root = &self.func().locals[place.local as usize];
                 let before = n.checked_sub(1).map(|n| &place.steps[n as usize]);
                 let ty = before.map_or(root.ty, |s| s.ty);
                 let length = self.length(ty, || self.find_step(place, n as usize));
-                self.check_index(index, length, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span)))
+                match step.kind {
+                    StepKind::Index(index) => self.check_index(index, length, step.span, || before.map_or(root.name.clone(), |s| self.text(s.span))),
+                    StepKind::Part(from, to) => {
+                        let [start, end] = &self.values[self.values.len() - 2..] else { unreachable!("two ends") };
+                        let ends = [(from, start.clone()), (to, end.clone())];
+                        let what = if length.1.is_some() { "a list" } else { "an array" };
+                        let first = place.span.start;
+                        let base = before.map_or(Span { start: first, end: first + root.name.len() as u32 }, |s| s.span);
+                        self.range(step.span, base, (what, length.0, length.1), &ends)?;
+                        Ok(())
+                    }
+                    StepKind::Field(_) => unreachable!("a field has no check"),
+                }
             }
             Task::Assign(s) => {
                 let TStmtKind::Assign { place, frees, .. } = self.stmt(s) else { unreachable!("only an assignment") };
@@ -613,10 +636,10 @@ impl<'a> Machine<'a, '_> {
                 Ok(())
             }
             Task::NextElement { stmt, at } => {
-                let TStmtKind::ForEach { local, body, exit_frees, .. } = self.stmt(stmt) else { unreachable!("only a `for` over a list") };
+                let TStmtKind::ForEach { local, body, exit_frees, .. } = self.stmt(stmt) else { unreachable!("only a `for` over elements") };
                 let slot = self.slot(*local);
-                let Some(Value::List(items, _)) = self.values.last() else { unreachable!("the list of the loop is the last value") };
-                let Some(found) = items.as_slice().get(at as usize) else {
+                let Some(Value::List(..) | Value::Array(_)) = self.values.last() else { unreachable!("what the loop goes over is the last value") };
+                let Some(found) = self.values.last().and_then(|items| items.parts().get(at as usize)) else {
                     self.end_elements(stmt);
                     self.free(exit_frees);
                     return Ok(());
@@ -735,14 +758,14 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
-    /// The end of a loop over elements: the list, which is the last value, and the last
-    /// element would else be shared, and the next change would copy them.
+    /// The end of a loop over elements: the list or array, which is the last value, and the
+    /// last element would else be shared, and the next change would copy them.
     fn end_elements(&mut self, stmt: StmtId) {
         let TStmtKind::ForEach { local, .. } = self.stmt(stmt) else { unreachable!("only a `for` over a list") };
         let slot = self.slot(*local);
         self.slots[slot] = Value::Unit;
         let items = self.pop();
-        debug_assert!(matches!(items, Value::List(..)), "the list of the loop is the last value");
+        debug_assert!(matches!(items, Value::List(..) | Value::Array(_)), "what the loop goes over is the last value");
     }
 
     fn fits(&self, pat: &TPattern, ty: TyId, value: &Value) -> bool {
@@ -815,19 +838,27 @@ impl<'a> Machine<'a, '_> {
 
     // ------------------------------------------------------------ places
 
-    /// Pushes the indexes of a place, each checked before the next one is evaluated.
+    /// Pushes the indexes of a place, each checked before the next one is evaluated, and then
+    /// the ends of its part.
     fn eval_indexes(&mut self, place: &'a Place) {
         for (n, step) in place.steps.iter().enumerate().rev() {
-            if let StepKind::Index(index) = step.kind {
-                self.tasks.push(Task::CheckStep(place, n as u32));
-                self.tasks.push(Task::Eval(index));
+            match step.kind {
+                StepKind::Index(index) => {
+                    self.tasks.push(Task::CheckStep(place, n as u32));
+                    self.tasks.push(Task::Eval(index));
+                }
+                StepKind::Part(from, to) => {
+                    self.tasks.push(Task::CheckStep(place, n as u32));
+                    self.eval_all([from, to].into_iter());
+                }
+                StepKind::Field(_) => {}
             }
         }
     }
 
-    /// The indexes of this place, which are the last values.
+    /// The values of `eval_indexes` for this place, which are the last values.
     fn pop_indexes(&mut self, place: &Place) -> Vec<usize> {
-        let count = place.steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
+        let count: usize = place.steps.iter().map(|s| s.kind.values()).sum();
         self.pop_many(count).iter().map(position).collect()
     }
 
@@ -835,9 +866,9 @@ impl<'a> Machine<'a, '_> {
 
     /// Puts the values of the `edit` arguments among the last values, one for each argument.
     /// They leave the caller only now, so every other argument could still read them.
-    fn lend(&mut self, args: &'a [ExprId]) {
+    fn lend(&mut self, args: &'a [ExprId], params: &[Local]) -> Step {
         if args.iter().all(|a| !matches!(self.expr(*a).kind, TExprKind::Edit { .. })) {
-            return;
+            return Ok(());
         }
         let caller = self.frame().slots;
         let mut values = vec![];
@@ -849,10 +880,31 @@ impl<'a> Machine<'a, '_> {
             let indexes = self.pop_indexes(place);
             let value = std::mem::replace(part(&mut self.slots[caller + place.local as usize], place, &indexes), Value::Unit);
             debug_assert!(!matches!(value, Value::Unit), "`{}` has no value to edit", self.text(place.span));
+            let (value, run) = if params[i].hold == Hold::EditRun { self.lend_run(value, *a, place, &indexes)? } else { (value, None) };
             values.push(value);
-            self.loans.push(Loan { slot: self.slots.len() + i, slots: caller, place, indexes });
+            self.loans.push(Loan { slot: self.slots.len() + i, slots: caller, place, indexes, run });
         }
         self.values.extend(values.into_iter().rev());
+        Ok(())
+    }
+
+    /// The list or array at a place as the value of a run.
+    fn lend_run(&mut self, value: Value, edit: ExprId, place: &Place, indexes: &[usize]) -> Result<(Value, Option<LentRun>), Box<Outcome>> {
+        let (mut items, made, is_array) = match value {
+            Value::List(items, made) => (items, made, false),
+            Value::Array(all) => (Items::new(all), self.origin(self.expr(edit).span), true),
+            other => unreachable!("the checker allows only elements here: {other:?}"),
+        };
+        // Here and not at the first change, so an edited part costs the same if it is empty.
+        if items.is_shared() {
+            self.spend(items.as_slice().len() as u64 / COPY_PER_STEP)?;
+            items.change_elements();
+        }
+        let before = match (place.steps.last().map(|s| &s.kind), indexes) {
+            (Some(StepKind::Part(..)), [.., from, to]) => Some(items.narrow(*from, *to)),
+            _ => None,
+        };
+        Ok((Value::List(items, made), Some(LentRun { is_array, before })))
     }
 
     /// Gives the values of the `edit` parameters back. The slots of the call still exist.
@@ -860,6 +912,15 @@ impl<'a> Machine<'a, '_> {
         for loan in self.loans.split_off(frame.loans) {
             let value = std::mem::replace(&mut self.slots[loan.slot], Value::Unit);
             debug_assert!(!matches!(value, Value::Unit), "`{}` comes back without a value", self.text(loan.place.span));
+            let value = match (value, loan.run) {
+                (Value::List(mut items, made), Some(run)) => {
+                    if let Some(before) = run.before {
+                        items.widen(before);
+                    }
+                    if run.is_array { Value::Array(items.into_all()) } else { Value::List(items, made) }
+                }
+                (value, _) => value,
+            };
             *part(&mut self.slots[loan.slots + loan.place.local as usize], loan.place, &loan.indexes) = value;
         }
     }
@@ -892,7 +953,7 @@ impl<'a> Machine<'a, '_> {
         self.spend(f.locals.len() as u64 / COPY_PER_STEP)?;
         let loans = self.loans.len();
         if let Some(TExprKind::Call { args, .. }) = call.map(|e| &self.expr(e).kind) {
-            self.lend(args);
+            self.lend(args, &f.params)?;
         }
         let first = self.values.len() - f.params.len();
         if self.seen.is_some() {
@@ -1120,6 +1181,10 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Apply(id));
                 self.eval_all(fields.iter().map(|f| f.value));
             }
+            TExprKind::ListRepeat { elem, count } => {
+                self.tasks.push(Task::Apply(id));
+                self.eval_all([*elem, *count].into_iter());
+            }
             TExprKind::Repeat { elem: operand, .. } | TExprKind::Unary { operand, .. } => {
                 self.tasks.push(Task::Apply(id));
                 self.tasks.push(Task::Eval(*operand));
@@ -1191,6 +1256,17 @@ impl<'a> Machine<'a, '_> {
                 self.spend(elem.size() * *len as u64 / COPY_PER_STEP)?;
                 Value::Array(vec![elem; *len as usize])
             }
+            TExprKind::ListRepeat { count, .. } => {
+                let given = self.pop();
+                let Value::Int(n, _) = given else { unreachable!("a length is an Int") };
+                let elem = self.pop();
+                if n < 0 {
+                    let (values, made) = self.operands(&[(*count, given)]);
+                    return Err(self.bug("R009", format!("a list cannot have the length {n}"), e.span, values, made));
+                }
+                self.spend(elem.size().saturating_mul(n as u64) / COPY_PER_STEP)?;
+                Value::List(Items::new(vec![elem; n as usize]), origin)
+            }
             TExprKind::Struct { fields, .. } => Value::Struct(self.pop_fields(fields)),
             TExprKind::Variant { variant, fields, .. } => Value::Enum { variant: *variant, fields: self.pop_fields(fields) },
             TExprKind::Unary { op, operand } => match (op, self.pop()) {
@@ -1216,7 +1292,7 @@ impl<'a> Machine<'a, '_> {
                     match self.pop() {
                         Value::Text(text, made) => self.part_of_text(id, *base, &text, made, ends)?,
                         Value::List(items, made) => {
-                            let (from, to) = self.range(id, *base, ("a list", items.as_slice().len(), Some(made)), &ends)?;
+                            let (from, to) = self.range(e.span, self.expr(*base).span, ("a list", items.as_slice().len(), Some(made)), &ends)?;
                             Value::List(items.part(from, to), made)
                         }
                         other => unreachable!("the checker allows no part of this: {other:?}"),
@@ -1225,6 +1301,10 @@ impl<'a> Machine<'a, '_> {
             }
             TExprKind::Builtin { func: func @ (Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove), args } if self.p.list_elem(self.expr(args[0]).ty).is_some() => {
                 self.change_list(id, *func, args)?
+            }
+            TExprKind::Builtin { func: Builtin::Swap, args } => {
+                self.swap(id, args)?;
+                Value::Unit
             }
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
                 (Builtin::ByteAt, index) => {
@@ -1291,7 +1371,7 @@ impl<'a> Machine<'a, '_> {
     /// `text` and keeps its origin.
     fn part_of_text(&self, id: ExprId, base: ExprId, text: &Chars, made: Origin, ends: [(ExprId, Value); 2]) -> Result<Value, Box<Outcome>> {
         let all = text.as_str();
-        let (from, to) = self.range(id, base, ("a text", all.len(), None), &ends)?;
+        let (from, to) = self.range(self.expr(id).span, self.expr(base).span, ("a text", all.len(), None), &ends)?;
         for (n, end) in [from, to].into_iter().zip(ends) {
             if !all.is_char_boundary(n) {
                 let (values, origin) = (self.operands(std::slice::from_ref(&end)).0, end.1.origin());
@@ -1301,9 +1381,9 @@ impl<'a> Machine<'a, '_> {
         Ok(Value::Text(text.part(from, to), made))
     }
 
-    /// The ends of the part `id` of `base`, or R003. `of` has what `base` is and its length,
-    /// and for a list the place that gave it this length.
-    fn range(&self, id: ExprId, base: ExprId, of: (&str, usize, Option<Origin>), ends: &[(ExprId, Value); 2]) -> Result<(usize, usize), Box<Outcome>> {
+    /// The ends of the part at `at` of the value at `base`, or R003. `of` has what this value is
+    /// and its length, and for a list the place that gave it this length.
+    fn range(&self, at: Span, base: Span, of: (&str, usize, Option<Origin>), ends: &[(ExprId, Value); 2]) -> Result<(usize, usize), Box<Outcome>> {
         let (what, len, list) = of;
         let [(from, start), (to, end)] = [&ends[0], &ends[1]].map(|(_, v)| match v {
             Value::Int(n, made) => (*n, *made),
@@ -1313,11 +1393,11 @@ impl<'a> Machine<'a, '_> {
             return Ok((from as usize, to as usize));
         }
         let (mut values, _) = self.operands(ends);
-        self.add_length(&mut values, self.expr(base).span, len);
+        self.add_length(&mut values, base, len);
         // The end that is too large, or the start that is wrong or behind the end. As for
         // an index, a literal end shows itself, and the question is why the list is so short.
         let wrong = if to > len as i64 { list.filter(|_| self.is_literal(ends[1].0)).unwrap_or(end) } else { start };
-        Err(self.bug("R003", format!("part {from}..{to} is outside {what} of length {len}"), self.expr(id).span, values, Some(wrong)))
+        Err(self.bug("R003", format!("part {from}..{to} is outside {what} of length {len}"), at, values, Some(wrong)))
     }
 
     fn is_array(&self, id: ExprId) -> bool {
@@ -1331,7 +1411,7 @@ impl<'a> Machine<'a, '_> {
     fn part_of_array(&mut self, id: ExprId, base: ExprId, ends: [(ExprId, Value); 2]) -> Result<Value, Box<Outcome>> {
         let (in_slot, indexes) = self.path(base);
         let all = self.find(base, 0).parts();
-        let (from, to) = self.range(id, base, ("an array", all.len(), None), &ends)?;
+        let (from, to) = self.range(self.expr(id).span, self.expr(base).span, ("an array", all.len(), None), &ends)?;
         let found = &all[from..to];
         // As in `load`: the check comes before the copy.
         let cost = found.iter().map(Value::size).sum::<u64>() / COPY_PER_STEP;
@@ -1424,6 +1504,43 @@ impl<'a> Machine<'a, '_> {
         };
         *made = origin;
         Ok(result)
+    }
+
+    /// `swap`. The last values are as for `change_list`.
+    fn swap(&mut self, id: ExprId, args: &[ExprId]) -> Step {
+        let TExprKind::Edit { place, .. } = &self.expr(args[0]).kind else { unreachable!("the first argument is an `edit`") };
+        let given = self.pop_many(2);
+        let indexes = self.pop_indexes(place);
+        let slot = self.slot(place.local);
+        let target = part(&mut self.slots[slot], place, &indexes);
+        let (all, list, copied) = (target.parts().len(), target.origin(), if let Value::List(items, _) = target { items.is_shared() } else { false });
+        let (first, len) = match (place.steps.last().map(|s| &s.kind), &indexes[..]) {
+            (Some(StepKind::Part(..)), [.., from, to]) => (*from, to - from),
+            _ => (0, all),
+        };
+        let mut at = [0; 2];
+        for (n, index) in given.iter().enumerate() {
+            let Value::Int(i, chosen) = *index else { unreachable!("an index is an Int") };
+            if !(0..len as i64).contains(&i) {
+                let (mut values, _) = self.operands(&[(args[1], given[0].clone()), (args[2], given[1].clone())]);
+                self.add_length(&mut values, place.span, len);
+                // As native code, which looks only at the type.
+                let is_array = matches!(self.p.types[self.p.place_ty(&self.func().locals, place) as usize], Ty::Array { .. });
+                let what = if is_array { "an array" } else { "a list" };
+                let origin = list.filter(|_| self.is_literal(args[n + 1])).unwrap_or(chosen);
+                return Err(self.bug("R003", format!("index {i} is outside {what} of length {len}"), self.expr(id).span, values, Some(origin)));
+            }
+            at[n] = first + i as usize;
+        }
+        if copied {
+            self.spend(all as u64 / COPY_PER_STEP)?;
+        }
+        match part(&mut self.slots[slot], place, &indexes) {
+            Value::Array(items) => items.swap(at[0], at[1]),
+            Value::List(items, _) => items.change_elements().swap(at[0], at[1]),
+            other => unreachable!("the checker allows only elements here: {other:?}"),
+        }
+        Ok(())
     }
 
     /// Field values as evaluated, put into the order of the declaration.
@@ -1543,12 +1660,12 @@ impl<'a> Machine<'a, '_> {
         follow(self.p, id, &from, &mut self.values[first..].iter())
     }
 
-    /// The value before step `n` of a place. The index of that step is the last value, and
-    /// the ones of the steps before it are below.
+    /// The value before step `n` of a place. The index of that step, or both ends of the part,
+    /// are the last values, and the indexes of the steps before it are below.
     fn find_step(&self, place: &Place, n: usize) -> &Value {
         let steps = &place.steps[..n];
-        let count = steps.iter().filter(|s| matches!(s.kind, StepKind::Index(_))).count();
-        let mut indexes = self.values[self.values.len() - 1 - count..].iter();
+        let count: usize = place.steps[..=n].iter().map(|s| s.kind.values()).sum();
+        let mut indexes = self.values[self.values.len() - count..].iter();
         steps.iter().fold(&self.slots[self.slot(place.local)], |value, step| match step.kind {
             StepKind::Field(f) => &value.parts()[f as usize],
             _ => &value.parts()[position(indexes.next().expect("one for each index step"))],
@@ -1784,7 +1901,8 @@ fn position(index: &Value) -> usize {
     }
 }
 
-/// The part of the variable `root` that a place names.
+/// The part of the variable `root` that a place names. For an edited part `x[a..b]` it is the
+/// whole `x`.
 fn part<'v>(root: &'v mut Value, place: &Place, indexes: &[usize]) -> &'v mut Value {
     let mut indexes = indexes.iter();
     let mut target = root;
@@ -1792,7 +1910,8 @@ fn part<'v>(root: &'v mut Value, place: &Place, indexes: &[usize]) -> &'v mut Va
         target = match (&step.kind, target) {
             (StepKind::Field(f), Value::Struct(fields)) => &mut fields[*f as usize],
             (StepKind::Index(_), Value::Array(items)) => &mut items[*indexes.next().expect("one for each index step")],
-            (StepKind::Index(_), Value::List(items, _)) => &mut items.change()[*indexes.next().expect("one for each index step")],
+            (StepKind::Index(_), Value::List(items, _)) => &mut items.change_elements()[*indexes.next().expect("one for each index step")],
+            (StepKind::Part(..), whole) => return whole,
             (_, other) => unreachable!("the checker allows no such place: {other:?}"),
         };
     }

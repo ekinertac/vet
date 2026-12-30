@@ -725,6 +725,34 @@ VET_INLINE int64_t vet_at(int64_t index, int64_t len, const vet_text_site *site)
   return index;
 }
 
+// `swap` names the first index that is outside, and shows both.
+VET_STOP void vet_bug_swap(int64_t i, int64_t j, int64_t len, bool is_list, const vet_text_site *site) {
+  vet_bug_begin((vet_str){"error R003: index ", 18});
+  vet_err_int((uint64_t)i >= (uint64_t)len ? i : j);
+  if (is_list) vet_err(" is outside a list of length ", 29);
+  else vet_err(" is outside an array of length ", 31);
+  vet_err_int(len);
+  vet_err("\n", 1);
+  vet_err_str(site->at);
+  vet_err_line(site->from, i);
+  vet_err_line(site->to, j);
+  vet_err_line(site->len, len);
+  vet_bug_end(site->end);
+}
+
+VET_INLINE void vet_check_swap(int64_t i, int64_t j, int64_t len, bool is_list, const vet_text_site *site) {
+  if (VET_RARE((uint64_t)i >= (uint64_t)len || (uint64_t)j >= (uint64_t)len)) vet_bug_swap(i, j, len, is_list, site);
+}
+
+// The memory of `list [x; n]` for `n` elements of `size` bytes. Both sites are of the literal.
+static void *vet_alloc_list(int64_t n, size_t size, const vet_site *site, const vet_site *memory) {
+  if (VET_RARE(n < 0)) vet_bug_index(site, n);
+  if (n == 0) return vet_empty;
+  size_t bytes;
+  if (__builtin_mul_overflow((size_t)n, size, &bytes)) bytes = SIZE_MAX;
+  return vet_alloc(bytes, memory);
+}
+
 // Whether byte `at`, from 0 to the size, is in the middle of a character. Each byte that
 // is not the start of a character has the form 10xxxxxx.
 VET_INLINE bool vet_is_inside(vet_str t, int64_t at) {

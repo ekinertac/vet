@@ -210,6 +210,13 @@ fn lists() {
   let d = take state.out;
   let e = (take state).out;
   let f = join(take a)?;
+  let g = list [0; n + 1];
+  let h = list<[Int; 2]> [[0; 2]; len(a)];
+}
+
+fn sort(edit items: [Int], edit rows: [List<Int>], p: Int) {
+  sort(edit items[0..p], edit rows[p + 1..len(rows)], 0);
+  swap(edit items, p, p - 1);
 }
 
 fn characters(read word: Text) {
@@ -244,7 +251,10 @@ fn new_forms_are_canonical() {
     for (input, expected) in [
         ("list[1,2 ,]", "list [1, 2]"),
         ("list < Int > [ ]", "list<Int> []"),
-        ("Option < Int > . None", "Option<Int>.None"),
+        ("list[ 0 ;(n+1) ]", "list [0; n + 1]"),
+        ("list<Int>[(0);n]", "list<Int> [0; n]"),
+        ("g(edit  x[ 0 ..(n) ])", "g(edit x[0..n])"),
+        ("Option < Int > . None","Option<Int>.None"),
         ("Option<Int>.Some{value:1}", "Option<Int>.Some { value: 1 }"),
         ("x[ a .. (b + 1) ]", "x[a..b + 1]"),
         ("x[(a)..b.c]", "x[a..b.c]"),
@@ -403,6 +413,18 @@ fn f() {
     edit out,
     list [first_parameter, second_parameter, third_parameter, fourth_parameter_value, fifth],
   );
+}
+";
+    assert_fmt(input, expected);
+    // As an array with a repeated value, it does not break between the value and the number.
+    let input = "fn f() { let a = list [some_function(first_parameter, second_parameter, third_parameter_value); some_function_too(first)]; }";
+    let expected = "\
+fn f() {
+  let a = list [some_function(
+    first_parameter,
+    second_parameter,
+    third_parameter_value,
+  ); some_function_too(first)];
 }
 ";
     assert_fmt(input, expected);
@@ -612,8 +634,11 @@ fn random_expr(r: &mut Rng, depth: u32) -> String {
             let b = random_expr(r, depth - 1);
             format!("list [{a}, ({b})]")
         }
-        12 => format!("list<[Int; 2]> [{a}]"),
-        13 => format!("g(edit x.f[{a}], take y.f, edit x)"),
+        12 => match r.next(2) {
+            0 => format!("list<[Int; 2]> [{a}]"),
+            _ => format!("list [{a}; ({})]", random_expr(r, depth - 1)),
+        },
+        13 => format!("g(edit x.f[{a}], take y.f, edit x, edit x.g[{a}..y])"),
         14 => format!("g(edit x + ({a}), edit take x, edit edit(x))"),
         15 => format!("(Option<Int>.Some {{ value: {a} }})"),
         0..=4 => {

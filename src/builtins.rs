@@ -9,9 +9,9 @@
 // Constraints:
 // - C012 for `print`, `write` and `print_error` is found here and not in `rules.rs`, see
 //   `types.rs`.
-// - `append`, `push`, `pop`, `insert` and `remove` change their first argument, `push` and
-//   `insert` keep the value, and all other arguments are only looked at. `own.rs` checks the
-//   words with `Builtin::holds`.
+// - `append`, `push`, `pop`, `insert`, `remove` and `swap` change their first argument, `push`
+//   and `insert` keep the value, and all other arguments are only looked at. `own.rs` checks
+//   the words with `Builtin::holds`. Only `swap` takes a run, a part or an array there.
 // - `push` works on a list and on a text. The type of its first argument decides, also in
 //   the later stages.
 
@@ -22,8 +22,7 @@ use crate::lexer::Span;
 use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
 
-/// All reserved names, also of functions that this version does not have yet. So a
-/// program needs no other names when they come.
+/// All reserved names of functions, in the order in which a fix looks for a similar one.
 pub(crate) const FUNC_NAMES: [&str; 16] = [
     "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
 ];
@@ -34,7 +33,7 @@ const PRINTABLE: &str = "an `Int`, a `Float`, a `Bool` or a text";
 /// Name, function, result type, and what the argument can be, for messages. The
 /// results of `copy`, `pop` and `remove` follow from the argument, so their entries here are
 /// not used. `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 15] = [
+const TABLE: [(&str, Builtin, TyId, &str); 16] = [
     ("print", Builtin::Print(PrintTo::Line), UNIT, PRINTABLE),
     ("write", Builtin::Print(PrintTo::Part), UNIT, PRINTABLE),
     ("print_error", Builtin::Print(PrintTo::Error), UNIT, PRINTABLE),
@@ -50,9 +49,9 @@ const TABLE: [(&str, Builtin, TyId, &str); 15] = [
     ("insert", Builtin::Insert, UNIT, "a list first"),
     ("remove", Builtin::Remove, UNKNOWN, "a list first"),
     ("byte_at", Builtin::ByteAt, INT, "a text first"),
+    ("swap", Builtin::Swap, UNIT, "a list or an array"),
 ];
 
-/// `None` also for a reserved name whose function does not exist yet.
 pub(crate) fn builtin(name: &str) -> Option<Builtin> {
     TABLE.iter().find(|row| row.0 == name).map(|row| row.1)
 }
@@ -84,6 +83,7 @@ impl Checker<'_> {
                 Builtin::Insert => Some("write `insert(edit items, i, value)`".to_string()),
                 Builtin::Remove => Some("write `remove(edit items, i)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
+                Builtin::Swap => Some(format!("write `{}`", self.swap_of_elements(args).unwrap_or("swap(edit items, i, j)".to_string()))),
                 _ => None,
             };
             self.report("C003", format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len()), at, fix);
@@ -94,6 +94,17 @@ impl Checker<'_> {
         }
         if matches!(func, Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove) {
             return self.list_call(func, name, args, at);
+        }
+        if func == Builtin::Swap {
+            let (items, ty) = self.run_argument(args[0], None);
+            let [i, j] = [args[1], args[2]].map(|index| self.wanted(index, INT));
+            if ty == UNKNOWN || self.p.list_elem(ty).is_none() {
+                if ty != UNKNOWN {
+                    self.wrong_argument(name, takes, args[0], ty);
+                }
+                return self.hole(UNKNOWN, at, vec![items, i, j]);
+            }
+            return self.change_call(func, UNIT, args, vec![items, i, j], at);
         }
         if func == Builtin::ByteAt {
             let (text, ty) = self.value(args[0], Some(TEXT));
@@ -156,12 +167,25 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
-            Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt => unreachable!("they have their own functions"),
+            Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt | Builtin::Swap => unreachable!("they have their own functions"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
         }
         self.add(TExprKind::Builtin { func, args: vec![e] }, ret, at)
+    }
+
+    /// The right form of `swap(edit xs[i], edit xs[j])`, as in Rust and C++.
+    fn swap_of_elements(&self, args: &[typed::ExprId]) -> Option<String> {
+        let element = |arg: typed::ExprId| {
+            let ExprKind::Edit(x) = self.ast.exprs[arg as usize].kind else { return None };
+            let ExprKind::Index { base, index } = self.ast.exprs[x as usize].kind else { return None };
+            Some((self.source(base), self.source(index)))
+        };
+        let [a, b] = args else { return None };
+        let ((of, i), (other, j)) = (element(*a)?, element(*b)?);
+        // A call in the text of the list would run once and not two times.
+        (of == other && !of.contains('(')).then(|| format!("swap(edit {of}, {i}, {j})"))
     }
 
     fn append_call(&mut self, args: &[typed::ExprId], at: Span) -> typed::ExprId {
@@ -184,7 +208,7 @@ impl Checker<'_> {
     /// argument, checked.
     fn append_to_list(&mut self, args: &[typed::ExprId], list: typed::ExprId, ty: TyId, at: Span) -> typed::ExprId {
         let elem = self.p.list_elem(ty).expect("a list");
-        let is_list = matches!(self.ast.exprs[args[1] as usize].kind, ExprKind::List { .. });
+        let is_list = matches!(self.ast.exprs[args[1] as usize].kind, ExprKind::List { .. } | ExprKind::ListRepeat { .. });
         let (more, got) = self.value(args[1], Some(if is_list { ty } else { elem }));
         let to = self.source(args[0]);
         let to = if to.starts_with("edit ") { to } else { format!("edit {to}") };
@@ -308,7 +332,7 @@ impl Checker<'_> {
             "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. } | Ty::List { .. }),
             "byte_at" => *inner == TEXT,
             // The text inside a value that `match` took apart is no longer in the variable.
-            "push" | "pop" | "insert" | "remove" => false,
+            "push" | "pop" | "insert" | "remove" | "swap" => false,
             "to_text" => matches!(*inner, INT | FLOAT | BOOL),
             _ => matches!(*inner, INT | FLOAT | BOOL | TEXT),
         });

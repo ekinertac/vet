@@ -3475,11 +3475,12 @@ fn edit_a_whole_array_and_list_as_a_run() {
 fn plain_element_and_an_edited_part() {
     let out = runs(
         "run-order",
-        "fn note(edit log: List<Int>, n: Int) -> Int {\n  push(edit log, n);\n  return n;\n}\nfn two_runs(edit a: [Int], n: Int, edit b: [Int]) -> Int {\n  a[0] = n + b[0];\n  return len(a) * 10 + len(b);\n}\n",
+        "fn longer_list(edit xs: List<Int>) -> Int {\n  for i in 0..20 {\n    push(edit xs, len(xs) + 1);\n  }\n  return len(xs);\n}\nfn note(edit log: List<Int>, n: Int) -> Int {\n  push(edit log, n);\n  return n;\n}\nfn two_runs(edit a: [Int], n: Int, edit b: [Int]) -> Int {\n  a[0] = n + b[0];\n  return len(a) * 10 + len(b);\n}\n",
         "  var xs = ints(4);\n  print(first_and(edit xs[0..2], xs[0]));\n  show_ints(xs);\n  var a = [7, 8];\n  print(first_and(edit a, a[0] + a[1]));\n  print(a[0]);\n  var log = list<Int> [];\n  var ys = ints(5);\n  print(two_runs(edit xs[note(edit log, 1)..note(edit log, 3)], note(edit log, 5), edit ys[note(edit log, 2)..len(ys)]));\n  show_ints(log);\n  show_ints(xs);\n  \
-         var from = 1;\n  print(first_and(edit xs[from..up(edit from) + 1], from));\n  show_ints(xs);\n  var g = list [ints(3), ints(2)];\n  var i = 0;\n  print(first_and(edit g[i], up(edit i)));\n  show_ints(g[0]);",
+         var from = 1;\n  print(first_and(edit xs[from..up(edit from) + 1], from));\n  show_ints(xs);\n  var g = list [ints(3), ints(2)];\n  var i = 0;\n  print(first_and(edit g[i], up(edit i)));\n  show_ints(g[0]);\n  \
+         var zs = ints(1);\n  print(fill(edit zs, longer_list(edit zs)));\n  show_ints(zs);\n  swap(edit zs, 0, longer_list(edit zs) - 1);\n  show_ints(zs);",
     );
-    assert_eq!(out, "1\n0 2 3 4 \n15\n0\n23\n1 3 5 2 \n0 8 3 4 \n2\n0 0 3 4 \n1\n0 2 3 \n");
+    assert_eq!(out, "1\n0 2 3 4 \n15\n0\n23\n1 3 5 2 \n0 8 3 4 \n2\n0 0 3 4 \n1\n0 2 3 \n21\n21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 \n41 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 21 \n");
 }
 
 /// A bad part stops the program before the next argument and before any change.
@@ -3506,6 +3507,8 @@ fn an_edited_part_out_of_range() {
         ]
         .map(String::from),
     );
+    // Each case declares the effect.
+    let cases: Vec<String> = cases.iter().map(|c| format!("  print(0);\n{c}")).collect();
     let all = bugs("run-range", &format!("{LISTS}{VIEWS}{RUNS}"), &cases);
     for (i, what) in [(0, "a list"), (6, "an array")] {
         assert!(all[i].starts_with(&format!("error R003: part -1..3 is outside {what} of length 5\n")), "{}", all[i]);
@@ -3538,6 +3541,7 @@ fn swap_in_list_array_and_run() {
         "  var xs = ints(3);\n  swap(edit xs, 7, 1 / (len(xs) - 3));".to_string(),
         "  var xs = numbers();\n  swap(edit xs, 7, 0);".to_string(),
     ];
+    let cases = cases.map(|c| format!("  print(0);\n{c}"));
     let all = bugs("run-swap-range", &format!("{LISTS}{VIEWS}{RUNS}"), &cases);
     for (i, want) in [
         "R003: index 3 is outside a list of length 3\n",
@@ -3545,7 +3549,8 @@ fn swap_in_list_array_and_run() {
         "R003: index 5 is outside an array of length 5\n",
         "R003: index 0 is outside a list of length 0\n",
         "R003: index 9223372036854775807 is outside a list of length 3\n",
-        "R003: index 2 is outside an array of length 2\n",
+        // A part has the type of a list, also when it is a part of an array.
+        "R003: index 2 is outside a list of length 2\n",
         "R003: index 2 is outside a list of length 2\n",
         "R002: division by zero",
         "R003: index 7 is outside an array of length 5\n",
@@ -3654,7 +3659,7 @@ fn an_edited_part_costs_steps() {
 fn a_generic_function_with_a_run() {
     let out = runs(
         "run-generic",
-        "fn put<T>(edit items: [T], i: Int, take x: T) -> T {\n  let old_one = copy(items[i]);\n  items[i] = x;\n  return old_one;\n}\nfn turn_all<T>(edit items: [T]) {\n  for i in 0..len(items) / 2 {\n    swap(edit items, i, len(items) - 1 - i);\n  }\n}\nfn turn_two<T>(edit rows: List<[T; 2]>, edit more: [T; 3]) {\n  for i in 0..len(rows) {\n    turn_all(edit rows[i]);\n  }\n  turn_all(edit more[1..3]);\n  turn_all(edit rows);\n}\n",
+        "fn put<T>(edit items: [T], i: Int, take x: T) -> T {\n  let old_one = copy(items[i]);\n  items[i] = take x;\n  return old_one;\n}\nfn turn_all<T>(edit items: [T]) {\n  for i in 0..len(items) / 2 {\n    swap(edit items, i, len(items) - 1 - i);\n  }\n}\nfn turn_two<T>(edit pairs: List<[T; 2]>, edit more: [T; 3]) {\n  for i in 0..len(pairs) {\n    turn_all(edit pairs[i]);\n  }\n  turn_all(edit more[1..3]);\n  turn_all(edit pairs);\n}\n",
         "  var xs = ints(5);\n  print(put(edit xs[2..4], 1, 9));\n  turn_all(edit xs);\n  show_ints(xs);\n  var ts = texts();\n  print(put(edit ts, 0, \"a\"));\n  turn_all(edit ts[0..2]);\n  print(join(ts[0..3]));\n  var rs = [[to_text(1), to_text(2)], [to_text(3), to_text(4)]];\n  turn_all(edit rs);\n  print(join(rs[0][0..2]));\n  var pairs = list [[1, 2], [3, 4]];\n  var more = [5, 6, 7];\n  turn_two(edit pairs, edit more);\n  show_ints(pairs[0][0..2]);\n  show_ints(more[0..3]);",
     );
     assert_eq!(out, "4\n5 9 3 2 1 \n7\n8,a,9,\n3,4,\n4 3 \n5 7 6 \n");
@@ -3670,4 +3675,13 @@ fn contracts_with_a_run() {
     assert!(err.starts_with("error R012") && err.contains("  value     items = list [3]\n"), "{err}");
     let err = report("run-ensures", &code("  var a = [40, 50, 60];\n  print(halve(edit a[1..3]));"));
     assert!(err.starts_with("error R013") && err.contains("items"), "{err}");
+    // The values of `old(..)` from before the body.
+    let functions = "pub fn turn(edit items: [Text], n: Int)\n  ensures len(items) == old(len(items))\n  ensures items == old(copy(items))\n{\n  for i in 0..n {\n    swap(edit items, 0, len(items) - 1);\n  }\n}\npub fn drained(edit items: [Text]) -> Int\n  errors E\n  ensures items[0] != old(copy(items[0]))\n  ensures old(copy(items[0..1])) != items[0..1]\n{\n  items[0] = to_text(len(items) + 90);\n  if len(items) == 1 {\n    fail E.Stop { at: 1 };\n  }\n  return 0;\n}\n";
+    let code = |body: &str| format!("{TOOLS}{VIEWS}{LISTS}{functions}{}", main_with(body));
+    let body = "  var ws = words(3);\n  turn(edit ws, 2);\n  turn(edit ws[1..3], 4);\n  var ts = texts();\n  turn(edit ts, 0);\n  turn(edit ts[0..2], 2);\n  show_words(ws);\n  print(join(ts[0..3]));\n  print(drained(edit ts) catch {\n    E.Stop { at } => at,\n  });\n  print(drained(edit ws[1..2]) catch {\n    E.Stop { at } => at,\n  });\n  show_words(ws);";
+    assert_eq!(assert_same("run-old", &code(body)).0, "1 2 3 \n7,8,9,\n0\n1\n1 91 3 \n");
+    for (name, body) in [("run-old-list", "  print(0);\n  var ws = words(3);\n  turn(edit ws, 1);"), ("run-old-array", "  print(0);\n  var ts = texts();\n  turn(edit ts[1..3], 3);")] {
+        let err = report(name, &code(body));
+        assert!(err.starts_with("error R013") && err.contains(": items == old(copy(items))\n"), "{err}");
+    }
 }

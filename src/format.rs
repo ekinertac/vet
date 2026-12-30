@@ -339,6 +339,12 @@ impl<'a> Fmt<'a> {
         match &self.ast.types[t as usize].kind {
             TypeKind::Named { name, args } => self.with_types(name, args),
             TypeKind::Array { elem, len } => format!("[{}; {}]", self.ty(*elem), len),
+            TypeKind::Run(elem) => {
+                let mut out = String::from("[");
+                out.push_str(&self.ty(*elem));
+                out.push(']');
+                out
+            }
         }
     }
 
@@ -784,6 +790,10 @@ impl<'a> Fmt<'a> {
                     self.arm_gaps(*x, out);
                 }
             }
+            ExprKind::ListRepeat { value, count, .. } => {
+                self.arm_gaps(*value, out);
+                self.arm_gaps(*count, out);
+            }
             ExprKind::Part { base, from, to } => {
                 self.arm_gaps(*base, out);
                 self.arm_gaps(*from, out);
@@ -849,6 +859,14 @@ impl<'a> Fmt<'a> {
                     }
                     out.push_str(&self.flat(*x, false)?);
                 }
+                out.push(']');
+                out
+            }
+            ExprKind::ListRepeat { elem, value, count } => {
+                let mut out = self.list_head(*elem);
+                out.push_str(&self.flat(*value, false)?);
+                out.push_str("; ");
+                out.push_str(&self.flat(*count, false)?);
                 out.push(']');
                 out
             }
@@ -971,6 +989,19 @@ impl<'a> Fmt<'a> {
                     texts.push(self.render(*x, ind + 2, ind + 2, 1, false));
                 }
                 Self::broken(self.list_head(*elem), texts, "]", ind)
+            }
+            ExprKind::ListRepeat { elem, value, count } => {
+                // As `[value; 3]`: the line breaks inside the value, and then inside the number.
+                let mut after_value = 2;
+                if let Some(count) = self.flat(*count, false) {
+                    after_value = width(&count) + 3 + tail;
+                }
+                let mut out = self.list_head(*elem);
+                out.push_str(&self.render(*value, ind, col + width(&out), after_value, false));
+                out.push_str("; ");
+                out.push_str(&self.render(*count, ind, column_after(&out, col), tail + 1, false));
+                out.push(']');
+                out
             }
             ExprKind::Part { base, from, to } => {
                 // The base breaks first, if the ends then fit behind its last line.

@@ -29,7 +29,8 @@
 //   look: it is in no list here, because it owns nothing.
 // - A list of type N is an `LN`, and a look at one is a `V` with the pointer and the length.
 //   Both have `a` and `len`, so the code for an index is the same. A part of a list or an
-//   array is a `V` too, and so is what a loop over elements reads.
+//   array is a `V` too, and so is a run, the `[T]` of an `edit` parameter. Only through a run
+//   does code write to the elements. It owns nothing: the list or array of the caller does.
 // - All other owned types are arrays, structs and enums with one of these somewhere inside,
 //   laid out as the plain ones. A look is the place itself, which goes to a function as a
 //   pointer. `freeN` and `copyN` do the work for type N.
@@ -50,7 +51,7 @@
 //   cannot change in that case.
 // - Only this file and `Emitter::type_name` know how an owned type looks in C.
 
-use crate::emit_c::{sized, Emitter};
+use crate::emit_c::{sized, Emitter, NUMBER};
 use crate::lexer::Span;
 use crate::typed::*;
 
@@ -254,6 +255,42 @@ impl Emitter<'_> {
             self.line(&format!("{list}.len = {};", i + 1));
         }
         list
+    }
+
+    /// `list [x; n]`. `x` is plain, so nothing here can stop early after the memory is there.
+    pub(crate) fn repeated_list(&mut self, id: ExprId, elem: ExprId, count: ExprId) -> String {
+        let e = &self.p.exprs[id as usize];
+        let x = self.value_before(elem, &[count]);
+        let n = self.value(count);
+        let head = self.head("R009", format!("a list cannot have the length {NUMBER}"), e.span);
+        let (line, blame) = (self.operand_line(count), self.blame());
+        let (site, memory) = (self.site(&head, [&line, ""], &blame), self.memory_site(e.span));
+        let list = self.owned_temp(e.ty, &format!("{{.cap = {n}, .a = vet_alloc_list({n}, sizeof({}), {site}, {memory}), .len = {n}}}", self.type_name(self.p.exprs[elem as usize].ty)));
+        self.line(&format!("for (int64_t i = 0; i < {n}; i++) {list}.a[i] = {x};"));
+        list
+    }
+
+    /// The elements of a list or an array in the place `target` as an argument for a run.
+    pub(crate) fn run(&self, target: &str, ty: TyId) -> String {
+        let (elem, len) = self.elements(ty, target);
+        format!("(V{elem}){{{target}.a, {len}}}")
+    }
+
+    /// `swap`. `target` is the C place of the elements, of type `ty`, and `name` its source
+    /// text. As in `change_list`, the indexes are ready before the place is read.
+    pub(crate) fn swap(&mut self, id: ExprId, (target, ty, name): (&str, TyId, &str), i: ExprId, j: ExprId) {
+        let at = self.p.exprs[id as usize].span;
+        let first = self.value_before(i, &[j]);
+        let second = self.value(j);
+        let site = self.length_site(at, name, &[i, j]);
+        let (elem, len) = self.elements(ty, target);
+        // `a[a[0]]` reads its index from an element that changes here.
+        let first = self.temp(INT, &first);
+        let second = self.temp(INT, &second);
+        self.line(&format!("vet_check_swap({first}, {second}, {len}, {}, {site});", self.p.list_elem(ty).is_some()));
+        let kept = self.temp(elem, &format!("{target}.a[{first}]"));
+        self.line(&format!("{target}.a[{first}] = {target}.a[{second}];"));
+        self.line(&format!("{target}.a[{second}] = {kept};"));
     }
 
     /// `push`, `pop`, `insert` and `remove`. `list` is the place of the list, its type, the

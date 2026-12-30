@@ -632,6 +632,22 @@ fn list_forms() {
     assert_eq!(expr_dump("list<[Text; 2]> [a]"), "(list<[Text; 2]> a)");
     assert_eq!(expr_dump("list [list [1], list []][0]"), "(idx (list (list 1) (list)) 0)");
     assert_eq!(body_dump("if xs == list [P { a: 1 }] { }"), "(if (== xs (list (lit P (a 1)))) (then))");
+    assert_eq!(expr_dump("list [0; n + 1]"), "(listrepeat 0 (+ n 1))");
+    assert_eq!(expr_dump("list<Int> [0; 3]"), "(listrepeat<Int> 0 3)");
+    assert_eq!(expr_dump("list [list []; f(x)][0]"), "(idx (listrepeat (list) (call f x)) 0)");
+    assert_eq!(body_dump("if xs == list [P { a: 1 }; (R { n: 1 }).n] { }"), "(if (== xs (listrepeat (lit P (a 1)) (. (lit R (n 1)) n))) (then))");
+    for wrong in ["list [0; n; n]", "list [0; n, n]", "list [0; ]", "list [; n]", "list [0, 1; n]", "list [0; n,]"] {
+        assert_c001(&format!("fn f() {{ let a = {wrong}; }}"));
+    }
+}
+
+/// `[T]` stands only at an `edit` parameter, and `edit` can stand before a part.
+#[test]
+fn runs() {
+    assert_eq!(head_dump("fn f(edit a: [Int], edit b: [List<[Int; 3]>]) { }"), "(fn f ((edit a [Int]) (edit b [List<[Int; 3]>]))");
+    assert_eq!(body_dump("sort(edit xs[0..p]);"), "(call sort (edit (part xs 0 p)))");
+    assert_eq!(body_dump("sort(edit s.rows[i][p + 1..len(xs)], 1);"), "(call sort (edit (part (idx (. s rows) i) (+ p 1) (call len xs))) 1)");
+    assert_eq!(body_dump("swap(edit xs, i, j);"), "(call swap (edit xs) i j)");
 }
 
 #[test]
@@ -833,7 +849,7 @@ fn nothing_after_a_part() {
         ("fn f() { g(x[1..3].name); }", message, fix, "fn f() { g(x.name); }"),
         ("fn f() { g(x[1..3].len()); }", message, "write `len(x[1..3])`", "fn f() { g(len(x[1..3])); }"),
     ]);
-    let fix = "a part only looks at a value: build the new value and assign it to the whole variable";
+    let fix = "change its elements one by one, or build a new value and assign it to the whole variable";
     assert_fixes("C001", &[("fn f() { x[1..3] = y; }", "cannot assign to this expression", fix, "fn f() { x = y; }")]);
 }
 
@@ -1027,8 +1043,11 @@ fn forms_outside_this_grammar_are_c001() {
         "struct S<A,> { a: A }",
         "struct S<List<A>> { a: A }",
         "error E<T> { A { value: T } }",
-        "fn f(edit a: [Int]) { }",
-        "fn f() { let a = list [0; n]; }",
+        "fn f(take a: [Int]) { }",
+        "fn f(edit a: List<[Int]>) { }",
+        "fn f(edit a: []) { }",
+        "fn f(edit a: [Int;]) { }",
+        "fn f() { let a = list [0; n; 1]; }",
         "fn f(a: List<>) { }",
         "fn f(a: List<Int,>) { }",
         "fn f(a: List<Int) { }",
@@ -1054,7 +1073,8 @@ const NEW_FORMS: &str = "struct S { rows: List<List<Int>>, name: Option<Text> } 
     var a = list<Int> []; let b = list [1, 'c', '\\n', '\\'']; g(edit out, take key, take s.name, copy(b[1..n + 1])); \
     for c in key[0..2] { match c { 'a' => { } _ => { } } } \
     match key { \"let\\r\" => { return Option<Int>.Some { value: 1 }; } _ => { } } return Option.None; } \
-    pub fn g<K, V>(take k: K, read v: List<V>) -> Pair<K, V> requires len(v) > 0 { return g(take k, v); }";
+    pub fn g<K, V>(take k: K, read v: List<V>) -> Pair<K, V> requires len(v) > 0 { return g(take k, v); } \
+    fn h(edit v: [Int], n: Int) { h(edit v[0..n], 1); let z = list [0; n]; swap(edit v, n, 0); }";
 
 /// Every beginning of a program, and every program with one token removed or doubled:
 /// no panic, no endless loop, and each refusal has a report.

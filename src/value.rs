@@ -79,7 +79,8 @@ impl Chars {
 }
 
 /// The elements from `start` to `end` of a list, shared by all clones and parts. The value
-/// of a variable that owns its list always covers all of it.
+/// of a variable that owns its list always covers all of it. A run (`Hold::EditRun`) has the
+/// whole list of its caller for the time of a call, and can cover less.
 #[derive(Clone, Debug)]
 pub struct Items {
     all: Arc<Vec<Value>>,
@@ -110,11 +111,39 @@ impl Items {
         Items { all: self.all.clone(), start: place(from), end: place(to) }
     }
 
-    /// The elements, to change them. Copies the `Vec` first if a clone still shares it. Only
-    /// for the list of a variable, which covers all.
+    /// All elements, to change also how many there are. Copies the `Vec` first if a clone still
+    /// shares it. Only for the list of a variable, which covers all.
     pub fn change(&mut self) -> &mut Vec<Value> {
-        debug_assert!(self.end == TO_THE_END, "only an owner can change its elements");
+        debug_assert!(self.end == TO_THE_END, "only an owner can change the length");
         Arc::make_mut(&mut self.all)
+    }
+
+    /// The elements that this value covers, to change them, as `change` does.
+    pub fn change_elements(&mut self) -> &mut [Value] {
+        let all = Arc::make_mut(&mut self.all);
+        match self.end {
+            TO_THE_END => all,
+            end => &mut all[self.start as usize..end as usize],
+        }
+    }
+
+    /// Covers only the elements from `from` to `to` of those that it covers now, and returns
+    /// what `widen` needs. It can be the start of a run in another run.
+    pub fn narrow(&mut self, from: usize, to: usize) -> (u32, u32) {
+        let before = (self.start, self.end);
+        let part = self.part(from, to);
+        (self.start, self.end) = (part.start, part.end);
+        before
+    }
+
+    /// Covers again what it did before `narrow`.
+    pub fn widen(&mut self, before: (u32, u32)) {
+        (self.start, self.end) = before;
+    }
+
+    /// All elements, also those that this value does not cover.
+    pub fn into_all(self) -> Vec<Value> {
+        Arc::try_unwrap(self.all).unwrap_or_else(|shared| shared.to_vec())
     }
 
     /// Whether another value shares the elements, so that `change` copies them.
