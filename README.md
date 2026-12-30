@@ -1,6 +1,6 @@
 # Vet
 
-A small, strict programming language for AI agents. `vet check` runs every function with generated inputs and reports each bug it finds with the input, the place, the function to correct and a suggested fix. Programs compile to C and then to native code.
+A small, strict programming language for AI agents. `vet check` runs every function with generated inputs and reports each bug it finds with the input, the place, the function to correct and a suggested fix. Programs compile to C and then to native code. Website: [ekinertac.github.io/vet](https://ekinertac.github.io/vet/).
 
 ```text
 $ target/release/vet check programs/bugs/06_win_rate.vet
