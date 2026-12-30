@@ -195,7 +195,8 @@ fn a_difference_says_what_to_do() {
 
 #[test]
 fn check_accepts_the_program() {
-    let got = vet(root(), &["check", "compiler/lexer.vet"]);
+    // Without a cache, which would be a folder in the repository.
+    let got = vet_command(root(), &["check", "compiler/lexer.vet"]).env("VET_CACHE", "").output().expect("vet runs");
     let out = text(&got.stdout);
     assert!(out.ends_with(": no problems\n") && got.status.code() == Some(0), "{out}{}", text(&got.stderr));
     assert!(vet(root(), &["fmt", "--check", "compiler/lexer.vet"]).status.success(), "the layout is not the standard one");

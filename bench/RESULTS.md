@@ -141,3 +141,25 @@ How to read this:
 - The Rust program is one crate with one file for each module. Several crates could make Rust faster or slower. This is not measured.
 - The programs are generated: nine templates for functions, with random choices, extra statements and numbers. A real program has fewer equal shapes.
 - A quick program calculates more slowly. `vet run` needs 1.3 s for `fib` and 1.8 s for Mandelbrot from the first table with the sizes in the files, and `vet run --release` 0.6 s for each, with its build. For a long calculation, `--release` is faster in total.
+
+## Time of `vet check` after a change
+
+Measured on 2026-12-30 with `python3 bench/edit.py check`, on the same computer and with the same programs and changes as above. It is the time of the whole command, from its start to its end. `vet check` remembers the results of functions that did not change, and `no store` turns that off with an empty `VET_CACHE`. The numbers are the best and the median in milliseconds, of 10 runs for a body, a new line and nothing, and of 3 runs for the others.
+
+| Change | 1,141 lines | 10,164 lines | 100,694 lines |
+| --- | --- | --- | --- |
+| no store | 52 and 55 | 485 and 487 | 4,709 and 5,497 |
+| first check, with an empty store | 55 and 58 | 477 and 496 | 4,672 and 4,733 |
+| body of one function | 10 and 10 | 21 and 23 | 111 and 118 |
+| a new line | 10 and 10 | 20 and 21 | 110 and 122 |
+| signature | 39 and 44 | 227 and 232 | 2,184 and 2,222 |
+| struct | 45 and 47 | 392 and 419 | 3,727 and 3,764 |
+| nothing | 5 and 6 | 12 and 14 | 92 and 94 |
+
+How to read this:
+
+- The load average was between 5 and 18, because another task built programs at the same time. So the slow rows are not exact: a second run of `struct` with 10,164 lines gave a median of 484 ms, and one during a build 1,099 ms.
+- When nothing changed in the large program, about 79 of the 94 ms are reading, parsing, the type checks and printing. `vet check --examples-only` needs that time without any results.
+- `signature` and `struct` change a function and a type that a large part of the program uses, so these functions must run again. A changed comment inside a function also runs it and its users again.
+- The first check with an empty store costs about 30 ms more for the hashes and the index of the large program. That is less than the difference between two runs: the median of the processor time of 4 runs, in turns with the version before, was 37.7 s for both.
+- The generated programs have no examples. Examples run in every check, so a program with many slow examples gains less.

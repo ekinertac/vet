@@ -2,7 +2,11 @@
 # Time from a change in the source until the new program has printed its first line, for
 # Vet (`vet run`) and for Rust (`cargo run` with its incremental debug build).
 #
-# Called by: a person, with `python3 bench/edit.py [LINES...]`, default 300 1000 10000 100000.
+# With `check` as the first argument it measures a whole `vet check` after the same changes, with
+# the remembered results of the check before, and Rust has no part in it.
+#
+# Called by: a person, with `python3 bench/edit.py [check] [LINES...]`, default 300 1000 10000
+# 100000, for `check` without 300.
 # Depends on: `cargo` and `clang` in PATH, target/release/vet, and only the standard
 # library. RESULTS.md holds the numbers of the runs that count.
 #
@@ -628,7 +632,57 @@ def measure(program, kind, commands, env):
     return times
 
 
+def check(sizes):
+    """The time of a whole `vet check`, from its start to its end."""
+    print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}, milliseconds")
+    print(f"{'lines':>7} {'change':10}{'runs':>5}{'best':>7}{'median':>8}")
+    base = Path(tempfile.mkdtemp(prefix="vet-edit-"))
+    try:
+        for size in sizes:
+            folder = base / str(size)
+            program, cache = Program(size, folder), folder / "cache"
+            count, change = program.vet_file.read_text().count("\n"), program.change
+
+            def run(env):
+                start = time.perf_counter()
+                done = subprocess.run([VET, "check", "main.vet"], cwd=program.vet_file.parent, env={**os.environ, "VET_CACHE": env}, capture_output=True)
+                return (time.perf_counter() - start) * 1000, done
+
+            # In turns, because the two differ by less than the computer does in a minute.
+            whole = {"no store": [], "first": []}
+            for _ in range(3):
+                shutil.rmtree(cache, ignore_errors=True)
+                without, with_store = run(""), run(str(cache))
+                whole["no store"].append(without[0])
+                whole["first"].append(with_store[0])
+            for kind, times in whole.items():
+                print(f"{count:7} {kind:10}{len(times):5}{min(times):7.0f}{median(times):8.0f}", flush=True)
+            for kind in KINDS:
+                times = []
+                # These two run most functions again, which takes seconds in a large program.
+                for _ in range(4 if kind in ("signature", "struct") else 11):
+                    change.step += kind != "none"
+                    change.lines += kind == "line"
+                    change.params += kind == "signature"
+                    change.fields += kind == "struct"
+                    program.write("vet")
+                    seconds, done = run(str(cache))
+                    times.append(seconds)
+                # The first round only warms up. The last output is compared.
+                times = times[1:]
+                wanted = run("")[1]
+                if (done.returncode, done.stdout, done.stderr) != (wanted.returncode, wanted.stdout, wanted.stderr):
+                    sys.exit(f"{kind}: the output with remembered results differs")
+                print(f"{count:7} {kind:10}{len(times):5}{min(times):7.0f}{median(times):8.0f}", flush=True)
+            shutil.rmtree(folder)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}")
+
+
 def main():
+    if sys.argv[1:2] == ["check"]:
+        return check([int(a) for a in sys.argv[2:]] or [1000, 10000, 100000])
     sizes = [int(a) for a in sys.argv[1:]] or [300, 1000, 10000, 100000]
     print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}, {RUNS} runs of each kind")
     print(f"{'lines':>7} {'change':10}{'Vet best':>10}{'median':>9}{'Rust best':>12}{'median':>9}{'ratio':>8}")
