@@ -493,6 +493,28 @@ fn a_cut_character_at_the_end_of_the_memory() {
     }
 }
 
+/// Clang may believe that no length is over this limit, so no block may be larger.
+#[test]
+fn larger_blocks_are_refused() {
+    let body = "if (vet_is_refused(VET_MOST_BYTES)) exit(1); vet_alloc(VET_MOST_BYTES + 1, &site);";
+    assert_eq!(run_c("most-bytes", body, ""), ("head\nend\n".to_string(), Some(101)));
+    let body = "void *a = vet_alloc(8, &site); vet_grow(a, 1, 1, (int64_t)(VET_MOST_BYTES / 8) + 1, 8, &site);";
+    assert_eq!(run_c("most-grown", body, ""), ("head\nend\n".to_string(), Some(101)));
+}
+
+/// Clang removes checks that the limit of a length makes needless. All others must stay.
+#[test]
+fn overflow_with_a_length_is_found() {
+    let functions = "fn far(read xs: List<Int>, read t: Text, more: Int) -> Int {\n  var sum = 0;\n  for i in 0..len(xs) {\n    for j in 0..len(t) {\n      sum = (i + j) * (i + j + more) / 2 + i + 1;\n    }\n  }\n  return sum;\n}\n";
+    let good = "  print(far(xs, t, 1));\n  print(9223372036854775804 + len(xs));\n  print(-9223372036854775805 - len(t) + len(xs) - 3);\n";
+    for (name, bad) in [("plus", "9223372036854775805 + len(xs)"), ("minus", "-9223372036854775807 - len(t)"), ("times", "4611686018427387904 * len(t)"), ("inside", "far(xs, t, 9223372036854775804)"), ("product", "far(xs, t, 4611686018427387903)")] {
+        let body = format!("  let xs = list [1, 2, 3];\n  let t = to_text(12);\n{good}  print({bad});");
+        let (out, err) = assert_same(&format!("length-{name}"), &format!("{functions}{}", main_with(&body)));
+        assert_eq!(out, "9\n9223372036854775807\n-9223372036854775807\n", "{name}");
+        assert!(err.starts_with("error R001: overflow"), "{name}: {err}");
+    }
+}
+
 /// All other tests trust this count, so it must see a leak and a second free.
 #[test]
 fn lost_memory_is_counted() {

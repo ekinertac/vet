@@ -437,11 +437,25 @@ VET_STOP void vet_bug_memory(const vet_site *site) {
   vet_bug_end(site->end);
 }
 
+// No block is larger. Today's processors cannot address so much, so `malloc` would refuse
+// it too, and no program loses anything. `vet_len` depends on this limit.
+#define VET_MOST_BYTES ((size_t)1 << 60)
+
 VET_INLINE bool vet_is_refused(size_t size) {
 #ifdef VET_LIMIT
   if (size > VET_LIMIT) return true;
 #endif
-  return size > PTRDIFF_MAX;
+  return size > VET_MOST_BYTES;
+}
+
+// The `len` of a list or a text. An element has at least one byte, so `len` is at most
+// VET_MOST_BYTES, and Clang does not know that by itself. With it, Clang can prove that `i + 1` or
+// `i + j` cannot overflow for indexes below a length, and removes those checks. The check stays
+// wherever this proof does not work. For a wrong `len` the program would have undefined behaviour,
+// so each block must come from `vet_alloc` or `vet_grow`.
+VET_INLINE int64_t vet_len(int64_t len) {
+  __builtin_assume(len >= 0 && len <= (int64_t)VET_MOST_BYTES);
+  return len;
 }
 
 static void *vet_alloc(size_t size, const vet_site *site) {
@@ -584,7 +598,7 @@ VET_INLINE bool vet_eq_text(vet_str a, vet_str b) {
 }
 
 VET_INLINE int64_t vet_len_text(vet_str s) {
-  return (int64_t)s.size;
+  return vet_len((int64_t)s.size);
 }
 
 // The fixed parts of the report of `t[from..to]` or `byte_at(t, from)`. Both can stop for

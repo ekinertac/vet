@@ -1640,7 +1640,7 @@ impl<'a> Emitter<'a> {
                         self.line(&format!("vet_{start}_{name}({v});"));
                         String::new()
                     }
-                    Builtin::Len if p.list_elem(ty).is_some() => self.temp(INT, &format!("({v}).len")),
+                    Builtin::Len if p.list_elem(ty).is_some() => self.temp(INT, &format!("vet_len(({v}).len)")),
                     Builtin::Len => {
                         let Ty::Array { len, .. } = p.types[ty as usize] else { unreachable!("only an array has `len`") };
                         int_text(len as i64)
