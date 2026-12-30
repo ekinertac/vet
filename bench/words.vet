@@ -51,17 +51,20 @@ fn make_text(read words: List<Text>, edit seed: Int) -> Text
   return text;
 }
 
-// The first place whose word is not before `word`.
+// The place of `word`, or the place where it must go. No word is in the list twice.
 fn place_of(read counts: List<Count>, read word: Text) -> Int
   ensures result >= 0 && result <= len(counts)
   example place_of(list [Count { word: "b", times: 1 }], "a") == 0
+  example place_of(list [Count { word: "b", times: 1 }], "b") == 0
   example place_of(list [Count { word: "b", times: 1 }], "c") == 1
 {
   var low = 0;
   var high = len(counts);
   while low < high {
     let middle = (low + high) / 2;
-    if counts[middle].word < word {
+    if counts[middle].word == word {
+      return middle;
+    } else if counts[middle].word < word {
       low = middle + 1;
     } else {
       high = middle;

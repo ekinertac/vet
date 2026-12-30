@@ -37,7 +37,7 @@ fn is_digit(byte: Int) -> Bool {
 }
 
 fn is_word(byte: Int) -> Bool {
-  return byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte == '_' || is_digit(byte);
+  return byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || is_digit(byte) || byte == '_';
 }
 
 fn byte_or_zero(read source: Text, at: Int) -> Int

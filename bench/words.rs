@@ -5,6 +5,8 @@
 //
 // Each round makes another text, so no round can use the result of an earlier one.
 
+use std::cmp::Ordering;
+
 const WORDS: usize = 5000;
 const SIZE: usize = 4_000_000;
 
@@ -45,16 +47,16 @@ fn make_text(words: &[String], seed: &mut i64) -> String {
     text
 }
 
-/// The first place whose word is not before `word`.
+/// The place of `word`, or the place where it must go. No word is in the list twice.
 fn place_of(counts: &[Count], word: &str) -> usize {
     let mut low = 0;
     let mut high = counts.len();
     while low < high {
         let middle = (low + high) / 2;
-        if counts[middle].word.as_str() < word {
-            low = middle + 1;
-        } else {
-            high = middle;
+        match counts[middle].word.as_str().cmp(word) {
+            Ordering::Equal => return middle,
+            Ordering::Less => low = middle + 1,
+            Ordering::Greater => high = middle,
         }
     }
     low
