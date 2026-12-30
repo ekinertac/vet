@@ -12,9 +12,13 @@
 // - Only the declared functions run here (`Program::declared`), one with type parameters
 //   with `Int` for each. Its other copies run only when an input or an example calls them.
 // - The number of threads never changes the result. The header of `inputs.rs` says on what the
-//   inputs of a function depend, and the results are joined in source order. So nothing here may share a state between functions that can
-//   change. All examples run before the first generated input, because functions with a text
-//   or a list get variants of the arguments that calls got in them.
+//   inputs of a function depend, and the results are joined in source order. So nothing here
+//   may share a state between functions that can change. All examples run before the first
+//   generated input, because functions with a text or a list get variants of the arguments
+//   that calls got in them.
+// - What a function finds (`Found`) depends only on its source, the functions that it reaches
+//   and its inputs. Only `merge` may look at the rest of the program. `tests/remember.rs`
+//   changes other functions and compares.
 // - A bug is a code and a source position. Many inputs and many callers can reach
 //   the same one, and it gets one report. See `Found::rank` for which one stays.
 // - A generated report depends only on the function and the arguments. So the
@@ -112,6 +116,12 @@ pub struct Checked {
 /// Runs the checks. The error is about the options: an unknown function or a bad
 /// token.
 pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
+    let (found, checked) = results(p, opts)?;
+    Ok(Checked { reports: merge(p, found), ..checked })
+}
+
+/// What the runs of each function found, and the rest of `Checked`, still without reports.
+pub fn results(p: &Program, opts: &CheckOptions) -> Result<(Vec<Found>, Checked), String> {
     let c = Checker { p, file: &opts.file, seed: opts.replay.is_none().then_some(opts.seed) };
     let only = match &opts.only {
         Some(name) => {
@@ -145,7 +155,8 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     }
     let mut inputs = 0;
     if !opts.examples_only {
-        let calls = calls_of(p, watched.start, seen);        let results = parallel::map(opts.jobs, functions, |i| {
+        let calls = calls_of(p, watched.start, seen);
+        let results = parallel::map(opts.jobs, functions, |i| {
             let func = funcs.start + i as u32;
             let mut found = vec![];
             let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
@@ -155,7 +166,7 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
         inputs = results.iter().map(|(_, ran)| ran).sum();
         found.extend(results.into_iter().flat_map(|(found, _)| found));
     }
-    Ok(Checked { reports: merge(p, found), functions, examples, inputs, types, gone: None })
+    Ok((found, Checked { reports: vec![], functions, examples, inputs, types, gone: None }))
 }
 
 /// `T = Int` for the type parameters of these declared functions. `None` if they have none.
@@ -197,13 +208,14 @@ fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<V
 
 /// A report and the run that made it. What the runs of one function found does not hold a
 /// place in the file, so `vet check` can remember it (issue 2).
-struct Found {
-    report: Kept,
-    severity: Severity,
-    func: u32,
-    from_example: bool,
+#[derive(Debug)]
+pub struct Found {
+    pub report: Kept,
+    pub severity: Severity,
+    pub func: u32,
+    pub from_example: bool,
     /// The bug is in the source of `func` itself.
-    is_own: bool,
+    pub is_own: bool,
 }
 
 impl Found {
@@ -215,12 +227,18 @@ impl Found {
     }
 }
 
-/// One report for each bug, in source order.
-fn merge(p: &Program, found: Vec<Found>) -> Vec<Report> {
+/// One report for each bug, in source order. The order of the functions in `found` does not
+/// matter, only that of the reports of one function.
+pub fn merge(p: &Program, found: Vec<Found>) -> Vec<Report> {
     let starts = p.function_starts();
     let placed = |f: Found| {
         let rank = f.rank();
-        (f.report.report(&starts).expect("each function ran in this program"), rank)
+        let mut report = f.report.report(&starts).expect("each function ran in this program");
+        if let Some(fix) = report.fix.as_mut().filter(|fix| fix.contains(NEW_NAME)) {
+            let func = p.function_at(report.at).expect("a bug is in a function");
+            *fix = fix.replace(NEW_NAME, &unused_name(p, &p.funcs[func as usize]));
+        }
+        (report, rank)
     };
     let mut found: Vec<(Report, _)> = found.into_iter().map(placed).collect();
     let key = |r: &Report| (r.at.start, r.at.end, r.code);
@@ -516,18 +534,19 @@ impl Checker<'_> {
 
     // ------------------------------------------------------------ replay
 
-    fn replay(&self, func: u32, args: Vec<Value>) -> Checked {
+    fn replay(&self, func: u32, args: Vec<Value>) -> (Vec<Found>, Checked) {
         let run = self.run(func, &args);
         let name = &self.func(func).name;
         let values: Vec<String> = self.named(func, &args).iter().map(|(n, v)| format!("{n} = {v}")).collect();
         let with = if values.is_empty() { String::new() } else { format!(" with {}", values.join(", ")) };
         let mut checked = Checked { reports: vec![], functions: 1, examples: 0, inputs: 1, types: None, gone: None };
+        let mut found = vec![];
         match run.outcome {
-            Outcome::Bug(report) => checked.reports.push(self.complete(func, &args, report, run.depth)),
+            Outcome::Bug(report) => found.push(self.found(self.complete(func, &args, report, run.depth), func, false)),
             Outcome::NotFinished => {
                 let mut note = self.note("N001", func, self.func(func).span, self.one_unfinished());
                 note.values = self.named(func, &args);
-                checked.reports.push(note);
+                found.push(self.found(note, func, false));
             }
             Outcome::Done(_) => checked.gone = Some(format!("the bug is gone: `{name}` ends normally{with}")),
             Outcome::Failed(ty, error) => {
@@ -536,7 +555,7 @@ impl Checker<'_> {
             }
             Outcome::Skipped => checked.gone = Some(format!("the bug is gone: the `requires` of `{name}` refuses {}", values.join(", "))),
         }
-        checked
+        (found, checked)
     }
 }
 
@@ -786,8 +805,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 let bad = *ends.iter().find(is_bad)?;
                 let end = text(bad);
                 let inside = |at: &str| format!("{at} < {len} && byte_at({of}, {at}) / 64 == 2");
-                let at = unused_name(p, func);
-                let search = format!("while {} {{ {at} = {at} + 1; }}", inside(&at));
+                let at = NEW_NAME;
+                let search = format!("while {} {{ {at} = {at} + 1; }}", inside(at));
                 let store = to_store(p, &[base?, bad]);
                 if !store.is_empty() {
                     let from = if store.contains(&bad) { format!("`var {at} = ` and its name, and `{search}`") } else { format!("`var {at} = {end}; {search}`") };
@@ -1144,6 +1163,11 @@ fn as_byte(p: &Program, at: Span) -> Option<String> {
         Some(format!("byte_at({}, {}) {} {}", text(*base), text(*from), op.symbol(), char_lit(c.as_bytes()[0] as u32)))
     })
 }
+
+/// Stands in a fix for the name of a new variable, until `merge` chooses one. It cannot have the
+/// name of any function, so a fix with the name would depend on the whole program. As for
+/// `line_mark`, no text of a report can hold it.
+const NEW_NAME: &str = "\rat\r";
 
 /// A name for a new variable of this function.
 fn unused_name(p: &Program, func: &Func) -> String {

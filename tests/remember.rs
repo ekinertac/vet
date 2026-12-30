@@ -4,6 +4,7 @@
 //
 // Related: src/typed.rs (`Func::exprs`), src/verify.rs, src/inputs.rs, src/report.rs.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use vet::inputs::{Inputs, Literals, Range, Rng};
 use vet::lexer::{Source, Span};
@@ -11,7 +12,7 @@ use vet::parser::parse;
 use vet::report::{line_mark, to_json, to_text, Kept, Report};
 use vet::typed::{Func, Program, TExprKind, TStmtKind};
 use vet::types::check_types;
-use vet::verify::{verify, CheckOptions};
+use vet::verify::{merge, verify, CheckOptions, Found};
 
 fn program(text: &str) -> Program {
     check_types(&parse(&Source::new("t.vet", text)).expect("it parses")).unwrap_or_else(|r| panic!("{r:#?}"))
@@ -58,40 +59,149 @@ fn inputs(p: &Program) -> Vec<String> {
     }).collect()
 }
 
+/// One change of a program: what it is, the function that changed, if it was there before, and
+/// the new program.
+type Change = (&'static str, Option<u32>, Program);
+
+/// A new number, float, character and text in each function that has one, a function more, and
+/// one function less.
+fn changes(p: &Program, text: &str) -> Vec<Change> {
+    let right = |text: String| parse(&Source::new("t.vet", &text)).and_then(|ast| check_types(&ast)).ok();
+    let mut all: Vec<Change> = vec![];
+    for e in &p.exprs {
+        let (from, to) = (e.span.start as usize, e.span.end as usize);
+        // The name of a constant begins with a letter: its literal is somewhere else.
+        let (what, new) = match (&e.kind, text.as_bytes()[from]) {
+            (TExprKind::Int(_), b'\'') => ("character", "'~'".to_string()),
+            (TExprKind::Int(n), b'0'..=b'9') => ("number", n.checked_add(77).unwrap_or(0).to_string()),
+            (TExprKind::Float(_), b'0'..=b'9') => ("float", "77.25".to_string()),
+            (TExprKind::Text(_), b'"') => ("text", "\"zq7\"".to_string()),
+            _ => continue,
+        };
+        let func = p.function_at(e.span);
+        if all.iter().any(|(w, f, _)| *w == what && *f == func) {
+            continue;
+        }
+        // For example the length of an array: then the program is not right any more.
+        all.extend(right(format!("{}{new}{}", &text[..from], &text[to..])).map(|new| (what, func, new)));
+    }
+    // A fix wants the name `at` for a new variable. A program can have a variable `at` already.
+    let more = |name: &str| right(format!("fn {name}() -> Text {{\n  if 4711.5 > 47.0 && 'Q' == 4712 {{\n    return \"zq8\";\n  }}\n  return \"\";\n}}\n{text}"));
+    all.push(("function more", None, more("at").or_else(|| more("zz_at")).expect("a right program")));
+    let line = |f: &Func| text[..f.span.start as usize].rfind('\n').map_or(0, |i| i + 1);
+    let mut starts: Vec<usize> = p.funcs[..p.declared as usize].iter().map(line).collect();
+    starts.push(text.len());
+    let less = |i: usize| Some(("function less", Some(i as u32), right(format!("{}{}", &text[..starts[i]], &text[starts[i + 1]..]))?));
+    all.extend((0..p.declared as usize).find_map(less));
+    all
+}
+
+/// The declared functions that each one calls itself.
+fn calls(p: &Program) -> Vec<Vec<u32>> {
+    let called = |e: u32| if let TExprKind::Call { func, .. } = p.exprs[e as usize].kind { p.function_at(p.funcs[func as usize].span) } else { None };
+    p.funcs[..p.declared as usize].iter().map(|f| f.exprs.clone().filter_map(called).collect()).collect()
+}
+
+/// These functions and all that they reach.
+fn reached(calls: &[Vec<u32>], from: Vec<u32>) -> Vec<bool> {
+    let (mut is_reached, mut open) = (vec![false; calls.len()], from);
+    while let Some(f) = open.pop() {
+        if !std::mem::replace(&mut is_reached[f as usize], true) {
+            open.extend(&calls[f as usize]);
+        }
+    }
+    is_reached
+}
+
+fn by_name(p: &Program, of_each: Vec<String>) -> HashMap<String, String> {
+    p.funcs.iter().map(|f| f.name.clone()).zip(of_each).collect()
+}
+
+/// `alone` has all literals and `no_literal` has none, because then the inputs use others more.
+/// `caller` and `other` have literals that these two must not get. Nothing here has an example. `limited` always divides by zero except for 4900,
+/// which is no literal, and a changed number of `other` is 4900. `cut` gets a new variable.
+const LEAKS: &str = "fn alone(read t: Text, f: Float, n: Int) -> Int {\n  if f > 1.5 && n == 31 && t == \"own\" {\n    return 'k';\n  }\n  return 0;\n}\n\
+    fn no_literal(read t: Text, f: Float, n: Int) -> Bool {\n  return f > f && n == len(t);\n}\n\
+    fn caller() -> Int {\n  if 5.75 > 2.0 {\n    return alone(\"caller\", 8.125, 901) + 'W';\n  }\n  if no_literal(\"\", 2.0, 1) {\n    return 1;\n  }\n  return 0;\n}\n\
+    fn other(read t: Text) -> Int {\n  if t == \"other\" && 6.5 > 3.0 {\n    return 'V';\n  }\n  return 4823;\n}\n\
+    fn limited(a: Int) -> Int {\n  if a == 70 * 70 {\n    return 0;\n  }\n  return 10 / (a - a);\n}\n\
+    fn cut(read t: Text, n: Int) -> Text\n  requires n >= 0 && n < len(t)\n{\n  return copy(t[n..len(t)]);\n}\n";
+
+fn all_and_leaks() -> Vec<(String, String)> {
+    all_programs().into_iter().chain([("leaks".to_string(), LEAKS.to_string())]).collect()
+}
+
 /// `vet check` can remember the result of a function only if a change somewhere else leaves
 /// its inputs as they were. So they come from the function and from those that it calls.
 #[test]
-fn a_changed_number_changes_only_the_inputs_of_its_function_and_the_callers() {
-    let (mut changes, mut other_inputs, mut untouched) = (0, 0, 0);
-    for (name, text) in all_programs() {
+fn a_change_changes_only_the_inputs_of_its_function_and_the_callers() {
+    let (mut kinds, mut other_inputs, mut untouched) = (BTreeMap::new(), 0, 0);
+    for (name, text) in all_and_leaks() {
         let p = program(&text);
         let before = inputs(&p);
-        let calls = |f: &Func, changed: u32| f.exprs.clone().any(|e| matches!(p.exprs[e as usize].kind, TExprKind::Call { func, .. } if p.function_at(p.funcs[func as usize].span) == Some(changed)));
-        let mut last = None;
-        for e in &p.exprs {
-            // One number for each function is enough. The name of a constant has no digit.
-            let (from, to) = (e.span.start as usize, e.span.end as usize);
-            let (TExprKind::Int(n), true, func) = (&e.kind, text.as_bytes()[from].is_ascii_digit(), p.function_at(e.span)) else { continue };
-            if last == func {
-                continue;
-            }
-            let changed = Source::new("t.vet", &format!("{}{}{}", &text[..from], n + 77, &text[to..]));
-            // For example the length of an array: then the program is not right any more.
-            let Ok(new) = check_types(&parse(&changed).expect("it parses")) else { continue };
-            last = func;
-            changes += 1;
-            let func = func.expect("a function");
-            for (i, (a, b)) in before.iter().zip(inputs(&new)).enumerate() {
-                if i as u32 == func || calls(&p.funcs[i], func) {
-                    other_inputs += u32::from(*a != b);
+        let calls = calls(&p);
+        for (what, func, new) in changes(&p, &text) {
+            *kinds.entry(what).or_insert(0) += 1;
+            let after = by_name(&new, inputs(&new));
+            for (i, before) in before.iter().enumerate() {
+                let Some(after) = after.get(&p.funcs[i].name) else { continue };
+                if func.is_some_and(|func| i as u32 == func || calls[i].contains(&func)) {
+                    other_inputs += u32::from(before != after);
                 } else {
                     untouched += 1;
-                    assert_eq!(*a, b, "{name}: {n} in `{}` changed the inputs of `{}`", p.funcs[func as usize].name, p.funcs[i].name);
+                    assert!(before == after, "{name}: a {what} in {:?} changed the inputs of `{}`", func.map(|f| &p.funcs[f as usize].name), p.funcs[i].name);
                 }
             }
         }
     }
-    assert!(changes > 300 && other_inputs > 300 && untouched > 3000, "{changes} {other_inputs} {untouched}");
+    assert!(kinds.len() == 6 && kinds.values().all(|n| *n > 10) && other_inputs > 300 && untouched > 3000, "{kinds:?} {other_inputs} {untouched}");
+}
+
+fn found(p: &Program) -> Vec<Found> {
+    vet::verify::results(p, &options()).expect("right options").0
+}
+
+/// The results of each function, before anything looks at the whole program.
+fn results(p: &Program) -> Vec<String> {
+    let mut all = vec![String::new(); p.declared as usize];
+    for f in found(p) {
+        all[f.func as usize] += &format!("{:?} {} {} {:#?}\n", f.severity, f.from_example, f.is_own, f.report);
+    }
+    all
+}
+
+/// The same for what the runs find. A caller runs the changed function too. And its examples
+/// can give other arguments to each function that they reach.
+#[test]
+fn a_change_changes_only_the_results_of_its_function_and_the_callers() {
+    let (mut other_results, mut untouched) = (0, 0);
+    for (name, text) in all_and_leaks() {
+        let p = program(&text);
+        let before = results(&p);
+        let calls = calls(&p);
+        let mut tried = vec![];
+        for (what, func, new) in changes(&p, &text) {
+            // One of each kind is enough for a program, and takes less time.
+            if name != "leaks" && tried.contains(&what) {
+                continue;
+            }
+            tried.push(what);
+            let runs_it = |i: u32| func.is_some_and(|func| reached(&calls, vec![i])[func as usize]);
+            let with_example = (0..p.declared).filter(|i| runs_it(*i) && !p.funcs[*i as usize].examples.is_empty()).collect();
+            let gets_others = reached(&calls, with_example);
+            let after = by_name(&new, results(&new));
+            for (i, before) in before.iter().enumerate() {
+                let Some(after) = after.get(&p.funcs[i].name) else { continue };
+                if runs_it(i as u32) || gets_others[i] {
+                    other_results += u32::from(before != after);
+                } else {
+                    untouched += u32::from(!before.is_empty());
+                    assert_eq!(before, after, "{name}: a {what} in {:?} changed the results of `{}`", func.map(|f| &p.funcs[f as usize].name), p.funcs[i].name);
+                }
+            }
+        }
+    }
+    assert!(other_results > 20 && untouched > 100, "{other_results} {untouched}");
 }
 
 /// A token holds the input, so it does not matter how inputs are drawn now. These are from the
@@ -123,9 +233,45 @@ fn more_functions_leave_the_arguments_from_examples() {
 
 // ---------------------------------------------------------------- the places of a report
 
+fn options() -> CheckOptions {
+    CheckOptions { file: "t.vet".to_string(), seed: 0, only: None, replay: None, examples_only: false, jobs: 1 }
+}
+
 fn checked(p: &Program) -> Vec<Report> {
-    let opts = CheckOptions { file: "t.vet".to_string(), seed: 0, only: None, replay: None, examples_only: false, jobs: 1 };
-    verify(p, &opts).expect("right options").reports
+    verify(p, &options()).expect("right options").reports
+}
+
+/// Two callers find the same bug in `g`, and the first one in the source tells of it. Remembered
+/// results can come in another order than new ones.
+#[test]
+fn the_first_function_in_the_source_keeps_its_report() {
+    // `g` does not find the bug itself: 4900 is no literal of it.
+    let callers = "fn first() -> Int {\n  return g(4900);\n}\nfn second() -> Int {\n  return g(4900) + 1;\n}\nfn g(n: Int) -> Int {\n  return 10 / (n - 70 * 70);\n}\n";
+    let mut shared = 0;
+    for (name, text) in all_programs().into_iter().chain([("callers".to_string(), callers.to_string())]) {
+        let p = program(&text);
+        let mut turned = found(&p);
+        turned.sort_by_key(|f| std::cmp::Reverse(f.func));
+        let count = turned.len();
+        let merged = merge(&p, turned);
+        shared += count - merged.len();
+        assert_eq!(merged, checked(&p), "{name}");
+    }
+    assert!(shared > 5, "{shared}");
+}
+
+/// Two rules on one line are one line in the fix.
+#[test]
+fn a_fix_names_each_line_once() {
+    let fix = |rules: &str| {
+        let text = format!("fn f(a: Int) -> Int\n  {rules}\n{{\n  return 10 / a;\n}}\n");
+        checked(&program(&text)).remove(0).fix.expect("a fix")
+    };
+    let first = "fn f(a: Int) -> Int\n  ".len() as u32;
+    let second = first + "requires a >= 0\n  ".len() as u32;
+    let (one, two) = (fix("requires a >= 0 requires a < 5"), fix("requires a >= 0\n  requires a < 5"));
+    assert!(one.starts_with(&format!("`requires` on line {} allows", line_mark(first))), "{one:?}");
+    assert!(two.starts_with(&format!("`requires` on lines {} and {} allow", line_mark(first), line_mark(second))), "{two:?}");
 }
 
 /// Other code above each function: more lines, and a new function at the start.
