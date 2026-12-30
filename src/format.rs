@@ -14,7 +14,8 @@
 //   Arms of a `match` statement are blocks and have no comma.
 // - `prints` and `prints_error` of an `example` each get a line when the clause does not
 //   fit on one line.
-// - Blank lines, one rule: exactly one blank line between top-level items. In
+// - Blank lines, one rule: exactly one blank line between top-level items, except
+//   between two constants, where the source decides as below. In
 //   every other place the source keeps at most one blank line between two
 //   lines of output, and a blank line directly after `{` or before `}` is
 //   dropped. Blank lines inside an expression are dropped.

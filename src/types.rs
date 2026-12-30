@@ -8,6 +8,7 @@
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
 // (names and calls of the built-in functions), `infer.rs` (types with type parameters),
 // `copies.rs` (functions with type parameters, and why they need a second round),
+// `consts.rs` (the values of constants, and what a use of one becomes),
 // `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS`, `foreign_generic` and the
 // texts of fixes for patterns and for `main`), and two passes that it runs on the result:
 // `rules.rs` for C004 to C008 and C011, and `own.rs` for who owns each value.

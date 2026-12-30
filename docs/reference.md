@@ -92,7 +92,7 @@ total
 
 ## Differences from Rust that cause mistakes
 
-- There is no `+=`, `as`, `&`, `|`, `^`, `<<`, `::`, `..=`, `const`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
+- There is no `+=`, `as`, `&`, `^`, `<<`, `::`, `..=`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
 - Return a result with `return`, not as the last expression.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
@@ -113,7 +113,7 @@ total
 | `Float` | 64-bit: `1.0`, `0.25`. No exponent. |
 | `Bool` | `true`, `false` |
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
-| `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
+| `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number or a constant, and at least 1. |
 | `List<T>` | Elements of one type, any number: `list [1, 2]`, or `list [0; n]` for `n` zeros. Empty: `list<Int> []`. |
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
@@ -315,9 +315,11 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 ## Statements
 
 - `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down. An `edit` in a `while` condition runs in each round.
-- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
-- In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
+- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, constants, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields. `Kind.Int | Kind.Float => true,` is one case for both, and gives no names.
+- In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression or `fail` with a comma: `Option.None => fail E.Empty,`.
 - A `match` covers all cases, on `Int` and texts with `_`.
+
+`const MAX_SIZE = 4 * 1024;` stands outside of functions and names a number, `Bool` or text. It has capital letters, no type and no `pub`. The value is a literal, or arithmetic with literals and constants.
 
 ## Arguments, input and exit code
 
@@ -369,7 +371,7 @@ A missing `effects` or `errors` means none. An unused one is an error.
 An **error** is an expected failure. A call that can fail needs one of these, and on any other call they give C003:
 
 - `?` passes the error to the caller. The function with the `?` declares the error too. Each call needs its own: `take_one(take_one(stock)?)?`.
-- `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression, without `return` or `fail`. On a call without a result, each case is such a call too: `E.A => print("empty"),`.
+- `catch { .. }` gives a value of the result type for each error. Cover all variants of all declared errors, or use `_`. A case is one expression or a `fail`, without `return`. On a call without a result, each case is such a call too: `E.A => print("empty"),`.
 
 A **bug** is a broken rule, such as overflow, a bad index or a broken contract. It always stops the run in `vet check`. A native program stops with exit code 101.
 
@@ -439,7 +441,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | C010 | Name already used, or case repeated |
 | C011 | A path has no `return` |
 | C012 | Contract prints, can fail or changes a value. Call another function. |
-| C013 | Type contains itself, is too large or too deep, or grows with each call |
+| C013 | Type or constant contains itself, is too large or too deep, or grows with each call |
 | C014 | Clause in the wrong order |
 | C015 | Bad or missing `main` |
 | C016 | An owned value would be copied silently |
