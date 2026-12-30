@@ -21,6 +21,8 @@
 //   and its inputs. Only `merge` may look at the rest of the program. `remember.rs` relies on
 //   this: whatever else a run asks for must go into its key. `tests/remember.rs` and
 //   `tests/store.rs` change programs and compare.
+// - It also does not depend on the file that `vet check` started with: a fix has the names for
+//   the file of the function, and a replay line names that file (`tests/files.rs`).
 // - A bug is a code and a source position. Many inputs and many callers can reach
 //   the same one, and it gets one report. See `Found::rank` for which one stays.
 // - A generated report depends only on the function and the arguments. So the

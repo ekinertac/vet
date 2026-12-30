@@ -19,6 +19,7 @@
 //   So nothing here may ask for more of the program, not even how many functions it has. A
 //   text that only a caller names is not among the inputs. An `example` with it gives it, or
 //   for a function that prints, which can have no `example`, one of `main` that reaches it.
+//   Examples of another file do not count, because a file must not depend on its users.
 //   See `Literals` and `tests/remember.rs`.
 // - A function without a text or a list in its parameters keeps its inputs between versions,
 //   so that its reports stay the same. They changed once, when the literals of the whole

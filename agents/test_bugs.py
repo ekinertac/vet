@@ -506,6 +506,21 @@ class Grading(unittest.TestCase):
         self.assertEqual(grade.with_pub(text, TASK), want)
         self.assertEqual(grade.with_pub(want, TASK), want)
 
+    def test_what_a_pub_function_shows_becomes_pub(self):
+        """Rule C023. `is_small` is needed through `is_ok`, and `half` only in the body."""
+        text = (
+            "const LOW = 1;\nenum Kind {\n  A,\n}\nstruct Item {\n  kind: Kind,\n}\nerror Bad {\n  Low,\n}\n"
+            "fn half(n: Int) -> Int {\n  return n / 2;\n}\nfn is_small(n: Int) -> Bool {\n  return n < 9;\n}\n"
+            "fn is_ok(n: Int) -> Bool\n  requires is_small(n)\n{\n  return n > LOW;\n}\n"
+            "fn add(n: Int, item: Item) -> Int\n  errors Bad\n  requires is_ok(n)\n  ensures result == half(n)\n{\n  return half(n);\n}\n"
+        )
+        got = grade.with_pub(text, TASK)
+        want = text
+        for name in ("const LOW", "enum Kind", "struct Item", "error Bad", "fn is_small", "fn is_ok", "fn add"):
+            want = want.replace(name, "pub " + name)
+        self.assertEqual(got, want)
+        self.assertEqual(grade.with_pub(got, TASK), got)
+
     def test_a_flood_of_output_blames_no_other_case(self):
         """Python only sees a failed write when the file is full, so its exit code is no help."""
         with mock.patch.object(grade, "OUTPUT_LIMIT", 1_000_000):

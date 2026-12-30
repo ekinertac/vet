@@ -20,8 +20,9 @@ How a driver stays away from the names of the program:
 - Rust: the driver is a child module at the end of the file. It sees private items too, so a
   forgotten `pub` is no failure. The file is built as a library, so `main` is a normal
   function, and code under `#[cfg(test)]` is left out.
-- Vet has no modules, so each name of the driver has the token in it, also each local. The
-  `main` of the program gets another name, and the functions of the task become `pub`.
+- Vet: the driver stands in the file of the program, because it needs its private names too. So
+  each name of the driver has the token in it, also each local. The `main` of the program gets
+  another name, and the functions of the task become `pub`, with the names that they show.
 """
 
 import json
@@ -232,10 +233,10 @@ def types_text(language, task):
         return "\n\n".join(blocks)
     derive, public = ("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n", "pub ") if language == "rust" else ("", "")
     for name, variants in task.enums.items():
-        blocks.append("\n".join([f"{derive}{public}enum {name} {{", *(f"    {v}," for v in variants), "}"]))
+        blocks.append("\n".join([f"{derive}pub enum {name} {{", *(f"    {v}," for v in variants), "}"]))
     for name, fields in task.structs.items():
         lines = [f"    {public}{n}: {type_text(language, t)}," for n, t in fields]
-        blocks.append("\n".join([f"{derive}{public}struct {name} {{", *lines, "}"]))
+        blocks.append("\n".join([f"{derive}pub struct {name} {{", *lines, "}"]))
     text = "\n\n".join(blocks)
     # The layout of `vet fmt`.
     return text.replace("    ", "  ") if language == "vet" else text
@@ -480,18 +481,37 @@ def without_main(program, mark):
 def with_pub(program, task):
     """A Vet program where the functions of the task are `pub`. A native program checks the
     contracts of `pub` functions only, so a contract that is too strict would stay hidden.
-    Nothing else changes, also no line number."""
-    parts = []
-    done = 0
-    # The two tokens before the current one. A comment is no token.
-    before, last = None, None
-    for token in re.finditer(r'(?P<comment>//[^\n]*)|"(?:\\.|[^"\\\n])*"|\w+|\S', program):
-        if token["comment"]:
-            continue
-        if token[0] in task.functions and last and last[0] == "fn" and not (before and before[0] == "pub"):
-            parts += [program[done : last.start()], "pub "]
-            done = last.start()
-        before, last = last, token
+    A `pub` function can show only `pub` names (C023). So all types, errors and constants become
+    `pub`, and the functions that a `requires` of such a function calls. Nothing else changes,
+    also no line number."""
+    # A comment is no token.
+    found = re.finditer(r'(?P<comment>//[^\n]*)|"(?:\\.|[^"\\\n])*"|\w+|\S', program)
+    tokens = [token for token in found if not token["comment"]]
+    words = [token[0] for token in tokens]
+    # The words in the `requires` lines of each function.
+    needs = {}
+    name, is_in, depth = None, False, 0
+    for last, word in zip(["", *words], words):
+        depth += (word in "([") - (word in ")]")
+        if last == "fn":
+            name, is_in, depth = word, False, 0
+            needs[name] = set()
+        elif depth == 0 and word in ("requires", "ensures", "example", "effects", "errors", "where", "{"):
+            is_in = word == "requires"
+        elif is_in:
+            needs[name].add(word)
+    public, waiting = set(), list(task.functions)
+    while waiting:
+        name = waiting.pop()
+        if name in needs and name not in public:
+            public.add(name)
+            waiting += needs[name]
+    parts, done = [], 0
+    for i, word in enumerate(words[:-1]):
+        is_shown = word in ("struct", "enum", "error", "const") and words[i + 1].isidentifier()
+        if (is_shown or word == "fn" and words[i + 1] in public) and (i == 0 or words[i - 1] != "pub"):
+            parts += [program[done : tokens[i].start()], "pub "]
+            done = tokens[i].start()
     return "".join([*parts, program[done:]])
 
 

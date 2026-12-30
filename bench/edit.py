@@ -14,7 +14,7 @@
 # functions, which work on lists, texts and structs and call each other and the functions of
 # earlier modules. The random numbers choose the templates, the extra statements and the
 # constants, so two modules are never equal. The same choice gives the Vet and the Rust text.
-# In Vet all modules are in one file, because Vet has no others. In Rust each one has its own.
+# In Vet all modules are in one file, as in the first measurements. In Rust each one has its own.
 #
 # How it measures:
 # - Both programs print the same, and this is checked first, for the whole output.
@@ -62,7 +62,7 @@ def fill(text, names):
 
 TYPES = ("""\
 // @N: one of the records of part @k.
-struct @N {
+pub struct @N {
   id: Int,
   name: Text,
   count: Int,
