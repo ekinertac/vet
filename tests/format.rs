@@ -328,13 +328,13 @@ fn generic_types_parse_and_format() {
 #[test]
 fn changed_new_forms_keep_their_meaning() {
     let words = ["edit", "take", "read", "list", "list []", "'a'", "\"a\"", "(", ")", "[", "]", "[0]", "[0..1]", "<", ">", "<Int>", "..", ".", ".x", "-", "?", "x", "5", "{", "}", ",", ";"];
-    let tokens = lex(&Source::new("t.vet", NEW_FORMS)).tokens;
+    let tokens = [NEW_FORMS, GENERIC_TYPES].map(|forms| lex(&Source::new("t.vet", forms)).tokens.into_iter().map(move |t| (forms, t)));
     let mut count = 0;
-    for t in &tokens {
+    for (forms, t) in tokens.into_iter().flatten() {
         let (from, to) = (t.span.start as usize, t.span.end as usize);
         for word in words {
             for start in [from, to] {
-                let text = format!("{} {word} {}", &NEW_FORMS[..start], &NEW_FORMS[to..]);
+                let text = format!("{} {word} {}", &forms[..start], &forms[to..]);
                 if let Ok(tree) = parse(&Source::new("t.vet", &text)) {
                     let once = format(&tree);
                     let again = parse(&Source::new("t.vet", &once)).unwrap_or_else(|r| panic!("does not parse again: {r:?}\n{text}\n->\n{once}"));

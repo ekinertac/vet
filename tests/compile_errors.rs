@@ -1717,15 +1717,26 @@ const OPTIONS: &str = "struct S { name: Option<Text>, size: Option<Option<Int>> 
     let c = match a { Option.Some { value } => value, Option.None => n }; \
     return match take u { Option.Some { value } => Option.Some { value: take value }, Option.None => Option.Some { value: to_text(c) } }; }";
 
+const GENERICS: &str = "struct Pair<A, B> { a: A, b: B } enum Either<L, R> { Left { value: L }, Right { value: R, more: List<Pair<L, R>> }, Neither } \
+    struct Tray<T> { all: List<T>, top: Pair<T, Option<T>> } struct Plain { p: Pair<Int, [Bool; 2]>, t: Tray<Text> } \
+    fn g(read p: Pair<Int, Text>, take t: Tray<Text>, read e: Either<Int, Bool>, n: Int) -> Either<Text, Int> { \
+    let a = Pair { a: n, b: Pair { a: true, b: list [n] } }; let b = Pair<Int, Text> { a: 1, b: copy(p.b) }; if b == p { return Either.Neither; } \
+    let c = match e { Either.Left { value } => value, Either.Right { more } => len(more), Either.Neither => a.a }; \
+    var d = Tray { all: list [n, c], top: Pair { a: c, b: Option.None } }; d.top.b = Option.Some { value: n }; push(edit d.all, d.top.a); \
+    let x = Plain { p: Pair { a: c, b: [n < c, n > c] }, t: take t }; if len(x.t.all) > 1 { return Either.Left { value: copy(x.t.top.a) }; } \
+    return Either<Text, Int>.Right { value: c, more: list [Pair { a: \"\", b: c }] }; }";
+
 /// Programs with up to three tokens replaced, removed, doubled or exchanged, through the
 /// whole checker: no panic, no endless search, and each refusal has a report in the text.
 /// A stack overflow ends the whole test binary, without a report of this test.
 #[test]
 fn changed_tokens_never_stop_the_checker() {
     let is_name = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
+    // Also the names of variants.
+    let is_type = |word: &str| word.starts_with(|c: char| c.is_ascii_uppercase());
     let mut rng = Rng::new(1);
     let mut checked = 0;
-    for program in [CHARACTERS, PARTS, OPTIONS, FIELDS] {
+    for program in [CHARACTERS, PARTS, OPTIONS, FIELDS, GENERICS] {
         ok(program);
         let tokens = vet::lexer::lex(&Source::new("t.vet", program)).tokens;
         let words: Vec<&str> = tokens.iter().map(|t| &program[t.span.start as usize..t.span.end as usize]).collect();
@@ -1739,7 +1750,7 @@ fn changed_tokens_never_stop_the_checker() {
                     2 => words.swap(i, j),
                     3 => words[i] = words[j],
                     // Often a name for a name, because the others seldom give a program that parses.
-                    _ if is_name(words[i]) && is_name(words[j]) => words[i] = words[j],
+                    _ if is_name(words[i]) && is_name(words[j]) || is_type(words[i]) && is_type(words[j]) => words[i] = words[j],
                     _ => {}
                 }
             }
