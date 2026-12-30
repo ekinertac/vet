@@ -342,7 +342,8 @@ fn the_index_does_not_grow_without_end() {
     assert!(size() < first * 12, "{first} {}", size());
 }
 
-/// Every kind of report has a form in the index: the second check runs nothing.
+/// Every kind of report has a form in the index: the second check runs nothing. A program with
+/// several files has no index.
 #[test]
 fn each_program_of_the_repository_is_remembered() {
     let (mut folders, mut count) = (vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("programs")], 0);
@@ -350,7 +351,9 @@ fn each_program_of_the_repository_is_remembered() {
         for path in std::fs::read_dir(dir).expect("a folder").map(|e| e.expect("readable").path()) {
             if path.is_dir() {
                 folders.push(path);
-            } else if let Some(p) = path.extension().filter(|e| *e == "vet").and_then(|_| right(&std::fs::read_to_string(&path).expect("UTF-8"))) {
+            } else if path.extension().is_some_and(|e| e == "vet") {
+                let (_, ast) = vet::files::load(&path.to_string_lossy(), std::fs::read(&path).expect("readable"));
+                let Some(p) = ast.ok().filter(|ast| ast.files.len() == 1).and_then(|ast| check_types(&ast).ok()) else { continue };
                 let f = Folder::new("each");
                 f.check(&p, &options("t.vet", 0, None, 4));
                 assert_eq!(f.check(&p, &options("t.vet", 0, None, 4)).0, [""; 0], "{}", path.display());
