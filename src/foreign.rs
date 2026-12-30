@@ -3,7 +3,7 @@
 //
 // Called by: `types.rs` and `builtins.rs` with each such call. `parser.rs` asks `form`
 // whether a name with a `!` or a `.` is one of them, and then keeps the call in the tree.
-// Depends on: `Checker` of `types.rs`, and `text_lit` of `format.rs`.
+// Depends on: `Checker` of `types.rs`, `text_lit` of `format.rs` and `is_seen` of `advice.rs`.
 //
 // How it works: the arguments become a list of `Piece`s, which is what the call prints, and
 // `code_for` writes Vet code that prints the same.
@@ -13,8 +13,10 @@
 //   the same output, and the fix says what it cannot keep: a format such as `{:.2}`, and a
 //   standard error without a line end.
 // - `write` and `print` take each value, so several pieces need no variable. The standard
-//   error has only `print_error`, so there the pieces are first joined into one text.
+//   error has only `print_error`, so there the pieces are first joined into one text. So are
+//   the values that can print or fail: all of them come before the first part of the line.
 
+use crate::advice::is_seen;
 use crate::ast::{BinOp, ExprId, ExprKind, StmtKind};
 use crate::format::text_lit;
 use crate::lexer::Span;
@@ -127,9 +129,10 @@ impl Checker<'_> {
             }
         }
         let mut inside = vec![];
-        // `print(c)` of Vet prints the number of a character, so the same is meant here.
-        let is_vet = crate::builtins::builtin(name).is_some();
-        let values: Vec<Vec<Piece>> = args.iter().map(|a| self.pieces_of(*a, is_vet, &mut inside)).collect();
+        // `print(c)` of Vet prints the number of a character, so the same is meant here. In
+        // `printf`, only `%c` makes a character.
+        let is_number = crate::builtins::builtin(name).is_some() || form.style == Style::Percent;
+        let values: Vec<Vec<Piece>> = args.iter().map(|a| self.pieces_of(*a, is_number, &mut inside)).collect();
         let has_places = matches!(form.style, Style::Braces | Style::Percent);
         let (pieces, lost) = match first {
             Some(text) if has_places => {
@@ -193,12 +196,14 @@ impl Checker<'_> {
     fn output_report(&mut self, refused: Refused, form: Form, pieces: Vec<Piece>, lost: Option<String>, inside: Vec<TypedId>) -> TypedId {
         let Refused { code, message, call, mark } = refused;
         let is_statement = self.ast.stmts.iter().any(|s| matches!(s.kind, StmtKind::Expr(e) if self.span(e) == call));
-        let (new, adds_end) = self.code_for(form, pieces);
+        // Other languages calculate all values before they print the first part.
+        let is_seen = inside.iter().any(|e| is_seen(&self.p, *e));
+        let (new, adds_end) = self.code_for(form, pieces, is_seen);
         let mut fix = if is_statement || !new.contains("; ") {
             format!("write `{new}`")
         } else {
             // A case of `catch` is one expression.
-            format!("call a function with `effects Console` here, and write `{new}` in it")
+            format!("call a function with `effects Console` here, and write `{new};` in it")
         };
         if adds_end {
             fix.push_str(", which also ends the line: the standard error has no `write`");
@@ -211,7 +216,9 @@ impl Checker<'_> {
     }
 
     /// Code that prints the pieces, and whether it adds a line end that the call does not have.
-    fn code_for(&self, form: Form, pieces: Vec<Piece>) -> (String, bool) {
+    /// The last `;` is missing, because the one of the call stays. `is_seen` tells whether a
+    /// value can print or fail.
+    fn code_for(&self, form: Form, pieces: Vec<Piece>, is_seen: bool) -> (String, bool) {
         let mut all: Vec<Piece> = vec![];
         for piece in pieces {
             match (all.last_mut(), piece) {
@@ -236,7 +243,7 @@ impl Checker<'_> {
             (false, false) => "write",
         };
         let has_character = all.iter().any(|p| matches!(p, Piece::Character(_)));
-        let code = if has_character || form.to_error && all.len() > 1 {
+        let code = if has_character || (form.to_error || is_seen) && all.len() > 1 {
             self.joined(all, last)
         } else {
             let end = all.len() - 1;
@@ -247,7 +254,7 @@ impl Checker<'_> {
                 };
                 format!("{}({value})", if i == end { last } else { "write" })
             }).collect();
-            if end == 0 { calls.concat() } else { format!("{};", calls.join("; ")) }
+            calls.join("; ")
         };
         (code, form.to_error && !ends_line)
     }
@@ -266,28 +273,28 @@ impl Checker<'_> {
                 Piece::Character(c) => code.push_str(&format!(" push(edit {name}, {c});")),
             }
         }
-        format!("var {name} = {start};{code} {last}({name});")
+        format!("var {name} = {start};{code} {last}({name})")
     }
 
     /// The pieces of one argument, which is checked here. `"x: " + str(x)` of Python and
-    /// JavaScript has several.
-    fn pieces_of(&mut self, arg: ExprId, is_vet: bool, inside: &mut Vec<TypedId>) -> Vec<Piece> {
+    /// JavaScript has several. With `is_number`, the character of a loop stays a number.
+    fn pieces_of(&mut self, arg: ExprId, is_number: bool, inside: &mut Vec<TypedId>) -> Vec<Piece> {
         let ast = self.ast;
         match &ast.exprs[arg as usize].kind {
             ExprKind::Text(t) => return vec![Piece::Text(t.clone())],
             ExprKind::Char(c) => return vec![Piece::Text(char::from_u32(*c).map_or(String::new(), String::from))],
             ExprKind::Binary { op: BinOp::Add, lhs, rhs } if self.is_text(*lhs) || self.is_text(*rhs) => {
-                let mut all = self.pieces_of(*lhs, is_vet, inside);
-                all.extend(self.pieces_of(*rhs, is_vet, inside));
+                let mut all = self.pieces_of(*lhs, is_number, inside);
+                all.extend(self.pieces_of(*rhs, is_number, inside));
                 return all;
             }
-            ExprKind::Call { callee, args } if self.is_conversion(&callee.name, args) => return self.pieces_of(args[0], is_vet, inside),
+            ExprKind::Call { callee, args } if self.is_conversion(&callee.name, args) => return self.pieces_of(args[0], is_number, inside),
             _ => {}
         }
         let (e, ty) = self.value(arg, Some(UNKNOWN));
         inside.push(e);
         let source = self.source(arg);
-        vec![if !is_vet && self.is_character_in_a_loop(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
+        vec![if !is_number &&self.is_character_in_a_loop(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
     }
 
     /// `str(x)` of Python and `String(x)` of JavaScript. `write` and `print` need no text.

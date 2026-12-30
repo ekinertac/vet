@@ -218,9 +218,8 @@ fn applied(before: &str, call: &str, after: &str) -> (String, String, String) {
     let r = one(&code);
     let fix = r.fix.unwrap_or_else(|| panic!("no fix for {call}: {}", r.message));
     let new = fix.strip_prefix("write `").and_then(|f| f.split('`').next()).unwrap_or_else(|| panic!("{call}: {fix}"));
-    // A fix of several statements has all its `;`.
-    let new = if call.ends_with(';') && !new.ends_with(';') { format!("{new};") } else { new.to_string() };
-    let code = with(&new);
+    // Only the call: its `;` stays, so a fix must not bring another one.
+    let code = with(&call.replace(call.trim_end_matches(';'), new));
     let left = reports(&code);
     assert!(left.is_empty(), "{call}: {fix}\n{left:#?}");
     let src = Source::new("t.vet", &code);
@@ -331,6 +330,29 @@ fn the_character_of_a_loop_stays_a_character() {
     assert_eq!(applied(before, "print!(\"{}\", ch);", after).1, "aé");
     assert_eq!(applied(before, "console.error(\"c\", ch);", after).2, "c a\nc é\n");
     assert_eq!(applied(before, "println!(\"{}\", 'x');", after).1, "x\nx\n");
+    assert_eq!(applied(before, "printf(\"%d %c\\n\", ch, ch + 1);", after).1, "97 b\n233 ê\n");
+}
+
+/// Other languages calculate all values before they print. So a value that fails must not
+/// leave half a line, and what a value prints comes before the line.
+#[test]
+fn values_come_before_the_text() {
+    let code = |call: &str| {
+        format!(
+            "error E {{\n  A,\n}}\n\nfn risky(n: Int) -> Int\n  effects Console\n  errors E\n{{\n  print(\"risky\");\n  if n > 1 {{\n    fail E.A;\n  }}\n  return n;\n}}\n\n\
+             fn loud() -> Int\n  effects Console\n{{\n  print(\"loud\");\n  return 5;\n}}\n\nfn f(n: Int)\n  effects Console\n  errors E\n{{\n  if n > 5 {{\n    fail E.A;\n  }}\n  {call};\n}}\n\n{}",
+            main_with("  f(1) catch {\n    E.A => print(\"failed\"),\n  };\n  f(2) catch {\n    E.A => print(\"failed\"),\n  };")
+        )
+    };
+    for (call, out) in [
+        ("println!(\"got {}\", risky(n)?)", "risky\ngot 1\nrisky\nfailed\n"),
+        ("print(\"got\", loud())", "loud\ngot 5\nloud\ngot 5\n"),
+        ("println!(\"{}\", loud())", "loud\n5\nloud\n5\n"),
+    ] {
+        let fix = one(&code(call)).fix.expect("a fix");
+        let new = fix.strip_prefix("write `").and_then(|f| f.strip_suffix('`')).expect("only code");
+        assert_eq!(assert_same(&format!("first-{}", out.len()), &code(new)), (out.to_string(), String::new()), "{call}: {fix}");
+    }
 }
 
 /// All fixes of one function can be applied together, so their variables have other names.
@@ -350,7 +372,7 @@ fn a_fix_in_a_case_of_catch() {
     let single = one(&code("eprintln!(\"{}\", n)"));
     assert_eq!(single.fix.as_deref(), Some("write `print_error(n)`"));
     let fix = one(&code("eprintln!(\"n = {}\", n)")).fix.expect("a fix");
-    assert!(fix.starts_with("call a function with `effects Console` here, and write `var line = \"n = \"; ") && fix.ends_with("` in it"), "{fix}");
+    assert!(fix.starts_with("call a function with `effects Console` here, and write `var line = \"n = \"; ") && fix.ends_with("print_error(line);` in it"), "{fix}");
 }
 
 /// A program can have its own function with a name from C, and a wrong name inside the
