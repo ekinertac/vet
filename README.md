@@ -35,16 +35,19 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`, `cut` and `grep`, and `vet check` finds 20 with every seed, 19 of them through an `example`. It finds one more with about half of the seeds. Before the examples of `main` could state the output, it found 13. We wrote these output examples before we ran a bug against them. Two more examples of `cut` came later, and these numbers do not include them. A second set of 20 bugs, also in the lexer that is written in Vet, went from 2 to 9, but the same author wrote these bugs and the examples. In an earlier test of the lexer, `vet check` found 5 of 12, all of them through an `example`. A bug that only gives a wrong result is invisible when no contract and no example says what the right result is.
 
-**Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target was at most 1.10.
+**Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target is at most 1.10, and 1.25 for the last three programs, which work with lists and texts.
 
 | Program | Ratio | |
 | --- | --- | --- |
-| fib | 0.96 | equal within the noise |
-| sieve | 1.32 | misses the target |
+| fib | 0.97 | equal within the noise |
+| sieve | 1.05 | |
 | nbody | 0.95 | |
 | mandelbrot | 0.99 | |
+| sort | 0.97 | the same instructions in the inner loop |
+| words | 0.90 | 1.02 with another form of the search in Rust |
+| lexer | 1.13 | |
 
-The sieve is slower because Vet has no slices and checks each index, and because Clang finds a slower form of one loop. The method and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
+Rust is faster in the sieve and in the lexer, where Vet has more checks. The method, the reasons and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
 
 **Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A second benchmark tests functions with hidden inputs. Its first step, only in Rust and Python, found no bug in 30 sessions, so it could not show a difference either. See [docs/benchmark.md](docs/benchmark.md). A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
 
