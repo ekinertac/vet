@@ -2368,9 +2368,11 @@ struct Forms {
     lists: bool,
     loops: bool,
     generics: bool,
+    /// Only in clauses, so it has no `Group`.
+    olds: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true, generics: true };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true, generics: true, olds: true };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -3802,8 +3804,13 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 61] = [
+const SHAPES: [&str; 66] = [
     "a function with `where`",
+    "a plain old value",
+    "an old value of what the function changes",
+    "an old value of what the function takes or looks at",
+    "an old value that only `vet check` has",
+    "an old value that an error ends",
     "a function with type parameters that gets an Int",
     "a function with type parameters that gets a plain struct",
     "a function with type parameters that gets an owned type",
@@ -5941,6 +5948,9 @@ impl Writer {
         let prints = words.any(|w| w == "print" || self.sigs.iter().any(|s| s.prints && s.name == w));
         let effects = if prints { "  effects Console\n" } else { "" };
         let errors = if self.fails { "  errors E\n" } else { "" };
+        if self.fails && clauses.contains("  ensures") && clauses.contains(&format!("old({NEEDED}copy(")) {
+            self.shapes.insert("an old value that an error ends");
+        }
         self.sigs.push(Sig { name: name.clone(), params: types, ret: self.ret, fails: self.fails, prints });
         format!("{public}fn {name}({}){ret}\n{effects}{errors}{clauses}{{\n{body}}}\n", params.join(", "))
     }
@@ -5974,7 +5984,39 @@ impl Writer {
             UNIT => "  ensures eat(to_text(n)) > 0\n".to_string(),
             ty => format!("  ensures {}\n", Writer::part_clause(ty, "result")),
         });
+        if self.forms.olds {
+            for i in 0..self.vars.len() {
+                out.push_str(&self.old_clause(i));
+            }
+        }
         out
+    }
+
+    /// A clause about the value that a parameter had before the body, for each second one. It
+    /// reads the whole value, so freed memory shows. A `debug` clause has no value in native
+    /// code, but each way out by an error lists it.
+    fn old_clause(&mut self, i: usize) -> String {
+        if self.one_in(2) {
+            return String::new();
+        }
+        let Var { ref name, ty, can_take, is_edit, .. } = self.vars[i];
+        let name = name.clone();
+        let old = if is_plain(ty) { format!("old({name})") } else { format!("old({NEEDED}copy({name}))") };
+        // Only a parameter that nothing can change or take has the same value after the body.
+        let clause = match ty {
+            _ if !can_take && !is_edit => format!("{old} == {name}"),
+            INT => format!("to_text({old}) == make_text({old})"),
+            TEXT => format!("again({old}) == {old} && old(len({name})) == len({old})"),
+            ty => Writer::part_clause(ty, &old),
+        };
+        let debug = if self.one_in(5) { "debug " } else { "" };
+        self.shapes.insert(match (is_plain(ty), debug, is_edit) {
+            (_, "debug ", _) => "an old value that only `vet check` has",
+            (true, ..) => "a plain old value",
+            (_, _, true) => "an old value of what the function changes",
+            _ => "an old value of what the function takes or looks at",
+        });
+        format!("  {debug}ensures {clause}\n")
     }
 
     /// Calls each function with four numbers, and prints the results.
@@ -6177,7 +6219,7 @@ fn random_programs_agree_and_free_everything() {
 #[test]
 fn wrong_programs_are_refused_for_a_reason() {
     const PROGRAMS: usize = 140;
-    const SEED: u64 = 7;
+    const SEED: u64 = 8;
     on_big_stack(|| {
         let mut rng = Rng::new(SEED);
         let mut shapes: BTreeMap<&str, usize> = SHAPES.iter().map(|s| (*s, 0)).collect();
