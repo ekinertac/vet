@@ -2253,7 +2253,8 @@ fn a_fix_for_a_list_works() {
     let tools = "fn head(edit xs: List<Int>) -> Int\n  requires len(xs) > 0\n{\n  return xs[0];\n}\n";
     let whole = |text: &str| {
         let text = if text.starts_with("pub ") { text.to_string() } else { format!("pub fn f(edit xs: List<Int>, i: Int) -> Int {{\n  {text}\n}}\n") };
-        if text.contains("head(") { text + tools } else { text }
+        let text = if text.contains("head(") { text + tools } else { text };
+        if text.contains("zero(") { text + "fn zero(edit items: [Int]) {\n  for i in 0..len(items) {\n    items[i] = 0;\n  }\n}\n" } else { text }
     };
     let mut wrong_rows = vec![];
     for (n, (wrong, code, fix, right)) in [
@@ -2281,6 +2282,28 @@ fn a_fix_for_a_list_works() {
         ("pub fn f(a: [Int; 3], n: Int) -> Int {\n  return len(a[n..3]);\n}\n", "R003", "add `requires n >= 0 && n <= 3` to `f`, or check it before this access", "pub fn f(a: [Int; 3], n: Int) -> Int\n  requires n >= 0 && n <= 3\n{\n  return len(a[n..3]);\n}\n"),
         ("return len([i, 2][0..i]);", "R003", "store `[i, 2]` in a `let` first, then check the length of that array", "let ys = [i, 2]; if i >= 0 && i <= len(ys) { return len(ys[0..i]); } return 0;"),
         ("var n = 0; for x in xs[1..len(xs)] { n = x; } return n;", "R003", "check `1 <= len(xs)` before this access", "var n = 0; if 1 <= len(xs) { for x in xs[1..len(xs)] { n = x; } } return n;"),
+        // Parts that a function changes, and `swap`.
+        ("zero(edit xs[0..i]); return 0;", "R003", "check `0 <= i && i <= len(xs)` before this access", "if 0 <= i && i <= len(xs) { zero(edit xs[0..i]); } return 0;"),
+        ("zero(edit xs[1..len(xs)]); return 0;", "R003", "check `1 <= len(xs)` before this access", "if 1 <= len(xs) { zero(edit xs[1..len(xs)]); } return 0;"),
+        ("zero(edit xs[0..-1]); return 0;", "R003", "write `len(xs) - 1` to count from the end", "if len(xs) > 0 { zero(edit xs[0..len(xs) - 1]); } return 0;"),
+        ("var a = [1, 2]; zero(edit a[0..3]); return 0;", "R003", "a part ends at `len(a)` or before it", "var a = [1, 2]; zero(edit a[0..len(a)]); return 0;"),
+        ("pub fn f(edit a: [Int; 3], i: Int) {\n  zero(edit a[i..3]);\n}\n", "R003", "check `i >= 0 && i <= 3` before this access", "pub fn f(edit a: [Int; 3], i: Int) {\n  if i >= 0 && i <= 3 {\n    zero(edit a[i..3]);\n  }\n}\n"),
+        ("pub fn f(edit items: [Int], i: Int) {\n  zero(edit items[i..len(items)]);\n}\n", "R003", "check `i >= 0 && i <= len(items)` before this access", "pub fn f(edit items: [Int], i: Int) {\n  if i >= 0 && i <= len(items) {\n    zero(edit items[i..len(items)]);\n  }\n}\n"),
+        ("pub fn f(edit items: [Int], i: Int) {\n  items[i] = 1;\n}\n", "R003", "check `i >= 0 && i < len(items)` before this access", "pub fn f(edit items: [Int], i: Int) {\n  if i >= 0 && i < len(items) {\n    items[i] = 1;\n  }\n}\n"),
+        ("var ys = list [7]; zero(edit xs[0..remove(edit ys, 0)]); return 0;", "R003", "store `remove(edit ys, 0)` in a `let`, and check that 0, the start, the end and `len(xs)` are in this order", "var ys = list [7]; let k = remove(edit ys, 0); if k >= 0 && k <= len(xs) { zero(edit xs[0..k]); } return 0;"),
+        ("swap(edit xs, 0, i); return 0;", "R003", "check `0 < len(xs) && i >= 0 && i < len(xs)` before this `swap`", "if 0 < len(xs) && i >= 0 && i < len(xs) { swap(edit xs, 0, i); } return 0;"),
+        ("swap(edit xs, 0, -1); return 0;", "R003", "write `len(xs) - 1` to count from the end", "if len(xs) > 0 { swap(edit xs, 0, len(xs) - 1); } return 0;"),
+        ("swap(edit xs, 0, len(xs)); return 0;", "R003", "the last index is `len(xs) - 1`", "if len(xs) > 0 { swap(edit xs, 0, len(xs) - 1); } return 0;"),
+        ("var a = [1, 2]; swap(edit a, 1, 2); return 0;", "R003", "the last index is `len(a) - 1`", "var a = [1, 2]; swap(edit a, 1, len(a) - 1); return 0;"),
+        ("var a = [1, 2]; swap(edit a, 1, i); return 0;", "R003", "check `i >= 0 && i < len(a)` before this `swap`", "var a = [1, 2]; if i >= 0 && i < len(a) { swap(edit a, 1, i); } return 0;"),
+        ("var ys = list [7]; swap(edit xs, remove(edit ys, 0), 0); return 0;", "R003", "store `remove(edit ys, 0)` in a `let`, and check that both indexes are from 0 to `len(xs) - 1`", "var ys = list [7]; let k = remove(edit ys, 0); if k >= 0 && k < len(xs) { swap(edit xs, k, 0); } return 0;"),
+        // The length of a new list.
+        ("pub fn f(n: Int) -> Int {\n  return len(list [0; n]);\n}\n", "R009", "add `requires n >= 0` to `f`, or check `n >= 0` before this list", "pub fn f(n: Int) -> Int\n  requires n >= 0 && n < 1000\n{\n  return len(list [0; n]);\n}\n"),
+        ("return len(list [0; len(xs) - 1]);", "R009", "check `len(xs) - 1 >= 0` before this list", "if len(xs) - 1 >= 0 { return len(list [0; len(xs) - 1]); } return 0;"),
+        ("return len(list [0; -1]);", "R009", "write a length of 0 or more", "return len(list [0; 0]);"),
+        ("pub fn f(n: Int) -> Int\n  requires n < 10\n{\n  return len(list [0; n]);\n}\n", "R009", "`requires` on line 2 allows `n = -1`, but a length must not be below 0: correct the length, or correct that `requires`", "pub fn f(n: Int) -> Int\n  requires n >= 0 && n < 10\n{\n  return len(list [0; n]);\n}\n"),
+        ("pub fn f(n: Int) -> Int\n  requires len(list [0; n]) < 9\n{\n  return n;\n}\n", "R009", "add `requires n >= 0` above this clause", "pub fn f(n: Int) -> Int\n  requires n >= 0\n  requires n < 9 && len(list [0; n]) < 9\n{\n  return n;\n}\n"),
+        ("var ys = list [-3]; return len(list [0; remove(edit ys, 0)]);", "R009", "store `remove(edit ys, 0)` in a `let`, and check that it is not below 0", "var ys = list [-3]; let k = remove(edit ys, 0); if k >= 0 { return len(list [0; k]); } return 0;"),
         ("var n = 0; for x in xs { n = 9 / x; } return n;", "R002", "check `x != 0` before the division", "var n = 0; for x in xs { if x != 0 { n = 9 / x; } } return n;"),
     ]
     .into_iter()
@@ -2288,7 +2311,9 @@ fn a_fix_for_a_list_works() {
     {
         let r = check_with(&format!("list-fix-{n}"), &whole(wrong), &["t.vet"]);
         let got = r.out.lines().find(|l| l.starts_with("  fix ")).unwrap_or("").trim_start_matches("  fix       ").to_string();
-        if !r.out.starts_with(&format!("error {code}")) || got != fix {
+        // A long new list takes too many steps, so a note can come before the error.
+        let first = r.out.lines().find(|l| l.starts_with("error")).unwrap_or("");
+        if !first.starts_with(&format!("error {code}")) || got != fix {
             wrong_rows.push(format!("{wrong}\n{}", r.out));
         }
         let r = check_with(&format!("list-fixed-{n}"), &whole(right), &["t.vet"]);
@@ -2319,6 +2344,40 @@ fn lists_are_generated_and_shrink() {
     }
     assert_eq!(again, head(&r.out));
     std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+/// A function with a run gets lists of each length as its input. A report shows such an input as
+/// a list, and its token gives the same list again.
+#[test]
+fn runs_are_generated_and_shrink() {
+    let text = "fn cut(edit items: [Int], n: Int) -> Int\n  ensures len(items) == old(len(items))\n{\n  for i in 0..len(items) {\n    if items[i] == 7 && i == 2 {\n      items[i] = n;\n      return 1 / 0;\n    }\n  }\n  return 0;\n}\n\
+        fn first<T>(edit items: [T]) -> T {\n  return copy(items[0]);\n}\n";
+    let dir = folder("run-inputs", text);
+    let r = vet(&dir, &["check", "t.vet"]);
+    // The value at the bug, and the input.
+    assert_has(&r, 1, &["error R002", "  value     items (input of cut) = list [0, 0, 7]\n", "error R003: index 0 is outside a list of length 0\n", "  value     items (input of first) = list []\n", "checked with `T = Int`"]);
+    let head = |out: &str| out.lines().filter(|l| l.starts_with("error") || l.starts_with("  value")).map(String::from).collect::<Vec<_>>();
+    let mut again = vec![];
+    for replay in r.out.lines().filter_map(|l| l.strip_prefix("  replay    vet ")) {
+        again.extend(head(&vet(&dir, &replay.split(' ').collect::<Vec<_>>()).out));
+    }
+    assert_eq!(again, head(&r.out));
+    // The parameter had the type `List<Int>` before, and its token still works.
+    let token = replay_args(&r.out);
+    std::fs::write(dir.join("t.vet"), text.replace("items: [Int]", "items: List<Int>")).expect("writable");
+    let list = vet(&dir, &token.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_has(&list, 1, &["  value     items (input of cut) = list [0, 0, 7]\n"]);
+    assert_eq!(replay_args(&list.out), token);
+    std::fs::remove_dir_all(&dir).expect("removable");
+    // An example gives a run each value that a call can give it.
+    let sort = "fn sort<T>(edit items: [T]) -> Int\n  where T: Order\n  ensures len(items) == old(len(items))\n  ensures match len(items) { 0 => true, _ => items[0] <= items[len(items) - 1] }\n  example sort(edit [3, 1, 2]) == 3\n  example sort(edit list [\"b\", \"a\"]) == 2\n  example sort(edit list<Float> []) == 0\n{\n  for i in 0..len(items) {\n    for k in i + 1..len(items) {\n      if items[k] < items[i] {\n        swap(edit items, i, k);\n      }\n    }\n  }\n  return len(items);\n}\n";
+    assert_has(&check("run-example", sort), 0, &["no problems"]);
+    let r = check("run-example-wrong", &sort.replace("items[k] < items[i]", "items[k] > items[i]"));
+    assert_has(&r, 1, &["error R013"]);
+    // A bug in a function that got a part: the input is the one of the function that `vet check`
+    // called, with its whole list.
+    let r = check("run-called", "fn f(edit xs: List<Int>) {\n  if len(xs) > 3 {\n    divide(edit xs[1..3]);\n  }\n}\nfn divide(edit items: [Int]) -> Int\n  requires len(items) > 0\n{\n  items[0] = 1;\n  return 5 / items[1];\n}\n");
+    assert_has(&r, 1, &["error R002"]);
 }
 
 // ---------------------------------------------------------------- better lists and texts

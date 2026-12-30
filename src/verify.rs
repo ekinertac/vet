@@ -23,7 +23,7 @@
 // - Work is counted in steps and never in time, or the output would depend on the
 //   computer. `ROUNDS` has the limits that keep slow functions from taking minutes.
 // - The type gives the length of an array, but not of a text or a list. So a fix for one of
-//   these names `len(..)`, and it cannot be a constant (`access`, `list_place`).
+//   these names `len(..)`, and it cannot be a constant (`access`, `list_place`, `swapped`).
 // - A `fix` is an instruction that an agent follows literally. It is read from the
 //   typed tree at the position of the bug, and left out when nothing true is known.
 //   It must never suggest a change that hides the bug (ruling P25): when a
@@ -442,7 +442,7 @@ impl Checker<'_> {
         for (name, value) in self.named(func, args) {
             let listed = report.values.iter().find(|(n, _)| *n == name).map(|(_, v)| *v == value);
             // Names of another call can be equal and mean another value.
-            let is_fixed = !self.func(func).params.iter().any(|p| p.name == name && p.hold == Hold::Edit);
+            let is_fixed = !self.func(func).params.iter().any(|p| p.name == name && p.is_edit());
             match (depth, listed) {
                 // An `edit` parameter can have another value when the bug happens.
                 (1, None) if is_fixed => report.values.push((name, value)),
@@ -705,31 +705,66 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 _ => format!("check `{limits}` before this access"),
             })
         }
+        "R003" if swapped(p, report.at).is_some() => {
+            let (of, ty, indexes) = swapped(p, report.at)?;
+            let len = format!("len({of})");
+            let array = if let Ty::Array { len, .. } = p.types[ty as usize] { Some(i64::from(len)) } else { None };
+            let mut limits = vec![];
+            for index in indexes {
+                let i = text(index);
+                // As for a part: the length of an array is known.
+                let in_array = if let (Some(n), TExprKind::Int(i)) = (array, &p.exprs[index as usize].kind) { Some((0..n).contains(i)) } else { None };
+                match text_limits(std::slice::from_ref(&i), &len, false) {
+                    _ if in_array == Some(true) => {}
+                    Some(limit) if in_array.is_none() => limits.push(limit),
+                    _ => {
+                        return Some(match i.strip_prefix('-') {
+                            Some(n) => format!("write `{len} - {n}` to count from the end"),
+                            None => format!("the last index is `{len} - 1`"),
+                        });
+                    }
+                }
+            }
+            limits.dedup();
+            let limits = limits.join(" && ");
+            let found: Vec<ExprId> = indexes.into_iter().filter(|e| !is_constant(p, *e)).collect();
+            if let Some(text) = disagree(&found, &format!("`{limits}` must hold here"), "correct the calculation") {
+                return Some(text);
+            }
+            let store = to_store(p, &indexes);
+            if !store.is_empty() {
+                return Some(advise(&store, &indexes, quoted(&store), format!("check that both indexes are from 0 to `{len} - 1`"), format!("check `{limits}`")));
+            }
+            Some(match place {
+                Place::Example => format!("correct the example so that `{limits}` holds"),
+                _ => format!("check `{limits}` before this `swap`"),
+            })
+        }
         "R003" | "R007" if access(p, report.at).is_some() => {
-            let (base, ends) = access(p, report.at)?;
+            let (base, of, ty, ends) = access(p, report.at)?;
             // Before the statement, `(take t)[0..n]` is still `t[0..n]`.
-            let whole = if let TExprKind::Take(x) = p.exprs[base as usize].kind { x } else { base };
-            let len = format!("len({})", text(whole));
+            let whole = base.map(|b| if let TExprKind::Take(x) = p.exprs[b as usize].kind { x } else { b });
+            let len = format!("len({of})");
             if let (true, Some(byte)) = (report.code == "R007", as_byte(p, report.at)) {
                 return Some(format!("write `{byte}`: a character of one byte needs no part"));
             }
-            let is_made = p.makes_value(base) && whole == base && !is_constant(p, base);
+            let made = base.filter(|b| p.makes_value(*b) && whole == base && !is_constant(p, *b));
             // The length of an array never changes, so a check of a number against it would
             // always hold or never.
-            let array = if let Ty::Array { len, .. } = p.types[p.exprs[base as usize].ty as usize] { Some(i64::from(len)) } else { None };
+            let array = if let Ty::Array { len, .. } = p.types[ty as usize] { Some(i64::from(len)) } else { None };
             let is_in_array = |e: &ExprId| matches!((array, &p.exprs[*e as usize].kind), (Some(n), TExprKind::Int(end)) if *end <= n);
             if let (Some(n), [from, to]) = (array, &ends[..]) {
                 let is_past = |e: &ExprId| matches!(p.exprs[*e as usize].kind, TExprKind::Int(_)) && !is_in_array(e);
                 let what = if is_past(from) { "starts" } else { "ends" };
                 if is_past(from) || is_past(to) {
-                    return Some(match is_made {
+                    return Some(match made.is_some() {
                         true => format!("the array has {}, so a part {what} at `{n}` or before it", crate::types::plural(n as usize, "element")),
                         false => format!("a part {what} at `{len}` or before it"),
                     });
                 }
             }
-            if is_made {
-                let then = match (report.code, &p.types[p.exprs[base as usize].ty as usize]) {
+            if let Some(base) = made {
+                let then = match (report.code, &p.types[ty as usize]) {
                     ("R003", Ty::Text) => "check the length of that text",
                     ("R003", Ty::Array { .. }) => "check the length of that array",
                     ("R003", _) => "check the length of that list",
@@ -744,10 +779,10 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 let is_bad = |e: &&ExprId| text(**e) == byte || report.values.iter().any(|(n, v)| *n == text(**e) && v == byte);
                 let bad = *ends.iter().find(is_bad)?;
                 let end = text(bad);
-                let inside = |at: &str| format!("{at} < {len} && byte_at({}, {at}) / 64 == 2", text(whole));
+                let inside = |at: &str| format!("{at} < {len} && byte_at({of}, {at}) / 64 == 2");
                 let at = unused_name(p, func);
                 let search = format!("while {} {{ {at} = {at} + 1; }}", inside(&at));
-                let store = to_store(p, &[base, bad]);
+                let store = to_store(p, &[base?, bad]);
                 if !store.is_empty() {
                     let from = if store.contains(&bad) { format!("`var {at} = ` and its name, and `{search}`") } else { format!("`var {at} = {end}; {search}`") };
                     // The checked end is stored too, but the loop needs a variable of its own.
@@ -775,8 +810,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let Some(text) = disagree(&found, &format!("`{limits}` must hold here"), "correct the calculation") {
                 return Some(text);
             }
-            let mut checked = vec![base];
-            checked.extend(&ends);
+            let checked: Vec<ExprId> = base.into_iter().chain(ends.iter().copied()).collect();
             let store = to_store(p, &checked);
             if !store.is_empty() {
                 let with = match ends.len() {
@@ -786,7 +820,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 return Some(advise(&store, &checked, quoted(&store), with, format!("check `{limits}`")));
             }
             // As for an array: a calculated end can be wrong itself.
-            let is_plain = (is_constant(p, whole) || is_param_path(p, func, whole)) && found.iter().all(|e| is_param_path(p, func, *e)) && may_help(&checked);
+            let is_plain = whole.is_some_and(|x| is_constant(p, x) || is_param_path(p, func, x)) && found.iter().all(|e| is_param_path(p, func, *e)) && may_help(&checked);
             Some(match place {
                 Place::Body if is_plain => format!("add `requires {limits}` to `{name}`, or check it before this access"),
                 Place::Contract if is_plain => format!("add `requires {limits}` above this clause"),
@@ -829,6 +863,29 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 return Some(advise(&store, args, quoted(&store), with, after));
             }
             (!is_constant(p, args[0])).then_some(after)
+        }
+        "R009" => {
+            let TExprKind::ListRepeat { count, .. } = *at(|k| matches!(k, TExprKind::ListRepeat { .. }))? else { return None };
+            let n = text(count);
+            if is_constant(p, count) {
+                return Some("write a length of 0 or more".to_string());
+            }
+            if let Some(text) = disagree(&[count], "a length must not be below 0", "correct the length") {
+                return Some(text);
+            }
+            let store = to_store(p, &[count]);
+            if !store.is_empty() {
+                return Some(advise(&store, &[count], quoted(&store), format!("check that {} is not below 0", if store.len() > 1 { "the length" } else { "it" }), format!("check `{n} >= 0`")));
+            }
+            // As for an index: a calculated length can be wrong itself.
+            let is_plain = is_param_path(p, func, count) && may_help(&[count]);
+            Some(match place {
+                Place::Body if is_plain => format!("add `requires {n} >= 0` to `{name}`, or check `{n} >= 0` before this list"),
+                Place::Contract if is_plain => format!("add `requires {n} >= 0` above this clause"),
+                Place::Contract => format!("check `{n} >= 0` before it in this clause, with `&&` or `||`"),
+                Place::Example => format!("correct the example so that `{n} >= 0` holds"),
+                Place::Body => format!("check `{n} >= 0` before this list"),
+            })
         }
         "R010" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::Push, .. }))? else { return None };
@@ -1016,15 +1073,43 @@ impl Place {
     }
 }
 
-/// The value that a part, a `byte_at` or an index of a list at this position reads, and the
-/// ends or the index. The length of a text and a list is known only when the program runs.
-/// For an index of an array the caller knows it, so that is not here.
-fn access(p: &Program, at: Span) -> Option<(ExprId, Vec<ExprId>)> {
-    p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
+/// The value that a part, a `byte_at` or an index of a list at this position reads, its text
+/// without a `take`, its type, and the ends or the index. An edited part has no expression for
+/// this value. The length of a text and a list is known only when the program runs. For an index
+/// of an array the caller knows it, so that is not here.
+fn access(p: &Program, at: Span) -> Option<(Option<ExprId>, String, TyId, Vec<ExprId>)> {
+    let read = p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
         TExprKind::Part { base, from, to } => Some((*base, vec![*from, *to])),
         TExprKind::Index { base, index } if p.list_elem(p.exprs[*base as usize].ty).is_some() => Some((*base, vec![*index])),
         TExprKind::Builtin { func: Builtin::ByteAt, args } => Some((args[0], vec![args[1]])),
         _ => None,
+    });
+    if let Some((base, ends)) = read {
+        let whole = if let TExprKind::Take(x) = p.exprs[base as usize].kind { x } else { base };
+        return Some((Some(base), source_text(p, p.exprs[whole as usize].span), p.exprs[base as usize].ty, ends));
+    }
+    let (place, n) = changed_place(p, at)?;
+    let StepKind::Part(from, to) = place.steps[n].kind else { return None };
+    let (of, ty) = before_step(p, place, n, at)?;
+    Some((None, of, ty, vec![from, to]))
+}
+
+/// The text and the type of the value before step `n` of a place at `at`.
+fn before_step(p: &Program, place: &crate::typed::Place, n: usize, at: Span) -> Option<(String, TyId)> {
+    if let Some(before) = n.checked_sub(1).map(|n| &place.steps[n]) {
+        return Some((source_text(p, before.span), before.ty));
+    }
+    let root = &p.funcs[function_at(p, at)? as usize].locals[place.local as usize];
+    Some((root.name.clone(), root.ty))
+}
+
+/// For a `swap` at this position: the text and the type of its first argument, and both indexes.
+fn swapped(p: &Program, at: Span) -> Option<(String, TyId, [ExprId; 2])> {
+    p.exprs.iter().filter(|e| e.span == at).find_map(|e| {
+        let TExprKind::Builtin { func: Builtin::Swap, args } = &e.kind else { return None };
+        let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind else { return None };
+        let locals = &p.funcs[function_at(p, at)? as usize].locals;
+        Some((source_text(p, place.span), p.place_ty(locals, place), [args[1], args[2]]))
     })
 }
 
@@ -1119,23 +1204,19 @@ fn list_place(p: &Program, at: Span) -> Option<(String, ExprId, Vec<ExprId>, boo
     found.or_else(|| {
         let (place, n) = changed_place(p, at)?;
         let StepKind::Index(index) = place.steps[n].kind else { return None };
-        let func = &p.funcs[function_at(p, at)? as usize];
-        let (name, ty) = match n.checked_sub(1).map(|n| &place.steps[n]) {
-            Some(before) => (source_text(p, before.span), before.ty),
-            None => (func.locals[place.local as usize].name.clone(), func.locals[place.local as usize].ty),
-        };
+        let (name, ty) = before_step(p, place, n, at)?;
         p.list_elem(ty)?;
         Some((name, index, vec![index], false))
     })
 }
 
-/// The place of an assignment or an `edit` with an index step at this position, and the
+/// The place of an assignment or an `edit` with an index or a part at this position, and the
 /// number of that step.
 fn changed_place(p: &Program, at: Span) -> Option<(&crate::typed::Place, usize)> {
     let targets = p.stmts.iter().filter_map(|s| if let TStmtKind::Assign { place, .. } = &s.kind { Some(place) } else { None });
     let edits = p.exprs.iter().filter_map(|e| if let TExprKind::Edit { place, .. } = &e.kind { Some(place) } else { None });
     targets.chain(edits).find_map(|place| {
-        let n = place.steps.iter().position(|step| matches!(step.kind, StepKind::Index(_)) && step.span == at)?;
+        let n = place.steps.iter().position(|step| !matches!(step.kind, StepKind::Field(_)) && step.span == at)?;
         Some((place, n))
     })
 }
@@ -1150,9 +1231,7 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     }
     let (place, n) = changed_place(p, at)?;
     let StepKind::Index(index) = place.steps[n].kind else { return None };
-    let func = &p.funcs[function_at(p, at)? as usize];
-    let array = if n == 0 { func.locals[place.local as usize].ty } else { place.steps[n - 1].ty };
-    Some((index, len(array)?))
+    Some((index, len(before_step(p, place, n, at)?.1)?))
 }
 
 /// How many numbers, booleans and texts a value holds, in the order of `with_leaf`. A list
@@ -1259,7 +1338,7 @@ fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec
 /// Whether the variable is a parameter that keeps the value from the caller. An `edit`
 /// parameter can have another value here, and `requires` would limit only the first one.
 fn is_fixed_param(func: &Func, l: LocalId) -> bool {
-    func.params.get(l as usize).is_some_and(|p| p.hold != Hold::Edit)
+    func.params.get(l as usize).is_some_and(|p| !p.is_edit())
 }
 
 /// A parameter or a field of one.
