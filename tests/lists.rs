@@ -1740,6 +1740,41 @@ fn generic_enum_with_payload() {
     assert_eq!(out, "-\ntrue\n1\ntrue\n1\n2\ntrue\n2\n20\n30\ntrue\n3\n30\nfalse\nfalse\n5\n");
 }
 
+/// A report shows a value as the program writes it, in both engines.
+#[test]
+fn reports_show_generic_values() {
+    let bug = |name: &str, ty: &str, value: &str| {
+        let word = if ty == "Pair<Int, Int>" { "" } else { "read " };
+        report(name, &format!("{GENERICS}pub fn check({word}p: {ty}, n: Int)\n  requires p == p && n > 1\n{{\n}}\n{}", main_with(&format!("  let p = {value};\n  print(1);\n  check(p, 1);"))))
+    };
+    for (name, ty, value, shown) in [
+        ("generic-report-1", "Pair<Int, Int>", "Pair { a: 1, b: 2 }", "p = Pair { a: 1, b: 2 }"),
+        ("generic-report-2", "Pair<Int, List<Pair<Bool, Text>>>", "Pair { a: 1, b: list [Pair { a: true, b: \"x\" }] }", "p = Pair { a: 1, b: list [Pair { a: true, b: \"x\" }] }"),
+        ("generic-report-3", "Either<Text, Int>", "Either<Text, Int>.Right { value: 3, more: list [\"y\"] }", "p = Either.Right { value: 3, more: list [\"y\"] }"),
+    ] {
+        let err = bug(name, ty, value);
+        assert!(err.contains(shown), "{err}");
+    }
+}
+
+/// Each copy is a type of its own in C, and the same program gives the same text each time.
+/// A type with a parameter has no values, so C does not see it.
+#[test]
+fn each_copy_has_its_own_name_in_c() {
+    let code = "struct Pair<A, B> {\n  a: A,\n  b: B,\n}\nstruct Two<T> {\n  both: Pair<T, List<T>>,\n}\nfn main() {\n  let a = Pair { a: 1, b: 2 };\n  let b = Pair { a: 1, b: true };\n  let c = Pair { a: \"\", b: 2 };\n  let d = Two { both: Pair { a: 1, b: list [2] } };\n  let e = Pair { a: 3, b: 4 };\n}\n";
+    let src = Source::new("t.vet", code);
+    let c = emit_c(&program(&src), &src);
+    let mut names: Vec<&str> = c.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.starts_with('T') && (w.ends_with("_Pair") || w.ends_with("_Two"))).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.iter().filter(|n| n.ends_with("_Pair")).count(), 4, "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.ends_with("_Two")).count(), 1, "{names:?}");
+    assert!(!c.contains("Pair<"), "{c}");
+    for _ in 0..5 {
+        assert!(emit_c(&program(&src), &src) == c, "another text for the same program");
+    }
+}
+
 /// Only a native program can get R008: the interpreter stops at its step limit.
 #[test]
 fn no_memory_is_r008() {

@@ -124,6 +124,31 @@ total
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
 - `Option.None` and `list []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
 
+## Types with type parameters
+
+```vet
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+enum Reply<T> {
+  Missing,
+  Found { value: T },
+}
+
+fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
+  if id != 7 {
+    return Reply.Missing;
+  }
+  return Reply.Found { value: Pair { first: id, second: "Ada" } };
+}
+```
+
+- Only a `struct` or an `enum` has type parameters, never a function or an `error`. Each is only a name, and a field uses it.
+- A value gets its types from its position or its fields: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`. A pattern has none: `Reply.Found { value }`.
+- `Pair<Int, Text>` is owned (next section), `Pair<Int, Int>` is not.
+
 ## Text
 
 A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently. The compiler frees it.
@@ -362,7 +387,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
 | C018 | A value is taken or edited while something else uses it |
-| C019 | The type of `Option.None` or `list []` is not known |
+| C019 | The type of a value such as `Option.None` or `list []` is not known, or no field uses a type parameter |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |

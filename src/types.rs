@@ -2736,10 +2736,13 @@ impl<'a> Checker<'a> {
         let name = format!("{}.{}", path.ty.name, path.variant.name);
         let found = self.variant(path);
         if let Some((Sym::Generic(g), variant)) = found {
-            if lit.is_some() && inits.is_empty() && self.generics[g as usize].variants[variant as usize].fields.is_empty() {
+            let value = self.generic_value(g, variant, &name, path.span, types, inits, at, want);
+            // Without its type the value has a report already, whose fix has no braces.
+            let has_braces = lit.is_some() && inits.is_empty() && self.generics[g as usize].variants[variant as usize].fields.is_empty();
+            if has_braces && self.value_ty(value) != UNKNOWN {
                 self.needless_braces(&name, at);
             }
-            return self.generic_value(g, variant, &name, path.span, types, inits, at, want);
+            return value;
         }
         // The type is certain also when only the variant is wrong.
         let ty = match self.sym(&path.ty.name) {
@@ -2763,7 +2766,15 @@ impl<'a> Checker<'a> {
     }
 
     fn needless_braces(&mut self, name: &str, at: Span) {
-        self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(format!("write `{name}`")));
+        let fix = format!("write `{}`", self.name_before_brace(at));
+        self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(fix));
+    }
+
+    /// The name of the literal at `at` as written, so with the types of `Pair<Int, Bool>`.
+    fn name_before_brace(&self, at: Span) -> String {
+        let mut text = self.source_of(at);
+        text.truncate(text.find('{').unwrap_or(text.len()));
+        text.trim_end().to_string()
     }
 
     /// A value of the struct or enum `ty`, whose fields must be those of the variant.
@@ -2822,7 +2833,7 @@ impl<'a> Checker<'a> {
         let missing: Vec<FieldDef> = defs.iter().enumerate().filter(|(i, _)| !out.iter().any(|f| f.field == *i as u32)).map(|(_, f)| f.clone()).collect();
         // A misspelled field is also missing; that is one mistake.
         if !missing.is_empty() && !wrong_name {
-            let fix = format!("write `{owner} {}`", braces(defs));
+            let fix = format!("write `{} {}`", self.name_before_brace(at), braces(defs));
             let word = if missing.len() == 1 { "field" } else { "fields" };
             self.report("C003", format!("`{owner}` needs the {word} {}", list(missing.into_iter().map(|f| f.name))), at, Some(fix));
         }

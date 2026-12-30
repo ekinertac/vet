@@ -206,6 +206,37 @@ fn option_is_generated_and_shrinks_to_none() {
     }
 }
 
+/// Owned and plain copies of one declaration, with the smallest values that keep the bug.
+#[test]
+fn generic_types_are_generated_and_shrink() {
+    let types = "struct Pair<A, B> {\n  a: A,\n  b: B,\n}\nenum Either<A, B> {\n  Left { value: A },\n  Right { value: B },\n}\n";
+    for (i, (parameter, condition, value)) in [
+        ("p: Pair<Int, Int>", "p.a > 0 && p.a == p.b", "p = Pair { a: 1, b: 1 }"),
+        ("p: Pair<Bool, [Int; 2]>", "p.a && p.b[1] < 0", "p = Pair { a: true, b: [0, -1] }"),
+        ("read p: Pair<Text, List<Int>>", "p.a != \"\" && len(p.b) == 2", "p = Pair { a: \"a\", b: list [0, 0] }"),
+        ("read p: Pair<Int, Pair<Text, Int>>", "p.b.b == 0 - 1", "p = Pair { a: 0, b: Pair { a: \"\", b: -1 } }"),
+        ("read p: Either<Text, Int>", "p == (Either.Right { value: 1 })", "p = Either.Right { value: 1 }"),
+        ("read p: Option<Either<Int, Pair<Int, Text>>>", "p != Option.None", "p = Option.Some { value: Either.Left { value: 0 } }"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!("{types}fn f(read unused: Pair<Text, Int>, {parameter}) -> Int {{\n  if {condition} {{\n    return 1 / 0;\n  }}\n  return 0;\n}}\n");
+        let dir = folder(&format!("generic-{i}"), &text);
+        let r = vet(&dir, &["check", "t.vet"]);
+        let values = ["error R002: division by zero", "unused = Pair { a: \"\", b: 0 }", value];
+        assert_has(&r, 1, &values);
+        let args = replay_args(&r.out);
+        assert_has(&vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>()), 1, &values);
+        // The token knows the declaration: another field gives other bytes.
+        std::fs::write(dir.join("t.vet"), text.replace("  b: B,", "  b: B,\n  c: Option<A>,")).expect("writable");
+        let changed = vet(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((changed.code, changed.out.as_str()), (2, ""), "{}", changed.err);
+        assert!(changed.err.contains("the parameters of `f` changed after this token was made"), "{}", changed.err);
+        std::fs::remove_dir_all(&dir).expect("removable");
+    }
+}
+
 /// Advice about a parameter that the call takes: before the call it is still there.
 #[test]
 fn a_fix_names_a_text_without_take() {

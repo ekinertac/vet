@@ -1096,6 +1096,151 @@ fn pair_with_types() {
     ]);
 }
 
+/// Each fix is followed to the letter, because a wrong one costs an agent more than none.
+#[test]
+fn mistakes_with_generic_values_have_right_fixes() {
+    generic_fixes(&[
+        ("let x = Pair { a: 1 };", "C003", "`Pair` needs the field `b`", "write `Pair { a: .., b: .. }`", "let x = Pair { a: 1, b: 2 };"),
+        ("let x = Pair<Int, Bool> { a: 1 };", "C003", "`Pair` needs the field `b`", "write `Pair<Int, Bool> { a: .., b: .. }`", "let x = Pair<Int, Bool> { a: 1, b: true };"),
+        ("let x = Either<Int, Bool>.Left;", "C003", "`Either.Left` needs the field `value`", "write `Either<Int, Bool>.Left { value: .. }`", "let x = Either<Int, Bool>.Left { value: 1 };"),
+        ("let x = Pair { a: 1, c: 2 };", "C002", "`Pair` has no field `c`", "the fields are `a`, `b`", "let x = Pair { a: 1, b: 2 };"),
+        ("let x = Pair;", "C003", "`Pair` is a type, not a value", "write `Pair { a: .., b: .. }`", "let x = Pair { a: 1, b: 2 };"),
+        ("let x = Pair(1, true);", "C003", "`Pair` is a struct, not a function", "write `Pair { a: .., b: .. }`", "let x = Pair { a: 1, b: true };"),
+        ("let x = Either;", "C003", "`Either` is a type, not a value", "name a variant, for example `Either.Left`", "let x = Either<Int, Int>.Left { value: 1 };"),
+        ("let x = Either { value: 1 };", "C003", "`Either` is not a struct", "name a variant, for example `Either.Left`", "let x = Either<Int, Int>.Left { value: 1 };"),
+        ("let x = Either.Left { value: 1 };", "C019", "the type of `Either.Left` is not known here", "write `Either<Int, Int>.Left` with the right types", "let x = Either<Int, Int>.Left { value: 1 };"),
+        ("let x = Either.Right { value: take t };", "C019", "the type of `Either.Right` is not known here", "write `Either<Int, Text>.Right` with the right types", "let x = Either<Int, Text>.Right { value: take t };"),
+        ("let x = Either.Neither;", "C019", "the type of `Either.Neither` is not known here", "write `Either<Int, Int>.Neither` with the right types", "let x = Either<Int, Int>.Neither;"),
+        // The braces are a second mistake, and the fix for the first one has none.
+        ("let x = Either.Neither {};", "C019", "the type of `Either.Neither` is not known here", "write `Either<Int, Int>.Neither` with the right types", "let x = Either<Int, Int>.Neither;"),
+        ("let x = Either<Int, Int>.Neither {};", "C001", "`Either.Neither` has no fields, so it has no braces", "write `Either<Int, Int>.Neither`", "let x = Either<Int, Int>.Neither;"),
+        ("let x = Pair { a: Option.None, b: 2 };", "C019", "the type of `Option.None` is not known here", "write `Option<Int>.None` with the right type", "let x = Pair { a: Option<Int>.None, b: 2 };"),
+        ("let x = Pair { a: missing, b: 2 };", "C002", "unknown name `missing`", "", "let x = Pair { a: 1, b: 2 };"),
+        ("let x = Par { a: 1, b: 2 };", "C002", "unknown type `Par`", "did you mean `Pair`?", "let x = Pair { a: 1, b: 2 };"),
+        ("let x = p.c;", "C002", "`Pair<Int, Bool>` has no field `c`", "the fields are `a`, `b`", "let x = p.b;"),
+        ("let x = p == (Pair { a: 1, b: 2 });", "C003", "expected `Bool`, found `Int`", "", "let x = p == (Pair { a: 1, b: true });"),
+        ("match n {\n  Either.Neither => { }\n  _ => { }\n}", "C003", "this `match` is on `Int`, but the case is a variant of `Either`", "", "match n {\n  1 => { }\n  _ => { }\n}"),
+        // Rust, Go and TypeScript.
+        ("let x = Pair::<Int, Bool> { a: 1, b: true };", "C001", "Vet has no `::`", "write `Pair<Int, Bool>`", "let x = Pair<Int, Bool> { a: 1, b: true };"),
+        ("let x = Pair[Int, Bool] { a: 1, b: true };", "C001", "the types of a type stand between `<` and `>`", "write `Pair<Int, Bool>`", "let x = Pair<Int, Bool> { a: 1, b: true };"),
+        ("let x = Either::<Int, Bool>::Left { value: 1 };", "C001", "Vet has no `::`", "write `Either<Int, Bool>.Left`", "let x = Either<Int, Bool>.Left { value: 1 };"),
+        ("let x = Either<Int, Bool>::Neither;", "C001", "Vet has no `::`", "write `Either<Int, Bool>.Neither`", "let x = Either<Int, Bool>.Neither;"),
+        ("use::<Int>(Pair { a: 1, b: 2 });", "C001", "Vet has no `::`", "remove `::<Int>`: the types follow from the arguments", "use(Pair { a: 1, b: 2 });"),
+        ("let e = Either<Int, Bool>.Neither;\nmatch e {\n  Either::<Int, Bool>::Neither => { }\n  _ => { }\n}", "C001", "no types stand here: they follow from the value", "write `Either.Neither`", "let e = Either<Int, Bool>.Neither;\nmatch e {\n  Either.Neither => { }\n  _ => { }\n}"),
+        ("let e = Either<Int, Bool>.Neither;\nmatch e {\n  Either<Int, Bool>.Left { value } => { }\n  _ => { }\n}", "C001", "no types stand here: they follow from the value", "write `Either.Left`", "let e = Either<Int, Bool>.Neither;\nmatch e {\n  Either.Left { value } => { }\n  _ => { }\n}"),
+        // As for each literal in the head of a block.
+        ("if p == Pair<Int, Bool> { a: 1, b: true } { }", "C001", "a struct literal here needs parentheses, because `{` starts a block", "wrap the literal in parentheses: `(Name { field: value })`", "if p == (Pair<Int, Bool> { a: 1, b: true }) { }"),
+    ]);
+    // Comparisons are no types.
+    let compare = "let a = n < n && n > (n);\n  let b = [n < n, n > n];\n  let c = Pair { a: n < n, b: n > n };\n  if n < n { }\n  while n > n { }";
+    ok(&format!("{PAIR}fn f(n: Int) {{\n  {compare}\n}}\n"));
+}
+
+/// The declarations that agents know from Rust, Go and TypeScript.
+#[test]
+fn declarations_of_other_languages_have_right_fixes() {
+    let more = "struct S<A> { a: A }\n";
+    for (wrong, message, fix, right) in [
+        ("struct P<T: Copy> { a: T }", "a type parameter is only a name", "write `<T>`", "struct P<T> { a: T }"),
+        ("struct P<T: Copy + Into<Int>, U = Int> { a: T, b: U }", "a type parameter is only a name", "write `<T, U>`", "struct P<T, U> { a: T, b: U }"),
+        ("struct P<T> where T: Copy { a: T }", "Vet has no `where`", "remove `where T: Copy`", "struct P<T> { a: T }"),
+        ("struct P[T, U] { a: T, b: U }", "type parameters stand between `<` and `>`", "write `<T, U>`", "struct P<T, U> { a: T, b: U }"),
+        ("struct P<> { a: Int }", "`<>` needs at least one type parameter", "remove `<>`", "struct P { a: Int }"),
+        ("error P<T> { A { value: T } }", "an `error` has no type parameters", "remove `<T>`, and give each field a type such as `Int` or `Text`", "error P { A { value: Int } }"),
+        ("struct P { a: S::<Int> }", "Vet has no `::`", "write `S<Int>`", "struct P { a: S<Int> }"),
+        ("struct P { a: S[Int] }", "Vet has no type of the form `S[Int]`", "write `S<Int>`", "struct P { a: S<Int> }"),
+        ("struct P { a: Int[] }", "Vet has no type of the form `Int[]`", "write `List<Int>`", "struct P { a: List<Int> }"),
+        ("struct P { a: Int[3] }", "Vet has no type of the form `Int[3]`", "write `[Int; 3]`", "struct P { a: [Int; 3] }"),
+        ("impl<A> S<A> { }", "expected `fn`, `struct`, `enum` or `error`, found `impl`", "Vet has no `impl`: write each function at the top level, with the value as a parameter", "fn first(s: S<Int>) -> Int { return s.a; }"),
+    ] {
+        let r = parse(&Source::new("t.vet", &format!("{more}{wrong}\n"))).expect_err(wrong);
+        assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", message, Some(fix)), "{wrong}");
+        assert_eq!(r.len(), 1, "{r:#?}");
+        ok(&format!("{more}{right}\n"));
+    }
+    for (wrong, code, message) in [
+        ("struct P<T> { a: T<Int> }", "C003", "`T` takes no types"),
+        ("struct P<Int> { a: Int }", "C010", "`Int` is the name of a built-in type"),
+        ("struct P<S> { a: S }", "C010", "the name `S` is already used on line 1"),
+        ("struct P<T, T> { a: T }", "C010", "the type parameter `T` appears twice"),
+        ("struct P<T> { a: U, b: T }", "C002", "unknown type `U`"),
+        ("fn f(a: T) { }", "C002", "unknown type `T`"),
+        ("fn f(a: S) { }", "C003", "`S` needs one type, found 0"),
+        ("enum Option<T> { None, Some { value: T } }", "C010", "`Option` is the name of a built-in type"),
+    ] {
+        assert_eq!(one(&format!("{more}{wrong}\n"), code, 2).message, message, "{wrong}");
+    }
+}
+
+/// O1 for a type with parameters: its contents decide.
+#[test]
+fn a_generic_type_is_owned_if_it_holds_something_owned() {
+    let types = format!("{PAIR}struct Tray<T> {{ all: List<T>, last: T }}\n");
+    for (ty, is_owned) in [
+        ("Pair<Int, Int>", false),
+        ("Pair<Int, Text>", true),
+        ("Pair<Pair<Int, Bool>, [Float; 2]>", false),
+        ("Pair<Int, Pair<Int, List<Int>>>", true),
+        ("[Either<Int, Pair<Int, Int>>; 2]", false),
+        ("Either<Int, Option<Text>>", true),
+        ("Option<Pair<Int, Int>>", false),
+        ("Tray<Int>", true),
+    ] {
+        let program = |word: &str, back: &str| format!("{types}fn f({word}x: {ty}) -> {ty} {{\n  let y = {back};\n  return y;\n}}\n");
+        // Types in the fields of a declaration get their answer in another way.
+        let inside = |word: &str| format!("fn f({word}x: Holder) -> Int {{\n  return 1;\n}}\nstruct Holder {{ x: {ty} }}\n{types}");
+        if is_owned {
+            ok(&program("take ", "take x"));
+            ok(&program("read ", "copy(x)"));
+            ok(&inside("read "));
+            assert_eq!(errs(&program("", "x"))[0].code, "C021", "{ty}");
+            assert_eq!(errs(&program("take ", "x"))[0].code, "C016", "{ty}");
+            assert_eq!(errs(&inside(""))[0].code, "C021", "{ty}");
+        } else {
+            ok(&program("", "x"));
+            ok(&inside(""));
+            assert_eq!(errs(&program("read ", "x"))[0].code, "C021", "{ty}");
+            assert_eq!(errs(&program("", "copy(x)"))[0].code, "C021", "{ty}");
+            assert_eq!(errs(&inside("read "))[0].code, "C021", "{ty}");
+        }
+    }
+}
+
+/// Each program here would need far more memory or time than there is, or a deep stack.
+#[test]
+fn generic_types_have_limits() {
+    let start = std::time::Instant::now();
+    let used = |types: &str, ty: &str| format!("{types}\nfn f(read x: {ty}) -> Int {{\n  return 1;\n}}\n");
+    let nested = |name: &str, levels: usize| format!("{}Int{}", format!("{name}<").repeat(levels), ">".repeat(levels));
+    let twice = "struct P<T> { a: List<T>, b: List<T> }";
+    ok(&used(twice, &nested("P", 95)));
+    let r = one(&used(twice, &nested("P", 120)), "C013", 2);
+    assert_eq!(r.message, "this type has more than 200 levels of types inside each other");
+    // A type that is too large, also when only a list has it.
+    let large = "struct P<T> { a: [T; 1000], b: Int }\nstruct Behind<T> { a: List<P<P<T>>>, b: Option<T> }";
+    for ty in ["P<P<Int>>", "List<P<P<Int>>>", "Behind<Int>", "Option<Behind<Int>>"] {
+        let r = one(&used(large, ty), "C013", 3);
+        assert_eq!(r.message, "`P<P<Int>>` is larger than 1 MiB, the limit for one type", "{ty}");
+    }
+    ok(&used(large, "Behind<Bool>").replace("[T; 1000]", "[T; 100]"));
+    // Large for each type, so the declaration has the report, and its uses have none.
+    one(&used("struct P<T> { a: [[T; 65536]; 65536] }", "List<P<Int>>"), "C013", 1);
+    // Two types for each one of the level before.
+    let mut doubled = "struct X<T> { a: List<T> }\nstruct Y<T> { a: List<T>, n: Int }\nstruct L0<T> { a: T }\n".to_string();
+    // The text of a type that has each type twice.
+    let mut long = "struct Q<A, B> { a: List<A>, b: List<B> }\nstruct L0<T> { a: T }\n".to_string();
+    for i in 1..=30 {
+        doubled.push_str(&format!("struct L{i}<T> {{ a: L{0}<X<T>>, b: L{0}<Y<T>> }}\n", i - 1));
+        long.push_str(&format!("struct L{i}<T> {{ a: L{}<Q<T, T>> }}\n", i - 1));
+    }
+    let r = errs(&used(&doubled, "L30<Int>"));
+    assert_eq!((r.len(), r[0].code, r[0].message.as_str()), (1, "C013", "the program needs more than 10000 types that are made from types with parameters"));
+    let p = ok(&used(&long, "L30<Int>"));
+    let longest = p.structs.iter().map(|s| s.name.as_str()).max_by_key(|n| n.len()).unwrap();
+    assert!(longest.len() < 210 && longest.ends_with("..>"), "{longest}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
 #[test]
 fn unused_type_parameter() {
     for (wrong, line) in [("struct S<T,\n  U> { a: T }\n", 2), ("enum E<T> { A { n: Int }, B }\n", 1)] {

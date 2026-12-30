@@ -31,7 +31,7 @@ use crate::types::Checker;
 /// The number of `Option<T> { None, Some { value: T } }`. `None` comes first, because the
 /// first variant is the simplest value for `vet check`.
 pub(crate) const OPTION: u32 = 0;
-/// The most copies in one program. `docs/reference.md` names it.
+/// The most copies in one program. No normal program comes near it.
 const MAX_COPIES: usize = 10_000;
 /// The most characters of the types in the name of a copy. Each level can double them.
 const MAX_NAME: usize = 200;

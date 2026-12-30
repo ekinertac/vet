@@ -758,6 +758,11 @@ impl<'a> Parser<'a> {
     fn type_params(&mut self) -> R<Vec<Ident>> {
         let start = self.pos;
         let mut out = Vec::new();
+        if let Some((names, end)) = self.types_in_brackets(0) {
+            let at = Span { start: self.start(), end: self.toks[start + end - 1].span.end };
+            let fix = format!("write `<{names}>`");
+            return Err(c001("type parameters stand between `<` and `>`".to_string(), at, Some(fix)));
+        }
         if self.eat(&T::Lt) {
             if self.at(&T::Gt) {
                 self.pos += 1;
@@ -947,15 +952,18 @@ impl<'a> Parser<'a> {
 
     fn variant_path(&mut self) -> R<VariantPath> {
         let start = self.start();
-        let ty = self.ident_at(NamePlace::Value)?;
-        if let Some(end) = self.at(&T::Lt).then(|| self.type_args_end(0, 1)).flatten() {
+        // `Either<Int, Bool>.Left`, also with the `::` of Rust in front of the types.
+        let types = if self.peek_at(1) == Some(&T::Lt) { 1 } else { 3 };
+        let end = if types == 1 || self.is_double(1, &T::Colon) && self.peek_at(3) == Some(&T::Lt) { self.type_args_end(types, 1) } else { None };
+        if let (Some(T::Ident(ty)), Some(end)) = (self.peek(), end) {
             let behind = end + if self.is_double(end, &T::Colon) { 2 } else { 1 };
             if let (Some(T::Dot | T::Colon), Some(T::Ident(variant))) = (self.peek_at(end), self.peek_at(behind)) {
-                let at = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
-                let fix = format!("write `{}.{variant}`", ty.name);
+                let at = Span { start: self.toks[self.pos + types].span.start, end: self.toks[self.pos + end - 1].span.end };
+                let fix = format!("write `{ty}.{variant}`");
                 return Err(c001("no types stand here: they follow from the value".to_string(), at, Some(fix)));
             }
         }
+        let ty = self.ident_at(NamePlace::Value)?;
         self.expect(&T::Dot)?;
         let variant = self.ident()?;
         Ok(VariantPath { ty, variant, span: self.span_from(start) })

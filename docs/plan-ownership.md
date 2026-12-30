@@ -33,7 +33,7 @@ An agent gets its own task and everything above "Stage A". The rules there have 
 **Stage A must not make stage B harder:**
 
 - `own.rs` and the emitter ask only `Program::is_owned(ty)`, never for `Text` or `List` by name. Stage B adds a type parameter there.
-- `Option<Int>` is an own entry in `Program::enums`, made by one function `enum_copy(generic, args)` that also finds an existing copy. Stage B uses the same function for the types of the user.
+- `Option<Int>` is an own entry in `Program::enums`, made by one function `copy_of(generic, args, at)` that also finds an existing copy. The types of the user go through the same function.
 - The wanted type (T2) goes through the whole checker in A7, not only to `list []` and `Option.None`.
 - Signatures of built-in functions live in one table in `builtins.rs`.
 
@@ -571,7 +571,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 
 **Rules:** the type part of T1, T2, T5 and O1, G3 and G4 (B) for `<..>` after a struct or enum. **Files:** Create `src/infer.rs`. Modify `src/parser.rs`, `src/format.rs`, `src/types.rs`, `src/inputs.rs`. Test: `tests/parser.rs`, `tests/format.rs`, `tests/lists.rs`, `tests/compile_errors.rs`.
 
-**Interfaces, produces:** `type_params: Vec<Ident>` in `StructDecl` and `EnumDecl`, `StructLit` gets `args: Vec<TypeId>`, `fn matches(p: &Program, wanted: TyId, found: TyId, known: &mut Vec<Option<TyId>>) -> bool` in `infer.rs`, `Ty::Param(u32)` only inside a declaration. `struct_copy` beside `enum_copy`. `Option` then goes through the same code as a generic enum of the user, and its tests do not change.
+**Interfaces, produces:** `type_params: Vec<Ident>` in `StructDecl` and `EnumDecl`, `StructLit` gets `args: Vec<TypeId>`, `fn matches(p: &Program, wanted: TyId, found: TyId, known: &mut Vec<Option<TyId>>) -> bool` in `infer.rs`, `Ty::Param(u32)` only inside a declaration. One `copy_of(generic, args, at)` in `infer.rs` for structs and enums, in place of `enum_copy`. `Option` then goes through the same code as a generic enum of the user, and its tests do not change.
 
 **What A7 left for this task:** `OPTION = 0` is only a key in `Checker::copies` and no number of an enum, so the generic enums of the user need keys that differ from it. `enum_copy` builds the variants of `Option` itself and does not read a declaration. The layout of a copy allows one field for each variant.
 
@@ -579,6 +579,8 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 - [ ] **Step 2:** Run them. Expected: fail. Implement. Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 
 ### Task B4: Generic functions
+
+**What B3 left for this task:** `Checker::type_params` holds the names of the parameters of the declaration that is read now, and `resolve` looks there first, so a signature needs only `read_type_params` without its C019 rule. `param_type(name, place)` gives the same type to equal names at equal places. Types with a parameter (`Checker::open`) stay in `Program::types` with the size 0, and `emit_c.rs` skips them. They are not owned, because in a declaration the types of the use decide. T counts as owned in the body of a function, so B4 must say so for the open types there.
 
 **Rules:** T1, T2, T4 to T8, O1 for `T`. **Files:** Create `programs/ok/generics.vet`. Modify `src/parser.rs`, `src/format.rs`, `src/typed.rs`, `src/types.rs`, `src/own.rs`, `src/verify.rs`, `src/cli.rs`, `src/emit_c.rs`. Test: `tests/lists.rs`, `tests/compile_errors.rs`, `tests/check.rs`.
 
