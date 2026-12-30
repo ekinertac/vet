@@ -3,10 +3,12 @@
 //
 // Called by: `types.rs`, which asks whether a name is reserved and hands over each
 // call of a built-in function. `own.rs` uses `builtin_name` in its messages.
-// Depends on: `Checker` of `types.rs`, `typed.rs` (the result).
+// Depends on: `Checker` of `types.rs`, `typed.rs` (the result), and `foreign.rs` for a
+// `print` with several values.
 //
 // Constraints:
-// - C012 for `print` is found here and not in `rules.rs`, see `types.rs`.
+// - C012 for `print`, `write` and `print_error` is found here and not in `rules.rs`, see
+//   `types.rs`.
 // - `append`, `push`, `pop`, `insert` and `remove` change their first argument, `push` and
 //   `insert` keep the value, and all other arguments are only looked at. `own.rs` checks the
 //   words with `Builtin::holds`.
@@ -14,21 +16,27 @@
 //   the later stages.
 
 use crate::ast::ExprKind;
+use crate::foreign::Refused;
 use crate::lexer::Span;
 use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
 
 /// All reserved names, also of functions that this version does not have yet. So a
 /// program needs no other names when they come.
-pub(crate) const FUNC_NAMES: [&str; 14] = [
-    "print", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
+pub(crate) const FUNC_NAMES: [&str; 16] = [
+    "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
 ];
+
+/// What `print`, `write` and `print_error` take.
+const PRINTABLE: &str = "an `Int`, a `Float`, a `Bool` or a text";
 
 /// Name, function, result type, and what the argument can be, for messages. The
 /// results of `copy`, `pop` and `remove` follow from the argument, so their entries here are
 /// not used. `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 13] = [
-    ("print", Builtin::Print, UNIT, "an `Int`, a `Float`, a `Bool` or a text"),
+const TABLE: [(&str, Builtin, TyId, &str); 15] = [
+    ("print", Builtin::Print(PrintTo::Line), UNIT, PRINTABLE),
+    ("write", Builtin::Print(PrintTo::Part), UNIT, PRINTABLE),
+    ("print_error", Builtin::Print(PrintTo::Error), UNIT, PRINTABLE),
     ("len", Builtin::Len, INT, "an array, a list or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
     ("to_float", Builtin::ToFloat, FLOAT, "an `Int`"),
@@ -58,6 +66,10 @@ impl Checker<'_> {
         let (_, _, mut ret, takes) = *TABLE.iter().find(|row| row.1 == func).expect("each function has a row");
         let wanted = func.holds().len();
         if args.len() != wanted {
+            if let Builtin::Print(_) = func {
+                let message = format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len());
+                return self.foreign_output(Refused { code: "C003", message, call: at, mark: at }, name, args);
+            }
             let inside = self.values_of_mistake(args.iter().copied());
             let fix = match func {
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
@@ -100,13 +112,13 @@ impl Checker<'_> {
         };
         let (e, ty) = self.value(arg, want);
         let is_wrong = match func {
-            Builtin::Print => {
+            Builtin::Print(_) => {
                 let is_wrong = !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN);
                 if self.part != Part::Body {
                     if is_wrong {
                         self.wrong_argument(name, takes, arg, ty);
                     }
-                    self.report("C012", "a contract cannot call `print`, because it has the effect `Console`".to_string(), at, None);
+                    self.report("C012", format!("a contract cannot call `{name}`, because it has the effect `Console`"), at, None);
                     return self.hole(UNKNOWN, at, vec![e]);
                 }
                 is_wrong

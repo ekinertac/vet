@@ -1577,8 +1577,12 @@ impl<'a> Emitter<'a> {
             }
             TExprKind::Try { call, frees } => self.try_call(*call, frees),
             TExprKind::Builtin { func, args } => {
-                if let (Builtin::Print, TExprKind::Text(text)) = (func, &p.exprs[args[0] as usize].kind) {
-                    self.line(&format!("vet_print_text({});", sized(&format!("{text}\n"))));
+                if let (Builtin::Print(to), TExprKind::Text(text)) = (func, &p.exprs[args[0] as usize].kind) {
+                    self.line(&match to {
+                        PrintTo::Line => format!("vet_print_text({});", sized(&format!("{text}\n"))),
+                        PrintTo::Part => format!("vet_print_text({});", sized(text)),
+                        PrintTo::Error => format!("vet_error_str((vet_str){{{}}});", sized(text)),
+                    });
                     return String::new();
                 }
                 if let TExprKind::Edit { place: changed, .. } = &p.exprs[args[0] as usize].kind {
@@ -1619,14 +1623,20 @@ impl<'a> Emitter<'a> {
                     }
                     // Never a path, see the top of this file.
                     Builtin::Len if ty == TEXT => self.temp(INT, &format!("vet_len_text({v})")),
-                    Builtin::Print => {
+                    Builtin::Print(to) => {
+                        let start = match to {
+                            PrintTo::Line => "print",
+                            // `vet_write` is the function that calls the system.
+                            PrintTo::Part => "part",
+                            PrintTo::Error => "error",
+                        };
                         let name = match ty {
                             INT => "int",
                             FLOAT => "float",
                             TEXT => "str",
                             _ => "bool",
                         };
-                        self.line(&format!("vet_print_{name}({v});"));
+                        self.line(&format!("vet_{start}_{name}({v});"));
                         String::new()
                     }
                     Builtin::Len if p.list_elem(ty).is_some() => self.temp(INT, &format!("({v}).len")),

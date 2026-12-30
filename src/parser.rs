@@ -3,7 +3,8 @@
 //
 // Called by: the CLI and the formatter (Task 3), the type checker (Task 4),
 // tests. Depends on: `lexer.rs` (tokens), `ast.rs` (tree), `report.rs` (C001
-// and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place).
+// and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place), `foreign.rs`
+// (which calls such as `println!(..)` stay in the tree for the type checker).
 //
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
@@ -46,6 +47,7 @@
 use std::cell::Cell;
 
 use crate::ast::*;
+use crate::foreign::form;
 use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 
@@ -1961,6 +1963,12 @@ impl<'a> Parser<'a> {
         if name == "vec" && self.at(&T::Bang) && matches!(self.peek_at(1), Some(T::LBracket | T::LParen)) {
             return Err(self.vec_macro(span.start)?);
         }
+        if self.at(&T::Bang) && self.peek_at(1) == Some(&T::LParen) && form(&format!("{name}!")).is_some() {
+            // The type checker has the fix, because it needs the types of the values.
+            self.pos += 1;
+            let span = self.span_from(span.start);
+            return self.mk(ExprKind::Name(format!("{name}!")), span, &[]);
+        }
         // No value can have the name `List`.
         if name == "List" && (self.at(&T::LBracket) || self.at(&T::LBrace) && self.peek_at(1) == Some(&T::RBrace) && !self.no_struct) {
             let close = if self.eat(&T::LBracket) { T::RBracket } else { T::RBrace };
@@ -2128,6 +2136,41 @@ impl<'a> Parser<'a> {
         self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if n == "rev") && self.peek_at(2) == Some(&T::LParen) && self.peek_at(3) == Some(&T::RParen)
     }
 
+    /// `a.b.c` as one text. `None` if the expression is not made of names only.
+    fn dotted(&self, e: ExprId) -> Option<String> {
+        match &self.ast.exprs[e as usize].kind {
+            ExprKind::Name(n) => Some(n.clone()),
+            ExprKind::Field { base, name } => Some(format!("{}.{}", self.dotted(*base)?, name.name)),
+            _ => None,
+        }
+    }
+
+    /// `print(x, end="")` and `print(x, file=sys.stderr)` of Python. `callee` is the function
+    /// that is called.
+    fn no_named_argument(&self, callee: &str) -> R<()> {
+        let (Some(T::Ident(name)), Some(T::Eq)) = (self.peek(), self.peek_at(1)) else { return Ok(()) };
+        if callee != "print" {
+            return Ok(());
+        }
+        let is_empty = matches!(self.peek_at(2), Some(T::Text(t)) if t.is_empty());
+        let is_error = self.up_to_end_of_argument(2).ends_with("stderr");
+        let fix = match name.as_str() {
+            "end" if is_empty => Some("remove `end`, and call `write` instead of `print`: it adds no line end"),
+            "file" if is_error => Some("remove `file`, and call `print_error` instead of `print`"),
+            _ => None,
+        };
+        Err(c001("Vet has no named arguments".to_string(), self.here(), fix.map(str::to_string)))
+    }
+
+    /// The source from the token `n` to before the next `,` or `)`.
+    fn up_to_end_of_argument(&self, n: usize) -> &str {
+        let mut end = n;
+        while !matches!(self.peek_at(end), None | Some(T::Comma | T::RParen)) {
+            end += 1;
+        }
+        self.text_of(&self.toks[self.pos + n..self.pos + end])
+    }
+
     fn postfix(&mut self) -> R<ExprId> {
         let start = self.start();
         let e = self.primary()?;
@@ -2141,10 +2184,17 @@ impl<'a> Parser<'a> {
                 Some(T::LParen) => {
                     let callee = match &self.ast.exprs[e as usize] {
                         Expr { kind: ExprKind::Name(n), span } => Ident { name: n.clone(), span: *span },
-                        _ => return Err(self.bad_callee(e)?),
+                        // As for `println!`, see `name`.
+                        Expr { span, .. } => match self.dotted(e).filter(|n| form(n).is_some()) {
+                            Some(name) => Ident { name, span: *span },
+                            None => return Err(self.bad_callee(e)?),
+                        },
                     };
                     self.pos += 1;
-                    let args = self.delimited(&T::RParen, |p| p.argument())?;
+                    let args = self.delimited(&T::RParen, |p| {
+                        p.no_named_argument(&callee.name)?;
+                        p.argument()
+                    })?;
                     self.no_types_as_values(&args)?;
                     let span = self.span_from(start);
                     e = self.mk(ExprKind::Call { callee, args: args.clone() }, span, &args)?;
@@ -2156,7 +2206,14 @@ impl<'a> Parser<'a> {
                 Some(T::Dot) => {
                     self.nothing_after_part(e)?;
                     self.pos += 1;
-                    let name = self.ident()?;
+                    // `error` is a keyword, so `console.error(..)` needs its own way in.
+                    let is_console = self.at(&T::Error) && self.peek_at(1) == Some(&T::LParen) && self.expr_text(e) == "console";
+                    let name = if is_console {
+                        self.pos += 1;
+                        Ident { name: "error".to_string(), span: self.toks[self.pos - 1].span }
+                    } else {
+                        self.ident()?
+                    };
                     let span = self.span_from(start);
                     e = self.mk(ExprKind::Field { base: e, name }, span, &[e])?;
                 }

@@ -4,7 +4,7 @@
 //
 // Called by: `types.rs`, at the end of `check_types`. `own.rs` runs after it.
 // Other stages use `children`, `parts` and `uses_local` to walk over the tree.
-// Depends on: `typed.rs` (the tree) and `report.rs`.
+// Depends on: `typed.rs` (the tree), `report.rs`, and `builtin_name` of `builtins.rs`.
 //
 // Constraints:
 // - Also runs on programs with errors, so one run reports as much as possible.
@@ -17,6 +17,7 @@
 //   of the function itself does not count, because it proves nothing.
 // - The order of the reports is not fixed here; `check_types` sorts them.
 
+use crate::builtins::builtin_name;
 use crate::report::Report;
 use crate::lexer::Span;
 use crate::typed::*;
@@ -24,6 +25,7 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    /// A call of `print`, `write` or `print_error`.
     Print,
     /// A call with neither `?` nor `catch`.
     Bare(u32),
@@ -242,7 +244,7 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
             out.uses.push(Use { kind: Kind::Bare(*func), expr: id });
             None
         }
-        TExprKind::Builtin { func: Builtin::Print, .. } => {
+        TExprKind::Builtin { func: Builtin::Print(_), .. } => {
             out.uses.push(Use { kind: Kind::Print, expr: id });
             None
         }
@@ -511,9 +513,10 @@ impl<'a> Rules<'a> {
         if !func.uses_console {
             // Only the first place: one missing clause is one mistake.
             for u in &found.uses {
-                let what = match u.callee() {
-                    None if u.kind == Kind::Print => "print",
-                    Some(f) if p.funcs[f as usize].uses_console => &p.funcs[f as usize].name,
+                let what = match (u.callee(), &p.exprs[u.expr as usize].kind) {
+                    // Also a `fail copy(e)` is a use whose expression is a built-in function.
+                    (None, TExprKind::Builtin { func, .. }) if u.kind == Kind::Print => builtin_name(*func),
+                    (Some(f), _) if p.funcs[f as usize].uses_console => &p.funcs[f as usize].name,
                     _ => continue,
                 };
                 let message = format!("`{what}` has the effect `Console`, but `{}` does not declare it", func.name);

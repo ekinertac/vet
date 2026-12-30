@@ -22,7 +22,10 @@
 //   `Name.Variant { .. }` are `StructLit` with a path of one or two names,
 //   because the braces settle what they are. With types, `Option<Int>.None` is a
 //   `Field` whose base is a `TypedName`, which stands nowhere else.
-// - Calls are by plain name only: `Call { callee, .. }`. There are no methods.
+// - Calls are by plain name only: `Call { callee, .. }`. There are no methods. An output
+//   function of another language keeps its whole name, such as `println!` or
+//   `console.error`, because its fix needs types. No function can have such a name, so the
+//   type checker always refuses the call.
 // - Clauses of a function keep the order they were written in, so a stage can
 //   report or print them as written. The parser already reports a wrong order
 //   (C014).

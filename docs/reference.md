@@ -82,7 +82,7 @@ pub fn main()
 }
 ```
 
-It prints:
+Output:
 
 ```output
 total
@@ -99,12 +99,12 @@ total
 - Only a `var` and an `edit` parameter can change. Copy another parameter, loop counter or pattern name first: `var rest = amount;`.
 - A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
 - A pattern binds a field under its own or a new name: `Kind.Bulk { percent_off: p }`. The new name starts with a small letter.
-- `print` takes one value and always adds a newline. The function and all its callers need `effects Console`.
+- `print` takes one value. For two: `write(a); print(b);`. The function and each caller need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
 - `Int` is the only integer type, also for indexes.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
 - There is no `&`, `String`, `Vec` or lifetime, but `read`, `edit` and `take`: see Text.
-- Choose other names than these for your functions, types, parameters and locals: `copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
+- Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
 
@@ -207,11 +207,13 @@ From weak to strong: `||`, `&&`, comparisons, `+ -`, `* / %`, unary `- !`, then 
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right, and each value is read when its turn comes. An assignment checks the index of its target before it calculates the value.
 - `Int` overflow, `Int` division by zero and a bad index stop the program. `1.0 / 0.0` is `inf`.
 
-All built-in functions (there is no `abs`, `min`, `max` or `pow`):
+All built-in functions (no `abs`, `min`, `max` or `pow`):
 
 | Function | Result |
 | --- | --- |
-| `print(x)` | Prints one `Int`, `Float`, `Bool` or text. A `Float` shows a point or an exponent: `1.0`, `1e17`. |
+| `print(x)` | A line with one `Int`, `Float`, `Bool` or text. A `Float` shows as `1.0` or `1e17`. |
+| `write(x)` | As `print`, without a newline |
+| `print_error(x)` | As `print`, on stderr |
 | `len(x)` | `Int`: the elements of an array or list, or the bytes of a text |
 | `byte_at(t, i)` | `Int`: the byte at position `i` of a text |
 | `copy(x)` | A new owned value with the same content |
@@ -220,7 +222,7 @@ All built-in functions (there is no `abs`, `min`, `max` or `pow`):
 | `pop(edit xs)` | `Option<T>`: takes the last element out of a list |
 | `insert(edit xs, i, y)` | No result. `y` becomes element `i`, from 0 to `len(xs)`. |
 | `remove(edit xs, i)` | `T`: takes element `i` out. The next ones move. |
-| `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as `print` shows it |
+| `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as in `print` |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
 | `to_int(x)` | `Int` from `Float`, without the fraction: `to_int(-2.9)` is `-2` |
@@ -244,7 +246,7 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
   example main(list ["-c"], "ab") == 0
 {
   if len(args) != 1 || args[0] != "-c" {
-    print("usage: count -c");
+    print_error("usage: count -c");
     return 1;
   }
   print(len(input));
@@ -259,11 +261,11 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 
 ## Signatures
 
-Clauses come after the result type, always in this order:
+Clauses come after the result type, in this order:
 
 | Clause | Meaning |
 | --- | --- |
-| `effects Console` | It prints, directly or through a call. |
+| `effects Console` | It prints, maybe through a call. |
 | `errors A, B` | It can fail with these errors. |
 | `requires condition` | True before each call. The caller makes sure of it. |
 | `ensures condition` | True after each normal return. `result` is the returned value. |
@@ -271,7 +273,7 @@ Clauses come after the result type, always in this order:
 | `example f(0) fails A.Empty` | A call with its expected error. |
 | `example f(edit 1)` | A call without a result |
 
-You can write several `requires`, `ensures` and `example` lines. Order matters: put `i < len(items)` above a clause that reads `items[i]`. Only an `example` of `main` can print, and `requires` and `ensures` cannot call a function that can fail.
+You can write several `requires`, `ensures` and `example` lines. Put `i < len(items)` above a clause that reads `items[i]`. Only an `example` of `main` can print, and `requires` and `ensures` cannot call a function that can fail.
 
 A missing `effects` or `errors` means none. An unused one is an error.
 
@@ -323,7 +325,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 | Command | What it does |
 | --- | --- |
-| `vet check FILE.vet` | Compile errors, examples and generated inputs. It hides what `main` prints. |
+| `vet check FILE.vet` | Compile errors, examples and generated inputs. It hides all output. |
 | `vet check FILE.FUNCTION` | One function: `vet check shelf.shelf_count` |
 | `vet run FILE.vet -l x` | Runs `main` with the arguments `-l` and `x` |
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
@@ -333,7 +335,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 ## Limits
 
-- No files, no stderr, no modules.
+- No files, no modules.
 - `vet check` tries about 250 inputs per function, so it misses rare cases, and bugs that need `nan`, `inf` or a huge `Float`.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls.

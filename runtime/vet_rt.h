@@ -191,19 +191,32 @@ static void vet_print_line(vet_str line) {
   vet_print_text(text, line.size + 1);
 }
 
-static void vet_print_int(int64_t n) {
-  char text[VET_INT_TEXT];
-  vet_print_line(vet_int_text(n, text));
+// `write`. On a terminal the text appears at once, because a prompt or the points of a
+// progress line have no line end.
+static void vet_part_str(vet_str s) {
+  vet_print_text(s.text, s.size);
 }
 
-static void vet_print_float(double f) {
-  char text[VET_FLOAT_TEXT];
-  vet_print_line(vet_float_text(f, text));
-}
+static void vet_error_str(vet_str s);
 
-static void vet_print_bool(bool b) {
-  vet_print_line(b ? (vet_str){"true", 4} : (vet_str){"false", 5});
-}
+// The functions `vet_print_int`, `vet_part_int`, `vet_error_int` and so on: one group for
+// each of `print`, `write` and `print_error`. `to` gets the text of the value.
+#define VET_PRINTS(group, to) \
+  static void vet_##group##_int(int64_t n) { \
+    char text[VET_INT_TEXT]; \
+    to(vet_int_text(n, text)); \
+  } \
+  static void vet_##group##_float(double f) { \
+    char text[VET_FLOAT_TEXT]; \
+    to(vet_float_text(f, text)); \
+  } \
+  static void vet_##group##_bool(bool b) { \
+    to(b ? (vet_str){"true", 4} : (vet_str){"false", 5}); \
+  }
+
+VET_PRINTS(print, vet_print_line)
+VET_PRINTS(part, vet_part_str)
+VET_PRINTS(error, vet_error_str)
 
 // ---------------------------------------------------------------- bug reports
 
@@ -251,6 +264,16 @@ static void vet_err_float(double f) {
 static void vet_err_bool(bool b) {
   if (b) vet_err("true", 4);
   else vet_err("false", 5);
+}
+
+// `print_error`. The output before it goes out first, because both can go to the same
+// terminal or file, and a reader must see the order of the program. Nobody can hear that the
+// standard error is closed or full, so then the text is lost and the program goes on.
+static void vet_error_str(vet_str s) {
+  if (vet_out_used > 0) vet_flush();
+  vet_err_str(s);
+  vet_err("\n", 1);
+  vet_err_flush();
 }
 
 // The output comes first, so a reader sees what the program did before the bug. It

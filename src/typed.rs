@@ -314,10 +314,22 @@ pub struct TExpr {
     pub span: Span,
 }
 
+/// Where a `Builtin::Print` puts its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintTo {
+    /// `print`: the standard output, with a line end.
+    Line,
+    /// `write`: the standard output, without a line end.
+    Part,
+    /// `print_error`: the standard error, with a line end.
+    Error,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
-    /// One `Int`, `Float`, `Bool` or `Text`. Needs the Console effect.
-    Print,
+    /// `print`, `write` and `print_error` of one `Int`, `Float`, `Bool` or `Text`. They need
+    /// the Console effect. One variant, because only the end of the text and its place differ.
+    Print(PrintTo),
     /// The elements of an array or a list, or the bytes of a text. The argument is still
     /// evaluated.
     Len,

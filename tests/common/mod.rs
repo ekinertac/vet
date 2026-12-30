@@ -1,10 +1,12 @@
 // Helpers for the tests that run a program in both engines: native code must print,
 // return and report exactly what the interpreter does.
 //
-// Used by: `tests/native.rs`, `tests/lists.rs`, `tests/ownership.rs` and
-// `tests/main_input.rs`.
-// Depends on: the `vet` binary, Clang, and the stages of the compiler.
+// Used by: `tests/native.rs`, `tests/lists.rs`, `tests/ownership.rs`,
+// `tests/main_input.rs` and `tests/output.rs`.
+// Depends on: the `vet` binary, Clang, `sh`, and the stages of the compiler.
 //
+// - `build` makes a program that `ends` and `sh` run, for tests of its arguments, its input
+//   and where its output goes.
 // - `assert_same` runs one program in both engines and compares stdout, the bug
 //   report on stderr and the exit code.
 // - `build_cases` puts many cases into one native program, for tests with hundreds.
@@ -17,12 +19,13 @@
 // Each test file is a crate of its own and uses only some of these.
 #![allow(dead_code)]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Condvar, Mutex};
 
 use vet::emit_c::emit_c;
-use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
+use vet::interp::{call_counted, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::native::build_with;
 use vet::parser::parse;
@@ -97,6 +100,43 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).expect("UTF-8")
 }
 
+/// Stdout, stderr and the exit code.
+pub type End = (String, String, i32);
+
+pub fn end(o: &Output) -> End {
+    (text(&o.stdout), text(&o.stderr), o.status.code().expect("no signal"))
+}
+
+/// Runs a command with these bytes as its standard input.
+pub fn feed(command: &mut Command, input: &[u8]) -> Output {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("it starts");
+    let mut pipe = child.stdin.take().expect("a pipe");
+    std::thread::scope(|s| {
+        // A program that reads nothing closes the pipe.
+        s.spawn(move || pipe.write_all(input));
+        child.wait_with_output().expect("it ends")
+    })
+}
+
+/// Builds the program. `more` are flags for Clang.
+pub fn build(name: &str, code: &str, more: &str) -> PathBuf {
+    let dir = folder(name);
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let _core = Core::take();
+    let made = vet_command(&dir, &["build", "t.vet", "-o", "t"]).env("VET_CFLAGS", format!("{} {more}", flags())).output().expect("vet runs");
+    assert_eq!(end(&made), (String::new(), String::new(), 0), "{code}");
+    dir.join("t")
+}
+
+pub fn ends(program: &Path, args: &[&str], input: &[u8]) -> End {
+    end(&feed(Command::new(program).args(args), input))
+}
+
+/// Runs a script in the folder of the program.
+pub fn sh(program: &Path, script: &str) -> End {
+    end(&Command::new("sh").current_dir(program.parent().expect("a folder")).args(["-c", script]).output().expect("sh runs"))
+}
+
 pub fn program(src: &Source) -> Program {
     let ast = parse(src).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{}", src.text));
     check_types(&ast).unwrap_or_else(|r| panic!("does not check: {r:#?}\n{}", src.text))
@@ -121,15 +161,16 @@ pub fn index_of(p: &Program, name: &str) -> u32 {
 /// program. `None` if it does not finish, or needs more calls than it allows.
 pub fn expected(p: &Program, src: &Source, func: u32, args: Vec<Value>, steps: u64) -> Option<(String, String, i32)> {
     let mut out = String::new();
-    match call(p, func, args, &Limits { steps, depth: MAX_DEPTH }, &mut out) {
+    let run = call_counted(p, func, args, &Limits { steps, depth: MAX_DEPTH }, &mut out);
+    match run.outcome {
         // Only the result of `main` is an exit code.
-        Outcome::Done(Value::Int(code, _)) if p.funcs[func as usize].name == "main" => Some((out, String::new(), code as i32)),
-        Outcome::Done(_) | Outcome::Failed(..) => Some((out, String::new(), 0)),
+        Outcome::Done(Value::Int(code, _)) if p.funcs[func as usize].name == "main" => Some((out, run.errors, code as i32)),
+        Outcome::Done(_) | Outcome::Failed(..) => Some((out, run.errors, 0)),
         Outcome::Bug(r) if r.code == "R006" => None,
         Outcome::Bug(mut r) => {
             // Ruling P29: a native report has no `created` line.
             r.created = None;
-            Some((out, to_text(&r, src), 101))
+            Some((out, run.errors + &to_text(&r, src), 101))
         }
         Outcome::NotFinished => None,
         Outcome::Skipped => panic!("no input is skipped here"),

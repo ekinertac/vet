@@ -46,7 +46,9 @@
 //   A `return` or an error drops them with the frame.
 // - The length of a list is known only when an index is checked. Nothing changes the list
 //   between the check and the use: O6 and O8 refuse it.
-// - `print` writes one line: the value and `\n`.
+// - `print` writes one line: the value and `\n`. `write` leaves out the `\n`, and the text of
+//   `print_error` goes to `Run::errors`. So the order of the two outputs is only known in
+//   native code.
 
 use crate::ast::{BinOp, UnOp};
 use crate::lexer::{one_line, Span};
@@ -94,6 +96,8 @@ pub struct Run {
     /// How many calls were open when a bug stopped the run. With 1 the bug is in
     /// the call that was asked for, so its parameters have their first values.
     pub depth: usize,
+    /// What the function wrote with `print_error`.
+    pub errors: String,
 }
 
 /// Runs function `func` of a program that `check_types` returned. `args` must
@@ -107,6 +111,7 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
     let mut m = Machine {
         p,
         out,
+        errors: String::new(),
         steps: limits.steps,
         depth: limits.depth,
         not_calls: 0,
@@ -118,7 +123,7 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
     };
     let start = m.enter(func, None);
     let outcome = m.go(start);
-    Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len() }
+    Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len(), errors: m.errors }
 }
 
 /// Runs one `example` of a function. `Done` means that it holds. A broken example
@@ -131,6 +136,7 @@ pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mu
     let mut m = Machine {
         p,
         out,
+        errors: String::new(),
         steps: limits.steps,
         depth: limits.depth,
         not_calls: 1,
@@ -255,6 +261,7 @@ type Step = Result<(), Box<Outcome>>;
 struct Machine<'a, 'o> {
     p: &'a Program,
     out: &'o mut String,
+    errors: String,
     /// Steps that are left.
     steps: u64,
     depth: u32,
@@ -1031,10 +1038,9 @@ impl<'a> Machine<'a, '_> {
                 self.eval_all(args.iter().copied());
             }
             TExprKind::Builtin { func, args } => match (func, &self.expr(args[0]).kind) {
-                (Builtin::Print, TExprKind::Text(text)) => {
+                (Builtin::Print(to), TExprKind::Text(text)) => {
                     self.spend(1 + text.len() as u64 / COPY_PER_STEP)?;
-                    self.out.push_str(text);
-                    self.out.push('\n');
+                    self.print(*to, text);
                     self.values.push(Value::Unit);
                 }
                 // The length is in the type, so the array is not copied.
@@ -1062,6 +1068,14 @@ impl<'a> Machine<'a, '_> {
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
         Ok(())
+    }
+
+    fn print(&mut self, to: PrintTo, text: &str) {
+        let out = if to == PrintTo::Error { &mut self.errors } else { &mut *self.out };
+        out.push_str(text);
+        if to != PrintTo::Part {
+            out.push('\n');
+        }
     }
 
     /// The operands are known: does the operation.
@@ -1129,16 +1143,15 @@ impl<'a> Machine<'a, '_> {
                     self.append(args[0], c.encode_utf8(&mut [0; 4]), origin)?;
                     Value::Unit
                 }
-                (Builtin::Print, value) => {
+                (Builtin::Print(to), value) => {
                     match value {
                         // Costs the same as a literal.
                         Value::Text(t, _) => {
                             self.spend(t.as_str().len() as u64 / COPY_PER_STEP)?;
-                            self.out.push_str(t.as_str());
+                            self.print(*to, t.as_str());
                         }
-                        other => self.out.push_str(&number_text(&other)),
+                        other => self.print(*to, &number_text(&other)),
                     }
-                    self.out.push('\n');
                     Value::Unit
                 }
                 (Builtin::Copy, value) => {
@@ -1699,7 +1712,7 @@ mod tests {
         let text = format!("fn f() -> Int {{\n{body}\n}}\n");
         let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
         let mut out = String::new();
-        let mut m = Machine { p: &p, out: &mut out, steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![] };
+        let mut m = Machine { p: &p, out: &mut out, errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![] };
         let start = m.enter(0, None);
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");

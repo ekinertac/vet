@@ -6,7 +6,7 @@
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
-// (names and calls of the built-in functions), `parser.rs` (`NULLS` and the texts
+// (names and calls of the built-in functions), `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS` and the texts
 // of fixes for patterns and for `main`), and two passes
 // that it runs on the result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who
 // owns each value.
@@ -18,8 +18,8 @@
 //   that keeps its checked parts. Its type is `UNKNOWN`, or the type it must have
 //   when that is certain. Every check accepts `UNKNOWN` in silence. `rules.rs`
 //   relies on this too, because it also runs on programs with errors.
-// - C012 is found here and not in `rules.rs`: a contract that calls `print`
-//   would otherwise also get a C003, because `print` gives no `Bool`.
+// - C012 is found here and not in `rules.rs`: a contract that calls `print`, `write` or
+//   `print_error` would otherwise also get a C003, because they give no `Bool`.
 // - Types, functions and built-in names share one namespace, and a local cannot
 //   have the name of any of them. So `Name.x` never has two meanings.
 // - Types go one way: `expr` gets the type that its position wants, and only
@@ -37,6 +37,7 @@
 
 use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
+use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
@@ -1775,6 +1776,19 @@ impl<'a> Checker<'a> {
         name
     }
 
+    /// The name of a variable that only a fix declares: `wanted`, or `wanted2` and so on. No
+    /// other fix in this function declares the same one, so all can be applied together.
+    pub(crate) fn variable_for_fix(&self, wanted: &str) -> String {
+        let text = &self.ast.text[self.func_span.start as usize..self.func_span.end as usize];
+        let is_free = |name: &str| {
+            let declared = format!("var {name} = ");
+            let is_given = |r: &Report| r.at.start >= self.func_span.start && r.fix.as_ref().is_some_and(|f| f.contains(&declared));
+            // The name inside a longer word also counts as used, which only makes a number larger.
+            self.used(name).is_none() && !text.contains(name) && !self.reports.iter().any(is_given)
+        };
+        (1..).map(|n| if n == 1 { wanted.to_string() } else { format!("{wanted}{n}") }).find(|name| is_free(name)).expect("a free number")
+    }
+
     /// The name for a fix: the wanted one if a pattern can bind it here. Else the first of
     /// `x`, `y`, `z`, `x1`, `x2` .. that this function uses nowhere, so also not later in
     /// the case.
@@ -1906,8 +1920,20 @@ impl<'a> Checker<'a> {
 
     /// Whether this is the name of a loop over a text, so that it has only whole characters.
     pub(crate) fn is_character_in_a_loop(&self, id: typed::ExprId) -> bool {
-        let ExprKind::Name(n) = &self.ast.exprs[id as usize].kind else { return false };
-        self.lookup(n).and_then(|l| self.over.get(&l)).is_some_and(|(_, ty)| *ty == TEXT)
+        matches!(&self.ast.exprs[id as usize].kind, ExprKind::Name(n) if self.is_name_of_character(n))
+    }
+
+    pub(crate) fn is_name_of_character(&self, name: &str) -> bool {
+        self.lookup(name).and_then(|l| self.over.get(&l)).is_some_and(|(_, ty)| *ty == TEXT)
+    }
+
+    pub(crate) fn type_of_local(&self, name: &str) -> Option<TyId> {
+        self.lookup(name).map(|l| self.locals[l as usize].ty)
+    }
+
+    /// Whether the program itself gives the name a meaning.
+    pub(crate) fn is_declared(&self, name: &str) -> bool {
+        self.is_local(name) || self.sym(name).is_some()
     }
 
     /// The text of a `byte_at`. The Int is this call, or the name of a `let` with it.
@@ -2809,6 +2835,10 @@ impl<'a> Checker<'a> {
             }
             let inside = self.values_of_mistake(args.iter().copied());
             return self.hole(UNKNOWN, at, inside);
+        }
+        if !self.is_declared(name) && form(name).is_some() {
+            let message = format!("unknown function `{name}`");
+            return self.foreign_output(Refused { code: "C002", message, call: at, mark: callee.span }, name, args);
         }
         let wants: Vec<TyId> = match self.sym(name) {
             Some(Sym::Func(f)) if self.p.funcs[f as usize].params.len() == args.len() => self.p.funcs[f as usize].params.iter().map(|p| p.ty).collect(),

@@ -326,14 +326,14 @@ fn c_names_are_safe() {
         fn sqrt_(short: Float) -> Float {\n  return sqrt(short);\n}\n\
         fn v_x(v_y: Int) -> Int {\n  let vet_out = v_y;\n  let t1 = vet_out + 1;\n  let t2 = t1 + 1;\n  return t2;\n}\n\
         fn vet_start(site: Int) -> Int {\n  return site;\n}\n\
-        fn write(s: Int) -> Int {\n  return vet_start(s) + v_x(s);\n}\n\
+        fn read(s: Int) -> Int {\n  return vet_start(s) + v_x(s);\n}\n\
         fn i_3(i: Int) -> Int {\n  return i;\n}\n\
         fn long(goto: struct_) -> Int {\n  return goto.double + goto.int + goto.tag + goto.u + goto.a[1];\n}\n\
         fn exit(inline: union) -> Int {\n  return match inline {\n    union.void => 1,\n    union.static { register, tag } => register + tag,\n    union.u => 3,\n  };\n}\n\
         fn malloc() {\n}\n";
     let body = "  let signed = 4;\n  let memcpy = double(signed);\n  print(memcpy);\n  \
         print(printf(3) catch {\n    errno.EOF { NULL } => -NULL,\n  });\n  print(printf(4) catch {\n    errno.EOF { NULL } => -NULL,\n  });\n  \
-        print(sqrt_(16.0));\n  print(write(5));\n  let i = 1;\n  let z = 2;\n  let y = i_3(i) + z;\n  print(y);\n  \
+        print(sqrt_(16.0));\n  print(read(5));\n  let i = 1;\n  let z = 2;\n  let y = i_3(i) + z;\n  print(y);\n  \
         print(long(struct_ { double: 1, int: 2, tag: 3, u: 4, a: [5, 6] }));\n  print(exit(union.void));\n  print(exit(union.static { register: 5, tag: 6 }));\n  \
         print(exit(union.u));\n  print(union.u == union.u);\n  malloc();\n  \
         if y > 0 {\n    let auto = 1;\n    print(auto);\n  }\n  if y > 1 {\n    let auto = 2.5;\n    print(auto);\n  }";
