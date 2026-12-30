@@ -30,8 +30,8 @@ mod emit_own;
 pub mod native;
 
 pub mod cache;
-mod load;
-mod parts;
+pub mod load;
+pub mod parts;
 pub mod quick;
 
 pub mod cli;

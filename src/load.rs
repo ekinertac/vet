@@ -30,7 +30,7 @@ pub fn run(objects: Vec<Vec<u8>>, _: &[OsString]) -> Result<Infallible, Vec<Vec<
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use mac::run;
+pub use mac::{load, run};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mac {
@@ -38,7 +38,7 @@ mod mac {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::os::unix::ffi::OsStringExt;
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     unsafe extern "C" {
         fn mmap(at: *mut c_void, size: usize, access: c_int, flags: c_int, file: c_int, offset: i64) -> *mut c_void;
@@ -59,14 +59,14 @@ mod mac {
         // The names of the symbols stay where they are in the objects.
         let objects: &'static Vec<Vec<u8>> = Box::leak(Box::new(objects));
         let Some(main) = load(objects) else { return Err(objects.clone()) };
+        // SAFETY: `main` is the address of a C function of this type, in memory that can run. One
+        // without parameters ignores them.
+        let main: extern "C" fn(c_int, *const *const c_char) -> c_int = unsafe { std::mem::transmute(main) };
         let texts = std::iter::once(OsString::from("program")).chain(args.iter().cloned());
         // An argument of a process has no zero byte.
         let mut argv: Vec<*const c_char> = texts.map(|a| CString::new(a.into_vec()).unwrap_or_default().into_raw().cast_const()).collect();
         let count = argv.len() as c_int;
         argv.push(std::ptr::null());
-        // SAFETY: `main` is the address of a C function of this type, in memory that can run. One
-        // without parameters ignores them.
-        let main: extern "C" fn(c_int, *const *const c_char) -> c_int = unsafe { std::mem::transmute(main) };
         std::process::exit(main(count, argv.leak().as_ptr()))
     }
 
@@ -88,7 +88,7 @@ mod mac {
         /// The address inside the part.
         start: u64,
         size: usize,
-        /// `None` for one that the program does not need, such as the tables for a debugger.
+        /// `None` for one that the program does not need.
         place: Option<Place>,
         /// Where its bytes are in the part. `None` for zeros.
         bytes: Option<usize>,
@@ -156,19 +156,18 @@ mod mac {
         let segment = bytes.get(at + 16..at + 32)?;
         let size = number::<8>(bytes, at + 40)? as usize;
         let align = 1usize.checked_shl(u32_at(bytes, at + 52)? as u32)?;
-        // Only the tables for a debugger and for exceptions, which C does not have.
-        let is_needed = !segment.starts_with(b"__DWARF\0") && !segment.starts_with(b"__LD\0") && !bytes[at..].starts_with(b"__eh_frame\0");
+        // Only a table for the linker, about exceptions, which C does not have.
+        let is_needed = !segment.starts_with(b"__LD\0");
         let is_code = segment.starts_with(b"__TEXT\0");
         let is_zeros = match u32_at(bytes, at + 64)? & 0xff {
             // Zeros.
             1 => true,
-            // Plain bytes, texts and numbers.
-            0 | 2 | 3 | 4 | 0xe => false,
-            _ if !is_needed => false,
+            // Plain bytes, texts, and numbers of 16 bytes.
+            0 | 2 | 0xe => false,
             // For example a function that must run before `main`.
             _ => return None,
         };
-        if !is_code && is_needed && !segment.starts_with(b"__DATA\0") || align > PAGE {
+        if !is_code && is_needed && !segment.starts_with(b"__DATA\0") || align > 16 {
             return None;
         }
         let place = is_needed.then(|| {
@@ -221,8 +220,9 @@ mod mac {
         }
     }
 
-    /// The address of `main`, when everything is in its place.
-    fn load(objects: &'static [Vec<u8>]) -> Option<usize> {
+    /// The address of `main`, when everything is in its place. Public for the tests, which give
+    /// it one form of code at a time.
+    pub fn load(objects: &'static [Vec<u8>]) -> Option<usize> {
         let mut sizes = [0; 2];
         let parts = objects.iter().map(|o| read(o, &mut sizes)).collect::<Option<Vec<Part>>>()?;
         let wanted: usize = parts.iter().map(|p| p.symbols.iter().filter(|s| s.at.is_none()).count()).sum();
@@ -238,6 +238,7 @@ mod mac {
         let mut global: HashMap<&[u8], usize> = HashMap::new();
         for part in &parts {
             for s in part.symbols.iter().filter(|s| s.is_global && s.at.is_some()) {
+                // Two names with the same hash would call the wrong function.
                 if global.insert(name_at(part.bytes, s.name)?, memory.symbol(part, s)?).is_some() {
                     return None;
                 }
@@ -304,7 +305,7 @@ mod mac {
                 // SAFETY: `read` counted the size of each section for the block.
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len()) };
             }
-            let mut added = 0i64;
+            let mut added = 0;
             for i in 0..section.count {
                 let at = section.relocations + i * 8;
                 let (offset, info) = (u32_at(part.bytes, at)?, u32_at(part.bytes, at + 4)?);
@@ -313,40 +314,35 @@ mod mac {
                     return None;
                 }
                 let here = to + offset;
-                if kind == 10 {
-                    // A number that belongs to the next one. It has 24 bits and a sign.
-                    added = ((which as i64) << 40) >> 40;
+                // A number for the address of the next one: 24 bits, and the first is the sign.
+                // Only the runtime has it, for a place inside a variable.
+                if kind == 10 && which < 1 << 23 {
+                    added = which;
                     continue;
                 }
-                if kind == 0 {
-                    // The whole address.
-                    if length != 3 {
-                        return None;
-                    }
-                    let base = if is_symbol {
-                        addresses.get(which)?.0
-                    } else {
-                        let other = part.sections.get(which.checked_sub(1)?)?;
-                        memory.section(other)?.wrapping_sub(other.start as usize)
-                    };
-                    if base == 0 {
-                        return None;
-                    }
-                    // SAFETY: inside the section, checked above.
-                    unsafe {
-                        let slot = here as *mut u64;
-                        slot.write_unaligned(slot.read_unaligned().wrapping_add(base as u64));
-                    }
-                    continue;
-                }
-                if !is_symbol || length != 2 || offset % 4 != 0 {
+                if !is_symbol || offset % 4 != 0 {
                     return None;
                 }
                 let (address, stub) = *addresses.get(which)?;
                 if address == 0 {
                     return None;
                 }
-                let target = address.wrapping_add(std::mem::take(&mut added) as usize);
+                if kind == 0 {
+                    // The whole address, in a variable. A number there would be added to it.
+                    let slot = here as *mut u64;
+                    // SAFETY: inside the section, checked above.
+                    unsafe {
+                        if length != 3 || added != 0 || slot.read_unaligned() != 0 {
+                            return None;
+                        }
+                        slot.write_unaligned(address as u64);
+                    }
+                    continue;
+                }
+                if length != 2 {
+                    return None;
+                }
+                let target = address + std::mem::take(&mut added);
                 // SAFETY: an instruction inside the section, checked above.
                 let code = unsafe { (here as *mut u32).read() };
                 let new = match kind {
@@ -382,12 +378,12 @@ mod mac {
     fn page_offset(code: u32, target: usize) -> Option<u32> {
         let is_memory = code & 0x3b00_0000 == 0x3900_0000;
         let is_add = code & 0x7fc0_0000 == 0x1100_0000;
+        // 16 bytes at once. Vet has no such value.
+        if is_memory && code & 0x0480_0000 == 0x0480_0000 {
+            return None;
+        }
         // A load counts in units of its size.
-        let shift = match (is_memory, code >> 30) {
-            (true, 0) if code & 0x0480_0000 == 0x0480_0000 => 4,
-            (true, size) => size,
-            _ => 0,
-        };
+        let shift = if is_memory { code >> 30 } else { 0 };
         let offset = (target & 0xfff) as u32;
         ((is_memory || is_add) && offset % (1 << shift) == 0).then(|| code & !(0xfff << 10) | offset >> shift << 10)
     }
@@ -405,11 +401,8 @@ mod mac {
         end: usize,
     }
 
-    // SAFETY: the names point into the parts, which are never freed or changed.
-    unsafe impl Send for Functions {}
-    unsafe impl Sync for Functions {}
-
-    static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
+    /// Null until a program is loaded. Only the tests load a second one.
+    static FUNCTIONS: AtomicPtr<Functions> = AtomicPtr::new(std::ptr::null_mut());
 
     fn remember_functions(parts: &[Part], memory: &Memory) -> Option<()> {
         let mut all = vec![];
@@ -426,7 +419,8 @@ mod mac {
             }
         }
         all.sort_unstable_by_key(|f| f.start);
-        FUNCTIONS.set(Functions { all, end: memory.stubs }).ok()
+        FUNCTIONS.store(Box::leak(Box::new(Functions { all, end: memory.stubs })), Ordering::Release);
+        Some(())
     }
 
     /// `Dl_info` of C.
@@ -441,7 +435,8 @@ mod mac {
     /// `dladdr` for the loaded program.
     extern "C" fn find_symbol(address: *const c_void, info: *mut Info) -> c_int {
         let address = address as usize;
-        let Some(functions) = FUNCTIONS.get().filter(|f| address < f.end) else { return 0 };
+        // SAFETY: null or a value that is never freed.
+        let Some(functions) = unsafe { FUNCTIONS.load(Ordering::Acquire).as_ref() }.filter(|f| address < f.end) else { return 0 };
         let Some(i) = functions.all.partition_point(|f| f.start <= address).checked_sub(1) else { return 0 };
         let f = &functions.all[i];
         // SAFETY: the runtime gives the address of an `Info`.
