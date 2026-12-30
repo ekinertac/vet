@@ -125,9 +125,9 @@ impl Kept {
     pub fn new(mut report: Report, p: &Program) -> Kept {
         let mut funcs = vec![];
         report.move_places(&mut |at| {
-            let func = &p.funcs[p.function_at(Span { start: at, end: at }).expect("a place in a function") as usize];
+            let func = &p.funcs[p.function_at(Span { start: at.start, end: at.start }).expect("a place in a function") as usize];
             funcs.push(func.name.clone());
-            at - func.span.start
+            at.start - func.span.start
         });
         Kept { report, funcs }
     }
@@ -136,45 +136,38 @@ impl Kept {
     pub fn report(self, starts: &HashMap<&str, u32>) -> Option<Report> {
         let starts: Vec<u32> = self.funcs.iter().map(|f| starts.get(f.as_str()).copied()).collect::<Option<_>>()?;
         let (mut report, mut starts) = (self.report, starts.into_iter());
-        report.move_places(&mut |at| at + starts.next().expect("one for each place"));
+        report.move_places(&mut |at| at.start + starts.next().expect("one for each place"));
         Some(report)
     }
 
     /// Whether `report` gives a report with all its places inside a source of `size` bytes. Only
-    /// a damaged one does not. The order of the places is that of `Report::move_places`.
-    pub(crate) fn fits(&self, starts: &HashMap<&str, u32>, size: u32) -> bool {
-        let mut funcs = self.funcs.iter();
-        let mut is_inside = |at: Span| {
+    /// a damaged one does not. Every place stays as it is.
+    pub(crate) fn fits(&mut self, starts: &HashMap<&str, u32>, size: u32) -> bool {
+        let (mut funcs, mut fits) = (self.funcs.iter(), true);
+        self.report.move_places(&mut |at| {
             let start = funcs.next().and_then(|f| starts.get(f.as_str()));
-            at.start <= at.end && start.and_then(|start| start.checked_add(at.end)).is_some_and(|end| end <= size)
-        };
-        let mut fits = is_inside(self.report.at);
-        if let Some(Created::At { span, .. }) = self.report.created {
-            fits &= is_inside(span);
-        }
-        for text in [Some(&self.report.message), self.report.fix.as_ref()].into_iter().flatten() {
-            with_marks(text, &mut |at| {
-                fits &= is_inside(Span { start: at, end: at });
-                String::new()
-            });
-        }
+            fits &= at.start <= at.end && start.and_then(|start| start.checked_add(at.end)).is_some_and(|end| end <= size);
+            at.start
+        });
         fits && funcs.next().is_none()
     }
 }
 
 impl Report {
-    /// Gives each place to `new`: `at`, `created`, and the marks in the message and the fix.
-    fn move_places(&mut self, new: &mut dyn FnMut(u32) -> u32) {
+    /// Gives each place to `new`, which returns its new start: `at`, `created`, and the marks in
+    /// the message and the fix.
+    fn move_places(&mut self, new: &mut dyn FnMut(Span) -> u32) {
         let mut move_span = |span: &mut Span| {
-            let start = new(span.start);
-            *span = Span { start, end: start + (span.end - span.start) };
+            let start = new(*span);
+            // `fits` also gives damaged places, where the end can be before the start.
+            *span = Span { start, end: start + span.end.saturating_sub(span.start) };
         };
         move_span(&mut self.at);
         if let Some(Created::At { span, .. }) = &mut self.created {
             move_span(span);
         }
         for text in [Some(&mut self.message), self.fix.as_mut()].into_iter().flatten() {
-            *text = with_marks(text, &mut |at| line_mark(new(at)));
+            *text = with_marks(text, &mut |at| line_mark(new(Span { start: at, end: at })));
         }
     }
 

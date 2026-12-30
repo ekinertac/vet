@@ -63,14 +63,16 @@ fn names(text: &str, all: &HashMap<&str, u32>) -> Vec<u32> {
     let bytes = text.as_bytes();
     let (mut found, mut i) = (vec![], 0);
     while i < bytes.len() {
+        // Only one digit at a time: for the lexer, `1foo` is `1` and `foo`.
+        if !is_word(bytes[i]) || bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
         let start = i;
         while i < bytes.len() && is_word(bytes[i]) {
             i += 1;
         }
-        if i > start && !bytes[start].is_ascii_digit() {
-            found.extend(all.get(&text[start..i]));
-        }
-        i += usize::from(i == start);
+        found.extend(all.get(&text[start..i]));
     }
     found.sort_unstable();
     found.dedup();
@@ -332,8 +334,8 @@ impl<'a> Reader<'a> {
     /// What `func` found, for a source of `size` bytes where the functions start at `starts`.
     fn result(&mut self, func: u32, starts: &HashMap<&str, u32>, size: u32) -> Option<Ran> {
         let ran = self.long()?;
-        let found = self.list(|r| r.found(func))?;
-        (self.0.is_empty() && found.iter().all(|f| f.report.fits(starts, size))).then_some((found, ran))
+        let mut found = self.list(|r| r.found(func))?;
+        (self.0.is_empty() && found.iter_mut().all(|f| f.report.fits(starts, size))).then_some((found, ran))
     }
 
     fn found(&mut self, func: u32) -> Option<Found> {
@@ -449,5 +451,32 @@ impl<'a> Store<'a> {
         }
         self.cache.put(&self.name, &out);
         self.cache.clean();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::NOWHERE;
+
+    /// No example of `tests/store.rs` differs only in one of these.
+    #[test]
+    fn a_key_holds_each_float_and_each_variant() {
+        let key = |v: Value| key_of(1, 0, &[vec![v]]);
+        let float = |f: f64| key(Value::Float(f, NOWHERE));
+        assert_eq!(float(1.5), float(1.5));
+        assert_ne!(float(1.5), float(2.5));
+        assert_ne!(float(0.0), float(-0.0));
+        let variant = |variant: u32| key(Value::Enum { variant, fields: vec![] });
+        assert_eq!(variant(1), variant(1));
+        assert_ne!(variant(0), variant(1));
+    }
+
+    #[test]
+    fn names_are_found_as_the_lexer_reads_them() {
+        let all = HashMap::from([("foo", 0), ("_a1", 1), ("b", 2)]);
+        for (text, found) in [("1foo", &[0][..]), ("12_a1 b", &[1, 2]), ("foo1 xfoo foo_", &[]), ("(foo)", &[0])] {
+            assert_eq!(names(text, &all), found, "{text}");
+        }
     }
 }

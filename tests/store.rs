@@ -92,9 +92,10 @@ impl Folder {
 // ---------------------------------------------------------------- what runs again
 
 /// `top` calls `middle`, and that calls `deep`. The bug of `deep` depends on everything that a
-/// change below touches, and all three find it. `holds` depends on
-/// `Item` only through `Kind`. `ping` and `pong` call each other. `use_t` fails only for the
-/// text "12345678", which no generated input meets, so it gets it from the example of `gives`.
+/// change below touches, and all three find it. `holds` depends on `Item` only through `Kind`,
+/// and `cell` on `SIZE` only through `Board`. `ping` and `pong` call each other. `use_t` fails
+/// only for the text "12345678", which no generated input meets, so it gets it from the example
+/// of `gives`. In the same way `weigh` gets a list with a count of 5 from `loads`.
 const SHOP: &str = "\
 const LIMIT = 40;
 const STEP = LIMIT / 8;
@@ -112,6 +113,12 @@ enum Kind {
 struct Pair<A, B> {
   first: A,
   second: B,
+}
+
+const SIZE = 4;
+
+struct Board {
+  cells: [Int; SIZE],
 }
 
 fn deep(item: Item) -> Int
@@ -186,6 +193,29 @@ fn gives(n: Int) -> Int
   return use_t(\"123456789\"[0..n]);
 }
 
+fn cell(board: Board) -> Int {
+  return 10 / (board.cells[0] - 9);
+}
+
+fn weigh(read kinds: List<Kind>) -> Int {
+  var sum = 0;
+  for kind in kinds {
+    let weight = match kind {
+      Kind.Empty => 1,
+      Kind.Full { item } => item.count % 1000 * 7919 + item.price % 1000,
+    };
+    sum = sum + weight;
+  }
+  return 10 / (sum - 39597);
+}
+
+fn loads(n: Int) -> Int
+  example loads(3) == 0
+  example loads(5) == 0
+{
+  return weigh(list [Kind.Full { item: Item { count: n, price: 2 } }]);
+}
+
 fn main()
   effects Console
 {
@@ -210,15 +240,20 @@ const RUNS_AGAIN: &[Case] = &[
     ("a constant of a constant", "LIMIT = 40", "LIMIT = 80", DEEP),
     ("a constant with the same value", "STEP = LIMIT / 8", "STEP = 5", &[]),
     ("a character with the same value", "STEP = LIMIT / 8", "STEP = '\\u'", DEEP),
-    ("the order of the fields", "  count: Int,\n  price: Int,\n", "  price: Int,\n  count: Int,\n", &["deep", "middle", "top", "holds"]),
+    ("the order of the fields", "  count: Int,\n  price: Int,\n", "  price: Int,\n  count: Int,\n", &["deep", "middle", "top", "holds", "weigh", "loads"]),
     ("a comment in a struct", "  count: Int,\n", "  count: Int, // new\n", &[]),
-    ("the order of the variants", "  Empty,\n  Full { item: Item },\n", "  Full { item: Item },\n  Empty,\n", &["top", "holds"]),
+    ("the order of the variants", "  Empty,\n  Full { item: Item },\n", "  Full { item: Item },\n  Empty,\n", &["top", "holds", "weigh", "loads"]),
+    ("a constant that is only the length of an array", "SIZE = 4", "SIZE = 5", &["cell"]),
     ("a type with type parameters", "  first: A,\n  second: B,\n", "  second: B,\n  first: A,\n", &["first", "uses_first"]),
     ("a body with type parameters", "pair.second == 6", "pair.second >= 6", &["first", "uses_first"]),
     ("one of a circle", "return 10 / (n + 4)", "return 10 / (n + 5)", &["ping", "pong"]),
     ("the other of a circle", "return 7;", "return 8;", &["ping", "pong"]),
     ("the arguments from an example", "example gives(8) == 1", "example gives(7) == 0", &["use_t", "gives"]),
     ("the body that makes such arguments", "[0..n]", "[0..n + 1]", &["use_t", "gives"]),
+    ("another text of equal length", "\"123456789\"", "\"223456789\"", &["use_t", "gives"]),
+    ("another part of a list", "loads(3)", "loads(4)", &["weigh", "loads"]),
+    ("a second example", "loads(5)", "loads(6)", &["weigh", "loads"]),
+    ("two examples in the other order", "loads(3) == 0\n  example loads(5)", "loads(5) == 0\n  example loads(3)", &["weigh", "loads"]),
     ("a new name", "alone(", "solo(", &["solo", "main"]),
     ("a public function", "fn alone(", "pub fn alone(", &["alone", "main"]),
     ("a new function", "fn alone(", "fn more(n: Int) -> Int {\n  return n / n;\n}\n\nfn alone(", &["more"]),
@@ -235,7 +270,7 @@ fn replaced(text: &str, old: &str, new: &str) -> String {
 fn a_change_runs_only_the_functions_that_it_reaches() {
     for (what, old, new, again) in RUNS_AGAIN {
         let f = Folder::new("again");
-        assert_eq!(f.ran(SHOP).len(), 12, "{what}: the first check");
+        assert_eq!(f.ran(SHOP).len(), 15, "{what}: the first check");
         let text = replaced(SHOP, old, new);
         assert_eq!(f.ran(&text), *again, "{what}");
         assert_eq!(f.ran(&text), [""; 0], "{what}: the second check");
@@ -267,9 +302,9 @@ fn a_seed_and_a_version_have_their_own_results() {
     let (zero, one) = (options("t.vet", 0, None, 2), options("t.vet", 1, None, 2));
     let first = f.check(&p, &zero);
     let other = f.check(&p, &one);
-    assert_eq!((first.0.len(), other.0.len()), (12, 12));
+    assert_eq!((first.0.len(), other.0.len()), (15, 15));
     assert_ne!(first.1, other.1, "the seed changes nothing, so this test cannot see it");
-    assert_eq!(f.check_as("another version", &p, &zero).0.len(), 12);
+    assert_eq!(f.check_as("another version", &p, &zero).0.len(), 15);
     for opts in [&zero, &one] {
         assert_eq!(f.check(&p, opts).0, [""; 0]);
     }
