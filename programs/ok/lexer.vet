@@ -1,5 +1,5 @@
 // Splits source text into tokens, and counts the words of a text.
-pub enum Kind {
+enum Kind {
   Name,
   Keyword,
   Number,
@@ -7,13 +7,13 @@ pub enum Kind {
   Symbol,
 }
 
-pub struct Token {
+struct Token {
   kind: Kind,
   start: Int,
   end: Int,
 }
 
-pub struct Lexed {
+struct Lexed {
   tokens: List<Token>,
   comments: List<Token>,
   problem: Text,

@@ -6,18 +6,18 @@ Vet is a small, strict language that looks like Rust. A program is one or more `
 
 ```vet
 // Adds up the orders of a shop.
-pub enum Kind {
+enum Kind {
   Retail,
   Bulk { percent_off: Int },
 }
 
-pub struct Order {
+struct Order {
   kind: Kind,
   quantity: Int,
   cents_each: Int,
 }
 
-pub error OrderError {
+error OrderError {
   Empty,
   TooLarge { quantity: Int },
 }
@@ -29,7 +29,7 @@ fn discount(kind: Kind) -> Int {
   };
 }
 
-pub fn is_valid(order: Order) -> Bool {
+fn is_valid(order: Order) -> Bool {
   let percent = discount(order.kind);
   return percent >= 0 && percent <= 100 && order.cents_each >= 0 && order.cents_each <= 1000000;
 }
@@ -369,9 +369,11 @@ pub fn main()
 
 - `use` lines come first in a file, one for each file. The path begins at the folder of this file, without `.vet` or quotes: `use ../common/ids;`. File names have only small letters, digits and `_`.
 - Always write the last part of the path before a name, also in patterns and contracts: `lists.last(..)`. No other name can be equal to it: `use old/money as old_money;`.
-- Other files see only what is `pub` (C023). The signature and the fields of something `pub` name only `pub` types, and its `requires` only `pub` functions and constants, also in a program with one file.
+- Other files see only what is `pub` (C023). To use something, its signature or fields and its `requires` must name only `pub` things too.
+- A file passes nothing on: to write a name of `money`, a file needs its own `use money;`.
 - Two files cannot use each other (C022). Move what both need into a third one.
-- `vet check main.vet` checks all three files, and `vet check tools/lists.last` one function.
+- `vet check main.vet` checks all three files, and `vet check tools/lists.last` one function. After a changed signature, check the start file.
+- Examples give inputs only to functions of their own file, so each used file needs its own.
 
 ## Arguments, input and exit code
 
@@ -409,7 +411,7 @@ Clauses come after the result type, in this order:
 | `requires condition` | True before each call. The caller makes sure of it. |
 | `ensures condition` | True after each normal return. `result` is the returned value. |
 | `example f(1) == 2` | A call with its expected result. |
-| `example f(0) fails A.Empty` | A call with its expected error. |
+| `example f(0) fails A.Empty` | A call with its expected error: only the variant, without fields. |
 | `example f(edit 1)` | A call without a result |
 
 You can write several `requires`, `ensures` and `example` lines. Put `i < len(items)` above a clause that reads `items[i]`. Only an `example` of `main` can print, and `requires` and `ensures` cannot call a function that can fail.

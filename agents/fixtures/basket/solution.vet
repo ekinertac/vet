@@ -1,25 +1,25 @@
 // A correct solution of the test task, used by `agents/test_bugs.py`.
-pub enum Kind {
+enum Kind {
   Food,
   Book,
 }
 
-pub struct Line {
+struct Line {
   kind: Kind,
   cents: Int,
   count: Int,
 }
 
-pub struct Basket {
+struct Basket {
   lines: [Line; 3],
   used: Int,
 }
 
-pub fn is_line(line: Line) -> Bool {
+fn is_line(line: Line) -> Bool {
   return line.cents >= 0 && line.cents <= 1000000 && line.count >= 0 && line.count <= 1000;
 }
 
-pub fn is_basket(basket: Basket) -> Bool {
+fn is_basket(basket: Basket) -> Bool {
   if basket.used < 0 || basket.used > len(basket.lines) {
     return false;
   }

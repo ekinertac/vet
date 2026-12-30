@@ -62,7 +62,7 @@ def fill(text, names):
 
 TYPES = ("""\
 // @N: one of the records of part @k.
-pub struct @N {
+struct @N {
   id: Int,
   name: Text,
   count: Int,

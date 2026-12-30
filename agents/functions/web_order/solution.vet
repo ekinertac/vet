@@ -1,13 +1,13 @@
 // Second solution of the task `web_order`, written from task.md and not from solution.py.
 // It is compared with solution.py, to show places where the text is not clear.
-pub struct Line {
+struct Line {
   price: Int,
   quantity: Int,
   returned: Int,
   reduced: Bool,
 }
 
-pub struct Order {
+struct Order {
   lines: [Line; 5],
   voucher: Int,
   shipping_fee: Int,
@@ -20,7 +20,7 @@ fn is_line(line: Line) -> Bool {
     && line.returned <= line.quantity;
 }
 
-pub fn is_order(order: Order) -> Bool {
+fn is_order(order: Order) -> Bool {
   for i in 0..5 {
     if !is_line(order.lines[i]) {
       return false;

@@ -4066,12 +4066,9 @@ fn both_runs<T>(edit a: [T], edit b: [T]) {
 }
 ";
 
-/// The start of each random program. All of it is `pub`, because a random function can be `pub`
-/// too, and then its signature and its `requires` can name only such things.
+/// The start of each random program.
 fn all_tools() -> String {
-    let tools = format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}{GENERIC_TOOLS}{CHANGED_TOOLS}");
-    let begins = |line: &str| ["const ", "struct ", "enum ", "error ", "fn "].iter().any(|word| line.starts_with(word));
-    tools.split_inclusive('\n').map(|line| if begins(line) { format!("pub {line}") } else { line.to_string() }).collect()
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}{GENERIC_TOOLS}{CHANGED_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,

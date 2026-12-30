@@ -17,7 +17,7 @@
 //   them: `line_of`, `line_col`, `line_text`, `one_line` and `comment_start`.
 // - The UTF-8 check is not here. Input that is not UTF-8 ends this program with R016 and
 //   exit code 101 before `main` starts, where `src/lexer.rs` gives C001.
-pub enum Kind {
+enum Kind {
   Ident,
   Int,
   Float,
@@ -85,25 +85,25 @@ pub enum Kind {
 }
 
 // `end` is the byte after the last one.
-pub struct Token {
+struct Token {
   kind: Kind,
   start: Int,
   end: Int,
 }
 
-pub struct Comment {
+struct Comment {
   start: Int,
   end: Int,
 }
 
-pub struct Problem {
+struct Problem {
   message: Text,
   start: Int,
   end: Int,
   fix: Option<Text>,
 }
 
-pub struct Lexed {
+struct Lexed {
   tokens: List<Token>,
   comments: List<Comment>,
   problem: Option<Problem>,
