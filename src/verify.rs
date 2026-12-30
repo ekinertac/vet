@@ -593,7 +593,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let (i, len) = (text(index), format!("len({of})"));
             // `insert` can also put a value behind the last one.
             let ends = if is_insert { vec!["0".to_string(), i.clone()] } else { vec![i.clone()] };
-            let Some(limits) = text_limits(&ends, &len) else {
+            let Some(limits) = text_limits(&ends, &len, false) else {
                 return Some(match i.strip_prefix('-') {
                     Some(n) => format!("write `{len} - {n}` to count from the end"),
                     None if is_insert => format!("the last place for `insert` is `{len}`"),
@@ -622,7 +622,22 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             if let (true, Some(byte)) = (report.code == "R007", as_byte(p, report.at)) {
                 return Some(format!("write `{byte}`: a character of one byte needs no part"));
             }
-            if p.makes_value(base) && whole == base && !is_constant(p, base) {
+            let is_made = p.makes_value(base) && whole == base && !is_constant(p, base);
+            // The length of an array never changes, so a check of a number against it would
+            // always hold or never.
+            let array = if let Ty::Array { len, .. } = p.types[p.exprs[base as usize].ty as usize] { Some(i64::from(len)) } else { None };
+            let is_in_array = |e: &ExprId| matches!((array, &p.exprs[*e as usize].kind), (Some(n), TExprKind::Int(end)) if *end <= n);
+            if let (Some(n), [from, to]) = (array, &ends[..]) {
+                let is_past = |e: &ExprId| matches!(p.exprs[*e as usize].kind, TExprKind::Int(_)) && !is_in_array(e);
+                let what = if is_past(from) { "starts" } else { "ends" };
+                if is_past(from) || is_past(to) {
+                    return Some(match is_made {
+                        true => format!("the array has {}, so a part {what} at `{n}` or before it", crate::types::plural(n as usize, "element")),
+                        false => format!("a part {what} at `{len}` or before it"),
+                    });
+                }
+            }
+            if is_made {
                 let then = match (report.code, &p.types[p.exprs[base as usize].ty as usize]) {
                     ("R003", Ty::Text) => "check the length of that text",
                     ("R003", Ty::Array { .. }) => "check the length of that array",
@@ -631,7 +646,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 };
                 return Some(advise(&[base], &[], quoted(&[base]), String::new(), then.to_string()));
             }
-            let limits = text_limits(&ends.iter().map(|e| text(*e)).collect::<Vec<_>>(), &len);
+            let limits = text_limits(&ends.iter().map(|e| text(*e)).collect::<Vec<_>>(), &len, ends.last().is_some_and(is_in_array));
             if report.code == "R007" {
                 // The first bad end stopped the program.
                 let byte = report.message.split(' ').nth(1)?;
@@ -665,12 +680,6 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     None => "correct the ends: the start must not be after the end".to_string(),
                 });
             };
-            // The length of an array never changes, so a check of this end would never hold.
-            if let (Ty::Array { len: n, .. }, Some(TExprKind::Int(end))) = (&p.types[p.exprs[base as usize].ty as usize], ends.last().map(|e| &p.exprs[*e as usize].kind)) {
-                if *end > *n as i64 {
-                    return Some(format!("a part ends at `{len}` or before it"));
-                }
-            }
             let found: Vec<ExprId> = ends.iter().copied().filter(|e| !is_constant(p, *e) && text(*e) != len).collect();
             if let Some(text) = disagree(&found, &format!("`{limits}` must hold here"), "correct the calculation") {
                 return Some(text);
@@ -930,8 +939,9 @@ fn distance(low: &str, high: &str) -> Option<u64> {
 }
 
 /// The condition for an access that `access` found, without what is always true.
-/// `None` if the source shows that nothing can satisfy it.
-fn text_limits(ends: &[String], len: &str) -> Option<String> {
+/// `None` if the source shows that nothing can satisfy it. `is_end_right` says that the end
+/// of a part is known to be inside.
+fn text_limits(ends: &[String], len: &str, is_end_right: bool) -> Option<String> {
     let number = |e: &String| e.parse::<i64>().ok();
     let mut limits = vec![];
     match number(&ends[0]) {
@@ -949,6 +959,7 @@ fn text_limits(ends: &[String], len: &str) -> Option<String> {
             _ => limits.push(format!("{from} <= {to}")),
         }
         match (distance(to, len), distance(len, to)) {
+            _ if is_end_right => {}
             (Some(_), _) => {}
             (_, Some(_)) => return None,
             _ => limits.push(format!("{to} <= {len}")),
