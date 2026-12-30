@@ -155,6 +155,9 @@ struct Reading {
     /// The `match` or the `for`.
     at: Span,
     is_loop: bool,
+    /// Whether the fix is a loop over the indexes. Decided once for all changes in the loop,
+    /// because each of them must work after the same fix.
+    is_indexed: bool,
     /// How many calls were open when the case began.
     calls: usize,
     /// From the `Subject`.
@@ -742,7 +745,7 @@ impl Owner<'_> {
         if subject.owns {
             names.iter().for_each(|l| self.declare(*l));
         } else if let Some(place) = &subject.place {
-            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, calls: self.calls.len(), is_renewed: subject.is_renewed, names: names.clone() });
+            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, is_indexed: false, calls: self.calls.len(), is_renewed: subject.is_renewed, names: names.clone() });
         }
         if self.part != Part::Body && subject.is_made {
             self.brief.extend(names);
@@ -760,10 +763,8 @@ impl Owner<'_> {
         let can_take = self.can_take(&r.place);
         let fix = match by {
             By::Take => self.with_copy(&changed, at, self.calls[r.calls..].last().copied()),
-            _ if r.is_loop => match self.range_of_loop(&r.place).filter(|_| self.keeps_elements(place, &r.place, &by)) {
-                Some(range) => format!("loop over `{range}` and use the index"),
-                None => format!("loop over `copy({read})`"),
-            },
+            _ if r.is_indexed => format!("loop over `0..len({read})` and use the index"),
+            _ if r.is_loop => format!("loop over `copy({read})`"),
             By::Edit => format!("write `match copy({read})`"),
             By::Value(v) if !can_take || uses_local(self.p, v, r.place.local) => format!("write `match copy({read})`"),
             _ if r.is_renewed => format!("write `match take {read}` or `match copy({read})`"),
@@ -773,26 +774,28 @@ impl Owner<'_> {
         true
     }
 
-    /// The indexes of the elements that a loop over this place reads. `None` for a text: there
-    /// they would turn characters into bytes.
-    fn range_of_loop(&self, read: &Place) -> Option<String> {
-        if read.steps.last().map_or(self.local(read.local).ty, |s| s.ty) == TEXT {
-            return None;
-        }
-        let Some(PlaceStep { kind: StepKind::Part(from, to), .. }) = read.steps.last() else {
-            return Some(format!("0..len({})", self.place_text(read)));
-        };
-        let [from, to] = [from, to].map(|e| self.source(self.p.exprs[*e as usize].span));
-        Some(format!("{from}..{to}"))
+    /// Whether a loop over the indexes can do the same as a loop over this place, which is no
+    /// longer read then. Not for a text: an index would turn its characters into bytes. Not
+    /// for a part: the indexes stop with R003 only after some rounds, or never.
+    fn can_use_index(&self, read: &Place, body: &[StmtId]) -> bool {
+        let is_part = read.steps.last().is_some_and(|s| matches!(s.kind, StepKind::Part(..)));
+        let ty = read.steps.last().map_or(self.local(read.local).ty, |s| s.ty);
+        ty != TEXT && !is_part && self.keeps_elements(read, body)
     }
 
-    /// Whether each index that the loop reads stays right after the change: it changes only an
-    /// element, or it is a `push`. Everything else can make the list shorter or move its
-    /// elements, so an index loop would stop with R003 or do something else.
-    fn keeps_elements(&self, changed: &Place, read: &Place, by: &By) -> bool {
-        let list = read.steps.iter().filter(|s| !matches!(s.kind, StepKind::Part(..))).count();
-        let is_push = matches!(by, By::Edit) && self.calls.last().is_some_and(|call| self.source(*call).starts_with("push("));
-        changed.steps.len() > list || changed.steps.len() == list && is_push
+    /// Whether each index of the list stays right in all rounds: these statements change only
+    /// elements of it, or `push` to it. Everything else can make the list shorter or move its
+    /// elements. A `take` does not count, because its fix is a `copy`.
+    fn keeps_elements(&self, list: &Place, stmts: &[StmtId]) -> bool {
+        let is_inside = |place: &Place| !overlaps(place, list) || place.steps.len() > list.steps.len();
+        let is_push = |c: &Change| c.place.steps.len() == list.steps.len() && c.call.is_some_and(|call| self.source(call).starts_with("push("));
+        stmts.iter().all(|s| {
+            let (exprs, blocks) = parts(self.p, *s);
+            let is_target_right = !matches!(&self.p.stmts[*s as usize].kind, TStmtKind::Assign { place, .. } if !is_inside(place));
+            is_target_right
+                && exprs.iter().flat_map(|e| changes(self.p, *e, false)).all(|c| !c.is_edit || is_inside(&c.place) || is_push(&c))
+                && blocks.iter().all(|b| self.keeps_elements(list, b))
+        })
     }
 
     /// Walks the indexes of a target or an `edit` from left to right. Returns whether
@@ -883,7 +886,8 @@ impl Owner<'_> {
                 // Always, also without an owned name: the loop itself reads the text again in
                 // each round. A made value has no place, and nobody can name it.
                 if let Some(place) = place_of(self.p, *items) {
-                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, calls: self.calls.len(), is_renewed: false, names: vec![] });
+                    let is_indexed = self.can_use_index(&place, body);
+                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, is_indexed, calls: self.calls.len(), is_renewed: false, names: vec![] });
                 }
                 *exit_frees = self.rounds(body, normal);
                 self.readings.truncate(readings);

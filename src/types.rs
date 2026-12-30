@@ -252,6 +252,21 @@ fn foreign_type(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The text of an expression with another name for the variable `from`. A field with the
+/// same name keeps it.
+fn renamed(text: &str, from: &str, to: &str) -> String {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find(from) {
+        let (before, behind) = (&rest[..at], &rest[at + from.len()..]);
+        out.push_str(before);
+        let is_it = !out.ends_with(|c: char| is_name(c) || c == '.' && !out.ends_with("..")) && !behind.starts_with(is_name);
+        out.push_str(if is_it { to } else { from });
+        rest = behind;
+    }
+    out + rest
+}
+
 pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
 }
@@ -1400,15 +1415,32 @@ impl<'a> Checker<'a> {
         }
         let root = self.lookup(list_name.split(['.', '[']).next()?)?;
         let of = &self.locals[root as usize];
+        let is_param = (root as usize) < self.p.funcs[self.func].params.len();
+        // The names in the text of the fix, if the list gets a new one.
+        let mut new = None;
         let first = if of.can_change() || self.over.contains_key(&root) {
             // The name of an outer loop gets the same fix after this one.
             String::new()
         } else if self.is_let(root) {
             format!("write `var {}` on line {}, ", of.name, self.ast.line_of(of.span.start))
-        } else if (root as usize) < self.p.funcs[self.func].params.len() && of.hold == Hold::Look && self.p.is_owned(of.ty) {
+        } else if of.hold == Hold::Own || !self.p.is_owned(of.ty) {
+            // As for a change of the parameter itself. A copy of the element would lose the
+            // change, because the function can still give the list back.
+            let name = self.new_name(&format!("new_{}", of.name));
+            let is_owned = self.p.is_owned(of.ty);
+            let edit = if is_param && !is_owned { format!("declare `edit {}: {}` to change it for the caller, or ", of.name, self.p.type_name(of.ty)) } else { String::new() };
+            let take = if is_owned { "take " } else { "" };
+            let first = format!("{edit}write `var {name} = {take}{};`, ", of.name);
+            new = Some(name);
+            first
+        } else if is_param {
             format!("declare `edit {}: {}`, ", of.name, self.p.type_name(of.ty))
         } else {
             return None;
+        };
+        let (list_name, range) = match &new {
+            Some(new) => (renamed(&list_name, &of.name, new), renamed(&range, &of.name, new)),
+            None => (list_name, range),
         };
         // The rest of the target, such as `.score` in `x.score = 0`.
         let is_path = |e: &&Expr| matches!(e.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) && e.span.start == at.start;

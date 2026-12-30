@@ -35,7 +35,8 @@
 //   `Some(x)` or `o.unwrap()` parses or is C001 as any other call, and `types.rs`
 //   refuses the names that it can look up.
 //   The parser does not know which names are used, so its fixes keep the name of the
-//   writer. If that one is used, the C010 of `types.rs` gives a free one.
+//   writer. If that one is used, the C010 of `types.rs` gives a free one. Only an index
+//   that the writer did not name is chosen here, by the tokens (`free_index`).
 // - Reports have no `func`: the parser does not know the function for a
 //   syntax error, and the lexer's C001 has none either.
 // - Layout of `dump`: one top-level form per item; a function has its clauses
@@ -54,6 +55,43 @@ const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
+
+/// The first place where the tokens from there on fit, outside all brackets in `tokens`.
+fn find_outside(tokens: &[Token], fits: impl Fn(&[Token]) -> bool) -> Option<usize> {
+    let mut open = 0;
+    for (k, t) in tokens.iter().enumerate() {
+        if open == 0 && fits(&tokens[k..]) {
+            return Some(k);
+        }
+        match t.kind {
+            T::LParen | T::LBracket | T::LBrace => open += 1,
+            T::RParen | T::RBracket | T::RBrace => open -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The place of the `)` for a `(` that stands right before `tokens`.
+fn closing(tokens: &[Token]) -> Option<usize> {
+    find_outside(tokens, |t| t[0].kind == T::RParen)
+}
+
+/// Splits `xs.iter().skip(1)` into `xs` and the calls with their arguments.
+fn iterator_calls(tokens: &[Token]) -> (&[Token], Vec<(&str, &[Token])>) {
+    let is_call = |t: &[Token]| {
+        matches!(t, [Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, ..]
+            if matches!(n.as_str(), "iter" | "into_iter" | "iter_mut" | "enumerate" | "zip" | "rev" | "skip" | "take" | "step_by" | "filter" | "map"))
+    };
+    let Some(start) = find_outside(tokens, is_call) else { return (tokens, vec![]) };
+    let (mut rest, mut calls) = (&tokens[start..], vec![]);
+    while let [Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, inside @ ..] = rest {
+        let Some(end) = closing(inside) else { break };
+        calls.push((n.as_str(), &inside[..end]));
+        rest = &inside[end + 1..];
+    }
+    (&tokens[..start], calls)
+}
 
 // Boxed so a `Result` stays small: debug builds keep one per recursion frame.
 type R<X> = Result<X, Box<Report>>;
@@ -1025,8 +1063,8 @@ impl<'a> Parser<'a> {
             }
             Some(T::For) => {
                 self.pos += 1;
-                if let Some(two) = self.loop_of_two() {
-                    return Err(two);
+                if let Some(other) = self.loop_of_two().or_else(|| self.other_loop()) {
+                    return Err(other);
                 }
                 let var = self.ident()?;
                 self.expect(&T::In)?;
@@ -1592,17 +1630,19 @@ impl<'a> Parser<'a> {
             return Err(misplaced_edit(base_span, STORE_FOR_EDIT));
         }
         let saved = std::mem::replace(&mut self.no_struct, false);
-        let from = if self.at(&T::DotDot) { None } else { Some(self.expr()?) };
+        let from = if self.at(&T::DotDot) || self.at(&T::Colon) { None } else { Some(self.expr()?) };
         if is_edit && (self.at(&T::Comma) || self.at(&T::Semi)) {
             // `edit [1, 2]` is an array, and not an element of a variable `edit`.
             return Err(misplaced_edit(base_span, STORE_FOR_EDIT));
         }
-        let e = if self.eat(&T::DotDot) {
+        // `xs[1:3]` is a part in Python.
+        let has_colon = self.eat(&T::Colon);
+        let e = if has_colon || self.eat(&T::DotDot) {
             self.no_end_inside(from)?;
             let to = if self.at(&T::RBracket) { None } else { Some(self.expr()?) };
             self.expect(&T::RBracket)?;
             let span = self.span_from(start);
-            let (Some(from), Some(to)) = (from, to) else {
+            let (Some(from), Some(to), false) = (from, to, has_colon) else {
                 let x = self.text(base_span);
                 let from = from.map_or("0", |e| self.expr_text(e));
                 let is_in_base = |t: &Token| t.span.start >= base_span.start && t.span.end <= base_span.end;
@@ -1616,7 +1656,8 @@ impl<'a> Parser<'a> {
                     // functions two times.
                     None => "store the value before the `[` in a `let` first, and write its length with `len(..)`".to_string(),
                 };
-                return Err(c001("a part needs both ends".to_string(), span, Some(fix)));
+                let message = if has_colon { "a part has `..` between its ends, not `:`" } else { "a part needs both ends" };
+                return Err(c001(message.to_string(), span, Some(fix)));
             };
             self.mk(ExprKind::Part { base, from, to }, span, &[base, from, to])?
         } else {
@@ -1650,68 +1691,167 @@ impl<'a> Parser<'a> {
     /// other languages have. `None` for everything else, also if the names are no plain ones.
     fn loop_of_two(&self) -> Option<Box<Report>> {
         let first = usize::from(self.at(&T::LParen));
-        let (Some(T::Ident(i)), Some(T::Comma), Some(T::Ident(x))) = (self.peek_at(first), self.peek_at(first + 1), self.peek_at(first + 2)) else { return None };
+        let name = |n: usize| match self.peek_at(n)? {
+            T::Ident(name) => Some(Some(name.as_str())),
+            T::Underscore => Some(None),
+            _ => None,
+        };
+        let (i, x) = (name(first)?, name(first + 2)?);
         let items = first * 2 + 3;
-        if first == 1 && self.peek_at(4) != Some(&T::RParen) || self.peek_at(items) != Some(&T::In) {
+        if self.peek_at(first + 1) != Some(&T::Comma) || first == 1 && self.peek_at(4) != Some(&T::RParen) || self.peek_at(items) != Some(&T::In) {
             return None;
         }
-        let mut end = items + 1;
-        while !matches!(self.peek_at(end), None | Some(T::LBrace)) {
-            end += 1;
-        }
-        // The tokens of what the loop goes over.
-        let mut over = &self.toks[self.pos + items + 1..self.pos + end];
-        let mut is_counted = false;
-        while let [rest @ .., Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] = over {
-            if !matches!(n.as_str(), "iter" | "into_iter" | "iter_mut" | "enumerate") {
-                break;
-            }
-            is_counted |= n == "enumerate";
-            over = rest;
-        }
-        if let [Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, rest @ .., Token { kind: T::RParen, .. }] = over {
-            if n == "enumerate" {
-                (is_counted, over) = (true, rest);
+        let (mut over, mut calls) = iterator_calls(self.up_to_block(items + 1));
+        let (mut is_counted, mut start, mut other) = (false, None, None);
+        // `enumerate(xs)`, `enumerate(xs, 1)` and `zip(xs, ys)`.
+        if let ([Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, inside @ .., Token { kind: T::RParen, .. }], true) = (over, calls.is_empty()) {
+            let (one, two) = match find_outside(inside, |t| t[0].kind == T::Comma) {
+                Some(comma) => (&inside[..comma], Some(&inside[comma + 1..])),
+                None => (inside, None),
+            };
+            if n == "enumerate" || n == "zip" && two.is_some() {
+                (over, calls) = iterator_calls(one);
+                is_counted = n == "enumerate";
+                if is_counted { start = two } else { other = two }
             }
         }
-        let text = |tokens: &[Token]| match tokens {
+        is_counted |= calls.iter().any(|(n, _)| *n == "enumerate");
+        other = other.or(calls.iter().find(|(n, _)| *n == "zip").map(|(_, args)| *args));
+        // What the fix below does not do. Without it, the program would mean something else.
+        let more: Vec<String> = calls.iter().filter(|(n, _)| !matches!(*n, "iter" | "into_iter" | "iter_mut" | "enumerate" | "zip" | "cloned" | "copied")).map(|(n, _)| format!("`{n}`")).collect();
+        let more = match more.len() {
+            0 => String::new(),
+            n => format!(". Then do in the loop what {} {}", more.join(" and "), if n == 1 { "does" } else { "do" }),
+        };
+        let has_call = |tokens: &[Token]| tokens.is_empty() || tokens.iter().any(|t| t.kind == T::LParen);
+        let of_text = match over {
+            [rest @ .., Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] => Some((self.text_of(rest), n.as_str())),
+            _ => None,
+        };
+        let items = self.text_of(over);
+        let fix = if let Some(other) = other {
+            let (other, its_calls) = iterator_calls(other);
+            let (a, b) = (i.unwrap_or("_"), x.unwrap_or("_"));
+            let is_part = |tokens: &[Token]| tokens.iter().any(|t| t.kind == T::DotDot);
+            if has_call(over) || has_call(other) || is_part(over) || is_part(other) || its_calls.iter().any(|(n, _)| !matches!(*n, "iter" | "into_iter")) || is_counted {
+                format!("store both lists in a `let` each, and use one index for `{a}` and `{b}`")
+            } else {
+                let (i, other) = (self.free_index(), self.text_of(other));
+                format!("write `for {i} in 0..len({items}) {{ if {i} >= len({other}) {{ break; }} .. }}`, and use `{items}[{i}]` for `{a}` and `{other}[{i}]` for `{b}`")
+            }
+        } else if !is_counted {
+            format!("a loop has one name: write `for item in {items}`, and read the parts from `item`")
+        } else if let (Some(i), Some((t, "chars"))) = (i, of_text) {
+            // A text has no index for a character.
+            format!("write `for {} in {t}`, and count `{i}` in a `var`", x.unwrap_or("c"))
+        } else if let (Some(i), Some((t, "bytes"))) = (i, of_text) {
+            format!("write `for {i} in 0..len({t})`, and use `byte_at({t}, {i})` for `{}`", x.unwrap_or("_"))
+        } else {
+            match (i, x) {
+                (Some(i), None) => format!("write `for {i} in 0..len({items})`"),
+                (None, _) => format!("write `for {} in {}`", x.unwrap_or("item"), of_text.filter(|(_, n)| *n == "chars").map_or(items, |(t, _)| t)),
+                // The index form would make the value of a call in each round.
+                (Some(i), Some(x)) if has_call(over) => format!("store the list in a `let` first. Then write `for {i} in 0..len(..)`, and use an index for `{x}`"),
+                (Some(i), Some(x)) => {
+                    // Of a part `xs[a..b]`, element `i` is `xs[a + i]`.
+                    let element = match over.iter().rposition(|t| t.kind == T::DotDot).filter(|_| over.last().is_some_and(|t| t.kind == T::RBracket)) {
+                        Some(dots) => {
+                            let mut open = 0;
+                            let bracket = over[..dots].iter().rposition(|t| {
+                                open += i32::from(t.kind == T::RBracket) - i32::from(t.kind == T::LBracket);
+                                open < 0
+                            })?;
+                            format!("{}[{} + {i}]", self.text_of(&over[..bracket]), self.text_of(&over[bracket + 1..dots]))
+                        }
+                        None => format!("{items}[{i}]"),
+                    };
+                    format!("write `for {i} in 0..len({items})`, and use `{element}` for `{x}`")
+                }
+            }
+        };
+        let start = match (i, start) {
+            (Some(i), Some(start)) => format!(", and `{i} + {}` for `{i}`", self.text_of(start)),
+            _ => String::new(),
+        };
+        Some(c001("a `for` has one name".to_string(), self.here(), Some(fix + &start + &more)))
+    }
+
+    /// Called after `for`: the report for `for (x in xs)`, `for x of xs`, `for x: Int in xs`
+    /// and `for i in (0..n).rev()`, which other languages have. `None` for everything else.
+    fn other_loop(&self) -> Option<Box<Report>> {
+        let first = usize::from(self.at(&T::LParen));
+        let has_word = matches!(self.peek_at(first), Some(T::Let | T::Var)) || matches!(self.peek_at(first), Some(T::Ident(n)) if n == "const" && self.is_name(first + 1));
+        let at = first + usize::from(has_word);
+        let Some(T::Ident(x)) = self.peek_at(at) else { return None };
+        let has_type = self.peek_at(at + 1) == Some(&T::Colon);
+        let is_of = matches!(self.peek_at(at + 1), Some(T::Ident(n)) if n == "of");
+        let mut items = at + 1;
+        while has_type && !matches!(self.peek_at(items), None | Some(T::In | T::LBrace)) {
+            items += 1;
+        }
+        if !is_of && self.peek_at(items) != Some(&T::In) {
+            return None;
+        }
+        let mut over = self.up_to_block(items + 1);
+        if first == 1 {
+            let [inside @ .., Token { kind: T::RParen, .. }] = over else { return None };
+            over = inside;
+        }
+        let mut fix = None;
+        if let [Token { kind: T::LParen, .. }, rest @ ..] = over {
+            let (inside, behind) = rest.split_at(closing(rest)?);
+            if let Some(dots) = find_outside(inside, |t| t[0].kind == T::DotDot) {
+                let (from, to) = (self.text_of(&inside[..dots]), &inside[dots + 1..]);
+                // `(a..=b)`.
+                let (to, is_whole) = if let [Token { kind: T::Eq, .. }, to @ ..] = to { (self.text_of(to), true) } else { (self.text_of(to), false) };
+                let (end, last) = if is_whole { (format!("{to} + 1"), to.to_string()) } else { (to.to_string(), format!("{to} - 1")) };
+                fix = match behind {
+                    _ if from.is_empty() || to.is_empty() || to.contains("..") => None,
+                    [_] => Some(format!("write `for {x} in {from}..{end}`")),
+                    [_, Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] if n == "rev" => {
+                        let i = self.free_index();
+                        let sum = if from == "0" { last } else { format!("{from} + {last}") };
+                        Some(format!("write `for {i} in {from}..{end}`, and use `{sum} - {i}` for `{x}`"))
+                    }
+                    _ => None,
+                };
+            }
+        }
+        if fix.is_none() && (at > 0 || is_of || has_type) && !over.is_empty() {
+            let why = if has_type { ": the type follows from the value" } else { "" };
+            fix = Some(format!("write `for {x} in {}`{why}", self.text_of(over)));
+        }
+        Some(c001("a loop has the form `for x in xs { .. }`".to_string(), self.here(), Some(fix?)))
+    }
+
+    /// The tokens from `n` up to the next `{`. Empty if the statement ends before one.
+    fn up_to_block(&self, n: usize) -> &[Token] {
+        let mut end = n;
+        loop {
+            match self.peek_at(end) {
+                Some(T::LBrace) => return &self.toks[self.pos + n..self.pos + end],
+                None | Some(T::RBrace | T::Semi) => return &[],
+                _ => end += 1,
+            }
+        }
+    }
+
+    fn text_of(&self, tokens: &[Token]) -> &str {
+        match tokens {
             [] => "",
             [a, .., b] => self.text(Span { start: a.span.start, end: b.span.end }),
             [a] => self.text(a.span),
-        };
-        // Other methods around it, such as `.enumerate().skip(1)`.
-        is_counted |= over.iter().any(|t| matches!(&t.kind, T::Ident(n) if n == "enumerate"));
-        let of_text = match over {
-            [rest @ .., Token { kind: T::Dot, .. }, Token { kind: T::Ident(n), .. }, Token { kind: T::LParen, .. }, Token { kind: T::RParen, .. }] => Some((text(rest), n.as_str())),
-            _ => None,
-        };
-        let items = text(over);
-        let fix = if let (true, Some((t, "chars"))) = (is_counted, of_text) {
-            // A text has no index for a character.
-            format!("write `for {x} in {t}`, and count `{i}` in a `var`")
-        } else if let (true, Some((t, "bytes"))) = (is_counted, of_text) {
-            format!("write `for {i} in 0..len({t})`, and use `byte_at({t}, {i})` for `{x}`")
-        } else if !is_counted {
-            format!("a loop has one name: write `for item in {items}`, and read the parts from `item`")
-        } else if over.is_empty() || over.iter().any(|t| t.kind == T::LParen) {
-            // The index form would make the value of a call in each round.
-            format!("store the list in a `let` first. Then write `for {i} in 0..len(..)`, and use an index for `{x}`")
-        } else {
-            // Of a part `xs[a..b]`, element `i` is `xs[a + i]`.
-            let element = match over.iter().rposition(|t| t.kind == T::DotDot).filter(|_| over.last().is_some_and(|t| t.kind == T::RBracket)) {
-                Some(dots) => {
-                    let mut open = 0;
-                    let bracket = over[..dots].iter().rposition(|t| {
-                        open += i32::from(t.kind == T::RBracket) - i32::from(t.kind == T::LBracket);
-                        open < 0
-                    })?;
-                    format!("{}[{} + {i}]", text(&over[..bracket]), text(&over[bracket + 1..dots]))
-                }
-                None => format!("{items}[{i}]"),
-            };
-            format!("write `for {i} in 0..len({items})`, and use `{element}` for `{x}`")
-        };
-        Some(c001("a `for` has one name".to_string(), self.here(), Some(fix)))
+        }
+    }
+
+    /// A name for an index that this function does not have. Only for a loop that the fix
+    /// adds an index to, where the writer gave none.
+    fn free_index(&self) -> &'static str {
+        let is_fn = |t: &Token| t.kind == T::Fn;
+        let start = self.toks[..self.pos].iter().rposition(is_fn).unwrap_or(0);
+        let end = self.toks[self.pos..].iter().position(is_fn).map_or(self.toks.len(), |n| self.pos + n);
+        let is_used = |name: &str| self.toks[start..end].iter().any(|t| matches!(&t.kind, T::Ident(n) if n == name));
+        ["i", "j", "k"].into_iter().find(|n| !is_used(n)).unwrap_or("index")
     }
 
     /// Called at a `[` or a `.`: a part can only be passed on, not read further.
@@ -1905,6 +2045,9 @@ impl<'a> Parser<'a> {
             ("len" | "length" | "size", []) => format!("write `len({x})`"),
             ("is_empty", []) => format!("write `{open}len({x}) == 0{close}`"),
             ("clone" | "copy", []) => format!("write `copy({x})`"),
+            // A text gives its characters only from the start.
+            ("chars", []) if self.is_before_rev() => format!("start with `var items = list<Int> [];`, write `for c in {x} {{ push(edit items, c); }}`, and read `items` from its end"),
+            ("bytes" | "as_bytes", []) if self.is_before_rev() => format!("loop over `0..len({x})` and use `byte_at({x}, len({x}) - 1 - i)`"),
             ("chars", []) => format!("write `for c in {x}`: a loop over a text gives its characters"),
             ("bytes" | "as_bytes", []) => format!("loop over `0..len({x})` and use `byte_at({x}, i)`"),
             ("push_str", [more]) => format!("write `append(edit {x}, {})`", self.expr_text(*more)),
@@ -1914,7 +2057,7 @@ impl<'a> Parser<'a> {
             ("pop", []) => format!("write `pop(edit {x})`"),
             ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
             ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
-            ("iter" | "into_iter", []) => {
+            ("iter" | "into_iter" | "iter_mut", []) if name != "iter_mut" || self.is_before_rev() => {
                 let start = self.ast.exprs[base as usize].span.start;
                 let first = self.toks[..self.pos].partition_point(|t| t.span.start < start);
                 let name = match &self.toks[..first] {
@@ -1922,17 +2065,39 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 match name {
+                    _ if self.is_before_rev() => {
+                        let of = name.map_or(String::new(), |n| format!(" for `{n}`"));
+                        let more = if self.peek_at(4) == Some(&T::LBrace) { "" } else { ", and do the rest in the loop" };
+                        let i = self.free_index();
+                        // The index form would make the value of a call in each round.
+                        if x.contains('(') {
+                            return Some(format!("store the list in a `let` first. Then write `for {i} in 0..len(..)`, and use an index from the end{of}{more}"));
+                        }
+                        let element = match self.ast.exprs[base as usize].kind {
+                            ExprKind::Part { base, to, .. } => format!("{}[{} - 1 - {i}]", self.expr_text(base), self.expr_text(to)),
+                            _ => format!("{x}[len({x}) - 1 - {i}]"),
+                        };
+                        format!("write `for {i} in 0..len({x})`, and use `{element}`{of}{more}")
+                    }
                     Some(n) if self.at(&T::LBrace) => format!("write `for {n} in {x}`: a loop needs no iterator"),
                     _ => format!("Vet has no iterators: loop with `for {} in {x}`, and do the rest in the loop", name.unwrap_or("item")),
                 }
             }
-            ("iter_mut", []) => match self.ast.exprs[base as usize].kind {
-                ExprKind::Part { base, from, to } => format!("loop over `{}..{}` and use `{}[i]`", self.expr_text(from), self.expr_text(to), self.expr_text(base)),
-                _ => format!("loop over `0..len({x})` and use `{x}[i]`"),
-            },
+            ("iter_mut", []) => {
+                let i = self.free_index();
+                match self.ast.exprs[base as usize].kind {
+                    ExprKind::Part { base, from, to } => format!("loop over `{}..{}` and use `{}[{i}]`", self.expr_text(from), self.expr_text(to), self.expr_text(base)),
+                    _ => format!("loop over `0..len({x})` and use `{x}[{i}]`"),
+                }
+            }
             ("get", [i]) => format!("write `{x}[{0}]`, after a check that `{0}` is less than `len({x})`", self.expr_text(*i)),
             _ => return None,
         })
+    }
+
+    /// Whether `.rev()` comes next: then the fix must keep the order.
+    fn is_before_rev(&self) -> bool {
+        self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if n == "rev") && self.peek_at(2) == Some(&T::LParen) && self.peek_at(3) == Some(&T::RParen)
     }
 
     fn postfix(&mut self) -> R<ExprId> {
