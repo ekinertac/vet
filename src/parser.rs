@@ -58,6 +58,7 @@ use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
+use crate::types::foreign_type;
 
 const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
@@ -295,6 +296,18 @@ fn right_const_name(name: &str) -> String {
     if is_const_name(&out) { out } else { "NAME".to_string() }
 }
 
+/// Whether this is the name of a type of one value, here or in another language: `Int`,
+/// `string`, `int64`. In Go it stands behind the name of a constant.
+fn is_type_name(name: &str) -> bool {
+    let small = name.to_ascii_lowercase();
+    let known = ["int", "uint", "float", "bool", "text", "char", "byte", "rune", "short"];
+    foreign_type(name).is_some() || known.contains(&small.trim_end_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// What a constant can be, and what to do with any other value.
+pub(crate) const CONST_VALUES: &str = "a constant is a number, a character, a text, `true` or `false`, or arithmetic with them and other constants";
+pub(crate) const NO_CONST: &str = "write a function that returns the value";
+
 /// Whether the writer of a pattern means a variant or a constant with this name, as in
 /// `Some(None)`. As a new name it would fit each value without a report.
 pub(crate) fn is_variant(name: &str) -> bool {
@@ -410,7 +423,10 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
             }
         }
     }
-    p.reports.extend(lexed.error);
+    // A report about more text around the bad character has a fix for both.
+    let is_inside = |outer: Span, inner: Span| outer.start <= inner.start && inner.end <= outer.end;
+    let bad = lexed.error.filter(|e| !p.reports.iter().any(|r| is_inside(r.at, e.at)));
+    p.reports.extend(bad);
     if p.reports.is_empty() {
         p.ast.comments = lexed.comments;
         p.ast.line_starts = std::iter::once(0)
@@ -782,16 +798,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn at_const(&self) -> bool {
+        matches!(self.peek(), Some(T::Ident(n)) if is_const_name(n))
+    }
+
     /// The `N` of `[T; N]` and `[value; N]`: a number or the name of a constant.
     fn array_len(&mut self) -> R<ArrayLen> {
         let at = self.here();
         let len = match self.peek() {
             Some(T::Ident(n)) if is_const_name(n) => ArrayLen::Const(self.ident()?),
-            Some(T::Ident(_)) => {
-                let mut r = self.expected("a number");
-                r.fix = Some("write a number or a constant such as `SIZE`".to_string());
-                return Err(r);
-            }
             _ => match self.int_literal()? {
                 0 => return Err(c001("an array needs at least one element".to_string(), at, None)),
                 n => ArrayLen::Number(n),
@@ -901,15 +916,22 @@ impl<'a> Parser<'a> {
             return Ok(Some(ConstDecl { name, value, span: self.span_from(start) }));
         }
         // `pub const x: T =`, `static final int X =` and `let X =`: words, a name and maybe a type.
-        let Some(end) = self.toks[self.pos..].iter().position(|t| !matches!(t.kind, T::Ident(_) | T::Let | T::Var | T::Pub | T::Colon)) else { return Ok(None) };
-        if self.peek_at(end) != Some(&T::Eq) {
+        let is_word = |t: &Token| matches!(t.kind, T::Ident(_) | T::Let | T::Var | T::Pub);
+        let end = self.toks[self.pos..].iter().position(|t| !is_word(t)).unwrap_or(self.toks.len() - self.pos);
+        // Behind a `:` anything can follow, such as `&str` and `[Text; 2]`.
+        if !matches!(self.peek_at(end), Some(T::Eq | T::Colon)) {
             return Ok(None);
         }
         let head = &self.toks[self.pos..self.pos + end];
-        let colon = head.iter().position(|t| t.kind == T::Colon).unwrap_or(end);
-        let Some(Token { kind: T::Ident(name), .. }) = colon.checked_sub(1).map(|i| &head[i]) else { return Ok(None) };
-        // The last word before the name of a type has another report if the name is one.
-        let words: Vec<&str> = head[..colon - 1].iter().map(|t| self.text(t.span)).collect();
+        let mut name_at = end.wrapping_sub(1);
+        if let (Some(T::Eq), [.., Token { kind: T::Ident(_), .. }, Token { kind: T::Ident(ty), .. }]) = (self.peek_at(end), head) {
+            let is_name = !["const", "static", "final", "constexpr"].contains(&self.text(head[end - 2].span));
+            if is_name && is_type_name(ty) {
+                name_at = end - 2;
+            }
+        }
+        let Some(Token { kind: T::Ident(name), .. }) = head.get(name_at) else { return Ok(None) };
+        let words: Vec<&str> = head[..name_at].iter().map(|t| self.text(t.span)).collect();
         if !["const", "static", "final", "constexpr", "let", "var"].iter().any(|w| words.contains(w)) {
             return Ok(None);
         }
@@ -920,7 +942,18 @@ impl<'a> Parser<'a> {
         } else {
             "a value at the top level is a constant, as `const NAME = value;`"
         };
-        let at = Span { start, end: head[end - 1].span.end };
+        let mut at = Span { start, end: head[end - 1].span.end };
+        // The type goes too. It is read from the text, because `&` in it is no token.
+        if self.peek_at(end) == Some(&T::Colon) {
+            let from = self.toks[self.pos + end].span.end;
+            let line = self.ast.text[from as usize..].lines().next().unwrap_or("");
+            let ty = line.split('=').next().unwrap_or("");
+            at.end = from + ty.trim_end().len() as u32;
+            // Without the type of `[Text; 2]` or `List<Int>`, the value would be the next mistake.
+            if ty.contains(['[', '<']) {
+                return Err(c001(CONST_VALUES.to_string(), at, Some(NO_CONST.to_string())));
+            }
+        }
         Err(c001(message.to_string(), at, Some(format!("write `const {}`", right_const_name(name)))))
     }
 
@@ -966,7 +999,7 @@ impl<'a> Parser<'a> {
                     self.pos += 2;
                     return Err(self.expected("`=`"));
                 }
-                let mut r = self.expected("`fn`, `struct`, `enum` or `error`");
+                let mut r = self.expected("`fn`, `struct`, `enum`, `error` or `const`");
                 if self.at_word("use") || self.at_word("import") {
                     r.fix = Some("remove this line: Vet has no modules".to_string());
                 }
@@ -1317,7 +1350,7 @@ impl<'a> Parser<'a> {
                     self.in_example = true;
                     let expr = self.header_expr()?;
                     self.in_example = false;
-                    let fails = if self.eat(&T::Fails) { Some(self.variant_path()?) } else { None };
+                    let fails = if self.eat(&T::Fails) { Some(self.failed_variant()?) } else { None };
                     let output = self.output(expr, fails.is_some())?;
                     Clause::Example { expr, fails, output, span: self.span_from(cstart) }
                 }
@@ -1325,6 +1358,18 @@ impl<'a> Parser<'a> {
             out.push(clause);
         }
         Ok(out)
+    }
+
+    /// The variant behind `fails`. No statement starts with `name:`, so `{ at: 3 }` is no body.
+    fn failed_variant(&mut self) -> R<VariantPath> {
+        let path = self.variant_path()?;
+        if self.at(&T::LBrace) && self.is_name(1) && self.peek_at(2) == Some(&T::Colon) {
+            let start = self.start();
+            let end = self.toks[self.pos..].iter().position(|t| t.kind == T::RBrace).map_or(self.pos, |n| self.pos + n);
+            let at = Span { start, end: self.toks[end].span.end };
+            return Err(c001("`fails` takes only the variant, without its fields".to_string(), at, Some(format!("write `fails {}`", vpath(&path)))));
+        }
+        Ok(path)
     }
 
     // ------------------------------------------------------------ output of an example
@@ -1525,7 +1570,7 @@ impl<'a> Parser<'a> {
                         TypeKind::Run(elem)
                     } else {
                         p.expect(&T::Semi)?;
-                        if !matches!(p.peek(), None | Some(T::Int(_) | T::RBracket)) {
+                        if !p.at_const() && !matches!(p.peek(), None | Some(T::Int(_) | T::RBracket)) {
                             let any = if can_be_run { format!("[{elem_text}]") } else { format!("List<{elem_text}>") };
                             return Err(c001(ARRAY_LENGTH.to_string(), p.here(), Some(format!("write `{any}` for any length"))));
                         }
@@ -1949,10 +1994,34 @@ impl<'a> Parser<'a> {
             return Err(c001("`_` covers the other patterns of this case".to_string(), span, Some("write `_`".to_string())));
         }
         if sides.iter().any(has_names) {
-            let fix = format!("write `{all}`, or a case for each pattern if it uses a name");
+            let fix = if self.case_uses_names_of(&sides) { "write one case for each pattern".to_string() } else { format!("write `{all}`") };
             return Err(c001("a case with `|` gives no names".to_string(), span, Some(fix)));
         }
         Ok(Pattern { kind: PatternKind::Or(sides), span })
+    }
+
+    /// Whether the case behind these patterns has one of their names. By its tokens, because
+    /// the parser stops here.
+    fn case_uses_names_of(&self, sides: &[Pattern]) -> bool {
+        let mut names = vec![];
+        for side in sides {
+            if let PatternKind::Variant { fields, .. } = &side.kind {
+                names.extend(fields.iter().map(|f| f.name.name.as_str()));
+            }
+        }
+        let mut open = 0;
+        for t in &self.toks[self.pos..] {
+            match &t.kind {
+                T::LBrace | T::LParen | T::LBracket => open += 1,
+                T::RBrace | T::RParen | T::RBracket if open == 0 => return false,
+                T::RBrace if open == 1 && self.peek_at(1) == Some(&T::LBrace) => return false,
+                T::RBrace | T::RParen | T::RBracket => open -= 1,
+                T::Comma | T::FatArrow if open == 0 && t.span.start > self.start() => return false,
+                T::Ident(n) if names.contains(&n.as_str()) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The right text for these patterns in one case.
@@ -2225,7 +2294,9 @@ impl<'a> Parser<'a> {
             let inside = self.span_from(begin);
             // `{ f(); }` gives no value.
             if (!fails || self.eat(&T::Semi) || self.at(&T::RBrace)) && self.eat(&T::RBrace) {
-                return c001(message, self.span_from(start), Some(format!("write `{}`", one_line(self.text(inside)))));
+                // Behind a block an agent leaves out the comma that a value needs.
+                let comma = if matches!(self.peek(), Some(T::Comma | T::RBrace)) { "" } else { "," };
+                return c001(message, self.span_from(start), Some(format!("write `{}{comma}`", one_line(self.text(inside)))));
             }
         }
         c001(message, at, None)
@@ -3216,7 +3287,7 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.expr()?;
                 let id = if self.eat(&T::Semi) {
-                    let is_number = matches!(self.peek(), Some(T::Int(_))) && self.peek_at(1) == Some(&T::RBracket);
+                    let is_number = self.at_const() || matches!(self.peek(), Some(T::Int(_))) && self.peek_at(1) == Some(&T::RBracket);
                     if !is_number && !matches!(self.peek(), None | Some(T::RBracket)) {
                         let at = self.here();
                         let len = self.expr()?;

@@ -687,7 +687,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let Some(limits) = text_limits(p, &ends, &len, false) else {
                 return Some(match i.strip_prefix('-') {
                     Some(n) => format!("write `{len} - {n}` to count from the end"),
-                    None if is_insert => format!("the last place for `insert` is `{len}`"),
+                    None if is_negative(p, index) => FROM_ZERO.to_string(),
+                    None if is_insert =>format!("the last place for `insert` is `{len}`"),
                     None => format!("the last index is `{len} - 1`"),
                 });
             };
@@ -720,7 +721,8 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     _ => {
                         return Some(match i.strip_prefix('-') {
                             Some(n) => format!("write `{len} - {n}` to count from the end"),
-                            None => format!("the last index is `{len} - 1`"),
+                            None if is_negative(p, index) => FROM_ZERO.to_string(),
+                            None =>format!("the last index is `{len} - 1`"),
                         });
                     }
                 }
@@ -803,8 +805,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     Some(n) => format!("write `{len} - {}` to count from the end", &n[1..]),
                     None if is_past && ends.len() == 1 => format!("the last index is `{len} - 1`"),
                     None if is_past => format!("a part ends at `{len}` or before it"),
-                    // Only a constant hides the `-`.
-                    None if ends.iter().any(|e| matches!(p.exprs[*e as usize].kind, TExprKind::Int(n) if n < 0)) => "use a position from 0".to_string(),
+                    None if ends.iter().any(|e| is_negative(p, *e)) => FROM_ZERO.to_string(),
                     None => "correct the ends: the start must not be after the end".to_string(),
                 });
             };
@@ -1155,11 +1156,18 @@ fn distance(low: &str, high: &str) -> Option<u64> {
     if low == high { Some(0) } else { after(low, high, " + ").or_else(|| after(high, low, " - ")) }
 }
 
+/// The fix for a constant that is a negative index. Its name hides the `-`.
+const FROM_ZERO: &str = "use a position from 0";
+
+fn is_negative(p: &Program, e: ExprId) -> bool {
+    matches!(p.exprs[e as usize].kind, TExprKind::Int(n) if n < 0)
+}
+
 /// The condition for an access that `access` found, without what is always true.
 /// `None` if the source shows that nothing can satisfy it. `is_end_right` says that the end
 /// of a part is known to be inside.
 fn text_limits(p: &Program, ends: &[String], len: &str, is_end_right: bool) -> Option<String> {
-    let of_const = |e: &String| p.consts.iter().find(|c| c.name == *e).and_then(|c| if let TExprKind::Int(n) = c.value { Some(n) } else { None });
+    let of_const = |e: &String| p.const_named(e).and_then(|c| if let TExprKind::Int(n) = c.value { Some(n) } else { None });
     let number = |e: &String| e.parse::<i64>().ok().or_else(|| of_const(e));
     let mut limits = vec![];
     match number(&ends[0]) {

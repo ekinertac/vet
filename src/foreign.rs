@@ -108,7 +108,7 @@ impl Checker<'_> {
         let mut form = form(name).expect("the caller has asked");
         let mut args = args.to_vec();
         if let ("write", [first, text, size @ ..]) = (name, &args[..]) {
-            if let (ExprKind::Int(n @ 1..=2), true) = (&self.ast.exprs[*first as usize].kind, size.len() < 2) {
+            if let (ExprKind::Int(n @ 1..=2), true) = (&*self.meant(*first), size.len() < 2) {
                 return self.write_of_c(refused, *n, *text, size.first().copied());
             }
         }
@@ -130,7 +130,7 @@ impl Checker<'_> {
         for argument in &named {
             let ExprKind::Named { name, value } = &self.ast.exprs[*argument as usize].kind else { continue };
             let source = self.source(*value);
-            match (name.name.as_str(), &self.ast.exprs[*value as usize].kind) {
+            match (name.name.as_str(), &*self.meant(*value)) {
                 // `None` stands for the usual value.
                 ("flush", _) => {}
                 (_, ExprKind::Name(n)) if n == "None" => {}
@@ -148,7 +148,7 @@ impl Checker<'_> {
             }
         }
         form.ends_line &= end.is_none();
-        let first = match args.first().map(|e| &self.ast.exprs[*e as usize].kind) {
+        let first = match args.first().map(|e| self.meant(*e)).as_deref() {
             Some(ExprKind::Text(t)) => Some(t.clone()),
             _ => None,
         };
@@ -174,7 +174,7 @@ impl Checker<'_> {
         let is_number = is_c || crate::builtins::builtin(name).is_some() && named.is_empty();
         let mut values: Vec<Vec<Piece>> = vec![];
         for (i, arg) in args.iter().enumerate() {
-            values.push(match self.ast.exprs[*arg as usize].kind {
+            values.push(match *self.meant(*arg) {
                 ExprKind::Char(_) if is_code(i) => vec![Piece::Value { source: self.source(*arg), ty: INT }],
                 _ => self.pieces_of(*arg, is_number, &mut inside),
             });
@@ -229,7 +229,7 @@ impl Checker<'_> {
         form.to_error = output == 2;
         if let Some(size) = size {
             let text = self.source(arg);
-            let is_whole = match (&self.ast.exprs[arg as usize].kind, &self.ast.exprs[size as usize].kind) {
+            let is_whole = match (&*self.meant(arg), &*self.meant(size)) {
                 (ExprKind::Text(t), ExprKind::Int(n)) => *n == t.len() as u64,
                 (_, ExprKind::Call { callee, args }) => matches!(callee.name.as_str(), "len" | "strlen" | "sizeof") && args.len() == 1 && self.source(args[0]) == text,
                 _ => false,
@@ -344,7 +344,9 @@ impl Checker<'_> {
         let (e, ty) = self.value(arg, Some(UNKNOWN));
         inside.push(e);
         let source = self.source(arg);
-        vec![if !is_number && self.is_character_in_a_loop(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
+        // A constant is meant as its literal is, so it is a character also there.
+        let is_const = matches!(*self.meant(arg), ExprKind::Char(_));
+        vec![if is_const || !is_number && self.is_named_character(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
     }
 
     /// `str(x)` of Python and `String(x)` of JavaScript. `write` and `print` need no text.
@@ -356,7 +358,7 @@ impl Checker<'_> {
     fn is_text(&self, e: ExprId) -> bool {
         match &self.ast.exprs[e as usize].kind {
             ExprKind::Text(_) => true,
-            ExprKind::Name(n) => self.type_of_local(n) == Some(TEXT),
+            ExprKind::Name(n) => self.type_of_name(n) == Some(TEXT),
             ExprKind::Binary { op: BinOp::Add, lhs, rhs } => self.is_text(*lhs) || self.is_text(*rhs),
             ExprKind::Call { callee, args } => self.is_conversion(&callee.name, args),
             _ => false,
@@ -384,7 +386,7 @@ impl Checker<'_> {
                     next - 1
                 }
                 Err(_) => {
-                    let ty = self.type_of_local(&hole.name).unwrap_or(UNKNOWN);
+                    let ty = self.type_of_name(&hole.name).unwrap_or(UNKNOWN);
                     let is_character = self.is_name_of_character(&hole.name);
                     pieces.push(if is_character { Piece::Character(hole.name) } else { Piece::Value { source: hole.name, ty } });
                     continue;

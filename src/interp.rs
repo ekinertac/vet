@@ -1873,7 +1873,8 @@ fn number_text(value: &Value) -> String {
 /// Whether a report lists the operand with its value. The source line shows a literal, but
 /// only the name of a constant.
 pub(crate) fn is_listed(p: &Program, id: ExprId) -> bool {
-    !is_literal(p, id) || p.const_at(p.exprs[id as usize].span).is_some()
+    let is_const = |e: ExprId| p.const_at(p.exprs[e as usize].span).is_some();
+    !is_literal(p, id) || is_const(id) || matches!(p.exprs[id as usize].kind, TExprKind::Unary { operand, .. } if is_const(operand))
 }
 
 /// A number, Bool or text as written, also `-1.5`, which is a negated literal. The use of a

@@ -453,7 +453,7 @@ impl<'a> Rules<'a> {
                 if let TPatternKind::Variant { id, .. } = pat.kind {
                     if !raises.contains(&id) {
                         let message = format!("`{}` cannot fail with `{}`", callee.name, self.error_name(id));
-                        self.report("C003", message, pat.span,Some("remove this case".to_string()));
+                        self.report("C003", message, pat.span, Some("remove this case".to_string()));
                     }
                 }
             }

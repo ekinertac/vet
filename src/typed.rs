@@ -47,7 +47,7 @@
 
 use crate::ast::{BinOp, Output, UnOp};
 use crate::lexer::Span;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub type TyId = u32;
 pub type ExprId = u32;
@@ -119,6 +119,8 @@ pub struct Program {
     pub exprs: Vec<TExpr>,
     pub stmts: Vec<TStmt>,
     pub consts: Vec<Const>,
+    /// The place of each name in `consts`, because `const_at` runs for each literal.
+    pub const_names: HashMap<String, usize>,
     /// The source text that every span points into. A bug report names its
     /// values with it.
     pub text: String,
@@ -611,8 +613,11 @@ pub struct Bind {
 impl Program {
     /// The constant whose name stands at this place. Nothing else can have its name.
     pub fn const_at(&self, span: Span) -> Option<&Const> {
-        let name = self.text.get(span.start as usize..span.end as usize)?;
-        self.consts.iter().find(|c| c.name == name)
+        self.const_named(self.text.get(span.start as usize..span.end as usize)?)
+    }
+
+    pub fn const_named(&self, name: &str) -> Option<&Const> {
+        self.const_names.get(name).map(|i| &self.consts[*i])
     }
 
     /// Whether a value of this type has memory of its own, so that it is moved or

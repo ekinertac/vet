@@ -14,8 +14,10 @@
 
 use crate::ast::*;
 use crate::lexer::Span;
+use crate::parser::{CONST_VALUES, NO_CONST};
 use crate::typed::{Const, TExprKind, TyId, BOOL, FLOAT, INT, TEXT};
 use crate::types::{similar, Checker, Sym};
+use std::borrow::Cow;
 
 /// How far the calculation of a constant is.
 #[derive(Clone, Copy, PartialEq)]
@@ -47,20 +49,73 @@ impl<'a> Checker<'a> {
             self.calculate_const(i, &decls, &mut states);
         }
         self.p.consts = self.consts.iter().flatten().cloned().collect();
+        self.p.const_names = self.p.consts.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
     }
 
-    fn calculate_const(&mut self, i: usize, decls: &[&'a ConstDecl], states: &mut [State]) {
-        if states[i] != State::Open {
-            return;
+    /// Each constant waits in `rest` until those that it needs have their values. Not a
+    /// recursion, because a chain of constants can be as long as the file.
+    fn calculate_const(&mut self, first: usize, decls: &[&'a ConstDecl], states: &mut [State]) {
+        let mut rest = vec![first];
+        while let Some(i) = rest.last().copied() {
+            if states[i] == State::Done {
+                rest.pop();
+                continue;
+            }
+            states[i] = State::Running;
+            let before = rest.len();
+            self.open_consts(decls[i].value, states, &mut rest);
+            if rest.len() > before {
+                continue;
+            }
+            let value = self.const_value(decls[i].value, decls, states);
+            self.consts[i] = value.map(|(value, is_char)| Const { name: decls[i].name.name.clone(), value, is_char });
+            states[i] = State::Done;
         }
-        states[i] = State::Running;
-        let value = self.const_value(decls[i].value, decls, states);
-        self.consts[i] = value.map(|(value, is_char)| Const { name: decls[i].name.name.clone(), value, is_char });
-        states[i] = State::Done;
     }
 
-    /// The value of this expression, or `None` after a report.
-    fn const_value(&mut self, id: ExprId, decls: &[&'a ConstDecl], states: &mut [State]) -> Option<Value> {
+    /// Adds the constants in this expression that nobody has started, the first one last.
+    fn open_consts(&self, id: ExprId, states: &[State], out: &mut Vec<usize>) {
+        match &self.ast.exprs[id as usize].kind {
+            ExprKind::Name(n) => {
+                if let Some(Sym::Const(i)) = self.sym(n) {
+                    if states[i as usize] == State::Open {
+                        out.push(i as usize);
+                    }
+                }
+            }
+            ExprKind::Unary { operand, .. } => self.open_consts(*operand, states, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.open_consts(*rhs, states, out);
+                self.open_consts(*lhs, states, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// The expression, or the literal with the value of the constant that it names. Each
+    /// check that asks for a literal uses this. A negative number is no literal in the tree,
+    /// so its name stays.
+    pub(crate) fn meant(&self, id: ExprId) -> Cow<'a, ExprKind> {
+        let kind = &self.ast.exprs[id as usize].kind;
+        let ExprKind::Name(name) = kind else { return Cow::Borrowed(kind) };
+        let Some(c) = self.const_named(name) else { return Cow::Borrowed(kind) };
+        match &c.value {
+            TExprKind::Int(n) if c.is_char => Cow::Owned(ExprKind::Char(*n as u32)),
+            TExprKind::Int(n) if *n >= 0 => Cow::Owned(ExprKind::Int(*n as u64)),
+            TExprKind::Float(f) if f.is_sign_positive() => Cow::Owned(ExprKind::Float(*f)),
+            TExprKind::Bool(b) => Cow::Owned(ExprKind::Bool(*b)),
+            TExprKind::Text(t) => Cow::Owned(ExprKind::Text(t.clone())),
+            _ => Cow::Borrowed(kind),
+        }
+    }
+
+    pub(crate) fn const_named(&self, name: &str) -> Option<&Const> {
+        if let Some(Sym::Const(i)) = self.sym(name) { self.consts[i as usize].as_ref() } else { None }
+    }
+
+    /// The value of this expression, or `None` after a report. The constants in it have
+    /// their values, but not those that wait for this one.
+    fn const_value(&mut self, id: ExprId, decls: &[&'a ConstDecl], states: &[State]) -> Option<Value> {
         let e = &self.ast.exprs[id as usize];
         let at = e.span;
         let value = match &e.kind {
@@ -79,7 +134,6 @@ impl<'a> Checker<'a> {
                     self.report("C013", format!("the constant `{n}` needs its own value"), at, None);
                     return None;
                 }
-                self.calculate_const(i as usize, decls, states);
                 return self.consts[i as usize].clone().map(|c| (c.value, c.is_char));
             }
             ExprKind::Unary { op: UnOp::Neg, operand } => {
@@ -100,8 +154,7 @@ impl<'a> Checker<'a> {
                 self.const_result(*op, &lhs?.0, &rhs?.0, at)?
             }
             _ => {
-                let message = "a constant is a number, a character, a text, `true` or `false`, or arithmetic with them and other constants";
-                self.report("C001", message.to_string(), at, Some("write a function that returns the value".to_string()));
+                self.report("C001", CONST_VALUES.to_string(), at, Some(NO_CONST.to_string()));
                 return None;
             }
         };

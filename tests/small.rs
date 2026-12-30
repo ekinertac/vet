@@ -195,9 +195,14 @@ fn missing_and_repeated_cases_are_found_on_each_side() {
 fn several_patterns_bind_no_names() {
     let f = |cases: &str| format!("{KINDS}fn f(take k: Kind, n: Int) -> Int {{\n  return match {cases};\n}}\n");
     let cases = |first: &str| f(&format!("k {{ {first} => 1, _ => 2 }}"));
-    let (code, _, message, fix) = wrong(&cases("Kind.Name { text } | Kind.Word { text }"));
-    assert_eq!((code, message.as_str()), ("C001", "a case with `|` gives no names"));
-    assert_eq!(fix, "write `Kind.Name | Kind.Word`, or a case for each pattern if it uses a name");
+    // Without the names the case would not work, so the fix is in words.
+    let stmt = "match k { Kind.Name { text } | Kind.Word { text } => { if n > 0 { print(1); } print(text); } _ => { } }";
+    for used in [f("k { Kind.Name { text } | Kind.Word { text } => len(text), _ => 2 }"), format!("{KINDS}fn f(take k: Kind, n: Int) {{ {stmt} }}\n")] {
+        let (code, _, message, fix) = wrong(&used);
+        assert_eq!((code, message.as_str(), fix.as_str()), ("C001", "a case with `|` gives no names", "write one case for each pattern"), "{used}");
+    }
+    // The name in the next case is another one.
+    fixed(&f("k { Kind.Name { text } | Kind.Int => g(1, 2), Kind.Word { text } => len(text), _ => 2 }").replace("g(1, 2)", "3 % 2"), "Kind.Name | Kind.Int");
     fixed(&cases("Kind.Name { text } | Kind.Word { text }"), "Kind.Name | Kind.Word");
     fixed(&cases("Kind.Int | Kind.Name { text: t }"), "Kind.Int | Kind.Name");
     // `_` covers the others.
@@ -553,7 +558,10 @@ fn a_wrong_constant_has_one_report() {
     }
     for (value, at, message) in [
         ("9223372036854775807 + 1", "9223372036854775807 + 1", "overflow: this does not fit in an `Int`"),
-        ("-(-9223372036854775808)", "-(-9223372036854775808)", "overflow: this does not fit in an `Int`"),
+        // As in a running program.
+        ("-9223372036854775808 % -1", "-9223372036854775808 % -1", "overflow: this does not fit in an `Int`"),
+        ("-9223372036854775808 / -1", "-9223372036854775808 / -1", "overflow: this does not fit in an `Int`"),
+        ("-(-9223372036854775808)","-(-9223372036854775808)", "overflow: this does not fit in an `Int`"),
         ("OTHER * (4611686018427387904)", "OTHER * (4611686018427387904)", "overflow: this does not fit in an `Int`"),
         ("1 + 2 / (OTHER - 2)", "2 / (OTHER - 2)", "division by zero"),
         ("5 % 0", "5 % 0", "division by zero"),
@@ -578,8 +586,8 @@ fn a_wrong_constant_has_one_report() {
 /// Each constant needs the next one, so the calculation goes as deep as the file is long.
 #[test]
 fn a_long_chain_of_constants_ends() {
-    let mut code: String = (0..20_000).map(|i| format!("const A{i} = A{} + 1;\n", i + 1)).collect();
-    code += "const A20000 = 0;\nfn f(n: Int) -> Int\n  example f(1) == 20001\n{\n  return n % 5 + A0;\n}\n";
+    let mut code: String = (0..200_000).map(|i| format!("const A{i} = A{} + 1;\n", i + 1)).collect();
+    code += "const A200000 = 0;\nfn f(n: Int) -> Int\n  example f(1) == 200001\n{\n  return n % 5 + A0;\n}\n";
     let (out, exit) = checked("small_const_chain", &code, &[]);
     assert_eq!(exit, 0, "{out}");
 }
@@ -635,7 +643,7 @@ fn constants_as_lengths() {
     }
     assert!(reports(&f("4", "SIZ")).iter().all(|r| r.code == "C002" && r.fix.as_deref() == Some("did you mean `SIZE`?")));
     let r = reports(&f("4", "size"));
-    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C001", Some("write a number or a constant such as `SIZE`")));
+    assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", "the length of an array is a number", Some("write `List<Int>` for any length")));
     let r = reports(&f("4", "SIZE + 1"));
     assert_eq!((r[0].code, r[0].fix.as_deref()), ("C001", Some("declare a `const` with this value, and write its name")));
 }
@@ -660,9 +668,22 @@ fn constants_of_other_languages_have_a_fix() {
     for wrong in [
         "const LIMIT: Int", "static LIMIT: Int", "const int LIMIT", "static const int LIMIT", "public static final int LIMIT", "final int LIMIT", "let LIMIT", "var LIMIT", "let limit", "pub const LIMIT", "pub const limit: usize", "static LIMIT",
         "constexpr int limit", "const limit: Int",
+        // Go has the type behind the name.
+        "const Limit int", "const LIMIT int64", "var limit int", "const Limit uint8",
     ] {
         fixed(&format!("{wrong} = 1;\n{rest}"), "const LIMIT");
     }
+    fixed("const Name string = \"x\";\nfn f(read t: Text) -> Bool {\n  return t == NAME;\n}\n", "const NAME");
+    fixed(&format!("const int = 1;\n{}", rest.replace("LIMIT", "INT")), "INT");
+    let (code, at, message, _) = wrong("const SIZES: [Int; 2] = [1, 2];\n");
+    assert_eq!((code, at.as_str(), message.starts_with("a constant is a number, a character, a text")), ("C001", "const SIZES: [Int; 2]", true));
+    let (code, at, _, fix) = wrong("const SIZES: List<Int> = list [1];\n");
+    assert_eq!((code, at.as_str(), fix.as_str()), ("C001", "const SIZES: List<Int>", "write a function that returns the value"));
+    for ty in ["&str", "&'static str", "string"] {
+        fixed(&format!("const NAME: {ty} = \"x\";\nfn f() -> Int {{\n  return 1;\n}}\n"), "const NAME");
+    }
+    let (_, _, message, _) = wrong("limit = 1;\n");
+    assert!(message.contains("`error` or `const`"), "{message}");
     let (code, at, _, fix) = wrong(&format!("#define LIMIT 1\n{rest}"));
     assert_eq!((code, at.as_str(), fix.as_str()), ("C001", "#", "write a constant as `const NAME = value;`"));
     // Inside a function.
@@ -724,6 +745,128 @@ fn a_fix_knows_the_value_of_a_constant() {
     // `TO >= 0` always holds, `FROM <= TO` never does, and `len(t) > MINUS` does not help.
     let fixes: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("  fix       ")).collect();
     assert_eq!(fixes, ["correct the ends: the start must not be after the end", "check `TO < len(t)` before this access", "use a position from 0"], "{out}");
+}
+
+/// C reads `--1.5` as another operator, and `- -1` is right.
+#[test]
+fn an_operator_before_a_negative_constant() {
+    let code = "const NEG = -1.5;\nconst ZERO = -0.0;\nconst MINUS = -7;\nconst LOWEST = -9223372036854775807 - 1;\n".to_string()
+        + &main_with("  print(-NEG);\n  print(- -NEG);\n  print(-ZERO);\n  print(ZERO);\n  print(1.0 - NEG);\n  print(NEG - NEG);\n  print(-MINUS);\n  print(1 - MINUS - -MINUS);\n  print(-(LOWEST + 1));\n  print(MINUS % 4);\n  print(NEG < -NEG);\n  let xs = [NEG, ZERO, -NEG, 2.0, NEG];\n  print(xs[0] + xs[2]);\n  print(to_text(NEG));");
+    let (out, err) = assert_same("small_const_negative", &code);
+    assert_eq!((out.as_str(), err.as_str()), ("1.5\n-1.5\n0.0\n-0.0\n2.5\n0.0\n7\n1\n9223372036854775807\n-3\ntrue\n0.0\n-1.5\n", ""));
+    let err = report("small_const_negative_2", &("const HALF = 0.5;\npub fn f(x: Float) -> Int\n  requires x > -HALF\n{\n  return 1;\n}\n".to_string() + &main_with("  print(f(-2.0));")));
+    assert!(err.contains("value     x = -2.0\n  value     HALF = 0.5\n"), "{err}");
+}
+
+/// `to_text(COMMA)` is right for the checker and gives `44`. So a constant that is a
+/// character gets the fix of a character in a loop.
+#[test]
+fn a_character_constant_is_no_number() {
+    let f = |line: &str| format!("const COMMA = ',';\nconst SAME = COMMA;\nstruct S {{\n  t: Text,\n}}\nfn eat(read t: Text) {{\n}}\nfn f(read t: Text, edit s: S) -> Text {{\n  {line}\n  return \"\";\n}}\n");
+    for line in ["eat(COMMA);", "eat(SAME);", "s.t = COMMA;", "return COMMA;", "let b = t == COMMA;", "let b = COMMA != t;", "let b = S { t: COMMA };"] {
+        let (code, _, _, fix) = wrong(&f(line));
+        let name = if line.contains("SAME") { "SAME" } else { "COMMA" };
+        assert_eq!((code, fix), ("C003", format!("`{name}` is the number of a character. For its text, write `var text = \"\"; push(edit text, {name});` and use `text`")), "{line}");
+    }
+    let (_, _, _, fix) = wrong(&f("append(edit s.t, COMMA);"));
+    assert_eq!(fix, "write `push(edit s.t, COMMA)`");
+    for (line, wanted) in [
+        ("println!(\"a{}b\", COMMA);", "push(edit"),
+        ("println!(\"a{COMMA}b\");", "push(edit"),
+        ("printf(\"%c\\n\", COMMA);", "push(edit"),
+        ("printf(\"%d\\n\", COMMA);", "print(COMMA)"),
+        ("print(\"a\", \"b\", sep=COMMA);", "a,b"),
+    ] {
+        let code = f(line).replace("-> Text {", "-> Text\n  effects Console\n{");
+        let (_, _, _, fix) = wrong(&code);
+        assert!(fix.contains(wanted) && !fix.contains("to_text(COMMA)"), "{line}\n{fix}");
+    }
+    // A text of one character next to the number of one.
+    let (_, _, _, fix) = wrong("const SEP = \",\";\nfn f(read t: Text) -> Bool {\n  for c in t {\n    if c == SEP {\n      return true;\n    }\n  }\n  return false;\n}\n");
+    assert_eq!(fix, "write `','`");
+    let (_, _, _, fix) = wrong("const NAME = \"a\";\nfn f(read t: Text) -> Text {\n  return NAME + t;\n}\n");
+    assert!(fix.starts_with("write `var joined = NAME; append(edit joined, t);"), "{fix}");
+}
+
+/// No byte is `é`, also under a name and on each side of a `|`.
+#[test]
+fn a_byte_is_never_a_long_character() {
+    let f = |line: &str| format!("const EE = 'é';\nconst DOT = '.';\nfn f(read t: Text) -> Int {{\n  {line}\n  return 0;\n}}\n");
+    let message = "a byte is never the character `'é'`, which has 2 bytes";
+    for (line, count) in [
+        ("if byte_at(t, 0) == EE { }", 1), ("if EE != byte_at(t, 0) { }", 1), ("match byte_at(t, 0) { EE => { } _ => { } }", 1), ("return match byte_at(t, 0) { DOT | EE => 1, _ => 2 };", 1),
+        ("match byte_at(t, 0) { '.' | 'é' => { } _ => { } }", 1), ("if byte_at(t, 0) == DOT { }", 0), ("match byte_at(t, 0) { DOT | 'a' => { } _ => { } }", 0),
+    ] {
+        let r = reports(&f(line));
+        assert_eq!(r.iter().filter(|r| r.code == "C003" && r.message == message).count(), count, "{line}\n{r:#?}");
+        assert_eq!(r.len(), count, "{line}\n{r:#?}");
+    }
+    let (_, _, message, _) = wrong("const DOT = '.';\nfn f(n: Int) -> Int {\n  return match n { 46 => 1, DOT => 3, _ => 2 };\n}\n");
+    assert_eq!(message, "the case `DOT`, which is `'.'`, appears twice");
+}
+
+#[test]
+fn a_constant_in_a_list_and_in_prints() {
+    let code = "const LIMIT = 3;\n".to_string() + &main_with("  let xs = list [LIMIT; LIMIT];\n  print(len(xs));\n  print(xs[LIMIT - 1]);\n  var n = [0; LIMIT];\n  swap(edit n, 0, LIMIT - 1);\n  print(len(n));");
+    let (out, err) = assert_same("small_const_list", &code);
+    assert_eq!((out.as_str(), err.as_str()), ("3\n3\n3\n", ""));
+    let (code, at, message, fix) = wrong("const LINE = \"a\\n\";\npub fn main()\n  effects Console\n  example main() prints LINE\n{\n  print(\"a\");\n}\n");
+    assert_eq!((code, at.as_str(), message.as_str()), ("C001", "LINE", "`prints` needs a text literal, found `LINE`"));
+    assert!(fix.contains("quotes") || fix.contains('"'), "{fix}");
+    let (out, _) = checked("small_const_swap", "const MINUS = -1;\nfn f(edit xs: List<Int>) {\n  swap(edit xs, 0, MINUS);\n}\nfn g(read xs: List<Int>) -> Int {\n  return xs[MINUS];\n}\n", &[]);
+    assert_eq!(out.matches("fix       use a position from 0").count(), 2, "{out}");
+}
+
+/// The caller of an `edit` parameter sees the old value after an error, and not the
+/// fields that were ready before it.
+#[test]
+fn a_failing_case_writes_no_half_value() {
+    let code = "error E {\n  A,\n}\nstruct P {\n  a: Int,\n  b: Int,\n}\nstruct Q {\n  p: P,\n  xs: [Int; 2],\n}\nfn set(edit p: P, n: Int)\n  errors E\n{\n  p = P { a: 100, b: match n {\n    0 => fail E.A,\n    _ => n,\n  } };\n}\nfn set_all(edit q: Q, n: Int)\n  errors E\n{\n  q.xs = [7, match n {\n    0 => fail E.A,\n    _ => n,\n  }];\n  q.p = P { a: 100, b: match n {\n    1 => fail E.A,\n    _ => n,\n  } };\n}\n".to_string()
+        + &main_with("  var p = P { a: 1, b: 2 };\n  set(edit p, 0) catch { E.A => print(\"no\") };\n  print(p.a);\n  set(edit p, 5) catch { E.A => print(\"no\") };\n  print(p.a + p.b);\n  var q = Q { p: P { a: 1, b: 2 }, xs: [3, 4] };\n  set_all(edit q, 0) catch { E.A => print(\"no\") };\n  print(q.xs[0]);\n  set_all(edit q, 1) catch { E.A => print(\"no\") };\n  print(q.xs[0] + q.p.a);");
+    let (out, err) = assert_same("small_fail_half", &code);
+    assert_eq!((out.as_str(), err.as_str()), ("no\n1\n105\nno\n3\nno\n8\n", ""));
+}
+
+/// The fixes for the rest of a statement still know the statement and its order when a
+/// case in it fails.
+#[test]
+fn a_failing_case_keeps_the_fixes_around_it() {
+    let f = |line: &str| format!("error E {{\n  A,\n}}\nfn risky() -> Int\n  errors E\n{{\n  fail E.A;\n}}\nfn grow(edit xs: List<Int>) -> Int\n  effects Console\n{{\n  print(len(xs));\n  return 1;\n}}\nfn three(a: Int, take t: Text, b: Int) {{\n}}\nfn f(edit t: Text, n: Int)\n  effects Console\n  errors E\n{{\n  {line}\n  t = \"\";\n  print(t);\n}}\n");
+    let (code, _, _, fix) = wrong(&f("three(match n { 0 => fail E.A, _ => 1 }, take t, risky()?);"));
+    assert_eq!((code, fix.as_str()), ("C017", "calculate `risky()?` in a `let` before the `take`"));
+    let (code, _, _, fix) = wrong(&f("var xs = list [1]; xs[match n { 0 => fail E.A, _ => 0 }] = grow(edit xs);"));
+    assert_eq!((code, fix.as_str()), ("C018", "store `match n { 0 => fail E.A, _ => 0 }` and the inner result in a `let` each, in this order"));
+}
+
+/// A side that the call cannot fail with.
+#[test]
+fn a_side_of_a_catch_that_never_comes() {
+    let code = "error E {\n  A,\n}\nerror F {\n  B,\n}\nfn risky() -> Int\n  errors E\n{\n  fail E.A;\n}\nfn f() -> Int {\n  return risky() catch { E.A | F.B => 1 };\n}\nfn g() -> Int\n  errors F\n{\n  fail F.B;\n}\nfn h() -> Int {\n  return g() catch { _ => 1 };\n}\n";
+    let (code, at, message, _) = wrong(code);
+    assert_eq!((code, at.as_str(), message.as_str()), ("C003", "F.B", "`risky` cannot fail with `F`"));
+}
+
+/// The texts of one case cost as many steps as those of two.
+#[test]
+fn several_texts_cost_their_steps() {
+    let long = |c: &str| format!("\"{}\"", c.repeat(3000));
+    let steps = |cases: &str| {
+        let code = format!("fn main() {{\n  let t = {};\n  match t {{\n    {cases}\n    _ => {{\n    }}\n  }}\n}}\n", long("a"));
+        let src = Source::new("t.vet", &code);
+        let p = program(&src);
+        (1..200u64).find(|n| expected(&p, &src, index_of(&p, "main"), vec![], n * 10).is_some()).expect("it ends")
+    };
+    let one = steps(&format!("{} => {{\n    }}", long("b")));
+    let two = steps(&format!("{} | {} => {{\n    }}", long("b"), long("c")));
+    assert_eq!(two, steps(&format!("{} => {{\n    }}\n    {} => {{\n    }}", long("b"), long("c"))));
+    assert!(two > one, "{one} {two}");
+}
+
+#[test]
+fn an_example_that_fails_names_no_fields() {
+    let code = "error E {\n  A { at: Int },\n}\nfn f(n: Int) -> Int\n  errors E\n  example f(1) fails E.A { at: 3 }\n{\n  fail E.A { at: n };\n}\n";
+    let (code, at, message, fix) = wrong(code);
+    assert_eq!((code, at.as_str(), message.as_str(), fix.as_str()), ("C001", "{ at: 3 }", "`fails` takes only the variant, without its fields", "write `fails E.A`"));
 }
 
 #[test]

@@ -1428,7 +1428,8 @@ impl<'a> Emitter<'a> {
             }
             let case = if i + 1 == arms.len() { "default".to_string() } else { keys.join(": ") };
             self.arm(&case, &a.pat, &place, |e| {
-                match a.pat.kind {                    TPatternKind::Variant { id, .. } => {
+                match a.pat.kind {
+                    TPatternKind::Variant { id, .. } => {
                         let ty = p.enums[id as usize].ty;
                         if p.is_owned(ty) {
                             e.free_rest(&a.pat, ty, &place);
@@ -1571,6 +1572,8 @@ impl<'a> Emitter<'a> {
         match &e.kind {
             TExprKind::Int(n) => int_text(*n),
             // `{:e}` gives the shortest digits that read back, and C reads them.
+            // Only a constant is negative here, and `--1.5` is another operator in C.
+            TExprKind::Float(f) if f.is_sign_negative() => format!("({f:e})"),
             TExprKind::Float(f) => format!("{f:e}"),
             TExprKind::Bool(b) => b.to_string(),
             TExprKind::Local(l) | TExprKind::Old(l) => self.local(*l),

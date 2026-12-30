@@ -195,7 +195,7 @@ impl Checker<'_> {
         }
         self.expect(args[0], to, TEXT);
         let (more, ty) = self.looked(args[1], Some(TEXT));
-        if ty == INT && self.is_character_in_a_loop(args[1]) {
+        if ty == INT && self.is_named_character(args[1]) {
             let fix = format!("write `push({}, {})`", self.source(args[0]), self.source(args[1]));
             self.expect_with(args[1], ty, TEXT, Some(fix));
         } else {

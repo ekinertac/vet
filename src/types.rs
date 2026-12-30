@@ -57,6 +57,7 @@ use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match
 use crate::report::Report;
 use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 
@@ -335,7 +336,7 @@ pub(crate) fn similar<'n>(name: &str, candidates: impl IntoIterator<Item = &'n s
 }
 
 /// Type names from other languages that a writer is likely to try.
-fn foreign_type(name: &str) -> Option<&'static str> {
+pub(crate) fn foreign_type(name: &str) -> Option<&'static str> {
     match name {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "long" | "integer" | "Integer" => Some("Int"),
         "f32" | "f64" | "double" | "Double" => Some("Float"),
@@ -1930,7 +1931,8 @@ impl<'a> Checker<'a> {
             format!("write `append(edit {first}, {})`", self.source(rhs))
         } else {
             let is_place = matches!(self.ast.exprs[parts[0] as usize].kind, ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Part { .. });
-            let first = if is_place { format!("copy({first})") } else { first };
+            let is_const = matches!(&self.ast.exprs[parts[0] as usize].kind, ExprKind::Name(n) if self.const_named(n).is_some());
+            let first = if is_place && !is_const { format!("copy({first})") } else { first };
             let more: String = parts[1..].iter().map(|e| format!(" append(edit joined, {});", self.source(*e))).collect();
             format!("write `var joined = {first};{more}{USE_JOINED}")
         };
@@ -2416,16 +2418,22 @@ impl<'a> Checker<'a> {
     /// Whether the Int is a character or a byte: a literal, the name of a loop over a text,
     /// or a byte. Only used for reports, so a search is fast enough.
     fn is_character(&self, id: typed::ExprId) -> bool {
-        matches!(self.ast.exprs[id as usize].kind, ExprKind::Char(_)) || self.is_character_in_a_loop(id) || self.byte_of(id).is_some()
+        matches!(*self.meant(id), ExprKind::Char(_)) ||self.is_named_character(id) || self.byte_of(id).is_some()
     }
 
-    /// Whether this is the name of a loop over a text, so that it has only whole characters.
-    pub(crate) fn is_character_in_a_loop(&self, id: typed::ExprId) -> bool {
+    /// Whether this is a name that has only whole characters: that of a loop over a text, or
+    /// a constant such as `','`.
+    pub(crate) fn is_named_character(&self, id: typed::ExprId) -> bool {
         matches!(&self.ast.exprs[id as usize].kind, ExprKind::Name(n) if self.is_name_of_character(n))
     }
 
     pub(crate) fn is_name_of_character(&self, name: &str) -> bool {
-        self.lookup(name).and_then(|l| self.over.get(&l)).is_some_and(|(_, ty)| *ty == TEXT)
+        self.lookup(name).and_then(|l| self.over.get(&l)).is_some_and(|(_, ty)| *ty == TEXT) || self.const_named(name).is_some_and(|c| c.is_char)
+    }
+
+    /// The type of a variable or a constant.
+    pub(crate) fn type_of_name(&self, name: &str) -> Option<TyId> {
+        self.type_of_local(name).or_else(|| self.const_named(name).map(|c| type_of(&c.value)))
     }
 
     pub(crate) fn type_of_local(&self, name: &str) -> Option<TyId> {
@@ -2456,7 +2464,8 @@ impl<'a> Checker<'a> {
     /// The fix for an operator between the Int `number` and the text `text`. Agents write
     /// `c == "a"`, as in languages where a character is a short text.
     fn as_character(&self, op: BinOp, number: typed::ExprId, text: typed::ExprId) -> Option<String> {
-        let (number_kind, text_kind) = (&self.ast.exprs[number as usize].kind, &self.ast.exprs[text as usize].kind);
+        let (number_kind, text_kind) = (self.meant(number), self.meant(text));
+        let (number_kind, text_kind) = (&*number_kind, &*text_kind);
         let literal = if let ExprKind::Text(t) = text_kind { one_char(t) } else { None };
         let is_equality = matches!(op, BinOp::Eq | BinOp::Ne);
         // `+` is meant to join, so the number becomes a text. As two numbers, the program
@@ -2497,6 +2506,11 @@ impl<'a> Checker<'a> {
         for pat in cases {
             match &pat.kind {
                 PatternKind::Char(c) => self.byte_and_character(scrutinee, *c, pat.span),
+                PatternKind::Const(name) => {
+                    if let Some(Const { value: TExprKind::Int(n), is_char: true, .. }) = self.const_named(name) {
+                        self.byte_and_character(scrutinee, *n as u32, pat.span);
+                    }
+                }
                 PatternKind::Or(sides) => self.byte_and_cases(scrutinee, sides.iter()),
                 _ => {}
             }
@@ -2516,7 +2530,9 @@ impl<'a> Checker<'a> {
     /// How to turn the number `id` into the other number type or into a text, or a text of
     /// one character into its number.
     pub(crate) fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
-        match (got, want, &self.ast.exprs[id as usize].kind) {
+        // The name of a number stays in the fix, and `to_float(LIMIT)` is right for it.
+        let kind = Some(self.meant(id)).filter(|k| matches!(**k, ExprKind::Text(_))).unwrap_or(Cow::Borrowed(&self.ast.exprs[id as usize].kind));
+        match (got, want, &*kind) {
             // `to_int(2.5)` and `'a'` would compile, but nobody asked for an `Int`: only an
             // earlier value has this type.
             (FLOAT | TEXT, INT, _) if self.typed_by.is_some() => {
@@ -2534,7 +2550,7 @@ impl<'a> Checker<'a> {
             (TEXT, INT, ExprKind::Text(t)) => one_char(t).map(|c| format!("write `{}`", char_lit(c as u32))),
             (INT, TEXT, ExprKind::Char(n)) => char::from_u32(*n).map(|c| format!("write `{}`", text_lit(&c.to_string()))),
             // `to_text` would give the text of the number.
-            (INT, TEXT, _) if self.is_character_in_a_loop(id) => {
+            (INT, TEXT, _) if self.is_named_character(id) => {
                 let c = self.source(id);
                 Some(format!("`{c}` is the number of a character. For its text, write `var text = \"\"; push(edit text, {c});` and use `text`"))
             }
@@ -2571,7 +2587,7 @@ impl<'a> Checker<'a> {
             return is_same.then(|| format!("write `[{}]`", items.join(", ")));
         }
         if let (ExprKind::ListRepeat { value, count, .. }, Some(Ty::Array { elem, len })) = (kind, self.p.types.get(want as usize)) {
-            let is_same = self.p.list_elem(got) == Some(*elem) && matches!(self.ast.exprs[*count as usize].kind, ExprKind::Int(n) if n == *len as u64);
+            let is_same = self.p.list_elem(got) == Some(*elem) && matches!(*self.meant(*count), ExprKind::Int(n) if n == *len as u64);
             return is_same.then(|| format!("write `[{}; {len}]`", self.source(*value)));
         }
         let elem = self.p.list_elem(want)?;
@@ -3540,7 +3556,7 @@ impl<'a> Checker<'a> {
             self.need_for_operator(op, lt, at, is_none);
         }
         for (byte, other) in [(lhs, rhs), (rhs, lhs)] {
-            if let (true, ExprKind::Char(c)) = (compares, &self.ast.exprs[other as usize].kind) {
+            if let (true, ExprKind::Char(c)) = (compares, &*self.meant(other)) {
                 self.byte_and_character(byte, *c, at);
             }
         }

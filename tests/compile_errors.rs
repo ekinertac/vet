@@ -1174,7 +1174,7 @@ fn declarations_of_other_languages_have_right_fixes() {
         ("struct P { a: Array[Int] }", "Vet has no type of the form `Array[Int]`", "write `List<Int>`", "struct P { a: List<Int> }"),
         ("struct P<A, B,> { a: A, b: B }", "no `,` stands before the `>` of type parameters", "write `<A, B>`", "struct P<A, B> { a: A, b: B }"),
         ("struct P<\n  A,\n> { a: A }", "no `,` stands before the `>` of type parameters", "write `<A>`", "struct P<A> { a: A }"),
-        ("impl<A> S<A> { }", "expected `fn`, `struct`, `enum` or `error`, found `impl`", "Vet has no `impl`: write each function at the top level, with the value as a parameter", "fn first(s: S<Int>) -> Int { return s.a; }"),
+        ("impl<A> S<A> { }", "expected `fn`, `struct`, `enum`, `error` or `const`, found `impl`", "Vet has no `impl`: write each function at the top level, with the value as a parameter", "fn first(s: S<Int>) -> Int { return s.a; }"),
     ] {
         let r = parse(&Source::new("t.vet", &format!("{more}{wrong}\n"))).expect_err(wrong);
         assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", message, Some(fix)), "{wrong}");
@@ -2030,8 +2030,8 @@ fn generic_functions_of_other_languages_have_right_fixes() {
         ("fn f<T,>(read x: T) { }", "C001", "no `,` stands before the `>` of type parameters", "write `<T>`", f),
         // A number is no type, so nothing right is known.
         ("fn f<const N: usize>(read x: [Int; N]) { }", "C001", only_name, "", "fn f(x: [Int; 3]) { }"),
-        ("template<typename T> fn f(read x: T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `template`", "remove `template<typename T>`, and write the type parameters after the name, as in `fn name<T>(..)`", f),
-        ("func f[T any](x T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `func`", "write `fn`", f),
+        ("template<typename T> fn f(read x: T) { }", "C001", "expected `fn`, `struct`, `enum`, `error` or `const`, found `template`", "remove `template<typename T>`, and write the type parameters after the name, as in `fn name<T>(..)`", f),
+        ("func f[T any](x T) { }", "C001", "expected `fn`, `struct`, `enum`, `error` or `const`, found `func`", "write `fn`", f),
         ("fn f<T> where T: Order (read x: T) { }", "C001", "`where` stands after the result type", "write `where` after the `)` and the result type, before the other clauses", "fn f<T>(read x: T) where T: Order { }"),
         ("fn f<T>(read x: T) { } fn g() { f::<Int>(1); }", "C001", "Vet has no `::`", "remove `::<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
         ("fn f<T>(read x: T) { } fn g() { f<Int>(1); }", "C001", "a call does not name types", "remove `<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),

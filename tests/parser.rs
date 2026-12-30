@@ -496,7 +496,7 @@ fn a_foreign_main_gets_the_right_form() {
         assert_eq!(messages(&format!("{start} {{ }}")).len(), 1, "{start}");
     }
     assert_eq!(messages("fn f(argc, argv) { }")[0].1, None);
-    assert_eq!(messages("use std::env;\nfn main() { }"), [("expected `fn`, `struct`, `enum` or `error`, found `use`".to_string(), Some("remove this line: Vet has no modules".to_string()))]);
+    assert_eq!(messages("use std::env;\nfn main() { }"), [("expected `fn`, `struct`, `enum`, `error` or `const`, found `use`".to_string(), Some("remove this line: Vet has no modules".to_string()))]);
 }
 
 /// Each place takes another form of a name. The third text is the program with the
