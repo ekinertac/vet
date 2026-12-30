@@ -55,7 +55,7 @@ const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
 /// The advice for a call that reads the arguments or the input, or ends the program. In Vet
 /// these are the parameters and the result of `main`.
-pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name; another function gets it from its caller";
+pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name, so the first argument is `args[0]`; another function gets it from its caller";
 pub(crate) const INPUT_OF_MAIN: &str = "give `main` the parameter `read input: Text`, and use `input`, which has the whole standard input; another function gets it from its caller";
 pub(crate) const CODE_OF_MAIN: &str = "end the program with a `return` of the exit code, such as `return 1;` in `main`, which needs the result `-> Int`";
 /// What other languages write for `Option.None`. They are free names in Vet.

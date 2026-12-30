@@ -386,21 +386,22 @@ fn the_parameters_of_main_keep_their_names() {
 #[test]
 fn foreign_arguments_name_the_new_index() {
     let argv = "`argv[1]` is `args[0]`";
-    let argc = "`len(args)`, which does not count the program name";
+    // In `argc < 2`, only this gives the same answer.
+    let argc = "`argc` is `len(args) + 1`";
     one_fix("fn main(read argv: List<Text>) {\n  let a = copy(argv[1]);\n}\n", "C015", 1, argv);
     ok("fn main(read args: List<Text>) {\n  let a = copy(args[0]);\n}\n");
     one_fix("fn main(argc: Int, read args: List<Text>) {\n  let n = argc;\n}\n", "C015", 1, argc);
     let both = errs("fn main(argc: Int, argv: List<Text>) {\n}\n");
     assert!(both.len() == 2 && both[0].fix.as_ref().is_some_and(|f| f.contains(argc)) && both[1].fix.as_ref().is_some_and(|f| f.contains(argv)), "{both:?}");
     for params in ["", "read args: List<Text>"] {
-        for (value, fix) in [("argv[1]", argv), ("argc", argc), ("sys.argv[1]", "`sys.argv[1]` is `args[0]`"), ("process.argv[2]", "`process.argv[2]` is `args[0]`")] {
+        for (value, fix) in [("argv[1]", argv), ("argc", argc), ("sys.argv[1]", "`sys.argv[1]` is `args[0]`"), ("process.argv[2]", "`process.argv[2]` is `args[0]`"), ("os.Args[1]", "`os.Args[1]` is `args[0]`")] {
             let text = format!("fn main({params}) {{\n  let a = {value};\n}}\n");
             let got = one(&text, "C002", 2).fix.expect("a fix");
             // Only a `main` without the parameter must get it.
             assert!(got.contains(fix) && got.contains("give `main` the parameter") == params.is_empty(), "{value}: {got}");
         }
     }
-    ok("fn main(read args: List<Text>) {\n  let a = len(args);\n}\n");
+    ok("fn main(read args: List<Text>) {\n  let a = len(args) + 1 < 2;\n}\n");
 }
 
 /// `main` can already have the result, and then only the `return` is missing.

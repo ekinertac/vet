@@ -964,7 +964,7 @@ impl<'a> Checker<'a> {
             Some((wanted, form, _)) if name == wanted => format!("write `{form}`"),
             Some((wanted, form, _)) if name == "argv" => format!("write `{form}`, and use the name `{wanted}` in `main`: it has no program name, so `argv[1]` is `args[0]`"),
             Some((wanted, form, _)) => format!("write `{form}`, and use the name `{wanted}` in `main`"),
-            None if name == "argc" => format!("remove `argc`, declare `{ARGS}`, and use `len(args)`, which does not count the program name"),
+            None if name == "argc" => format!("remove `argc`: with `{ARGS}`, which has no program name, `argc` is `len(args) + 1`"),
             None if is_alone => format!("write {}", both("or")),
             None => format!("remove `{name}`: `main` can have only {}", both("and")),
         };
@@ -1001,13 +1001,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The advice for the names of C, Python and Node for the arguments. They count the name of
+    /// The advice for the names of C, Python, Node and Go for the arguments. They count the name of
     /// the program, so `args` alone would move each argument by one without a report.
     /// `behind` is the source after the name.
     fn of_argv(&self, name: &str, behind: &str) -> Option<String> {
         let is_argv = behind.strip_prefix(".argv").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
         let what = match name {
-            "argc" => "`len(args)`, which does not count the program name",
+            "argc" => "`args`, which has no program name, so `argc` is `len(args) + 1`",
+            "os" if behind.starts_with(".Args") => "`args`, which has no program name, so `os.Args[1]` is `args[0]`",
             "argv" => "`args`, which has no program name, so `argv[1]` is `args[0]`",
             "sys" if is_argv => "`args`, which has no program name, so `sys.argv[1]` is `args[0]`",
             "process" if is_argv => "`args`, which has no names of programs, so `process.argv[2]` is `args[0]`",
