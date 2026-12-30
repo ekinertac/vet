@@ -267,6 +267,9 @@ fn inputs_come_from_each_side() {
 ";
     let (out, exit) = checked("small_or_inputs", code, &["--json"]);
     assert!(exit == 1 && out.contains("R002"), "{out}");
+    let code = "fn f(n: Int) -> Int {\n  match n {\n    7654321 | 9876543 => {\n      return 1 / (n - n);\n    }\n    _ => {\n    }\n  }\n  return 0;\n}\nfn g(read t: Text) -> Int {\n  match t {\n    \"left\" | \"quite right\" => {\n      return 1 / (len(t) - len(t));\n    }\n    _ => {\n    }\n  }\n  return 0;\n}\n";
+    let (out, _) = checked("small_or_inputs_2", code, &["--json"]);
+    assert_eq!(out.matches("R002").count(), 2, "{out}");
 }
 
 // ---------------------------------------------------------------- `fail` in a case
@@ -756,6 +759,8 @@ fn an_operator_before_a_negative_constant() {
     assert_eq!((out.as_str(), err.as_str()), ("1.5\n-1.5\n0.0\n-0.0\n2.5\n0.0\n7\n1\n9223372036854775807\n-3\ntrue\n0.0\n-1.5\n", ""));
     let err = report("small_const_negative_2", &("const HALF = 0.5;\npub fn f(x: Float) -> Int\n  requires x > -HALF\n{\n  return 1;\n}\n".to_string() + &main_with("  print(f(-2.0));")));
     assert!(err.contains("value     x = -2.0\n  value     HALF = 0.5\n"), "{err}");
+    let err = report("small_const_negative_3", &("const HUGE = 100000000000000000000.0;\n".to_string() + &main_with("  print(to_int(-HUGE));")));
+    assert!(err.contains("  value     -HUGE = -1e20\n"), "{err}");
 }
 
 /// `to_text(COMMA)` is right for the checker and gives `44`. So a constant that is a

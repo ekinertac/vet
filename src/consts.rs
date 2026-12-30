@@ -6,6 +6,8 @@
 // see only literals. `Program::const_at` finds the name again: reports show a constant with
 // its value, and `inputs.rs` asks whether it was written as a character.
 //
+// - The checks of `types.rs` and `foreign.rs` that ask for a literal read the syntax tree,
+//   where a constant is only a name. They ask `meant`, so that the name gets the same reports.
 // - The calculation has the rules of a running program: `Int` overflow and division by zero
 //   are errors, here at the constant.
 // - A constant whose value has a mistake is `None` in `Checker::consts`, so its uses get no
