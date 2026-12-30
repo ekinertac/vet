@@ -199,7 +199,9 @@ const CUT: &[Row] = &[
     (&["-c", "3-1-"], "abcdef\n", "bcdef\n", 0),
     (&["-c", "-5-3"], "abcdef\n", "abcde\n", 0),
     (&["-c", "5,2-"], "abcdef\n", "bcdef\n", 0),
-    (&["-c", "1 3\t5"], "abcdef\n", "ace\n", 0),
+    (&["-c", "-5,2-"], "abc", "abc", 0),
+    (&["-b", "-5-2-"], "abcde", "abcde\n", 0),
+    (&["-c", "1 3\t5"],"abcdef\n", "ace\n", 0),
     (&["-c", "1,,2"], "a\n", "", 1),
     (&["-c", "0"], "a\n", "", 1),
     (&["-c", "1x"], "a\n", "", 1),
@@ -224,14 +226,15 @@ fn random_list(random: &mut Random) -> String {
             list.push_str(random.one(&[",", ",", ",", " ", "\t"]));
         }
         let (a, b) = (1 + random.below(7), 1 + random.below(7));
-        list.push_str(&match random.below(12) {
+        list.push_str(&match random.below(16) {
             0..=3 => format!("{a}"),
             4 | 5 => format!("{a}-{b}"),
-            6 | 7 => format!("{a}-"),
-            8 => format!("-{a}"),
-            9 => format!("-{a}-{b}"),
-            10 => format!("{a}-{b}-"),
-            _ => random.one(&["", "0", "-", "x", "--3", "2--3", "3-0", "1-2-3", "+1", "007"]).to_string(),
+            6..=8 => format!("{a}-"),
+            9..=11 => format!("-{a}"),
+            12 => format!("-{a}-{b}"),
+            13 => format!("{a}-{b}-"),
+            14 => format!("-{a}-{b}-"),
+            _ =>random.one(&["", "0", "-", "x", "--3", "2--3", "3-0", "1-2-3", "+1", "007"]).to_string(),
         });
     }
     list
@@ -248,9 +251,11 @@ fn cut_works_like_the_real_one() {
     let Some(real) = real("cut", CUT) else { return };
     let mut random = Random(0x5eed_0002);
     let mut cut_characters = 0;
-    for _ in 0..350 {
+    for _ in 0..500 {
         let list = random_list(&mut random);
-        let input = random.many(&PIECES, 20);
+        // Often short: the end of a last line without a newline depends on its length.
+        let most = [4, 20][random.below(2)];
+        let input = random.many(&PIECES, most);
         let mut args = match random.below(4) {
             0 => vec!["-c", &list],
             1 => vec!["-b", &list],
