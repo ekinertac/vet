@@ -8,10 +8,14 @@
 //   -v  the lines without the text
 //   -x  the text is the whole line
 //
-// Exit code: 0 if a line was found, 1 if none, 2 for a wrong use.
+// Exit code: 0 if a line was found, 1 if none, 2 for a wrong use or an input that
+// cannot be read. When the output cannot be written, it is 1, the same as for "none"
+// (the real tool: 2). When the reader of a pipe stops early, such as `| head -1`, it
+// is as if all was written (the real tool ends with SIGPIPE). Input that is not
+// UTF-8 stops the program with 101 before the first line.
 //
 // Differences from the grep of macOS:
-// - It reads standard input only. A file name is an error.
+// - It reads standard input only, and once. A file name or a second - is an error.
 // - There are no patterns. Without -F, a text with one of . [ * ^ $ \ is refused,
 //   because the real tool would read it as a pattern.
 // - -i knows only the ASCII letters. The real tool also joins "Ä" and "ä".
@@ -19,7 +23,7 @@
 // - An input with a zero byte is text. The real tool only says that a binary
 //   file matches.
 // - All other options, also the long ones, are refused.
-// - Input that is not UTF-8 stops the program.
+// - TEXT can have any length. The real tool has no memory for one of 6,000 characters.
 // - The whole input is in memory, because a program cannot read it in pieces.
 //
 // Example: vet run grep.vet -F -n TODO < notes.txt
@@ -99,6 +103,7 @@ fn parse(read args: List<Text>) -> Command
   example parse(list ["-c"]) fails UsageError.NoText
   example parse(list ["a.c"]) fails UsageError.Pattern
   example parse(list ["-F", "a", "b"]) fails UsageError.File
+  example parse(list ["-F", "a", "-", "-"]) fails UsageError.File
 {
   var options = Options {
     fixed: false,
@@ -109,14 +114,17 @@ fn parse(read args: List<Text>) -> Command
     whole_line: false,
   };
   var wanted = Option<Text>.None;
+  var input_named = false;
   var only_operands = false;
   for arg in args {
     if only_operands || arg == "-" || arg == "" || byte_at(arg, 0) != '-' {
       // The first operand is the text, the others are files.
       if wanted == Option.None {
         wanted = Option.Some { value: copy(arg) };
-      } else if arg != "-" {
+      } else if arg != "-" || input_named {
         fail UsageError.File { name: copy(arg) };
+      } else {
+        input_named = true;
       }
     } else if arg == "--" {
       only_operands = true;
@@ -165,6 +173,7 @@ fn line_end(read text: Text, from: Int) -> Int
 
 fn lower(byte: Int) -> Int
   example lower('A') == 'a'
+  example lower('Z') == 'z'
   example lower('[') == '['
 {
   if byte >= 'A' && byte <= 'Z' {
@@ -202,7 +211,56 @@ fn contains(read line: Text, read wanted: Text, ignore_case: Bool) -> Bool
   return false;
 }
 
-fn is_found(options: Options, read wanted: Text, read line: Text) -> Bool {
+fn is_found(options: Options, read wanted: Text, read line: Text) -> Bool
+  example is_found(
+    Options {
+      fixed: true,
+      only_count: false,
+      ignore_case: true,
+      numbers: false,
+      invert: false,
+      whole_line: true,
+    },
+    "AB",
+    "ab",
+  )
+  example !is_found(
+    Options {
+      fixed: true,
+      only_count: false,
+      ignore_case: true,
+      numbers: false,
+      invert: false,
+      whole_line: true,
+    },
+    "AB",
+    "abc",
+  )
+  example is_found(
+    Options {
+      fixed: true,
+      only_count: false,
+      ignore_case: false,
+      numbers: false,
+      invert: true,
+      whole_line: true,
+    },
+    "ab",
+    "abc",
+  )
+  example !is_found(
+    Options {
+      fixed: true,
+      only_count: false,
+      ignore_case: false,
+      numbers: false,
+      invert: true,
+      whole_line: false,
+    },
+    "ab",
+    "abc",
+  )
+{
   if options.whole_line && len(line) != len(wanted) {
     return options.invert;
   }
@@ -272,7 +330,7 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 {
   return run(args, input) catch {
     UsageError.UnknownOption { letter } => refuse("unknown option -", letter),
-    UsageError.File { name } => refuse("only standard input can be read, not ", name),
+    UsageError.File { name } => refuse("only standard input can be read, and once, not ", name),
     UsageError.NoText => refuse("the text to search is missing", ""),
     UsageError.SeveralTexts => refuse("a text with a newline is not possible", ""),
     UsageError.Pattern => refuse(

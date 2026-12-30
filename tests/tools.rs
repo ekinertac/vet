@@ -14,9 +14,11 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use common::*;
 use vet::lexer::Source;
@@ -29,11 +31,45 @@ type Seen = (Vec<u8>, Vec<u8>, i32);
 /// Arguments, input, the expected standard output and the exit code.
 type Row = (&'static [&'static str], &'static str, &'static str, i32);
 
+/// The longest run needs far less than a second.
+const TIME_LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs a program. A wrong clone can run forever or print without end, so this ends it after
+/// some time, or when it prints much more than any tool here can.
 fn see(program: &Path, args: &[&str], input: &str) -> Seen {
     // The folder of the test, because the second argument of the real `uniq` is a file to write.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let o = feed(Command::new(program).args(args).current_dir(dir).env("LC_ALL", "en_US.UTF-8"), input.as_bytes());
-    (o.stdout, o.stderr, o.status.code().expect("no signal"))
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir).env("LC_ALL", "en_US.UTF-8");
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("it starts");
+    let (mut to, out, mut err) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"), child.stderr.take().expect("a pipe"));
+    // `uniq -c` of empty lines has the most output: 6 bytes for each byte of the input.
+    let most = input.len() as u64 * 6 + 1000;
+    let (ended, wait) = mpsc::channel();
+    std::thread::scope(|s| {
+        // A program that reads nothing closes the pipe.
+        s.spawn(move || to.write_all(input.as_bytes()));
+        let errors = s.spawn(move || {
+            let mut bytes = vec![];
+            err.read_to_end(&mut bytes).expect("readable");
+            bytes
+        });
+        s.spawn(move || {
+            let mut bytes = vec![];
+            out.take(most + 1).read_to_end(&mut bytes).expect("readable");
+            let _ = ended.send(bytes);
+        });
+        let start: String = input.chars().take(60).collect();
+        let stdout = wait.recv_timeout(TIME_LIMIT).ok().filter(|bytes| bytes.len() as u64 <= most);
+        let Some(stdout) = stdout else {
+            // Without this, the threads and so the test would wait for the program.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{} runs or prints without end: {args:?} {start:?}", program.display());
+        };
+        let status = child.wait().expect("it ends");
+        (stdout, errors.join().expect("no panic"), status.code().expect("no signal"))
+    })
 }
 
 /// Checks and builds the clone, and compares it with the table.
@@ -151,6 +187,8 @@ const UNIQ: &[Row] = &[
     (&["-d", "-u"], "a\na\nb\n", "a\n", 0),
     (&["-cdu"], "a\na\nb\n", "", 0),
     (&["-i", "-c"], "a\nA\nb\n", "   2 a\n   1 b\n", 0),
+    (&["-i"], "A\na\n", "A\n", 0),
+    (&["-i"], "Z\nz\nZ\n", "Z\n", 0),
     (&["-c", "--", "-"], "é\né\n", "   2 é\n", 0),
     (&["-x"], "a\n", "", 1),
     (&["no-such-file"], "a\n", "", 1),
@@ -159,6 +197,9 @@ const UNIQ: &[Row] = &[
 #[test]
 fn uniq_works_like_the_real_one() {
     let ours = clone_of("uniq", UNIQ);
+    // Only for the clone: the real tool writes a file with the name `-`.
+    let got = see(&ours, &["-", "-"], "a\n");
+    assert!(got.0.is_empty() && !got.1.is_empty() && got.2 == 1, "{got:?}");
     let Some(real) = real("uniq", UNIQ) else { return };
     let mut random = Random(0x5eed_0001);
     for _ in 0..250 {
@@ -296,6 +337,9 @@ const GREP: &[Row] = &[
     (&["-F", "-cvn", "b"], "abc\nABC\nx", "2\n", 0),
     (&["-Fx", "abc"], "abcd\nabc\n", "abc\n", 0),
     (&["-Fxi", ""], "a\n\n", "\n", 0),
+    (&["-Fxi", "AB"], "ab\n", "ab\n", 0),
+    (&["-Fi", "Z"], "z\n", "z\n", 0),
+    (&["-Fi", "z"], "Z\n", "Z\n", 0),
     (&["-Fvc", ""], "a\nb", "0\n", 1),
     (&["-F", "."], "abc\na.c\n", "a.c\n", 0),
     (&["-F", "é"], "é\ne\n", "é\n", 0),
@@ -305,6 +349,8 @@ const GREP: &[Row] = &[
     (&["-F"], "a\n", "", 2),
     (&[], "a\n", "", 2),
     (&["-F", "a", "no-such-file"], "a\n", "", 2),
+    // Without a hit, because the real tool writes the hits before it fails.
+    (&["-F", "x", "-", "-"], "a\n", "", 2),
     (&["-F", "-Q", "a"], "a\n", "", 2),
 ];
 

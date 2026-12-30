@@ -48,6 +48,6 @@ The sieve is slower because Vet has no slices and checks each index, and because
 
 ## What is missing
 
-- Files and modules. A program is one file. It gets its arguments and the standard input, and it writes to the standard output and the standard error. [programs/tools/wc.vet](programs/tools/wc.vet) is a small `wc`.
+- Files and modules. A program is one file. It gets its arguments and the standard input, and it writes to the standard output and the standard error. [programs/tools](programs/tools) has `wc`, `uniq`, `cut` and `grep` in Vet: they keep the whole standard input in memory, accept only valid UTF-8 and open no files, and `grep` finds fixed texts, not patterns.
 - `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
 - Tested on macOS only.

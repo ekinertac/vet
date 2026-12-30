@@ -6,13 +6,18 @@
 //   -u  only groups of one line
 //   -i  large and small letters are equal
 //
+// Exit code: 0, or 1 for a wrong use, 2 for an input that cannot be read (the real
+// tool: 1). When the output cannot be written, it is 1. When the reader of a pipe
+// stops early, such as `| head -1`, it is 0 (the real tool ends with SIGPIPE). Input
+// that is not UTF-8 stops the program with 101 before the first line.
+//
 // Differences from the uniq of macOS:
 // - It reads standard input only. A file name is an error, exit code 1.
 // - -i knows only the ASCII letters. The real tool also joins "Ä" and "ä".
-// - No -D, -f, -s and no long options such as --count.
+// - No -D, -f, -s and no long options such as --count. The old forms -1 and +1, which
+//   skip fields and characters, are errors.
 // - A line with a zero byte is compared and written as a whole. The real tool
 //   stops at the zero byte.
-// - Input that is not UTF-8 stops the program.
 // - The whole input is in memory, because a program cannot read it in pieces.
 //
 // Example: vet run uniq.vet -c < words.txt
@@ -93,6 +98,7 @@ fn line_end(read text: Text, from: Int) -> Int
 
 fn lower(byte: Int) -> Int
   example lower('A') == 'a'
+  example lower('Z') == 'z'
   example lower('[') == '['
 {
   if byte >= 'A' && byte <= 'Z' {
@@ -122,6 +128,12 @@ fn is_same(read a: Text, read b: Text, ignore_case: Bool) -> Bool
 
 fn is_shown(options: Options, count: Int) -> Bool
   requires count >= 1
+  example is_shown(Options { counts: false, repeated: true, single: false, ignore_case: false }, 2)
+  example !is_shown(Options { counts: false, repeated: false, single: true, ignore_case: false }, 2)
+  example is_shown(Options { counts: false, repeated: true, single: true, ignore_case: false }, 2)
+  example !is_shown(Options { counts: false, repeated: true, single: true, ignore_case: false }, 1)
+  example !is_shown(Options { counts: true, repeated: true, single: true, ignore_case: false }, 2)
+  example !is_shown(Options { counts: true, repeated: true, single: true, ignore_case: false }, 1)
 {
   // The real tool ignores -u after -d, but not together with -c.
   if options.repeated && options.single {
