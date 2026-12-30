@@ -409,11 +409,14 @@ fn a_damaged_file_only_costs_time() {
 
 /// The output, `--json` and the exit code with an empty and a full store, with none, and for
 /// each number of jobs. Also for a program without an error, one that does not compile, and
-/// the modes that do not use the store.
+/// the modes that do not use the store and so leave no folder.
 #[test]
 fn the_command_prints_the_same() {
     let clean = "fn f(n: Int) -> Bool {\n  return n == 1;\n}\n";
-    let replay = ["t.alone", "--replay", "r1_05dbd3"];
+    let p = program(SHOP);
+    let all = shown(&verify(&p, &options("t.vet", 0, None, 1)).expect("right options"), "t.vet", SHOP);
+    let token = all.split_once("vet check t.alone --replay ").expect("`alone` has a bug").1.split_whitespace().next().expect("a token");
+    let replay = ["t.alone", "--replay", token];
     for (name, text) in [("bugs", SHOP), ("clean", clean), ("compile", "fn f() -> Int {\n}\n")] {
         let dir = folder(&format!("command-{name}"));
         std::fs::write(dir.join("t.vet"), text).expect("writable");
@@ -422,14 +425,37 @@ fn the_command_prints_the_same() {
                 end(&vet_command(&dir, &[&["check"], args, &["--jobs", jobs]].concat()).env("VET_CACHE", cache).output().expect("vet runs"))
             };
             let want = run("1", "");
+            let opens_it = name != "compile" && !args.contains(&"--replay") && !args.contains(&"--examples-only");
+            if name == "bugs" && args.contains(&"--replay") {
+                assert!(want.0.contains("division by zero: 10 / (n - 3)"), "{want:?}");
+            }
             for jobs in ["1", "3", "10"] {
                 let cache = dir.join(format!("cache-{jobs}"));
+                let _ = std::fs::remove_dir_all(&cache);
                 for state in ["empty", "full", "full again"] {
                     assert_eq!(run(jobs, cache.to_str().expect("UTF-8")), want, "{name} {args:?}, {jobs} jobs, {state}");
                 }
+                assert_eq!(cache.exists(), opens_it, "{name} {args:?}");
             }
         }
-        assert!(!dir.join("cache").exists());
+    }
+}
+
+/// Another value of each kind of constant runs its user again.
+#[test]
+fn a_constant_of_each_kind() {
+    for (ty, use_it, old, new) in [
+        ("Int", "n == C", "1", "2"),
+        ("Int", "n == C", "'a'", "'b'"),
+        ("Float", "to_float(n) == C", "0.5", "0.25"),
+        ("Text", "to_text(n) == C", "\"a\"", "\"b\""),
+        ("Bool", "(n == 1) == C", "true", "false"),
+    ] {
+        let f = Folder::new("constant");
+        let text = |value: &str| format!("const C = {value};\n\nfn f(n: Int) -> Bool {{\n  return {use_it};\n}}\n");
+        for (value, again) in [(old, &["f"][..]), (new, &["f"]), (old, &[])] {
+            assert_eq!(f.ran(&text(value)), again, "{ty} {value}");
+        }
     }
 }
 
