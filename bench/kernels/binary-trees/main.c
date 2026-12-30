@@ -1,6 +1,7 @@
 // Kernel binary-trees in C with indexes: the same steps and the same nodes as main.vet, line for
-// line, so this is the fair comparison. The list grows as the one of Vet: 4 elements, then double.
-// Vet has `cap` before `a` and grows in a separate function. In C, that gave no gain (README.md).
+// line, and a list as people usually write it in C. It grows as the one of Vet: 4 elements, then
+// double. The compiler of Vet writes `push` in a faster form. tuned.c has that form in C, and it is
+// faster than this program and than Vet (README.md).
 // malloc.c is the usual form with one block of memory for each node. run.rs builds and compares them.
 #include <stdint.h>
 #include <stdio.h>

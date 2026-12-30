@@ -8,14 +8,15 @@
 // - Every run starts through `/usr/bin/time -l`, which reports instructions, cycles and memory.
 //   Its times have only hundredths of a second, so the processor time comes from `getrusage` for
 //   ended children, in microseconds. That adds the start of `time` itself, about one millisecond,
-//   to every program in the same way.
+//   to every program in the same way. The wall time is measured around `time` too. It also has the
+//   waits for a free core, so other work on the computer changes it most.
 // - The programs of a kernel run in turns, and each round starts with another one, so a slow
 //   moment of the computer does not always hit the same program.
 // - A ratio is C divided by the program: above 1.00 the program is faster than C.
 // - The lowest cycles are the best single number on a busy computer. The clock of the processor
 //   changes with the load, so a time changes with it, and a run on a slow core needs more cycles.
 //   Instructions hardly change, but a program with fewer of them can still be slower.
-// - If the ratios of the median and of the lowest time do not agree within 5 percent, the row says
+// - If the ratios of the median and of the lowest processor time do not agree within 5 percent, the row says
 //   `noisy`.
 //
 // Exit code: 0 also for a kernel below its target. 1 if a build fails or has a warning, or if an
@@ -24,6 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
+use std::time::Instant;
 
 /// Name, default size, target of the ratio to C.
 const KERNELS: [(&str, &str, f64); 5] =
@@ -31,7 +33,7 @@ const KERNELS: [(&str, &str, f64); 5] =
 
 const USAGE: &str = "usage: run [--vet FILE] [--runs N] [--out FOLDER] [KERNEL...]
   --vet FILE    measure this compiler and do not build one
-  --runs N      runs of each program, at least 1 (default 10)
+  --runs N      runs of each program, at least 1 (default 20)
   --out FOLDER  where the programs go (default target/kernels)";
 
 struct Program {
@@ -41,6 +43,9 @@ struct Program {
 
 #[derive(Clone, Copy)]
 struct Run {
+    /// Wall time in seconds.
+    wall: f64,
+    /// Processor time in seconds.
     seconds: f64,
     instructions: f64,
     cycles: f64,
@@ -86,7 +91,9 @@ fn build(program: &Path, args: &[&str], envs: &[(&str, &str)]) {
 
 fn measure(program: &Program, size: &str) -> Run {
     let before = children_seconds();
+    let start = Instant::now();
     let done = Command::new("/usr/bin/time").arg("-l").arg(&program.path).arg(size).output().unwrap_or_else(|e| stop(&format!("cannot start time: {e}")));
+    let wall = start.elapsed().as_secs_f64();
     let seconds = children_seconds() - before;
     let text = String::from_utf8_lossy(&done.stderr);
     if !done.status.success() {
@@ -96,7 +103,7 @@ fn measure(program: &Program, size: &str) -> Run {
         let line = text.lines().find(|l| l.contains(name)).unwrap_or_else(|| stop(&format!("time prints no `{name}`")));
         line.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_else(|| stop("time prints no number"))
     };
-    Run { seconds, instructions: number("instructions retired"), cycles: number("cycles elapsed"), memory: number("maximum resident set size") }
+    Run { wall, seconds,instructions: number("instructions retired"), cycles: number("cycles elapsed"), memory: number("maximum resident set size") }
 }
 
 fn output(program: &Program, size: &str) -> Vec<u8> {
@@ -140,6 +147,7 @@ fn programs(kernel: &str, folder: &Path, out: &Path, vet: &Path) -> Vec<Program>
     add("rust", rustc, &rust, "main.rs", &[]);
     add("rust-checks", rustc, &[&rust[..], &["-C", "overflow-checks=yes"]].concat(), "main.rs", &[]);
     if kernel == "binary-trees" {
+        add("c-tuned", clang, &c, "tuned.c", &[]);
         add("c-malloc", clang, &c, "malloc.c", &[]);
     }
     all
@@ -157,36 +165,39 @@ fn compare(kernel: &str, programs: &[Program], size: &str) {
     println!("{plain}\n");
 }
 
-/// Prints the table of one kernel. The results are C divided by Vet: the median time, the lowest
-/// time, the lowest cycles and the instructions. Then the cycles of Rust with checks by those of Vet.
-fn table(programs: &[Program], runs: &[Vec<Run>]) -> [f64; 5] {
-    println!("| Program | Median time | C / it | Lowest time | C / it | Lowest cycles | C / it | Instructions | C / it | Peak memory | Binary |");
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
-    let numbers = |r: &[Run]| [median(r, |r| r.seconds), lowest(r, |r| r.seconds), lowest(r, |r| r.cycles), median(r, |r| r.instructions)];
+/// Prints the table of one kernel. The results are C divided by Vet: the median wall time, the median
+/// and the lowest processor time, the lowest cycles and the instructions. Then the cycles of Rust
+/// with checks by those of Vet.
+fn table(programs: &[Program], runs: &[Vec<Run>]) -> [f64; 6] {
+    println!("| Program | Median wall time | C / it | Median processor time | C / it | Lowest processor time | C / it | Lowest cycles | C / it | Instructions | C / it | Peak memory | Binary |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    let numbers = |r: &[Run]| [median(r, |r| r.wall), median(r, |r| r.seconds), lowest(r, |r| r.seconds), lowest(r, |r| r.cycles), median(r, |r| r.instructions)];
     let c = numbers(&runs[0]);
-    let mut result = [0.0; 5];
+    let mut result = [0.0; 6];
     for (p, r) in programs.iter().zip(runs) {
         let n = numbers(r);
-        let ratio = [c[0] / n[0], c[1] / n[1], c[2] / n[2], c[3] / n[3]];
-        let noisy = if (ratio[0] / ratio[1] - 1.0).abs() > 0.05 { ", noisy" } else { "" };
+        let ratio: [f64; 5] = std::array::from_fn(|i| c[i] / n[i]);
+        let noisy = if (ratio[1] / ratio[2] - 1.0).abs() > 0.05 { ", noisy" } else { "" };
         let binary = std::fs::metadata(&p.path).map_or(0, |m| m.len());
         println!(
-            "| {} | {:.1} ms{noisy} | {:.2} | {:.1} ms | {:.2} | {:.1} M | {:.2} | {:.1} M | {:.2} | {:.1} MB | {:.0} KB |",
+            "| {} | {:.1} ms | {:.2} | {:.1} ms{noisy} | {:.2} | {:.1} ms | {:.2} | {:.1} M | {:.2} | {:.1} M | {:.2} | {:.1} MB | {:.0} KB |",
             p.name,
             n[0] * 1e3,
             ratio[0],
             n[1] * 1e3,
             ratio[1],
-            n[2] / 1e6,
+            n[2] * 1e3,
             ratio[2],
             n[3] / 1e6,
             ratio[3],
+            n[4] / 1e6,
+            ratio[4],
             median(r, |r| r.memory) / 1e6,
             binary as f64 / 1e3
         );
         match p.name {
-            "vet" => result[..4].copy_from_slice(&ratio),
-            "rust-checks" => result[4] = result[2] / ratio[2],
+            "vet" => result[..5].copy_from_slice(&ratio),
+            "rust-checks" => result[5] = result[3] / ratio[3],
             _ => {}
         }
     }
@@ -195,7 +206,7 @@ fn table(programs: &[Program], runs: &[Vec<Run>]) -> [f64; 5] {
 }
 
 fn main() {
-    let (mut vet, mut count, mut out) = (None, 10usize, PathBuf::from("target/kernels"));
+    let (mut vet, mut count, mut out) = (None, 20usize, PathBuf::from("target/kernels"));
     let mut chosen: Vec<String> = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -235,12 +246,12 @@ fn main() {
         results.push((kernel, target, table(&programs, &runs)));
     }
     println!("### C divided by Vet\n");
-    println!("| Kernel | Target | Median time | Lowest time | Lowest cycles | Instructions | Rust with checks / Vet, lowest cycles |");
-    println!("| --- | --- | --- | --- | --- | --- | --- |");
-    let row = |name: &str, target: f64, r: [f64; 5]| println!("| {name} | {target:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |", r[0], r[1], r[2], r[3], r[4]);
+    println!("| Kernel | Target | Median wall time | Median processor time | Lowest processor time | Lowest cycles | Instructions | Rust with checks / Vet, lowest cycles |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    let row = |name: &str, target: f64, r: [f64; 6]| println!("| {name} | {target:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |", r[0], r[1], r[2], r[3], r[4], r[5]);
     for (kernel, target, r) in &results {
         row(kernel, *target, *r);
     }
-    let mean = |of: &dyn Fn(&(&str, f64, [f64; 5])) -> f64| (results.iter().map(|r| of(r).ln()).sum::<f64>() / results.len() as f64).exp();
+    let mean = |of: &dyn Fn(&(&str, f64, [f64; 6])) -> f64| (results.iter().map(|r| of(r).ln()).sum::<f64>() / results.len() as f64).exp();
     row("Geometric mean", mean(&|r| r.1), std::array::from_fn(|i| mean(&|r| r.2[i])));
 }
