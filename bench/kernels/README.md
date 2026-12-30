@@ -1,6 +1,6 @@
 # Five kernels in Vet, C and Rust
 
-Five well-known small programs, written line for line the same in Vet, C and Rust: n-body, spectral-norm, fannkuch-redux, mandelbrot and binary-trees. A runner builds them, compares their output and measures them. The result is a ratio to C with `clang -O3`.
+Five well-known small programs, written line for line the same in Vet, C and Rust: n-body, spectral-norm, fannkuch-redux, mandelbrot and binary-trees. Only in fannkuch-redux, Vet writes `swap` and a loop over the elements where C and Rust have three assignments and an index. This changed its lowest cycles by 0.2%. A runner builds them, compares their output and measures them. The result is a ratio to C with `clang -O3`.
 
 ## Setup
 

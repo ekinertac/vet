@@ -740,8 +740,11 @@ VET_STOP void vet_bug_swap(int64_t i, int64_t j, int64_t len, bool is_list, cons
   vet_bug_end(site->end);
 }
 
+// Two tests and not one with `||`: with one, Clang could not remove any of them in the kernel
+// fannkuch-redux, and it was 7% slower.
 VET_INLINE void vet_check_swap(int64_t i, int64_t j, int64_t len, bool is_list, const vet_text_site *site) {
-  if (VET_RARE((uint64_t)i >= (uint64_t)len || (uint64_t)j >= (uint64_t)len)) vet_bug_swap(i, j, len, is_list, site);
+  if (VET_RARE((uint64_t)i >= (uint64_t)len)) vet_bug_swap(i, j, len, is_list, site);
+  if (VET_RARE((uint64_t)j >= (uint64_t)len)) vet_bug_swap(i, j, len, is_list, site);
 }
 
 // The memory of `list [x; n]` for `n` elements of `size` bytes. Both sites are of the literal.

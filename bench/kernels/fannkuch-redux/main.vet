@@ -16,8 +16,7 @@ fn is_order(numbers: [Int; 16]) -> Bool
   example !is_order([1; 16])
 {
   var seen = [false; 16];
-  for i in 0..len(numbers) {
-    let number = numbers[i];
+  for number in numbers {
     if number < 0 || number >= len(seen) || seen[number] {
       return false;
     }
@@ -39,9 +38,7 @@ fn turns(order: [Int; 16]) -> Int
     var low = 0;
     var high = first;
     while low < high {
-      let kept = numbers[low];
-      numbers[low] = numbers[high];
-      numbers[high] = kept;
+      swap(edit numbers, low, high);
       low = low + 1;
       high = high - 1;
     }
