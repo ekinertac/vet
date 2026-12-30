@@ -4,7 +4,7 @@
 //
 // Built by: `types.rs`. Checked by: `rules.rs` and `own.rs`. Read by: the interpreter
 // (Task 5), the input generator (Task 6) and the C emitter (Task 8).
-// Depends on: `lexer.rs` for `Span`, `ast.rs` for the operators.
+// Depends on: `lexer.rs` for `Span`, `ast.rs` for the operators and for `Output`.
 //
 // Constraints:
 // - Everything lives in the `Vec`s of `Program` and is named by index. Equal

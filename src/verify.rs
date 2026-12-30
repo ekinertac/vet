@@ -6,7 +6,7 @@
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
 // same time), `rules.rs` for `children` and `parts`, `own.rs` for `changes`,
-// `advice.rs` for fixes with a `let`.
+// `advice.rs` for fixes with a `let`, `ast.rs` for operators and the words of an output.
 //
 // Constraints:
 // - Only the declared functions run here (`Program::declared`), one with type parameters

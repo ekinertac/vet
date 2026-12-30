@@ -1,6 +1,6 @@
 // Syntax tree: the shape of a parsed Vet program, with every fact the source
 // holds that a later stage may need (visibility, clause order, `debug`, the
-// `fails` form of `example`, comments with positions).
+// `fails` and `prints` forms of `example`, comments with positions).
 //
 // Built by: `parser.rs`. Read by: the formatter (Task 3, prints the tree back
 // to code), the type checker (Task 4) and `dump` (tests).

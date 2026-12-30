@@ -1,8 +1,10 @@
 // Tests for the tools in `programs/tools` that have a real one on most computers: `uniq`,
 // `cut` and `grep`. Each clone gets the same arguments and input as the real tool, and must
 // give the same bytes and the same exit code. (`wc` is older: see `tests/main_input.rs`.)
+// The outputs that the examples of all four state are compared with the real tools too.
 //
-// Depends on: `tests/common/mod.rs`, the `vet` binary, Clang, and the tools of macOS in `/usr/bin`.
+// Depends on: `tests/common/mod.rs`, the `vet` binary, Clang, the parser of the library, which
+// reads the examples, and the tools of macOS in `/usr/bin`.
 //
 // - Each tool has a table with the results of the tool of macOS 15. The clone must agree with
 //   the table on every computer, so it is tested also where the comparison is not possible.
@@ -139,6 +141,9 @@ fn compare(ours: &Path, real: &Path, args: &[&str], input: &str, wrong_use: i32)
     }
 }
 
+/// Only to recognize the `wc` of macOS: the one of GNU has no spaces here.
+const WC: &[Row] = &[(&["-l"], "a\n", "       1\n", 0)];
+
 /// The examples of `main` that state what it prints: arguments, input, output and exit code.
 fn output_examples(tool: &str) -> Vec<(Vec<String>, String, String, i32)> {
     let file = format!("{}/programs/tools/{tool}.vet", env!("CARGO_MANIFEST_DIR"));
@@ -162,7 +167,7 @@ fn output_examples(tool: &str) -> Vec<(Vec<String>, String, String, i32)> {
 fn output_examples_are_those_of_the_real_tools() {
     // In these two the header of the clone names a difference.
     let different = [("cut", "é\n"), ("grep", "a.c")];
-    for (tool, table, count) in [("uniq", UNIQ, 7), ("cut", CUT, 10), ("grep", GREP, 9), ("wc", &[], 6)] {
+    for (tool, table, count) in [("uniq", UNIQ, 7), ("cut", CUT, 10), ("grep", GREP, 9), ("wc", WC, 6)] {
         let examples = output_examples(tool);
         assert_eq!(examples.len(), count, "output examples of {tool}");
         let Some(real) = real(tool, table) else { continue };

@@ -2,7 +2,8 @@
 // two outputs: what holds, each form of the report R014, the reports for wrong forms, the
 // layout of `vet fmt`, and that a run which prints without end stays limited.
 //
-// Depends on: `tests/common/mod.rs` and the `vet` binary. `tests/tools.rs` compares the
+// Depends on: `tests/common/mod.rs`, the `vet` binary, and the parser, the formatter and the
+// interpreter of the library. `tests/tools.rs` compares the
 // output examples of the tools with the real tools.
 //
 // - `SHOUT` is the program of most tests: each test gives it other examples or another body.

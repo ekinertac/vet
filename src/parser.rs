@@ -4,7 +4,8 @@
 // Called by: the CLI and the formatter (Task 3), the type checker (Task 4),
 // tests. Depends on: `lexer.rs` (tokens), `ast.rs` (tree), `report.rs` (C001
 // and C014 errors, and C021 for `read`, `edit` and `take` in a wrong place), `foreign.rs`
-// (which calls such as `println!(..)` stay in the tree for the type checker).
+// (which calls such as `println!(..)` stay in the tree for the type checker), `format.rs`
+// (the literal of a text in a fix, and the output of an `example` in `dump`).
 //
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
