@@ -37,6 +37,9 @@ pub struct Span {
 pub struct Source {
     pub name: String,
     pub text: String,
+    /// Where each line starts. The C output asks for the line of every operation, so
+    /// counting from the start each time took 6 s for 100,000 lines.
+    line_starts: Vec<u32>,
 }
 
 /// 1-based line of a byte offset. It counts from the start each time, so the
@@ -87,7 +90,14 @@ pub const BYTE_ORDER_MARK: &str = "\u{feff}";
 
 impl Source {
     pub fn new(name: &str, text: &str) -> Source {
-        Source { name: name.to_string(), text: text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).to_string() }
+        let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).to_string();
+        let mut line_starts = vec![0];
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i as u32 + 1);
+            }
+        }
+        Source { name: name.to_string(), text, line_starts }
     }
 
     /// A file that is not UTF-8 is a syntax error (C001), not a crash.
@@ -106,16 +116,20 @@ impl Source {
         while !self.text.is_char_boundary(end) {
             end -= 1;
         }
-        let before = &self.text[..end];
-        let line = line_of(&self.text, end as u32);
-        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-        let column = before[line_start..].chars().count() as u32 + 1;
-        (line, column)
+        let line = match self.line_starts.binary_search(&(end as u32)) {
+            Ok(line) => line,
+            // The place where `end` would stand, so the line before it holds `end`. The first
+            // line starts at 0, so there always is one.
+            Err(next) => next - 1,
+        };
+        let start = self.line_starts[line] as usize;
+        (line as u32 + 1, self.text[start..end].chars().count() as u32 + 1)
     }
 
     /// Text of a 1-based line, without the line ending. Empty when past the end.
     pub fn line_text(&self, line: u32) -> &str {
-        let l = self.text.split('\n').nth(line.saturating_sub(1) as usize).unwrap_or("");
+        let Some(start) = self.line_starts.get(line.saturating_sub(1) as usize) else { return "" };
+        let l = self.text[*start as usize..].split('\n').next().unwrap_or("");
         l.strip_suffix('\r').unwrap_or(l)
     }
 }

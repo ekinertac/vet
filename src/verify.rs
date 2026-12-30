@@ -40,7 +40,7 @@
 use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
-use crate::inputs::{decode, encode, function_at, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
+use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::lexer::{line_of, one_line, Span};
 use crate::own::changes;
@@ -265,7 +265,7 @@ impl Checker<'_> {
     }
 
     fn found(&self, report: Report, func: u32, from_example: bool) -> Found {
-        let is_own = function_at(self.p, report.at) == Some(func);
+        let is_own = self.p.function_at(report.at) == Some(func);
         Found { report, func, from_example, is_own }
     }
 
@@ -431,7 +431,7 @@ impl Checker<'_> {
     fn complete(&self, func: u32, args: &[Value], mut report: Report, depth: usize) -> Report {
         // The parameters are only known to be the ones of the bug when the bug is in
         // the function that got the input, and not in a function it called.
-        let own = function_at(self.p, report.at) == Some(func);
+        let own = self.p.function_at(report.at) == Some(func);
         let (input, matters) = if own { (self.named(func, args), self.matters(func, args, &report)) } else { (vec![], vec![]) };
         report.fix = fix(self.p, &report, &input, &matters);
         report.types = types_of(std::slice::from_ref(self.func(func))).map(|types| format!("checked with {types}"));
@@ -469,7 +469,7 @@ impl Checker<'_> {
     /// breaks `requires` tells nothing. The values are a fixed short list, so a
     /// replay prints the same text as the first report.
     fn matters(&self, func: u32, args: &[Value], bug: &Report) -> Vec<Option<bool>> {
-        let literals: Vec<i64> = self.p.exprs.iter().filter(|e| function_at(self.p, e.span) == Some(func)).filter_map(|e| match e.kind {
+        let literals: Vec<i64> = self.p.exprs_near(self.func(func).span).filter_map(|(_, e)| match e.kind {
             TExprKind::Int(n) => Some(n),
             _ => None,
         }).collect();
@@ -546,11 +546,11 @@ impl Checker<'_> {
 /// `None` when no other value could be tried. Both are empty when the input is
 /// not known, as in an example, and then no `requires` is named or advised.
 fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Option<bool>]) -> Option<String> {
-    let func = &p.funcs[function_at(p, report.at)? as usize];
+    let func = &p.funcs[p.function_at(report.at)? as usize];
     let place = Place::of(func, report.at);
     let name = &func.name;
     let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
-    let at = |wanted: fn(&TExprKind) -> bool| p.exprs.iter().find(|e| e.span == report.at && wanted(&e.kind)).map(|e| &e.kind);
+    let at = |wanted: fn(&TExprKind) -> bool| exprs_at(p, report.at).map(|e| &e.kind).find(|kind| wanted(kind));
     // A new `requires` on a parameter that the experiment cleared would not help
     // (ruling P25). Without an experiment nothing is known, so the advice stays.
     // And `main` can have none, because nobody checks what the person who starts it gives.
@@ -968,7 +968,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             Some(format!("correct the body so that `{rule}` holds; change this `ensures` only if the rule itself is wrong{exclude}"))
         }
         "R015" => {
-            let code = *p.stmts.iter().find_map(|s| match &s.kind {
+            let code = *p.stmts_near(report.at).find_map(|(_, s)| match &s.kind {
                 TStmtKind::Return { value: Some(e), .. } if p.exprs[*e as usize].span == report.at => Some(e),
                 _ => None,
             })?;
@@ -983,7 +983,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             })
         }
         "R014" => {
-            let example = p.funcs.iter().flat_map(|f| &f.examples).find(|e| p.exprs[e.expr as usize].span == report.at)?;
+            let example = func.examples.iter().find(|e| p.exprs[e.expr as usize].span == report.at)?;
             Some(match &example.output {
                 Some(_) => output_fix(report, p.exprs[example.expr as usize].ty == INT),
                 None => format!("correct `{name}`, or the example if it states the wrong result"),
@@ -1025,7 +1025,7 @@ fn to_store(p: &Program, checked: &[ExprId]) -> Vec<ExprId> {
     let Some(last) = checked.last() else { return vec![] };
     let mut all = vec![];
     // A clause of a contract has no statement, and nothing in it can change a variable.
-    let _ = (0..p.stmts.len() as StmtId).any(|s| runs_before(p, &parts(p, s).0, false, *last, &mut all));
+    let _ = p.stmts_near(p.exprs[*last as usize].span).any(|(s, _)| runs_before(p, &parts(p, s).0, false, *last, &mut all));
     all.push(*last);
     // The indexes of an argument `edit xs[i]` run in its turn, and each can go into a `let`.
     let all: Vec<ExprId> = all.into_iter().flat_map(|e| {
@@ -1076,12 +1076,17 @@ impl Place {
     }
 }
 
+/// The expressions with exactly this place.
+fn exprs_at(p: &Program, at: Span) -> impl Iterator<Item = &TExpr> {
+    p.exprs_near(at).map(|(_, e)| e).filter(move |e| e.span == at)
+}
+
 /// The value that a part, a `byte_at` or an index of a list at this position reads, its text
 /// without a `take`, its type, and the ends or the index. An edited part has no expression for
 /// this value. The length of a text and a list is known only when the program runs. For an index
 /// of an array the caller knows it, so that is not here.
 fn access(p: &Program, at: Span) -> Option<(Option<ExprId>, String, TyId, Vec<ExprId>)> {
-    let read = p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
+    let read = exprs_at(p, at).find_map(|e| match &e.kind {
         TExprKind::Part { base, from, to } => Some((*base, vec![*from, *to])),
         TExprKind::Index { base, index } if p.list_elem(p.exprs[*base as usize].ty).is_some() => Some((*base, vec![*index])),
         TExprKind::Builtin { func: Builtin::ByteAt, args } => Some((args[0], vec![args[1]])),
@@ -1102,16 +1107,16 @@ fn before_step(p: &Program, place: &crate::typed::Place, n: usize, at: Span) -> 
     if let Some(before) = n.checked_sub(1).map(|n| &place.steps[n]) {
         return Some((source_text(p, before.span), before.ty));
     }
-    let root = &p.funcs[function_at(p, at)? as usize].locals[place.local as usize];
+    let root = &p.funcs[p.function_at(at)? as usize].locals[place.local as usize];
     Some((root.name.clone(), root.ty))
 }
 
 /// For a `swap` at this position: the text and the type of its first argument, and both indexes.
 fn swapped(p: &Program, at: Span) -> Option<(String, TyId, [ExprId; 2])> {
-    p.exprs.iter().filter(|e| e.span == at).find_map(|e| {
+    exprs_at(p, at).find_map(|e| {
         let TExprKind::Builtin { func: Builtin::Swap, args } = &e.kind else { return None };
         let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind else { return None };
-        let locals = &p.funcs[function_at(p, at)? as usize].locals;
+        let locals = &p.funcs[p.function_at(at)? as usize].locals;
         Some((source_text(p, place.span), p.place_ty(locals, place), [args[1], args[2]]))
     })
 }
@@ -1121,7 +1126,7 @@ fn swapped(p: &Program, at: Span) -> Option<(String, TyId, [ExprId; 2])> {
 /// the part has one byte and changes nothing, because `i` stands in it twice.
 fn as_byte(p: &Program, at: Span) -> Option<String> {
     let text = |e: ExprId| source_text(p, p.exprs[e as usize].span);
-    p.exprs.iter().find_map(|e| {
+    p.exprs_near(at).find_map(|(_, e)| {
         let TExprKind::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs, .. } = e.kind else { return None };
         let (part, other) = [(lhs, rhs), (rhs, lhs)].into_iter().find(|(part, _)| p.exprs[*part as usize].span == at)?;
         let (TExprKind::Part { base, from, to }, TExprKind::Text(c)) = (&p.exprs[part as usize].kind, &p.exprs[other as usize].kind) else { return None };
@@ -1204,7 +1209,7 @@ fn text_limits(p: &Program, ends: &[String], len: &str, is_end_right: bool) -> O
 /// text: such a place is no expression. Then the index, what `to_store` needs to know, and
 /// whether it is an `insert`.
 fn list_place(p: &Program, at: Span) -> Option<(String, ExprId, Vec<ExprId>, bool)> {
-    let found = p.exprs.iter().filter(|e| e.span == at).find_map(|e| match &e.kind {
+    let found = exprs_at(p, at).find_map(|e| match &e.kind {
         TExprKind::Builtin { func: func @ (Builtin::Insert | Builtin::Remove), args } => {
             let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind else { return None };
             // The list is read after the arguments, which can change it.
@@ -1224,8 +1229,8 @@ fn list_place(p: &Program, at: Span) -> Option<(String, ExprId, Vec<ExprId>, boo
 /// The place of an assignment or an `edit` with an index or a part at this position, and the
 /// number of that step.
 fn changed_place(p: &Program, at: Span) -> Option<(&crate::typed::Place, usize)> {
-    let targets = p.stmts.iter().filter_map(|s| if let TStmtKind::Assign { place, .. } = &s.kind { Some(place) } else { None });
-    let edits = p.exprs.iter().filter_map(|e| if let TExprKind::Edit { place, .. } = &e.kind { Some(place) } else { None });
+    let targets = p.stmts_near(at).filter_map(|(_, s)| if let TStmtKind::Assign { place, .. } = &s.kind { Some(place) } else { None });
+    let edits = p.exprs_near(at).filter_map(|(_, e)| if let TExprKind::Edit { place, .. } = &e.kind { Some(place) } else { None });
     targets.chain(edits).find_map(|place| {
         let n = place.steps.iter().position(|step| !matches!(step.kind, StepKind::Field(_)) && step.span == at)?;
         Some((place, n))
@@ -1235,7 +1240,7 @@ fn changed_place(p: &Program, at: Span) -> Option<(&crate::typed::Place, usize)>
 /// The index expression and the array length of an access.
 fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
     let len = |ty: TyId| if let Ty::Array { len, .. } = p.types[ty as usize] { Some(len) } else { None };
-    for e in p.exprs.iter().filter(|e| e.span == at) {
+    for e in exprs_at(p, at) {
         if let TExprKind::Index { base, index } = e.kind {
             return Some((index, len(p.exprs[base as usize].ty)?));
         }

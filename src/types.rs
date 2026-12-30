@@ -1100,6 +1100,8 @@ impl<'a> Checker<'a> {
                 olds: vec![],
                 examples: vec![],
                 body: vec![],
+                exprs: 0..0,
+                stmts: 0..0,
             };
             for clause in &f.clauses {
                 match clause {
@@ -1331,6 +1333,7 @@ impl<'a> Checker<'a> {
     /// Checks the function `i`, which is `f` or a copy of it.
     fn check_function(&mut self, i: usize, f: &'a FnDecl) {
         self.func = i;
+        let first = (self.p.exprs.len() as typed::ExprId, self.p.stmts.len() as typed::StmtId);
         self.func_name = Some(f.name.name.clone());
         self.func_span = f.span;
         self.type_params.clear();
@@ -1395,6 +1398,8 @@ impl<'a> Checker<'a> {
         self.report_lacks(f);
         self.p.funcs[i].body = body;
         self.p.funcs[i].locals = std::mem::take(&mut self.locals);
+        self.p.funcs[i].exprs = first.0..self.p.exprs.len() as typed::ExprId;
+        self.p.funcs[i].stmts = first.1..self.p.stmts.len() as typed::StmtId;
         if self.copies_of_functions.is_second_round {
             self.blame_call(i as u32);
         }

@@ -173,7 +173,7 @@ fn words(p: &Program) -> Vec<Words> {
     let mut own = vec![Words::default(); p.funcs.len()];
     let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'') || p.const_at(span).is_some_and(|c| c.is_char);
     let mut add = |span: Span, t: Option<&String>, n: Option<i64>| {
-        let Some(func) = function_at(p, span) else { return };
+        let Some(func) = p.function_at(span) else { return };
         let words = &mut own[func as usize];
         words.texts.extend(t.filter(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL).cloned());
         words.chars.extend(n.filter(|_| is_char(span)).and_then(|n| char::from_u32(n as u32)));
@@ -207,7 +207,7 @@ fn words(p: &Program) -> Vec<Words> {
 fn limits(p: &Program) -> Vec<Vec<i64>> {
     let mut found = vec![vec![]; p.funcs.len()];
     for e in &p.exprs {
-        let (TExprKind::Int(n), Some(func)) = (&e.kind, function_at(p, e.span)) else { continue };
+        let (TExprKind::Int(n), Some(func)) = (&e.kind, p.function_at(e.span)) else { continue };
         let f = &p.funcs[func as usize];
         if f.requires.iter().chain(&f.ensures).any(|c| c.span.start <= e.span.start && e.span.end <= c.span.end) {
             found[func as usize].push(*n);
@@ -220,7 +220,7 @@ impl Literals {
     pub fn new(p: &Program) -> Literals {
         let mut own = vec![Pool::default(); p.declared as usize];
         let mut add = |span: Span, n: Option<i64>, f: Option<f64>| {
-            if let Some(func) = function_at(p, span) {
+            if let Some(func) = p.function_at(span) {
                 own[func as usize].ints.extend(n);
                 own[func as usize].floats.extend(f);
             }
@@ -252,9 +252,9 @@ impl Literals {
         all.sort();
         let limits = limits(p);
         for e in &p.exprs {
-            let (TExprKind::Call { func: called, .. }, Some(func)) = (&e.kind, function_at(p, e.span)) else { continue };
+            let (TExprKind::Call { func: called, .. }, Some(func)) = (&e.kind, p.function_at(e.span)) else { continue };
             // A copy for other types has the contracts of its declared function.
-            let declared = function_at(p, p.funcs[*called as usize].span).unwrap_or(*called);
+            let declared = p.function_at(p.funcs[*called as usize].span).unwrap_or(*called);
             if has_owned_input(p, func) {
                 own[func as usize].ints.extend(&limits[declared as usize]);
             }
@@ -272,12 +272,6 @@ impl Literals {
         let reads_digits = all_words.chars.iter().any(char::is_ascii_digit);
         Literals { all, own, all_words, own_words, reads_digits }
     }
-}
-
-/// The function whose source holds this place. The declared functions are in source order,
-/// and only functions hold expressions, so the last name before the place is it.
-pub fn function_at(p: &Program, span: Span) -> Option<u32> {
-    p.funcs[..p.declared as usize].partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
 }
 
 // ---------------------------------------------------------------- drawing

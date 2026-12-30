@@ -48,6 +48,7 @@
 use crate::ast::{BinOp, Output, UnOp};
 use crate::lexer::Span;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 pub type TyId = u32;
 pub type ExprId = u32;
@@ -296,6 +297,11 @@ pub struct Func {
     /// Empty in a copy that is not a declared function: an example has its own types.
     pub examples: Vec<Example>,
     pub body: Vec<StmtId>,
+    /// Its own expressions and statements, also those of its contracts and examples. A copy
+    /// has its own. Only two things that `own.rs` adds later are in no range: the `Local`
+    /// inside a new `Take`, and each `Free`.
+    pub exprs: Range<ExprId>,
+    pub stmts: Range<StmtId>,
 }
 
 /// `span` is the whole clause. The condition alone is the span of `expr`.
@@ -611,6 +617,25 @@ pub struct Bind {
 }
 
 impl Program {
+    /// The declared function whose source holds this place. They are in source order, and only
+    /// functions hold expressions, so the last name before the place is it.
+    pub fn function_at(&self, span: Span) -> Option<u32> {
+        self.funcs[..self.declared as usize].partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
+    }
+
+    /// The expressions of the function at this place, in the order of the tree. To search all
+    /// expressions for each bug took a third of the time of `vet check` for 100,000 lines.
+    pub fn exprs_near(&self, at: Span) -> impl Iterator<Item = (ExprId, &TExpr)> {
+        let ids = self.function_at(at).map_or(0..0, |f| self.funcs[f as usize].exprs.clone());
+        ids.map(|id| (id, &self.exprs[id as usize]))
+    }
+
+    /// The same for the statements.
+    pub fn stmts_near(&self, at: Span) -> impl Iterator<Item = (StmtId, &TStmt)> {
+        let ids = self.function_at(at).map_or(0..0, |f| self.funcs[f as usize].stmts.clone());
+        ids.map(|id| (id, &self.stmts[id as usize]))
+    }
+
     /// The constant whose name stands at this place. Nothing else can have its name.
     pub fn const_at(&self, span: Span) -> Option<&Const> {
         self.const_named(self.text.get(span.start as usize..span.end as usize)?)

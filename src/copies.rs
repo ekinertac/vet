@@ -505,6 +505,8 @@ impl<'a> Checker<'a> {
             olds: vec![],
             examples: vec![],
             body: vec![],
+            exprs: 0..0,
+            stmts: 0..0,
         }
     }
 

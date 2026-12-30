@@ -217,6 +217,23 @@ fn line_col_and_line_text() {
     assert_eq!(src.line_text(9), "");
 }
 
+/// The table of line starts against counting, for each offset and also behind the end.
+#[test]
+fn line_col_is_the_same_as_counting() {
+    for text in ["", "\n", "a", "a\n", "\n\n a\n", "é\nab\r\n\né", "last line has no end\nx"] {
+        let src = Source::new("t.vet", text);
+        for offset in 0..text.len() + 3 {
+            let mut end = offset.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let before = &text[..end];
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+            assert_eq!(src.line_col(offset as u32), (before.matches('\n').count() as u32 + 1, column), "{text:?} at {offset}");
+        }
+    }
+}
+
 #[test]
 fn float_literal_that_becomes_infinite_is_c001() {
     let r = error(&format!("{}.0", "9".repeat(400)));

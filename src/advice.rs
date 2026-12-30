@@ -22,11 +22,10 @@ use crate::typed::*;
 /// The fix for a C018: store the expression at `at` in a `let`, and before it each earlier
 /// part of the statement that must keep its place. `what` is the text for the expression.
 pub(crate) fn store_in_order(p: &Program, at: Span, what: String) -> String {
-    let at_span = |e: &TExpr| e.span == at;
-    let Some(part) = p.exprs.iter().position(at_span) else { return store(spot(p, at), &[what], "") };
+    let Some((part, _)) = p.exprs_near(at).find(|(_, e)| e.span == at) else { return store(spot(p, at), &[what], "") };
     // The result of a call with `?` is what is behind the `?`.
-    let is_way = |e: &TExpr| matches!(e.kind, TExprKind::Try { call, .. } if call as usize == part);
-    let part = p.exprs.iter().position(is_way).unwrap_or(part) as ExprId;
+    let way = p.exprs_near(at).find(|(_, e)| matches!(e.kind, TExprKind::Try { call, .. } if call == part));
+    let part = way.map_or(part, |(id, _)| id);
     let spot_of = |e: ExprId| spot(p, p.exprs[e as usize].span);
     let text = |e: ExprId| {
         let source = one_line(&p.text[p.exprs[e as usize].span.start as usize..p.exprs[e as usize].span.end as usize]);
@@ -35,7 +34,7 @@ pub(crate) fn store_in_order(p: &Program, at: Span, what: String) -> String {
     };
     let spot = spot_of(part);
     // What decides whether the part runs is the condition of the `if` around the `let`.
-    let decides = |id: ExprId| p.exprs.iter().any(|e| match e.kind {
+    let decides = |id: ExprId| p.exprs_near(at).any(|(_, e)| match e.kind {
         TExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, .. } => lhs == id,
         TExprKind::Match { scrutinee: first, .. } | TExprKind::Catch { call: first, .. } => first == id,
         _ => false,
@@ -58,10 +57,11 @@ pub(crate) fn store_in_order(p: &Program, at: Span, what: String) -> String {
 /// change what it reads, read what it changes, or both can be seen from outside.
 fn before(p: &Program, part: ExprId) -> Vec<ExprId> {
     let mut all = vec![];
-    let _ = (0..p.stmts.len() as StmtId).any(|s| runs_before(p, &parts(p, s).0, false, part, &mut all));
+    let at = p.exprs[part as usize].span;
+    let _ = p.stmts_near(at).any(|(s, _)| runs_before(p, &parts(p, s).0, false, part, &mut all));
     // The start of a path is no value that runs, and an argument `edit x` or `take x` stays
     // where it is. Their indexes run in their turn.
-    let is_base = |id: ExprId| p.exprs.iter().any(|e| matches!(e.kind, TExprKind::Index { base, .. } | TExprKind::Part { base, .. } | TExprKind::Field { base, .. } if base == id));
+    let is_base = |id: ExprId| p.exprs_near(at).any(|(_, e)| matches!(e.kind, TExprKind::Index { base, .. } | TExprKind::Part { base, .. } | TExprKind::Field { base, .. } if base == id));
     let all = all.into_iter().flat_map(|e| match p.exprs[e as usize].kind {
         TExprKind::Edit { .. } => children(p, e),
         TExprKind::Take(x) if place_of(p, x).is_some() => vec![],
@@ -143,9 +143,9 @@ pub(crate) struct Spot {
 
 /// `at` is the span of an expression.
 pub(crate) fn spot(p: &Program, at: Span) -> Spot {
-    for (id, s) in p.stmts.iter().enumerate() {
+    for (id, s) in p.stmts_near(at) {
         // Only the expressions of the statement itself, without its blocks.
-        let Some(skips) = skips(p, &parts(p, id as StmtId).0, at) else { continue };
+        let Some(skips) = skips(p, &parts(p, id).0, at) else { continue };
         let header = match s.kind {
             TStmtKind::While { .. } => Header::While,
             // The tree has the same form for `else { if .. }`.
