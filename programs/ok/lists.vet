@@ -48,6 +48,7 @@ fn run_step(edit stack: List<Int>, step: Step)
       Step.Add => -1,
       Step.Swap => 0,
     }
+  ensures step != Step.Swap || stack[len(stack) - 1] == old(copy(stack))[len(stack) - 2]
 {
   match step {
     Step.Number { value } => {
