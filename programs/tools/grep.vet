@@ -1,0 +1,278 @@
+// grep: writes the lines that contain a fixed text.
+//
+// Use: grep [-Fcinvx] TEXT [-] < text
+//   -F  TEXT is a fixed text, not a pattern
+//   -c  only the number of lines
+//   -i  large and small letters are equal
+//   -n  the number of the line in front
+//   -v  the lines without the text
+//   -x  the text is the whole line
+//
+// Exit code: 0 if a line was found, 1 if none, 2 for a wrong use.
+//
+// Differences from the grep of macOS:
+// - It reads standard input only. A file name is an error.
+// - There are no patterns. Without -F, a text with one of . [ * ^ $ \ is refused,
+//   because the real tool would read it as a pattern.
+// - -i knows only the ASCII letters. The real tool also joins "Ä" and "ä".
+// - A text with a newline is refused. The real tool reads it as several texts.
+// - An input with a zero byte is text. The real tool only says that a binary
+//   file matches.
+// - All other options, also the long ones, are refused.
+// - Input that is not UTF-8 stops the program.
+
+struct Options {
+  fixed: Bool,
+  only_count: Bool,
+  ignore_case: Bool,
+  numbers: Bool,
+  invert: Bool,
+  whole_line: Bool,
+}
+
+struct Command {
+  options: Options,
+  wanted: Text,
+}
+
+error UsageError {
+  UnknownOption { letter: Text },
+  File { name: Text },
+  NoText,
+  SeveralTexts,
+  Pattern,
+}
+
+fn is_pattern(read text: Text) -> Bool
+  example is_pattern("a.c")
+  example is_pattern("a+b") == false
+{
+  for letter in text {
+    let special = match letter {
+      '.' => true,
+      '[' => true,
+      '*' => true,
+      '^' => true,
+      '$' => true,
+      '\\' => true,
+      _ => false,
+    };
+    if special {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn set_option(edit options: Options, letter: Int) -> Bool {
+  match letter {
+    'F' => {
+      options.fixed = true;
+    }
+    'c' => {
+      options.only_count = true;
+    }
+    'i' => {
+      options.ignore_case = true;
+    }
+    'n' => {
+      options.numbers = true;
+    }
+    'v' => {
+      options.invert = true;
+    }
+    'x' => {
+      options.whole_line = true;
+    }
+    _ => {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn parse(read args: List<Text>) -> Command
+  errors UsageError
+  example parse(list ["-c"]) fails UsageError.NoText
+  example parse(list ["a.c"]) fails UsageError.Pattern
+  example parse(list ["-F", "a", "b"]) fails UsageError.File
+{
+  var options = Options {
+    fixed: false,
+    only_count: false,
+    ignore_case: false,
+    numbers: false,
+    invert: false,
+    whole_line: false,
+  };
+  var wanted = Option<Text>.None;
+  var only_operands = false;
+  for arg in args {
+    if only_operands || arg == "-" || arg == "" || byte_at(arg, 0) != '-' {
+      // The first operand is the text, the others are files.
+      if wanted == Option.None {
+        wanted = Option.Some { value: copy(arg) };
+      } else if arg != "-" {
+        fail UsageError.File { name: copy(arg) };
+      }
+    } else if arg == "--" {
+      only_operands = true;
+    } else {
+      for letter in arg[1..len(arg)] {
+        if !set_option(edit options, letter) {
+          var name = "";
+          push(edit name, letter);
+          fail UsageError.UnknownOption { letter: take name };
+        }
+      }
+    }
+  }
+  match take wanted {
+    Option.None => {
+      fail UsageError.NoText;
+    }
+    Option.Some { value } => {
+      for letter in value {
+        if letter == '\n' {
+          fail UsageError.SeveralTexts;
+        }
+      }
+      if !options.fixed && is_pattern(value) {
+        fail UsageError.Pattern;
+      }
+      return Command { options: options, wanted: take value };
+    }
+  }
+}
+
+// The position of the next newline, or the end of the text.
+fn line_end(read text: Text, from: Int) -> Int
+  requires from >= 0 && from <= len(text)
+  ensures result >= from && result <= len(text)
+  ensures result == len(text) || byte_at(text, result) == '\n'
+  example line_end("ab\nc", 0) == 2
+  example line_end("ab\nc", 3) == 4
+{
+  var at = from;
+  while at < len(text) && byte_at(text, at) != '\n' {
+    at = at + 1;
+  }
+  return at;
+}
+
+fn lower(byte: Int) -> Int
+  example lower('A') == 'a'
+  example lower('[') == '['
+{
+  if byte >= 'A' && byte <= 'Z' {
+    return byte + 32;
+  }
+  return byte;
+}
+
+fn is_equal_at(read line: Text, at: Int, read wanted: Text, ignore_case: Bool) -> Bool
+  requires at >= 0 && at <= len(line) - len(wanted)
+  example is_equal_at("xaB", 1, "Ab", true)
+{
+  for i in 0..len(wanted) {
+    let a = byte_at(line, at + i);
+    let b = byte_at(wanted, i);
+    if a != b && (!ignore_case || lower(a) != lower(b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn contains(read line: Text, read wanted: Text, ignore_case: Bool) -> Bool
+  ensures result || line != wanted
+  example contains("aaab", "aab", false)
+  example contains("aaab", "AAB", false) == false
+  example contains("ab", "abc", false) == false
+  example contains("", "", false)
+{
+  for at in 0..len(line) - len(wanted) + 1 {
+    if is_equal_at(line, at, wanted, ignore_case) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_found(options: Options, read wanted: Text, read line: Text) -> Bool {
+  if options.whole_line && len(line) != len(wanted) {
+    return options.invert;
+  }
+  return contains(line, wanted, options.ignore_case) != options.invert;
+}
+
+// Returns the number of lines that were found.
+fn search(options: Options, read wanted: Text, read input: Text) -> Int
+  effects Console
+  ensures result >= 0
+{
+  var found = 0;
+  var number = 0;
+  var from = 0;
+  while from < len(input) {
+    let end = line_end(input, from);
+    number = number + 1;
+    if is_found(options, wanted, input[from..end]) {
+      found = found + 1;
+      if !options.only_count {
+        if options.numbers {
+          write(number);
+          write(":");
+        }
+        print(input[from..end]);
+      }
+    }
+    from = end + 1;
+  }
+  return found;
+}
+
+fn usage(read problem: Text, read detail: Text) -> Int
+  effects Console
+{
+  var message = "grep: ";
+  append(edit message, problem);
+  append(edit message, detail);
+  append(edit message, "\nusage: grep [-Fcinvx] TEXT [-]");
+  print_error(message);
+  return 2;
+}
+
+fn start(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  errors UsageError
+{
+  let command = parse(args)?;
+  let found = search(command.options, command.wanted, input);
+  if command.options.only_count {
+    print(found);
+  }
+  if found == 0 {
+    return 1;
+  }
+  return 0;
+}
+
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  example main(list ["-F", "b"], "abc\n") == 0
+  example main(list ["-F", "x"], "abc\n") == 1
+  example main(list ["-v", ""], "abc\n") == 1
+  example main(list [], "abc\n") == 2
+{
+  return start(args, input) catch {
+    UsageError.UnknownOption { letter } => usage("unknown option -", letter),
+    UsageError.File { name } => usage("only standard input can be read, not ", name),
+    UsageError.NoText => usage("the text to search is missing", ""),
+    UsageError.SeveralTexts => usage("a text with a newline is not possible", ""),
+    UsageError.Pattern => usage(
+      "patterns are not possible, and the text has one of . [ * ^ $ \\: add -F to search it as a fixed text",
+      "",
+    ),
+  };
+}

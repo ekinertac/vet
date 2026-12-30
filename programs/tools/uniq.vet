@@ -1,0 +1,222 @@
+// uniq: writes each group of equal lines that follow each other once.
+//
+// Use: uniq [-cdiu] [-] < text
+//   -c  the number of lines of the group in front
+//   -d  only groups of two or more lines
+//   -u  only groups of one line
+//   -i  large and small letters are equal
+//
+// Differences from the uniq of macOS:
+// - It reads standard input only. A file name is an error, exit code 1.
+// - -i knows only the ASCII letters. The real tool also joins "Ä" and "ä".
+// - No -D, -f, -s and no long options such as --count.
+// - A line with a zero byte is compared and written as a whole. The real tool
+//   stops at the zero byte.
+// - Input that is not UTF-8 stops the program.
+
+struct Options {
+  counts: Bool,
+  repeated: Bool,
+  single: Bool,
+  ignore_case: Bool,
+}
+
+error UsageError {
+  UnknownOption { letter: Text },
+  File { name: Text },
+}
+
+fn parse(read args: List<Text>) -> Options
+  errors UsageError
+  example parse(list ["-c", "-di"])
+    == (Options { counts: true, repeated: true, single: false, ignore_case: true })
+  example parse(list ["-x"]) fails UsageError.UnknownOption
+  example parse(list ["--", "-c"]) fails UsageError.File
+{
+  var options = Options { counts: false, repeated: false, single: false, ignore_case: false };
+  var operands = 0;
+  var only_operands = false;
+  for arg in args {
+    if only_operands || arg == "-" || arg == "" || byte_at(arg, 0) != '-' {
+      operands = operands + 1;
+      // The second operand of the real tool is the output file, also when it is "-".
+      if arg != "-" || operands > 1 {
+        fail UsageError.File { name: copy(arg) };
+      }
+      only_operands = true;
+    } else if arg == "--" {
+      only_operands = true;
+    } else {
+      for letter in arg[1..len(arg)] {
+        match letter {
+          'c' => {
+            options.counts = true;
+          }
+          'd' => {
+            options.repeated = true;
+          }
+          'u' => {
+            options.single = true;
+          }
+          'i' => {
+            options.ignore_case = true;
+          }
+          _ => {
+            var name = "";
+            push(edit name, letter);
+            fail UsageError.UnknownOption { letter: take name };
+          }
+        }
+      }
+    }
+  }
+  return options;
+}
+
+// The position of the next newline, or the end of the text.
+fn line_end(read text: Text, from: Int) -> Int
+  requires from >= 0 && from <= len(text)
+  ensures result >= from && result <= len(text)
+  ensures result == len(text) || byte_at(text, result) == '\n'
+  example line_end("ab\nc", 0) == 2
+  example line_end("ab\nc", 3) == 4
+{
+  var at = from;
+  while at < len(text) && byte_at(text, at) != '\n' {
+    at = at + 1;
+  }
+  return at;
+}
+
+fn lower(byte: Int) -> Int
+  example lower('A') == 'a'
+  example lower('[') == '['
+{
+  if byte >= 'A' && byte <= 'Z' {
+    return byte + 32;
+  }
+  return byte;
+}
+
+fn is_same(read a: Text, read b: Text, ignore_case: Bool) -> Bool
+  ensures result || a != b
+  example is_same("aB", "Ab", true)
+  example is_same("aB", "Ab", false) == false
+{
+  if !ignore_case {
+    return a == b;
+  }
+  if len(a) != len(b) {
+    return false;
+  }
+  for i in 0..len(a) {
+    if lower(byte_at(a, i)) != lower(byte_at(b, i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_shown(options: Options, count: Int) -> Bool
+  requires count >= 1
+{
+  // The real tool ignores -u after -d, but not together with -c.
+  if options.repeated && options.single {
+    return !options.counts && count > 1;
+  }
+  return (!options.repeated || count > 1) && (!options.single || count == 1);
+}
+
+// The count, at least four characters wide.
+fn padded(count: Int) -> Text
+  requires count >= 0
+  ensures len(result) >= 4
+  example padded(12) == "  12"
+  example padded(12345) == "12345"
+{
+  let digits = to_text(count);
+  var out = "";
+  for _i in len(digits)..4 {
+    append(edit out, " ");
+  }
+  append(edit out, digits);
+  return out;
+}
+
+fn show(options: Options, count: Int, read line: Text)
+  effects Console
+  requires count >= 1
+{
+  if is_shown(options, count) {
+    if options.counts {
+      write(padded(count));
+      write(" ");
+    }
+    write(line);
+  }
+}
+
+fn run(options: Options, read input: Text)
+  effects Console
+{
+  // The first line of the group. It ends after its newline, if it has one:
+  // the real tool does not add a newline to the last line of the input.
+  var first = 0;
+  var first_end = 0;
+  var first_next = 0;
+  var count = 0;
+  var from = 0;
+  while from < len(input) {
+    let end = line_end(input, from);
+    var next = end;
+    if end < len(input) {
+      next = end + 1;
+    }
+    if count > 0 && is_same(input[first..first_end], input[from..end], options.ignore_case) {
+      count = count + 1;
+    } else {
+      if count > 0 {
+        show(options, count, input[first..first_next]);
+      }
+      first = from;
+      first_end = end;
+      first_next = next;
+      count = 1;
+    }
+    from = next;
+  }
+  if count > 0 {
+    show(options, count, input[first..first_next]);
+  }
+}
+
+fn usage(read problem: Text, read detail: Text) -> Int
+  effects Console
+{
+  var message = "uniq: ";
+  append(edit message, problem);
+  append(edit message, detail);
+  append(edit message, "\nusage: uniq [-cdiu] [-]");
+  print_error(message);
+  return 1;
+}
+
+fn start(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  errors UsageError
+{
+  let options = parse(args)?;
+  run(options, input);
+  return 0;
+}
+
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  example main(list ["-c"], "a\na\nb\n") == 0
+  example main(list ["-x"], "") == 1
+{
+  return start(args, input) catch {
+    UsageError.UnknownOption { letter } => usage("unknown option -", letter),
+    UsageError.File { name } => usage("only standard input can be read, not ", name),
+  };
+}

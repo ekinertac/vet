@@ -1,0 +1,543 @@
+// cut: writes selected fields, characters or bytes of each line.
+//
+// Use: cut -f LIST [-s] [-d X] [-] < text
+//      cut -c LIST [-] < text
+//      cut -b LIST [-] < text
+//   -f LIST  fields, separated by one character: a tab, or the X of -d
+//   -c LIST  characters
+//   -b LIST  bytes
+//   -d X     the separator of the fields
+//   -s       no lines without a separator
+//
+// A LIST has numbers and ranges from 1, separated by a comma, a space or a tab:
+// 1,3-5,7- or -3. The order does not matter, and nothing is written twice.
+//
+// Differences from the cut of macOS:
+// - It reads standard input only. A file name is an error, exit code 1.
+// - -b cannot cut a character of several bytes: a program can write only whole
+//   characters. It stops at such a line with a message and exit code 1.
+// - No -n and no -w.
+// - A number above 1000000000 counts as 1000000000. The real tool asks for as
+//   much memory as the number.
+// - Input that is not UTF-8 stops the program.
+
+struct Range {
+  from: Int,
+  to: Int,
+}
+
+// The ranges are sorted and have a gap between them, so one walk over a line is enough.
+struct Selection {
+  ranges: List<Range>,
+  // The largest number that the list names. The real tool adds a missing
+  // newline at the end of the input only after a line with so many characters.
+  last: Int,
+  // The start of the smallest range without an end, or 0.
+  open_from: Int,
+}
+
+enum Unit {
+  Field,
+  Character,
+  Byte,
+}
+
+struct Command {
+  unit: Unit,
+  selection: Selection,
+  separator: Text,
+  only_separated: Bool,
+}
+
+error UsageError {
+  UnknownOption { letter: Text },
+  NoValue { letter: Text },
+  File { name: Text },
+  BadList,
+  Zero,
+  BadSeparator,
+  BadMix,
+}
+
+error CutError {
+  SplitCharacter { line: Int },
+}
+
+fn max(a: Int, b: Int) -> Int
+  ensures result >= a && result >= b
+{
+  if a > b {
+    return a;
+  }
+  return b;
+}
+
+fn is_sorted(read ranges: List<Range>) -> Bool {
+  var before = -1;
+  for range in ranges {
+    if range.from <= before + 1 || range.to < range.from || range.to > 1000000000 {
+      return false;
+    }
+    before = range.to;
+  }
+  return true;
+}
+
+// Joins the new range with those that it touches.
+fn add_range(edit ranges: List<Range>, from: Int, to: Int)
+  requires is_sorted(ranges)
+  requires from >= 1 && to <= 1000000000
+  ensures is_sorted(ranges)
+  example add_range(edit list [Range { from: 1, to: 2 }, Range { from: 8, to: 9 }], 3, 6)
+{
+  if from > to {
+    return;
+  }
+  var new = Range { from: from, to: to };
+  var i = 0;
+  while i < len(ranges) && ranges[i].to < from - 1 {
+    i = i + 1;
+  }
+  while i < len(ranges) && ranges[i].from <= new.to + 1 {
+    let old_range = remove(edit ranges, i);
+    if old_range.from < new.from {
+      new.from = old_range.from;
+    }
+    new.to = max(new.to, old_range.to);
+  }
+  insert(edit ranges, i, new);
+}
+
+fn is_digit(byte: Int) -> Bool {
+  return byte >= '0' && byte <= '9';
+}
+
+// Reads a number and moves `at` behind it. Without a digit it is 0.
+fn read_number(read text: Text, edit at: Int) -> Int
+  requires at >= 0 && at <= len(text)
+  ensures at >= 0 && at <= len(text)
+  ensures result >= 0 && result <= 1000000000
+  example read_number("a42-", edit 1) == 42
+  example read_number("99999999999999999999", edit 0) == 1000000000
+{
+  var number = 0;
+  while at < len(text) && is_digit(byte_at(text, at)) {
+    number = number * 10 + byte_at(text, at) - '0';
+    if number > 1000000000 {
+      number = 1000000000;
+    }
+    at = at + 1;
+  }
+  return number;
+}
+
+fn has_byte(read text: Text, at: Int, byte: Int) -> Bool
+  requires at >= 0
+{
+  return at < len(text) && byte_at(text, at) == byte;
+}
+
+// Reads one item, such as 3, 3-5, 3- or -3. The real tool also knows mixed forms
+// such as 3-5- and -3-5, and this function reads them in the same way.
+fn add_item(edit selection: Selection, read item: Text)
+  errors UsageError
+  requires is_sorted(selection.ranges)
+  ensures is_sorted(selection.ranges)
+{
+  var at = 0;
+  let from_first = has_byte(item, 0, '-');
+  if from_first {
+    at = 1;
+  }
+  let from = read_number(item, edit at);
+  var to = from;
+  if has_byte(item, at, '-') {
+    if at + 1 < len(item) && is_digit(byte_at(item, at + 1)) {
+      at = at + 1;
+      to = read_number(item, edit at);
+    }
+    if has_byte(item, at, '-') {
+      at = at + 1;
+      if selection.open_from == 0 || to < selection.open_from {
+        selection.open_from = to;
+      }
+    }
+  }
+  if at < len(item) {
+    fail UsageError.BadList;
+  }
+  if from == 0 || to == 0 {
+    fail UsageError.Zero;
+  }
+  selection.last = max(selection.last, to);
+  add_range(edit selection.ranges, from, to);
+  if from_first {
+    selection.last = max(selection.last, from);
+    add_range(edit selection.ranges, 1, from);
+  }
+}
+
+fn add_list(edit selection: Selection, read items: Text)
+  errors UsageError
+  requires is_sorted(selection.ranges)
+  ensures is_sorted(selection.ranges)
+  example add_list(edit Selection { ranges: list [], last: 0, open_from: 0 }, "1,3-5 7-")
+  example add_list(
+    edit Selection { ranges: list [], last: 0, open_from: 0 },
+    "1,,2",
+  ) fails UsageError.Zero
+  example add_list(
+    edit Selection { ranges: list [], last: 0, open_from: 0 },
+    "1x",
+  ) fails UsageError.BadList
+{
+  var from = 0;
+  for i in 0..len(items) {
+    let byte = byte_at(items, i);
+    if byte == ',' || byte == ' ' || byte == '\t' {
+      add_item(edit selection, items[from..i])?;
+      from = i + 1;
+    }
+  }
+  add_item(edit selection, items[from..len(items)])?;
+}
+
+// Adds the open range. This is possible only when all lists are known.
+fn close(edit selection: Selection)
+  requires is_sorted(selection.ranges)
+  requires selection.open_from >= 0 && selection.open_from < 1000000000
+  ensures is_sorted(selection.ranges)
+{
+  if selection.open_from > 0 {
+    selection.last = selection.open_from;
+    add_range(edit selection.ranges, selection.open_from + 1, 1000000000);
+  }
+}
+
+fn letter_text(letter: Int) -> Text
+  requires letter >= 0 && letter < 128
+{
+  var text = "";
+  push(edit text, letter);
+  return text;
+}
+
+fn parse(read args: List<Text>) -> Command
+  errors UsageError
+  example parse(list ["-c", "1", "-s"]) fails UsageError.BadMix
+  example parse(list ["-f"]) fails UsageError.NoValue
+  example parse(list ["-f1", "-d", "ab"]) fails UsageError.BadSeparator
+{
+  var selection = Selection { ranges: list [], last: 0, open_from: 0 };
+  var separator = "\t";
+  var fields = false;
+  var characters = false;
+  var bytes = false;
+  var separator_given = false;
+  var only_separated = false;
+  var i = 0;
+  while i < len(args) && len(args[i]) > 1 && byte_at(args[i], 0) == '-' && args[i] != "--" {
+    var at = 1;
+    while at < len(args[i]) {
+      let letter = byte_at(args[i], at);
+      at = at + 1;
+      if letter == 's' {
+        only_separated = true;
+      } else if letter == 'b' || letter == 'c' || letter == 'd' || letter == 'f' {
+        // The value is the rest of this argument or the next argument.
+        var value = "";
+        if at < len(args[i]) {
+          value = copy(args[i][at..len(args[i])]);
+          at = len(args[i]);
+        } else {
+          i = i + 1;
+          if i == len(args) {
+            fail UsageError.NoValue { letter: letter_text(letter) };
+          }
+          value = copy(args[i]);
+          at = len(value);
+        }
+        if letter == 'd' {
+          if !is_character(value) {
+            fail UsageError.BadSeparator;
+          }
+          separator = take value;
+          separator_given = true;
+        } else {
+          add_list(edit selection, value)?;
+          fields = fields || letter == 'f';
+          characters = characters || letter == 'c';
+          bytes = bytes || letter == 'b';
+        }
+      } else {
+        fail UsageError.UnknownOption { letter: copy(args[i][at - 1..len(args[i])]) };
+      }
+    }
+    i = i + 1;
+  }
+  if i < len(args) && args[i] == "--" {
+    i = i + 1;
+  }
+  while i < len(args) {
+    if args[i] != "-" {
+      fail UsageError.File { name: copy(args[i]) };
+    }
+    i = i + 1;
+  }
+  let positions = characters || bytes;
+  if fields == positions || positions && (separator_given || only_separated) {
+    fail UsageError.BadMix;
+  }
+  close(edit selection);
+  var unit = Unit.Field;
+  if characters {
+    unit = Unit.Character;
+  } else if bytes {
+    unit = Unit.Byte;
+  }
+  return Command {
+    unit: unit,
+    selection: take selection,
+    separator: take separator,
+    only_separated: only_separated,
+  };
+}
+
+// The position of the next newline, or the end of the text.
+fn line_end(read text: Text, from: Int) -> Int
+  requires from >= 0 && from <= len(text)
+  ensures result >= from && result <= len(text)
+  ensures result == len(text) || byte_at(text, result) == '\n'
+  example line_end("ab\nc", 0) == 2
+  example line_end("ab\nc", 3) == 4
+{
+  var at = from;
+  while at < len(text) && byte_at(text, at) != '\n' {
+    at = at + 1;
+  }
+  return at;
+}
+
+fn is_start(read text: Text, at: Int) -> Bool
+  requires at >= 0
+{
+  return at >= len(text) || byte_at(text, at) / 64 != 2;
+}
+
+// The position after `count` more characters, or the end.
+fn skip_characters(read line: Text, from: Int, count: Int) -> Int
+  requires from >= 0 && from <= len(line) && count >= 0
+  ensures result >= from && result <= len(line)
+  example skip_characters("aéb", 0, 2) == 3
+{
+  var at = from;
+  var rest = count;
+  while rest > 0 && at < len(line) {
+    at = at + 1;
+    while !is_start(line, at) {
+      at = at + 1;
+    }
+    rest = rest - 1;
+  }
+  return at;
+}
+
+fn cut_characters(read selection: Selection, read line: Text)
+  effects Console
+  requires is_sorted(selection.ranges)
+{
+  var at = 0;
+  var skipped = 0;
+  for range in selection.ranges {
+    let begin = skip_characters(line, at, range.from - 1 - skipped);
+    at = skip_characters(line, begin, range.to - range.from + 1);
+    skipped = range.to;
+    write(line[begin..at]);
+  }
+}
+
+fn cut_bytes(read selection: Selection, read line: Text, number: Int)
+  effects Console
+  errors CutError
+  requires is_sorted(selection.ranges)
+{
+  for range in selection.ranges {
+    if range.from > len(line) {
+      break;
+    }
+    var end = range.to;
+    if end > len(line) {
+      end = len(line);
+    }
+    if !is_start(line, range.from - 1) || !is_start(line, end) {
+      fail CutError.SplitCharacter { line: number };
+    }
+    write(line[range.from - 1..end]);
+  }
+}
+
+fn is_character(read text: Text) -> Bool
+  example is_character("é")
+  example is_character("ab") == false
+{
+  return count_characters(text) == 1;
+}
+
+// The position of the next separator, or the end of the line.
+fn field_end(read line: Text, from: Int, read separator: Text) -> Int
+  requires from >= 0 && from <= len(line) && is_character(separator)
+  ensures result >= from && result <= len(line)
+  example field_end("ab:c", 0, ":") == 2
+  example field_end("ab:c", 3, ":") == 4
+  example field_end("aäb", 0, "ä") == 1
+{
+  let first = byte_at(separator, 0);
+  for at in from..len(line) - len(separator) + 1 {
+    if byte_at(line, at) == first {
+      if len(separator) == 1 || line[at..at + len(separator)] == separator {
+        return at;
+      }
+    }
+  }
+  return len(line);
+}
+
+// Fields that follow each other are one part of the line, with their separators.
+fn cut_fields(read selection: Selection, read line: Text, read separator: Text)
+  effects Console
+  requires is_sorted(selection.ranges) && is_character(separator)
+{
+  var at = 0;
+  var field = 1;
+  var is_first = true;
+  for range in selection.ranges {
+    while field < range.from {
+      at = field_end(line, at, separator);
+      if at == len(line) {
+        return;
+      }
+      at = at + len(separator);
+      field = field + 1;
+    }
+    let begin = at;
+    var end = field_end(line, at, separator);
+    while field < range.to && end < len(line) {
+      end = field_end(line, end + len(separator), separator);
+      field = field + 1;
+    }
+    if !is_first {
+      write(separator);
+    }
+    is_first = false;
+    write(line[begin..end]);
+    if end == len(line) {
+      return;
+    }
+    at = end + len(separator);
+    field = field + 1;
+  }
+}
+
+fn count_characters(read text: Text) -> Int
+  ensures result <= len(text)
+{
+  var count = 0;
+  for _c in text {
+    count = count + 1;
+  }
+  return count;
+}
+
+fn run(read command: Command, read input: Text)
+  effects Console
+  errors CutError
+  requires is_sorted(command.selection.ranges) && is_character(command.separator)
+{
+  var number = 0;
+  var from = 0;
+  while from < len(input) {
+    let end = line_end(input, from);
+    number = number + 1;
+    var newline = true;
+    match command.unit {
+      Unit.Field => {
+        // A newline as separator is in each line, but separates nothing.
+        if command.separator != "\n"
+          && field_end(input[from..end], 0, command.separator) == end - from {
+          if !command.only_separated {
+            write(input[from..end]);
+          }
+          newline = !command.only_separated && end < len(input);
+        } else {
+          cut_fields(command.selection, input[from..end], command.separator);
+        }
+      }
+      Unit.Character => {
+        cut_characters(command.selection, input[from..end]);
+        newline = end < len(input) || count_characters(input[from..end]) >= command.selection.last;
+      }
+      Unit.Byte => {
+        cut_bytes(command.selection, input[from..end], number)?;
+        newline = end < len(input) || end - from >= command.selection.last;
+      }
+    }
+    if newline {
+      write("\n");
+    }
+    from = end + 1;
+  }
+}
+
+fn usage(read problem: Text, read detail: Text) -> Int
+  effects Console
+{
+  var message = "cut: ";
+  append(edit message, problem);
+  append(edit message, detail);
+  append(
+    edit message,
+    "\nusage: cut -f LIST [-s] [-d X] [-]\n       cut -c LIST [-]\n       cut -b LIST [-]",
+  );
+  print_error(message);
+  return 1;
+}
+
+fn split_character(line: Int) -> Int
+  effects Console
+{
+  var message = "cut: line ";
+  append(edit message, to_text(line));
+  append(
+    edit message,
+    ": the list cuts a character of several bytes, and only whole characters can be written",
+  );
+  print_error(message);
+  return 1;
+}
+
+fn start(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  errors UsageError, CutError
+{
+  let command = parse(args)?;
+  run(command, input)?;
+  return 0;
+}
+
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  example main(list ["-d", ":", "-f", "2"], "a:b\n") == 0
+  example main(list ["-c"], "a:b\n") == 1
+  example main(list ["-b", "1"], "é\n") == 1
+{
+  return start(args, input) catch {
+    UsageError.UnknownOption { letter } => usage("unknown option -", letter),
+    UsageError.NoValue { letter } => usage("a value is missing after -", letter),
+    UsageError.File { name } => usage("only standard input can be read, not ", name),
+    UsageError.BadList => usage("the list has a wrong value", ""),
+    UsageError.Zero => usage("a number is missing in the list, or is zero", ""),
+    UsageError.BadSeparator => usage("the separator must be one character", ""),
+    UsageError.BadMix => usage("give one of -f, -c and -b, and -d and -s only with -f", ""),
+    CutError.SplitCharacter { line } => split_character(line),
+  };
+}
