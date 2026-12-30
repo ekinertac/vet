@@ -167,7 +167,7 @@ fn output_examples(tool: &str) -> Vec<(Vec<String>, String, String, i32)> {
 fn output_examples_are_those_of_the_real_tools() {
     // In these two the header of the clone names a difference.
     let different = [("cut", "é\n"), ("grep", "a.c")];
-    for (tool, table, count) in [("uniq", UNIQ, 7), ("cut", CUT, 10), ("grep", GREP, 9), ("wc", WC, 6)] {
+    for (tool, table, count) in [("uniq", UNIQ, 7), ("cut", CUT, 12), ("grep", GREP, 9), ("wc", WC, 6)] {
         let examples = output_examples(tool);
         assert_eq!(examples.len(), count, "output examples of {tool}");
         let Some(real) = real(tool, table) else { continue };

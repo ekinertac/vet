@@ -541,7 +541,9 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
   example main(list ["-c"], "a:b\n") == 1
   example main(list ["-d", ":", "-f", "2"], "a:b:c\n") == 0 prints "b\n"
   example main(list ["-f", "1,3"], "a\tb\tc\n") == 0 prints "a\tc\n"
+  example main(list ["-d", ":", "-f", "1,3"], "a:b:c\n") == 0 prints "a:c\n"
   example main(list ["-c", "1,3-4"], "abcde\n") == 0 prints "acd\n"
+  example main(list ["-c", "1-2,4"], "abcde\n") == 0 prints "abd\n"
   example main(list ["-c", "2-"], "abc\n") == 0 prints "bc\n"
   example main(list ["-c", "-2"], "abc\n") == 0 prints "ab\n"
   example main(list ["-b", "1-2"], "abc\n") == 0 prints "ab\n"
