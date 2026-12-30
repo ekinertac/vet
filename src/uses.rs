@@ -12,7 +12,8 @@
 // - A fix names a file only if it exists, because the path of another language can begin with
 //   the name of a package. Without a folder (`Near::nowhere`) every file counts as there.
 
-use crate::files::Near;
+use crate::builtins::FUNC_NAMES;
+use crate::files::{File, Near};
 use crate::lexer::is_keyword;
 
 /// `use text/words as w;`. The places are offsets in the text.
@@ -58,6 +59,87 @@ fn word(text: &str) -> &str {
 /// `text` without the word and the blanks behind it. `None` if it starts with something else.
 fn after_word<'t>(text: &'t str, wanted: &str) -> Option<&'t str> {
     (word(text) == wanted).then(|| text[wanted.len()..].trim_start_matches([' ', '\t']))
+}
+
+/// A name for the file `last.vet` that can stand before a `.`, when `last` itself cannot.
+fn as_file(last: &str) -> String {
+    if last.starts_with(|c: char| c.is_ascii_lowercase()) { format!("{last}_file") } else { format!("file_{last}") }
+}
+
+/// The end of a fix that adds `use` lines.
+pub const AT_THE_TOP: &str = " at the top of the file";
+
+/// Whether something else in the text of a file has this name. The name of a field also counts,
+/// because a pattern makes a local of it.
+fn is_taken(text: &str, name: &str) -> bool {
+    let code = text.lines().map(|line| line.split("//").next().unwrap_or(""));
+    code.flat_map(|line| line.match_indices(name).map(move |(at, _)| (&line[..at], &line[at + name.len()..]))).any(|(before, behind)| {
+        !before.ends_with(|c| is_word_char(c) || matches!(c, '.' | '/')) && !behind.starts_with(|c| is_word_char(c) || matches!(c, '.' | '/')) && !behind.starts_with("::")
+            || before.ends_with('/') && before.trim_start().starts_with("use ") && behind.starts_with(';')
+    })
+}
+
+/// A new line for the file with the text `own`, and the name that it gives to the file `path`.
+pub fn add_line(path: &str, own: &str) -> (String, String) {
+    let last = last_part(path);
+    let mut names = vec![last.to_string()];
+    names.extend(path.rsplit('/').nth(1).filter(|folder| *folder != "..").map(|folder| format!("{folder}_{last}")));
+    names.push(as_file(last));
+    let is_free = |n: &String| is_prefix(n) && n != "result" && !FUNC_NAMES.contains(&n.as_str()) && !is_taken(own, n);
+    let name = names.into_iter().chain((2..).map(|n| format!("{last}_file{n}"))).chain((2..).map(|n| format!("file_{last}{n}"))).find(|n| is_free(n)).expect("one of so many names is free");
+    let line = if name == last { format!("use {path};") } else { format!("use {path} as {name};") };
+    (line, name)
+}
+
+/// The names at the start of the text with a `.` between them.
+pub fn chain(text: &str) -> Vec<&str> {
+    let mut parts = vec![word(text)];
+    let mut rest = &text[parts[0].len()..];
+    while let Some(behind) = rest.strip_prefix('.').filter(|b| !word(b).is_empty()) {
+        parts.push(word(behind));
+        rest = &behind[word(behind).len()..];
+    }
+    parts
+}
+
+/// A file in the wrong form of a name, such as `text.words.split` or `lexer::lex`.
+pub struct InChain {
+    pub prefix: String,
+    /// The names behind the file.
+    rest: String,
+    /// The `use` line that is missing.
+    pub line: Option<String>,
+}
+
+impl InChain {
+    /// `first` is the first name as it was written.
+    pub fn fix(&self, first: &str) -> String {
+        match &self.line {
+            Some(line) if self.prefix == first => format!("add `{line}`{AT_THE_TOP}"),
+            _ => self.right_name(),
+        }
+    }
+
+    pub fn right_name(&self) -> String {
+        let more = self.line.as_ref().map_or(String::new(), |line| format!(", and add `{line}`{AT_THE_TOP}"));
+        format!("write `{}.{}`{more}", self.prefix, self.rest)
+    }
+}
+
+/// The file that these names mean, with at least one name behind it. `own` is the text of
+/// `file`, where they stand.
+pub fn file_in_chain(parts: &[&str], file: &File, own: &str) -> Option<InChain> {
+    let ways = || (1..parts.len()).flat_map(|end| (0..end).map(move |start| (start, end)));
+    let rest = |end: usize| parts[end..].join(".");
+    for (start, end) in ways() {
+        let path = parts[start..end].join("/");
+        if let Some(u) = file.uses.iter().find(|u| u.path == path || u.prefix == path) {
+            return Some(InChain { prefix: u.prefix.clone(), rest: rest(end), line: None });
+        }
+    }
+    let (path, end) = ways().map(|(start, end)| (parts[start..end].join("/"), end)).find(|(path, _)| path.chars().all(|c| is_file_char(c) || c == '/') && file.near.has(path))?;
+    let (line, prefix) = add_line(&path, own);
+    Some(InChain { prefix, rest: rest(end), line: Some(line) })
 }
 
 /// The right `use` line that begins at `start`.
@@ -125,6 +207,7 @@ struct Want {
 }
 
 const ONE_LINE: &str = "a file is used with `use NAME;`, one line for each file";
+const PASSES_NOTHING: &str = "a file passes on no names of another one";
 
 /// The report for a line at `start` that begins with a word such as `use`, `mod`, `import` or
 /// `from`. `None` if it is something else.
@@ -173,6 +256,8 @@ pub fn wrong_line(text: &str, start: usize, near: &Near) -> Option<Wrong> {
 fn right_form(wants: Vec<Want>, all: &str, near: &Near, end: usize) -> Wrong {
     let (mut lines, mut then, mut prefixes, mut missing) = (vec![], vec![], vec![], None);
     let mut capital = None;
+    // The path of each line with its prefix: `from .lexer import MAX, lex` is one line.
+    let mut found: Vec<(String, String)> = vec![];
     for want in &wants {
         let Some((path, rest)) = find(want, near) else {
             missing = Some(if want.parts.len() == 1 && want.up == 0 { Some(snake(&want.parts[0])) } else { None });
@@ -183,18 +268,24 @@ fn right_form(wants: Vec<Want>, all: &str, near: &Near, end: usize) -> Wrong {
         if want.parts.last().is_some_and(|p| *p != snake(p)) && near.has(&with_ups(want.up, &want.parts)) {
             capital = Some(format!("rename the file to `{}.vet`, and write `use {path};`", last_part(&path)));
         }
-        let own = last_part(&path).to_string();
-        let alias = want.alias.clone().filter(|a| *a != own && is_prefix(a)).or_else(|| (!is_prefix(&own)).then(|| format!("{own}_file")));
-        lines.push(match &alias {
-            Some(alias) => format!("`use {path} as {alias};`"),
-            None => format!("`use {path};`"),
+        let known = found.iter().find(|(other, _)| *other == path).map(|(_, prefix)| prefix.clone());
+        let prefix = known.unwrap_or_else(|| {
+            let own = last_part(&path).to_string();
+            let alias = want.alias.clone().filter(|a| *a != own && is_prefix(a)).or_else(|| (!is_prefix(&own)).then(|| as_file(&own)));
+            lines.push(match &alias {
+                Some(alias) => format!("`use {path} as {alias};`"),
+                None => format!("`use {path};`"),
+            });
+            let prefix = alias.unwrap_or(own);
+            prefixes.push(prefix.clone());
+            found.push((path.clone(), prefix.clone()));
+            prefix
         });
-        let prefix = alias.unwrap_or(own);
-        then.extend(rest.iter().chain(&want.items).filter(|i| *i != "*").map(|item| format!("`{prefix}.{item}`")));
-        prefixes.push(prefix);
+        // `self` in `use lexer::{self, Token};` is the file.
+        then.extend(rest.iter().chain(&want.items).filter(|i| !matches!(i.as_str(), "*" | "self")).map(|item| format!("`{prefix}.{item}`")));
     }
     let message = if all.starts_with("pub") {
-        "a file passes on no names of another one".to_string()
+        PASSES_NOTHING.to_string()
     } else if capital.is_some() || missing.is_none() && (all.starts_with("use") && wants.iter().all(|w| w.parts.iter().any(|p| p.contains(char::is_uppercase)) && w.items.is_empty()) && then.is_empty()) {
         "the name of a file in `use` has only small letters, digits and `_`".to_string()
     } else {
@@ -225,8 +316,11 @@ fn right_form(wants: Vec<Want>, all: &str, near: &Near, end: usize) -> Wrong {
 /// The fix when no such file exists. It can be a library of the other language.
 fn elsewhere(name: Option<String>) -> String {
     match name {
-        Some(name) => format!("write `use {name};` if a file `{name}.vet` is next to this one, or remove this line: Vet has no libraries"),
-        None => "write `use NAME;`, with the path from this file, or remove this line if it names no file of this program".to_string(),
+        Some(name) if name.chars().all(is_file_char) => {
+            let line = if is_prefix(&name) { format!("use {name};") } else { format!("use {name} as {};", as_file(&name)) };
+            format!("write `{line}` if a file `{name}.vet` is next to this one, or remove this line: Vet has no libraries")
+        }
+        _ => "write `use NAME;`, with the path from this file, or remove this line if it names no file of this program".to_string(),
     }
 }
 
@@ -385,8 +479,14 @@ fn body_wants(first: &str, body: &str) -> Vec<Want> {
         }
         return vec![Want { items: names, ..want }];
     }
+    // `use lexer: MAX, Token;`
+    if let (Some((path, list)), false) = (body.split_once(':'), body.contains("::")) {
+        return vec![Want { items: items(list), ..path_of(path, if path.contains('/') { "/" } else { "." }) }];
+    }
     body.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|part| {
         let (path, alias) = with_alias(part);
+        // `use text\words;`
+        let path = path.replace('\\', "/");
         let by = match () {
             _ if path.contains("::") => "::",
             _ if first == "use" && path.contains('/') => "/",
@@ -428,6 +528,12 @@ pub fn wrong_pub(text: &str, start: usize) -> Option<Wrong> {
     }
     if !is_wrong {
         return None;
+    }
+    // `export * from "./lexer";` and `export { lex } from "./lexer";`
+    if rest.starts_with(['*', '{']) {
+        let end = start + statement(&text[start..]);
+        let fix = "remove this line: each file names what it uses itself".to_string();
+        return Some(Wrong { message: PASSES_NOTHING.to_string(), fix, end, prefixes: vec![] });
     }
     let first = word(rest);
     let behind = rest[first.len()..].trim_start();

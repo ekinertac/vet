@@ -461,7 +461,7 @@ impl<'a> Rules<'a> {
             for pat in arms.iter().flat_map(|a| a.pat.sides()) {
                 if let TPatternKind::Variant { id, .. } = pat.kind {
                     if !raises.contains(&id) {
-                        let message = format!("`{}` cannot fail with `{}`", self.callee_name(callee),self.error_name(id));
+                        let message = format!("`{}` cannot fail with `{}`", self.callee_name(callee), self.error_name(id));
                         self.report("C003", message, pat.span, Some("remove this case".to_string()));
                     }
                 }

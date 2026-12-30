@@ -73,6 +73,7 @@ pub fn size_of(kind: Kind) -> Int {
 
 const FILES: Files<'static> = &[
     ("app/lexer.vet", LEXER),
+    ("app/2d.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
     ("app/old/lexer.vet", "pub fn lex(n: Int) -> Int {\n  return n % 7;\n}\n"),
     ("app/text/words.vet", "pub fn split(n: Int) -> Int {\n  return n % 5;\n}\n"),
     ("common/ids.vet", "pub fn next_id(n: Int) -> Int\n  requires n < 1000\n{\n  return n + 1;\n}\n"),
@@ -187,6 +188,18 @@ fn forms_of_other_languages_have_a_line_that_works() {
         ("use lexer, text/words;", "lexer.MAX + words.split(n)", one, "write `use lexer;` and `use text/words;`, each on its own line", "lexer.MAX + words.split(n)"),
         ("use lexer.MAX;", "MAX", one, "write `use lexer;`, and then `lexer.MAX`", "lexer.MAX"),
         ("use lexer", "lexer.MAX", one, "write `use lexer;`", "lexer.MAX"),
+        ("use lexer: MAX;", "MAX", one, "write `use lexer;`, and then `lexer.MAX`", "lexer.MAX"),
+        ("use text\\words;", "words.split(n)", one, "write `use text/words;`", "words.split(n)"),
+        // One line for a file, also when the wrong line takes several names out of it.
+        ("from .lexer import MAX, size_of", "MAX", one, "write `use lexer;`, and then `lexer.MAX` and `lexer.size_of`", "lexer.size_of(k()) + lexer.MAX"),
+        ("use lexer::{self, MAX};", "MAX", one, "write `use lexer;`, and then `lexer.MAX`", "lexer.MAX"),
+        ("export * from \"./lexer\";", "n", passes, "remove this line: each file names what it uses itself", "n"),
+        ("export { MAX } from \"./lexer\";", "n", passes, "remove this line: each file names what it uses itself", "n"),
+        // A name that cannot stand before a `.`.
+        ("use 2d;", "2d.one()", one, "write `use 2d as file_2d;`", "file_2d.one()"),
+        ("use 0a;", "n", one, "write `use 0a as file_0a;` if a file `0a.vet` is next to this one, or remove this line: Vet has no libraries", ""),
+        ("use _;", "n", one, "write `use _ as file__;` if a file `_.vet` is next to this one, or remove this line: Vet has no libraries", ""),
+        ("use match;", "n", one, "write `use match as match_file;` if a file `match.vet` is next to this one, or remove this line: Vet has no libraries", ""),
     ];
     let program = |uses: &str, call: &str| {
         let kind = if call.contains("k()") { "fn k() -> lexer.Kind {\n  return lexer.Kind.Word;\n}\n" } else { "" };
@@ -277,8 +290,20 @@ fn a_wrong_name_says_what_to_write() {
         ("use lexer;\n", f("lexer.size_of(lexer.Kinds.Word)"), "C002", "", "did you mean `lexer.Kind`?", "use lexer;\n", f("lexer.size_of(lexer.Kind.Word)")),
         ("use lexer;\n", f("lexer.size_of(lexer.Kind.Words)"), "C002", "`lexer.Kind` has no variant `Words`", "did you mean `Word`?", "use lexer;\n", f("lexer.size_of(lexer.Kind.Word)")),
         // The alias is the only name.
-        ("use lexer as lx;\n", f("lexer.MAX"), "C002", "", "write `lx.`, the name of this file in its `use` line", "use lexer as lx;\n", f("lx.MAX")),
-        ("use lexer as lx;\n", f("lexer.size_of(lx.Kind.Word)"), "C002", "", "write `lx.`, the name of this file in its `use` line", "use lexer as lx;\n", f("lx.size_of(lx.Kind.Word)")),
+        ("use lexer as lx;\n", f("lexer.MAX"), "C002", "", "write `lx.MAX`", "use lexer as lx;\n", f("lx.MAX")),
+        ("use lexer as lx;\n", f("lexer.size_of(lx.Kind.Word)"), "C002", "", "write `lx.size_of`", "use lexer as lx;\n", f("lx.size_of(lx.Kind.Word)")),
+        ("use lexer as lx;\n", f("lexer::size_of(lx.Kind.Word)"), "C001", "", "write `lx.size_of`", "use lexer as lx;\n", f("lx.size_of(lx.Kind.Word)")),
+        // The path stands before the name, as in Python and Java.
+        ("", f("text.words.split(n)"), "C002", "", "write `words.split`, and add `use text/words;` at the top of the file", "use text/words;\n", f("words.split(n)")),
+        ("use text/words;\n", f("text.words.split(n)"), "C002", "", "write `words.split`", "use text/words;\n", f("words.split(n)")),
+        ("use lexer;\n", f("app.lexer.MAX"), "C002", "unknown name `app`", "write `lexer.MAX`", "use lexer;\n", f("lexer.MAX")),
+        ("", f("app.lexer.MAX"), "C002", "unknown name `app`", "write `lexer.MAX`, and add `use lexer;` at the top of the file", "use lexer;\n", f("lexer.MAX")),
+        ("", f("crate::text::words::split(n)"), "C001", "", "write `words.split`, and add `use text/words;` at the top of the file", "use text/words;\n", f("words.split(n)")),
+        // The file and the variant with other signs.
+        ("use lexer;\n", f("lexer.size_of(lexer.Kind::Word)"), "C001", "", "write `lexer.Kind.Word`", "use lexer;\n", f("lexer.size_of(lexer.Kind.Word)")),
+        ("use lexer;\n", "fn f(n: Int) -> Int\n  errors lexer.LexError::Bad\n{\n  return lexer.lex(n % 5 + 1)?.start;\n}\n".into(), "C001", "", "write only `lexer.LexError`, one time for all its variants", "use lexer;\n", "fn f(n: Int) -> Int\n  errors lexer.LexError\n{\n  return lexer.lex(n % 5 + 5)?.start;\n}\n".into()),
+        // The name of the file is a local here, so the new line has another name.
+        ("", "fn f(words: Int) -> Int {\n  return words + text.words.split(1);\n}\n".into(), "C002", "", "write `text_words.split`, and add `use text/words as text_words;` at the top of the file", "use text/words as text_words;\n", "fn f(words: Int) -> Int {\n  return words % 9 + text_words.split(1);\n}\n".into()),
     ];
     let numbered: Vec<_> = cases.iter().enumerate().collect();
     for_all(&numbered, |(i, (uses, wrong, code, message, fix, right_uses, right))| {
@@ -312,26 +337,129 @@ fn a_private_name_needs_pub_in_its_file() {
     }
 }
 
-/// Rules 2 and 3 of the design, in a program with one file too.
-#[test]
-fn a_pub_function_shows_only_pub_names() {
-    let cases = [
-        ("struct P {\n  x: Int,\n}\n\npub fn f(p: P) -> Int {\n  return p.x;\n}\n", "`f` is `pub`, but the type `P` in it is private", "write `pub struct P` on line 1"),
-        ("enum K {\n  A,\n}\n\npub struct P {\n  k: [K; 2],\n}\n", "`P` is `pub`, but the type `K` in it is private", "write `pub enum K` on line 1"),
-        ("struct P {\n  x: Int,\n}\n\npub enum K {\n  A { p: Option<P> },\n}\n", "`K` is `pub`, but the type `P` in it is private", "write `pub struct P` on line 1"),
-        ("error E {\n  A,\n}\n\npub fn f(n: Int) -> Int\n  errors E\n{\n  if n == 2 {\n    fail E.A;\n  }\n  return 1;\n}\n", "`f` is `pub`, but the type `E` in it is private", "write `pub error E` on line 1"),
-        ("fn is_right(n: Int) -> Bool {\n  return n > 0;\n}\n\npub fn f(n: Int) -> Int\n  requires is_right(n)\n{\n  return 9 / n;\n}\n", "a `requires` of the `pub` function `f` needs `is_right`, which is private, so another file cannot check it", "write `pub fn is_right` on line 1"),
-        ("const LOW = 1;\n\npub fn f(n: Int) -> Int\n  requires n >= LOW\n{\n  return 9 / n;\n}\n", "a `requires` of the `pub` function `f` needs `LOW`, which is private, so another file cannot check it", "write `pub const LOW` on line 1"),
-    ];
-    for (i, (text, message, fix)) in cases.into_iter().enumerate() {
-        let got = only(&format!("rule-{i}"), &[("t.vet", text)], "t.vet");
-        assert_eq!([&got[0], &got[1], &got[3]], ["C023", message, fix], "{text}");
-        let public = code_in(fix)[0];
-        accepted(&format!("rule-{i}-right"), &[("t.vet", &text.replacen(&public[4..], public, 1))], "t.vet");
+/// The text of `lib.vet` after each `pub KIND NAME` of the fix stands on the line that it names.
+fn with_pubs(lib: &str, fix: &str) -> String {
+    let mut lines: Vec<String> = lib.lines().map(str::to_string).collect();
+    for (public, behind) in fix.split('`').skip(1).step_by(2).zip(fix.split('`').skip(2).step_by(2)) {
+        let Some(behind) = behind.strip_prefix(" on line ") else { continue };
+        let line: usize = behind.split([' ', ',']).next().and_then(|n| n.parse().ok()).expect("a line");
+        assert!(behind.contains(" in lib.vet") && lines[line - 1].starts_with(&public[4..]), "{public}, {line}: {fix}");
+        lines[line - 1].insert_str(0, "pub ");
     }
-    // The body, an `ensures` and an `example` can have private names.
-    let free = "struct P {\n  x: Int,\n}\n\nfn half(n: Int) -> Int {\n  return n / 2;\n}\n\npub fn f(n: Int) -> Int\n  ensures result == half(n)\n  example f(half(8)) == 2\n{\n  let p = P { x: half(n) };\n  return p.x;\n}\n";
-    accepted("rule-free", &[("t.vet", free)], "t.vet");
+    lines.join("\n") + "\n"
+}
+
+/// A `pub` function can show private names of its file. C023 comes where another file uses the
+/// function, with every `pub` that is missing, and after this one correction the use is right.
+#[test]
+fn one_report_names_every_missing_pub() {
+    let kind = "enum Kind {\n  Word,\n  Num { n: Int },\n}\n\nstruct Token {\n  kind: Kind,\n}\n\n";
+    let made = format!("{kind}pub fn made() -> Token {{\n  return Token {{ kind: Kind.Word }};\n}}\n");
+    let size = "fn f() -> Int {\n  let token = lib.made();\n  return match token.kind {\n    lib.Kind.Word => 0,\n    lib.Kind.Num { n } => n,\n  };\n}\n";
+    let low = "error Low {\n  At { n: Int },\n}\n\npub fn g(n: Int) -> Int\n  errors Low\n{\n  if n < 3 {\n    fail Low.At { n: n };\n  }\n  return 1;\n}\n";
+    let rule = "\
+const LOW = 2;
+
+enum Kind {
+  Small,
+  Big,
+}
+
+struct Pair {
+  x: Int,
+  y: Int,
+}
+
+fn kind_of(n: Int) -> Kind
+  requires n > LIMIT
+{
+  return match n > 9 {
+    true => Kind.Big,
+    false => Kind.Small,
+  };
+}
+
+const LIMIT = -100;
+
+fn unused(n: Int) -> Int {
+  return n % 3;
+}
+
+pub fn g(n: Int) -> Int
+  requires n > -50 && match kind_of(n) {
+    Kind.Small => n != LOW,
+    Kind.Big => (Pair { x: n, y: 1 }) != (Pair { x: 11, y: 1 }),
+  }
+{
+  return unused(n);
+}
+";
+    let pair = "struct P {\n  x: Int,\n}\n\npub struct Pair<A, B> {\n  a: A,\n  b: B,\n  more: List<Option<P>>,\n}\n";
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        (&made, size, "`lib.made` shows `Kind` and `Token`, which are private in `lib.vet`", "write `pub enum Kind` on line 1 in lib.vet and `pub struct Token` on line 6 in lib.vet"),
+        (&made, "fn f(token: lib.Token) -> Bool {\n  return token.kind == lib.Kind.Word;\n}\n", "`Token` is private in `lib.vet`, and so is `Kind`, which it shows", "write `pub enum Kind` on line 1 in lib.vet and `pub struct Token` on line 6 in lib.vet"),
+        // The two uses of the error are one mistake.
+        (low, "fn f(n: Int) -> Int\n  errors lib.Low\n{\n  if n == 7 {\n    fail lib.Low.At { n: 1 };\n  }\n  return lib.g(n)?;\n}\n", "`Low` is private in `lib.vet`", "write `pub error Low` on line 1 in lib.vet"),
+        (low, "fn f(n: Int) -> Int {\n  return lib.g(n) catch {\n    lib.Low.At { n: k } => k % 5,\n  };\n}\n", "`lib.g` shows `Low`, which is private in `lib.vet`", "write `pub error Low` on line 1 in lib.vet"),
+        // Patterns, types and literals in a `requires`, and what the functions in it need.
+        (rule, "fn f() -> Int {\n  return lib.g(5);\n}\n", "`lib.g` shows `LOW`, `Kind`, `Pair`, `kind_of` and `LIMIT`, which are private in `lib.vet`", "write `pub const LOW` on line 1 in lib.vet, `pub enum Kind` on line 3 in lib.vet, `pub struct Pair` on line 8 in lib.vet, `pub fn kind_of` on line 13 in lib.vet and `pub const LIMIT` on line 22 in lib.vet"),
+        (rule, "fn f() -> Int {\n  return lib.unused(5);\n}\n", "`unused` is private in `lib.vet`", "write `pub fn unused` on line 24 in lib.vet, or call a `pub` function"),
+        (pair, "fn f(read pair: lib.Pair<Int, Bool>) -> Int {\n  return pair.a % 9;\n}\n", "`lib.Pair` shows `P`, which is private in `lib.vet`", "write `pub struct P` on line 1 in lib.vet"),
+        (pair, "fn f() -> Int {\n  let pair = lib.Pair<Int, Bool> { a: 1, b: true, more: list [] };\n  return pair.a;\n}\n", "`lib.Pair` shows `P`, which is private in `lib.vet`", "write `pub struct P` on line 1 in lib.vet"),
+    ];
+    for (i, (lib, items, message, fix)) in cases.into_iter().enumerate() {
+        // Nobody uses the function, so nothing is wrong.
+        accepted(&format!("shown-{i}-alone"), &[("lib.vet", lib)], "lib.vet");
+        accepted(&format!("shown-{i}-free"), &[("lib.vet", &format!("{lib}\npub const FREE = 1;\n")), ("main.vet", "use lib;\n\nfn f() -> Int {\n  return lib.FREE;\n}\n")], "main.vet");
+        let main = main_of("use lib;\n", items);
+        let got = only(&format!("shown-{i}"), &[("lib.vet", lib), ("main.vet", &main)], "main.vet");
+        assert_eq!([&got[0], &got[1], &got[3]], ["C023", message, fix], "{items}");
+        assert!(got[2].starts_with("main"), "{got:?}");
+        accepted(&format!("shown-{i}-right"), &[("lib.vet", &with_pubs(lib, fix)), ("main.vet", &main)], "main.vet");
+    }
+    // A body, an `ensures`, an `example` and the length of an array can have private names.
+    let free = "const SIZE = 2;\n\nstruct P {\n  x: Int,\n}\n\nfn half(n: Int) -> Int {\n  return n / 2;\n}\n\npub fn f(n: Int, all: [Int; SIZE]) -> Int\n  ensures result == half(n)\n  example f(half(8), [1; SIZE]) == 2\n{\n  let p = P { x: half(n) };\n  return p.x + len(all) - SIZE;\n}\n";
+    accepted("shown-body", &[("lib.vet", free), ("main.vet", "use lib;\n\nfn f(n: Int) -> Int {\n  return lib.f(n, [1, 2]);\n}\n")], "main.vet");
+}
+
+/// C023 stands in the file that uses the name, for each file with a private name.
+#[test]
+fn private_names_of_two_files_are_two_mistakes() {
+    let part = "fn secret() -> Int {\n  return 1;\n}\n";
+    let main = "use a;\nuse b;\n\nfn f() -> Int {\n  return a.secret() + b.secret() + a.secret();\n}\n";
+    let (out, _) = check("secrets", &[("a.vet", part), ("b.vet", part), ("main.vet", main)], &["main.vet"]);
+    let heads: Vec<&str> = out.lines().filter(|l| l.starts_with("error")).collect();
+    assert_eq!(heads, ["error C023: `secret` is private in `a.vet`", "error C023: `secret` is private in `b.vet`"], "{out}");
+    // The file in the middle has the mistake, and its user has none.
+    let lib = "struct Token {\n  n: Int,\n}\n\npub fn made() -> Token {\n  return Token { n: 1 };\n}\n";
+    let middle = "use lib;\n\npub fn size(token: lib.Token) -> Int {\n  return token.n;\n}\n\npub fn one() -> lib.Token {\n  return lib.made();\n}\n";
+    let main = "use middle;\n\nfn f() -> Int {\n  return middle.size(middle.one());\n}\n";
+    let got = only("in-the-middle", &[("lib.vet", lib), ("middle.vet", middle), ("main.vet", main)], "main.vet");
+    assert_eq!([&got[0], &got[2]], ["C023", "middle.size, line 3: lib.Token"]);
+    accepted("in-the-middle-right", &[("lib.vet", &with_pubs(lib, &got[3])), ("middle.vet", middle), ("main.vet", main)], "main.vet");
+}
+
+/// `middle.Token` when `middle.vet` only uses the file with `Token`. A second type with this
+/// name would be another type.
+#[test]
+fn a_file_passes_nothing_on() {
+    let lib = "pub struct Token {\n  n: Int,\n}\n\npub fn made() -> Token {\n  return Token { n: 1 };\n}\n\npub const MAX = 3;\n";
+    let middle = "use ../deep/lib;\n\npub fn size(token: lib.Token) -> Int {\n  return token.n;\n}\n";
+    for (i, (uses, items, message, fix, right_uses, right)) in [
+        ("", "fn f(t: middle.Token) -> Int {\n  return middle.size(t);\n}\n", "unknown type `middle.Token`: `parts/middle.vet` uses it from `deep/lib.vet`, but passes nothing on", "write `lib.Token`, and add `use ../deep/lib;` at the top of the file", "use ../deep/lib;\n", "fn f(t: lib.Token) -> Int {\n  return middle.size(t);\n}\n"),
+        ("", "fn f() -> Int {\n  return middle.size(middle.made());\n}\n", "unknown function `middle.made`: `parts/middle.vet` uses it from `deep/lib.vet`, but passes nothing on", "write `lib.made`, and add `use ../deep/lib;` at the top of the file", "use ../deep/lib;\n", "fn f() -> Int {\n  return middle.size(lib.made());\n}\n"),
+        ("use ../deep/lib as l;\n", "fn f() -> Int {\n  return middle.size(l.made()) + middle.MAX;\n}\n", "unknown name `middle.MAX`: `parts/middle.vet` uses it from `deep/lib.vet`, but passes nothing on", "write `l.MAX`", "use ../deep/lib as l;\n", "fn f() -> Int {\n  return middle.size(l.made()) + l.MAX;\n}\n"),
+        // The name `lib` is a local here.
+        ("", "fn f(lib: Int) -> Int {\n  return middle.size(middle.made()) + lib % 5;\n}\n", "unknown function `middle.made`: `parts/middle.vet` uses it from `deep/lib.vet`, but passes nothing on", "write `deep_lib.made`, and add `use ../deep/lib as deep_lib;` at the top of the file", "use ../deep/lib as deep_lib;\n", "fn f(lib: Int) -> Int {\n  return middle.size(deep_lib.made()) + lib % 5;\n}\n"),
+    ].into_iter().enumerate() {
+        let program = |uses: &str, items: &str| format!("use ../parts/middle;\n{uses}\n{items}");
+        let run = [("deep/lib.vet", lib), ("parts/middle.vet", middle)];
+        let got = only(&format!("passes-{i}"), &[run[0], run[1], ("app/main.vet", &program(uses, items))], "app/main.vet");
+        assert_eq!([&got[0], &got[1], &got[3]], ["C002", message, fix]);
+        let right = program(right_uses, right);
+        code_in(fix).iter().for_each(|code| assert!(right.contains(code), "{code} is not in\n{right}"));
+        accepted(&format!("passes-{i}-right"), &[run[0], run[1], ("app/main.vet", &right)], "app/main.vet");
+    }
 }
 
 #[test]
@@ -369,6 +497,24 @@ fn a_use_line_is_needed_and_its_name_is_free() {
     let got = only("twice", &with_main(&main_of("use lexer;\nuse lexer;\n", "fn g() -> Int {\n  return lexer.MAX;\n}\n")), "app/main.vet");
     assert_eq!([&got[0], &got[1], &got[3]], ["C010", "`use lexer;` appears twice", "remove this line"]);
     accepted("twice-right", &with_main(&main_of("use lexer;\n", "fn g() -> Int {\n  return lexer.MAX;\n}\n")), "app/main.vet");
+
+    // Names of the language.
+    for (name, message) in [("result", "`result` is the returned value in `ensures`, so no file can have this name"), ("len", "")] {
+        let one = "pub fn one(n: Int) -> Int\n  ensures result == 1\n{\n  return n - n + 1;\n}\n";
+        let main = |uses: &str, name: &str| format!("{uses}\n\nfn f() -> Int {{\n  return {name}.one(4);\n}}\n");
+        let path = format!("{name}.vet");
+        let got = only(&format!("built-in-{name}"), &[(&path, one), ("main.vet", &main(&format!("use {name};"), name))], "main.vet");
+        assert_eq!([&got[0], &got[3]], ["C010", &format!("write `use {name} as {name}_file;`")]);
+        assert!(message.is_empty() || got[1] == message, "{got:?}");
+        accepted(&format!("built-in-{name}-right"), &[(&path, one), ("main.vet", &main(code_in(&got[3])[0], &format!("{name}_file")))], "main.vet");
+    }
+}
+
+/// The report about a wrong use of the file is the only one: nobody must remove the line.
+#[test]
+fn a_file_alone_is_no_value() {
+    let got = only("alone", &with_main("use lexer;\n\nfn f() -> Int {\n  return lexer;\n}\n"), "app/main.vet");
+    assert_eq!([&got[0], &got[1], &got[3]], ["C003", "`lexer` is a file, not a value", "write `lexer.` and then a name that this file declares with `pub`"]);
 }
 
 /// `main` belongs to the program that starts, so nobody calls the one of another file.
@@ -412,6 +558,48 @@ fn a_file_that_is_not_there() {
     // A folder is no file.
     let got = only("a-folder", &with_main("use text;\n\nfn f() -> Int {\n  return text.one();\n}\n"), "app/main.vet");
     assert_eq!(got[0], "C022");
+    // The path of the project, in a file that is in the folder itself.
+    let user = |uses: &str| format!("{uses}\n\nfn f() -> Int {{\n  return lx.MAX;\n}}\n");
+    let got = only("own-folder", &with_main(&user("use app/lexer as lx;")), "app/main.vet");
+    assert_eq!([&got[0], &got[3]], ["C022", "write `use lexer as lx;`: the path begins at the folder of this file"]);
+    accepted("own-folder-right", &with_main(&user(code_in(&got[3])[0])), "app/main.vet");
+}
+
+/// The folder has other letters, the name is a folder, or a link leads to nothing: the fix must
+/// not name the file, which is right.
+#[cfg(unix)]
+#[test]
+fn a_missing_file_has_its_reason() {
+    let main = "use text/words;\n\nfn f() -> Int {\n  return words.one();\n}\n";
+    let one = "pub fn one() -> Int {\n  return 1;\n}\n";
+    let report = |dir: &Path| {
+        let (out, _, code) = end(&vet(dir, &["check", "main.vet"]));
+        assert!(code == 1 && out.starts_with("error C022: there is no file `text/words.vet`\n"), "{out}");
+        field(&out, "fix")
+    };
+    let right = |dir: &Path| assert_eq!(end(&vet(dir, &["check", "main.vet"])).2, 0);
+    let dir = place("why-folder", &[("Text/words.vet", one), ("main.vet", main)]);
+    assert_eq!(report(&dir), "rename the folder `Text` to `text`");
+    std::fs::rename(dir.join("Text"), dir.join("text")).expect("a new name");
+    right(&dir);
+    let dir = place("why-is-folder", &[("text/words.vet/a.vet", one), ("main.vet", main)]);
+    assert_eq!(report(&dir), "write a file `words.vet`: this name is a folder now");
+    let dir = place("why-link", &[("text/other.vet", one), ("main.vet", main)]);
+    let link = dir.join("text/words.vet");
+    std::os::unix::fs::symlink("gone.vet", &link).expect("a link");
+    assert_eq!(report(&dir), "correct the link `words.vet`: it leads to no file");
+    std::fs::remove_file(&link).expect("it is there");
+    std::os::unix::fs::symlink("other.vet", &link).expect("a link");
+    right(&dir);
+}
+
+/// A report about thousands of files has the start and the end of the circle.
+#[test]
+fn a_long_circle_has_a_short_report() {
+    let files: Vec<(String, String)> = (0..5000).map(|i| (format!("f{i}.vet"), format!("use f{};\n", (i + 1) % 5000))).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (&name[..], &text[..])).collect();
+    let got = only("long-circle", &files, "f0.vet");
+    assert_eq!(got[1], "files use each other in a circle: f0.vet line 1 uses f1.vet, f1.vet line 1 uses f2.vet, f2.vet line 1 uses f3.vet, 4994 more, f4997.vet line 1 uses f4998.vet, f4998.vet line 1 uses f4999.vet, f4999.vet line 1 uses f0.vet");
 }
 
 #[test]

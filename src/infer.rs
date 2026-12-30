@@ -273,7 +273,7 @@ impl Checker<'_> {
         match want {
             None => {
                 // The right type is not known, so the text says that this one is an example.
-                let types: Vec<String> = known.iter().map(|t| t.map_or(self.example_type().to_string(),|t| self.p.type_name(t))).collect();
+                let types: Vec<String> = known.iter().map(|t| t.map_or(self.example_type().to_string(), |t| self.p.type_name(t))).collect();
                 // Not at the first `.`, because `name` can begin with a file.
                 let variant = if self.generics[generic as usize].is_struct { None } else { name.rsplit_once('.') };
                 let (ty, variant) = variant.map_or((name, String::new()), |(ty, v)| (ty, format!(".{v}")));

@@ -52,9 +52,9 @@ use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
-use crate::names::{Declared, Names};
+use crate::names::{Declared, Hidden, Names};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part,second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
+use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
 use crate::report::{line_mark, Report};
 use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
@@ -185,6 +185,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) has_fields: bool,
     /// The table of each file.
     pub(crate) names: Vec<Names<'a>>,
+    pub(crate) hidden: Hidden<'a>,
     /// Files that a fix needs, by the file with the `use` line and the prefix.
     pub(crate) needed: HashSet<(u32, String)>,
     /// In source order. `None` if the value has a mistake, which has its report.
@@ -255,6 +256,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         decls: vec![],
         has_fields: false,
         names: vec![HashMap::new(); ast.files.len()],
+        hidden: Hidden::default(),
         needed: HashSet::new(),
         consts: vec![],
         layouts: HashMap::new(),
@@ -277,6 +279,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
     c.copies_of_functions.is_second_round = is_second_round;
     c.check_uses();
     c.declare_names();
+    c.find_hidden();
     c.declare_consts();
     c.declare_fields();
     c.find_owned();
@@ -585,14 +588,12 @@ impl<'a> Checker<'a> {
             match item {
                 Item::Struct(s) => {
                     self.read_type_params(decl, &s.type_params, s.fields.iter());
-                    s.fields.iter().filter(|_| s.is_pub).for_each(|f| self.no_private_types(f.ty, &s.name.name));
                     variants.push(VariantDef { name: String::new(), span: s.name.span, fields: self.fields(&s.fields) });
                 }
                 Item::Enum(e) | Item::Error(e) => {
                     self.read_type_params(decl, &e.type_params, e.variants.iter().flat_map(|v| &v.fields));
                     self.unique(e.variants.iter().map(|v| &v.name), "variant");
                     for v in &e.variants {
-                        v.fields.iter().filter(|_| e.is_pub).for_each(|f| self.no_private_types(f.ty, &e.name.name));
                         let fields = self.fields(&v.fields);
                         variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
@@ -815,7 +816,7 @@ impl<'a> Checker<'a> {
         }
         if len > MAX_SIZE {
             let name = format!("[{}; {len}]", self.p.type_name(elem));
-            self.too_large(&name, true,Some(elem), at);
+            self.too_large(&name, true, Some(elem), at);
             return UNKNOWN;
         }
         let key = (elem, len as u32);
@@ -1098,11 +1099,6 @@ impl<'a> Checker<'a> {
             self.func_name = Some(f.name.name.clone());
             self.read_params_of_function(number as u32, f);
             self.read_where(number as u32, f);
-            if f.is_pub {
-                f.params.iter().map(|p| p.ty).chain(f.ret).for_each(|ty| self.no_private_types(ty, &f.name.name));
-                let errors = f.clauses.iter().filter_map(|c| if let Clause::Errors { names, .. } = c { Some(names) } else { None });
-                errors.flatten().for_each(|n| self.no_private_type(&n.name, n.span, &f.name.name));
-            }
             let is_main = f.name.name == "main";
             let mut params = vec![];
             for (n, p) in f.params.iter().enumerate() {
@@ -1366,7 +1362,7 @@ impl<'a> Checker<'a> {
     fn check_function(&mut self, i: usize, f: &'a FnDecl) {
         self.func = i;
         self.enter(f.span);
-        let first =(self.p.exprs.len() as typed::ExprId, self.p.stmts.len() as typed::StmtId);
+        let first = (self.p.exprs.len() as typed::ExprId, self.p.stmts.len() as typed::StmtId);
         self.func_name = Some(f.name.name.clone());
         self.func_span = f.span;
         self.type_params.clear();
@@ -1393,7 +1389,7 @@ impl<'a> Checker<'a> {
             let fix = match self.declared(&p.name.name) {
                 _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
                 Some(d) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, line_mark(d.span.start)),
-                None =>"remove this parameter".to_string(),
+                None => "remove this parameter".to_string(),
             };
             let id = self.add_local(&p.name, ty, false, hold, &fix);
             // With the right word it can perhaps change, so the C021 comes alone.
@@ -1427,7 +1423,6 @@ impl<'a> Checker<'a> {
             }
         }
         self.part = Part::Body;
-        self.no_private_conditions(i);
         let body = self.block(&f.body);
         self.report_lacks(f);
         self.p.funcs[i].body = body;

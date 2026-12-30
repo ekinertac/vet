@@ -52,7 +52,7 @@ use crate::ast::{BinOp, Output, UnOp};
 use crate::files::File;
 use crate::infer::MAX_NAME;
 use crate::lexer::Span;
-use crate::uses::last_part;
+use crate::uses::{add_line, last_part, AT_THE_TOP};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -724,10 +724,11 @@ impl Program {
     /// The fix for the file `viewer`, with a `use` line for each name in it from a file that is
     /// not used there. Without the line the fix would be the next mistake.
     pub fn complete_fix(&self, viewer: u32, mut fix: String) -> String {
-        if self.files.len() < 2 || !fix.contains('.') {
+        if self.files.len() < 2 || !fix.contains('.') || fix.contains(AT_THE_TOP) {
             return fix;
         }
         let uses = &self.files[viewer as usize].uses;
+        let mut own = self.text_of_file(viewer).to_string();
         let mut lines = vec![];
         for file in 0..viewer {
             if uses.iter().any(|u| u.file == Some(file)) || !fix.contains(last_part(self.files[file as usize].path())) {
@@ -740,21 +741,36 @@ impl Program {
                 let rest = &fix[at + shown.len()..];
                 rest.starts_with(char::is_uppercase) || rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with('(')
             };
-            let Some((at, _)) = fix.match_indices(&shown).find(|(at, _)| is_start(*at) && is_name(*at)) else { continue };
-            let path = self.path_from(viewer, file);
-            if shown.contains('/') || shown.starts_with(char::is_uppercase) {
-                let alias = format!("{}{}", last_part(&path), lines.len() + 2);
-                let shown = fix[at..at + shown.len()].to_string();
-                fix = fix.replace(&shown, &format!("{alias}."));
-                lines.push(format!("`use {path} as {alias};`"));
-            } else {
-                lines.push(format!("`use {path};`"));
+            let places: Vec<usize> = fix.match_indices(&shown).map(|(at, _)| at).filter(|at| is_start(*at) && is_name(*at)).collect();
+            if places.is_empty() {
+                continue;
             }
+            let (line, prefix) = add_line(&self.path_from(viewer, file), &own);
+            for at in places.into_iter().rev() {
+                fix.replace_range(at..at + shown.len() - 1, &prefix);
+            }
+            // The next line cannot have the same name.
+            own.push_str(&format!("\n{line}"));
+            lines.push(format!("`{line}`"));
         }
         if !lines.is_empty() {
-            fix.push_str(&format!(", and add {} at the top of the file", lines.join(" and ")));
+            fix.push_str(&format!(", and add {}{AT_THE_TOP}", lines.join(" and ")));
         }
         fix
+    }
+
+    /// The fix that writes the name `inside` of the file `file` in the file `viewer`.
+    pub fn write_name(&self, viewer: u32, file: u32, inside: &str) -> String {
+        if let Some(u) = self.files[viewer as usize].uses.iter().find(|u| u.file == Some(file)) {
+            return format!("write `{}.{inside}`", u.prefix);
+        }
+        let (line, prefix) = add_line(&self.path_from(viewer, file), self.text_of_file(viewer));
+        format!("write `{prefix}.{inside}`, and add `{line}`{AT_THE_TOP}")
+    }
+
+    pub fn text_of_file(&self, file: u32) -> &str {
+        let end = self.files.get(file as usize + 1).map_or(self.text.len(), |f| f.start as usize);
+        &self.text[self.files[file as usize].start as usize..end]
     }
 
     /// The path of `file` for a `use` line in the file `from`.

@@ -1,9 +1,10 @@
 // Names over files: what a name such as `Token` or `lexer.Token` means in the file where it
-// stands, and what a `pub` declaration may show to other files.
+// stands, and what must be `pub` before another file can use a name.
 //
 // Called by: `types.rs`, `consts.rs` and `copies.rs`. This is a part of the type checker that
 // has its own file. Depends on: `files.rs` (which file a `use` line names, and what else is in
-// the folder), `typed.rs` (`Program::name_for`, the opposite way from a declaration to a text).
+// the folder), `uses.rs` (new `use` lines for a fix), `typed.rs` (`Program::name_for`, the
+// opposite way from a declaration to a text).
 // Reports C002 for a name of another file, C008 for a `use` line without a use, C010 for a
 // name that a `use` line has, and C023 for private names. `files.rs` has reported missing files
 // and circles before this runs.
@@ -15,18 +16,18 @@
 //   a file sees only the names of the files that it uses itself.
 // - Only the text before the `.` belongs to a file. So `lexer` is a name like others, and no
 //   variable, function or type can have it.
-// - A `pub` declaration may name only `pub` types, and its `requires` only `pub` functions and
-//   constants: the caller must be able to write the type and to check the condition. Both rules
-//   also hold in a program with one file, so that it can be used by another one later.
+// - Who uses a name must also be able to write the types that it shows, and to check its
+//   `requires`. So C023 comes at the use, and names every `pub` that is missing behind it
+//   (`find_hidden`). A file that nobody uses never gets it: there a missing `pub` harms nobody.
+// - `find_hidden` reads declarations and signatures, never a body. A later version can so skip a
+//   used file that did not change.
 
 use crate::ast::*;
 use crate::lexer::Span;
 use crate::report::line_mark;
-use crate::rules::children;
-use crate::typed::{self, *};
 use crate::types::{similar, Checker, Sym};
-use crate::uses::last_part;
-use std::collections::HashMap;
+use crate::uses::{add_line, chain, file_in_chain};
+use std::collections::{HashMap, HashSet};
 
 /// What a file declares under one name.
 #[derive(Clone, Copy)]
@@ -39,9 +40,126 @@ pub(crate) struct Declared {
 
 pub(crate) type Names<'a> = HashMap<&'a str, Declared>;
 
+/// What stands between a declaration and its use in another file.
+#[derive(Default)]
+pub(crate) struct Hidden<'a> {
+    /// The names of the same file that a declaration shows, by the place of its own name.
+    shows: HashMap<u32, Vec<&'a str>>,
+    /// The places of the names that are private, or that show such a name, maybe through others.
+    places: HashSet<u32>,
+}
+
 /// What stands before the first `.`, and the rest. `None` for a name of this file.
 fn parts(name: &str) -> Option<(&str, &str)> {
     name.split_once('.')
+}
+
+/// The names in types. An array has the length of a constant also when nobody can name it, so
+/// `[Int; SIZE]` does not show `SIZE`.
+fn names_in_types<'a>(ast: &'a Ast, mut types: Vec<TypeId>, out: &mut Vec<&'a str>) {
+    while let Some(id) = types.pop() {
+        match &ast.types[id as usize].kind {
+            TypeKind::Named { name, args } => {
+                out.push(name);
+                types.extend(args);
+            }
+            TypeKind::Array { elem, .. } | TypeKind::Run(elem) => types.push(*elem),
+        }
+    }
+}
+
+fn names_in_pattern<'a>(pat: &'a Pattern, out: &mut Vec<&'a str>) {
+    match &pat.kind {
+        PatternKind::Const(name) => out.push(name),
+        PatternKind::Variant { path, .. } => out.push(&path.ty.name),
+        PatternKind::Or(sides) => sides.iter().for_each(|side| names_in_pattern(side, out)),
+        PatternKind::Wildcard | PatternKind::Int { .. } | PatternKind::Bool(_) | PatternKind::Char(_) | PatternKind::Text(_) => {}
+    }
+}
+
+/// The names that a reader of these expressions must know: functions, constants, types and the
+/// types of variants. Locals are among them, and no declaration can have the name of one.
+fn names_in_exprs<'a>(ast: &'a Ast, mut exprs: Vec<ExprId>, out: &mut Vec<&'a str>) {
+    let mut types = vec![];
+    while let Some(id) = exprs.pop() {
+        match &ast.exprs[id as usize].kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Char(_) => {}
+            ExprKind::Name(name) => out.push(name),
+            ExprKind::TypedName { name, args } => {
+                out.push(&name.name);
+                types.extend(args);
+            }
+            ExprKind::Take(e) | ExprKind::Edit(e) | ExprKind::Try(e) | ExprKind::Fail(e) => exprs.push(*e),
+            ExprKind::Named { value, .. } => exprs.push(*value),
+            ExprKind::Array(items) => exprs.extend(items),
+            ExprKind::List { elem, items } => {
+                types.extend(elem);
+                exprs.extend(items);
+            }
+            ExprKind::ListRepeat { elem, value, count } => {
+                types.extend(elem);
+                exprs.extend([value, count]);
+            }
+            ExprKind::Repeat { elem, len } => {
+                exprs.push(*elem);
+                if let ArrayLen::Const(name) = len {
+                    out.push(&name.name);
+                }
+            }
+            ExprKind::StructLit { path, args, fields } => {
+                out.push(&path[0].name);
+                types.extend(args);
+                exprs.extend(fields.iter().map(|f| f.value));
+            }
+            ExprKind::Unary { operand, .. } => exprs.push(*operand),
+            ExprKind::Binary { lhs, rhs, .. } => exprs.extend([lhs, rhs]),
+            ExprKind::Field { base, .. } => exprs.push(*base),
+            ExprKind::Index { base, index } => exprs.extend([base, index]),
+            ExprKind::Part { base, from, to } => exprs.extend([base, from, to]),
+            ExprKind::Call { callee, args } => {
+                out.push(&callee.name);
+                exprs.extend(args);
+            }
+            ExprKind::Catch { call: value, arms } | ExprKind::Match { scrutinee: value, arms } => {
+                exprs.push(*value);
+                for arm in arms {
+                    names_in_pattern(&arm.pat, out);
+                    exprs.push(arm.value);
+                }
+            }
+        }
+    }
+    names_in_types(ast, types, out);
+}
+
+/// The place of the name of a declaration, and the names that a user of it must know too.
+fn shown_by<'a>(ast: &'a Ast, item: &'a Item) -> Option<(u32, Vec<&'a str>)> {
+    let mut out = vec![];
+    let name = match item {
+        Item::Use(_) => return None,
+        // A user gets only its value.
+        Item::Const(c) => &c.name,
+        Item::Struct(s) => {
+            names_in_types(ast, s.fields.iter().map(|f| f.ty).collect(), &mut out);
+            &s.name
+        }
+        Item::Enum(e) | Item::Error(e) => {
+            names_in_types(ast, e.variants.iter().flat_map(|v| &v.fields).map(|f| f.ty).collect(), &mut out);
+            &e.name
+        }
+        Item::Fn(f) => {
+            names_in_types(ast, f.params.iter().map(|p| p.ty).chain(f.ret).collect(), &mut out);
+            for clause in &f.clauses {
+                match clause {
+                    Clause::Errors { names, .. } => out.extend(names.iter().map(|n| n.name.as_str())),
+                    Clause::Requires { expr, .. } => names_in_exprs(ast, vec![*expr], &mut out),
+                    Clause::Where { .. } | Clause::Effects { .. } | Clause::Ensures { .. } | Clause::Example { .. } => {}
+                }
+            }
+            &f.name
+        }
+    };
+    Some((name.span.start, out))
 }
 
 impl<'a> Checker<'a> {
@@ -61,11 +179,11 @@ impl<'a> Checker<'a> {
         self.p.files[self.p.viewer as usize].uses.iter().find(|u| u.prefix == prefix)
     }
 
-    /// What the name means here. `None` also for a private name of another file.
+    /// What the name means here. `None` also for a name of another file that C023 refuses.
     pub(crate) fn declared(&self, name: &str) -> Option<Declared> {
         match parts(name) {
             None => self.own_names().get(name).copied(),
-            Some((prefix, inside)) => self.names[self.use_of(prefix)?.file? as usize].get(inside).copied().filter(|d| d.is_pub),
+            Some((prefix, inside)) => self.names[self.use_of(prefix)?.file? as usize].get(inside).copied().filter(|d| !self.hidden.places.contains(&d.span.start)),
         }
     }
 
@@ -87,11 +205,16 @@ impl<'a> Checker<'a> {
         Some(format!("the name `{name}` is already used on line {}", line_mark(at.start)))
     }
 
+    /// How the file with this name gets another one.
+    pub(crate) fn rename_file(&self, name: &str) -> Option<String> {
+        self.use_of(name).map(|u| format!("write `use {} as {name}_file;` and `{name}_file.` before each name of that file", u.path))
+    }
+
     /// The fix for a name that is taken. `other` is the usual one. A file can get another name
     /// too, and that is often less to change.
     pub(crate) fn free_name(&self, name: &str, other: &str) -> String {
-        match self.use_of(name) {
-            Some(u) => format!("{other}, or write `use {} as {name}_file;` and `{name}_file.` before each name of that file", u.path),
+        match self.rename_file(name) {
+            Some(rename) => format!("{other}, or {rename}"),
             None => other.to_string(),
         }
     }
@@ -106,19 +229,20 @@ impl<'a> Checker<'a> {
             for (i, u) in uses.iter().enumerate() {
                 let line = self.source_of(u.span);
                 let first = uses[..i].iter().find(|other| other.prefix == u.prefix);
-                let (message, fix) = match first {
-                    Some(first) if first.path == u.path => (format!("`{line}` appears twice"), "remove this line".to_string()),
-                    Some(first) => {
-                        let message = format!("two files have the name `{}` here: the other one is on line {}", u.prefix, line_mark(first.span.start));
-                        // The folder tells the two apart, if there is one.
-                        let folder = u.path.rsplit('/').nth(1).filter(|f| *f != "..").unwrap_or("other");
-                        (message, format!("write `use {} as {folder}_{};`", u.path, last_part(&u.path)))
+                let is_result = u.prefix == "result";
+                let message = match first {
+                    Some(first) if first.path == u.path => {
+                        self.report("C010", format!("`{line}` appears twice"), u.span, Some("remove this line".to_string()));
+                        continue;
                     }
+                    Some(first) => format!("two files have the name `{}` here: the other one is on line {}", u.prefix, line_mark(first.span.start)),
+                    None if is_result => "`result` is the returned value in `ensures`, so no file can have this name".to_string(),
                     None => match self.built_in(&u.prefix) {
-                        Some(message) => (message, format!("write `use {} as {}_file;`", u.path, u.prefix)),
+                        Some(message) => message,
                         None => continue,
                     },
                 };
+                let fix = format!("write `{}`", add_line(&u.path, self.p.text_of_file(file as u32)).0);
                 self.report("C010", message, u.span, Some(fix));
             }
         }
@@ -137,7 +261,51 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // ------------------------------------------------------------ names that are not known
+    // ------------------------------------------------------------ private names
+
+    /// Finds the names that other files cannot use. Only files that somebody uses count, and a
+    /// program with one file has none.
+    pub(crate) fn find_hidden(&mut self) {
+        let Some(start) = self.p.files.last().map(|f| f.start) else { return };
+        let mut users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut open = vec![];
+        for item in self.ast.items.iter().take_while(|i| i.span().start < start) {
+            let Some((place, shown)) = shown_by(self.ast, item) else { continue };
+            let names = &self.names[self.p.file_at(place) as usize];
+            // A name with a file in front is checked where it stands. The others are locals.
+            let shown: Vec<&str> = shown.into_iter().filter(|name| names.contains_key(name)).collect();
+            shown.iter().for_each(|name| users.entry(names[name].span.start).or_default().push(place));
+            self.hidden.shows.insert(place, shown);
+        }
+        for d in self.names.iter().flat_map(|names| names.values()).filter(|d| !d.is_pub && d.span.start < start) {
+            self.hidden.places.insert(d.span.start);
+            open.push(d.span.start);
+        }
+        while let Some(place) = open.pop() {
+            for user in users.get(&place).into_iter().flatten() {
+                if self.hidden.places.insert(*user) {
+                    open.push(*user);
+                }
+            }
+        }
+    }
+
+    /// The private names of `file` that a user of `first` needs, in the order of the file.
+    fn private_behind(&self, file: u32, first: &str) -> Vec<(String, Declared)> {
+        let names = &self.names[file as usize];
+        let mut seen = HashSet::from([first]);
+        let mut open = vec![first];
+        let mut out = vec![];
+        while let Some(name) = open.pop() {
+            let d = names[name];
+            if !d.is_pub {
+                out.push((name.to_string(), d));
+            }
+            open.extend(self.hidden.shows.get(&d.span.start).into_iter().flatten().copied().filter(|n| seen.insert(n)));
+        }
+        out.sort_by_key(|(_, d)| d.span.start);
+        out
+    }
 
     /// The word that declares it.
     fn word_of(&self, sym: Sym) -> &'static str {
@@ -152,10 +320,31 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// How to make it `pub`.
-    fn make_pub(&self, name: &str, declared: Declared) -> String {
-        format!("write `pub {} {name}` on line {}", self.word_of(declared.sym), line_mark(declared.span.start))
+    /// C023 for `prefix.inside` with every `pub` that is missing in the file of it, so that one
+    /// correction is enough. Nothing if other reports of this file have named all of them.
+    fn report_hidden(&mut self, file: u32, prefix: &str, inside: &str, at: Span) {
+        let missing = self.private_behind(file, inside);
+        // The place and not the name, because two files can have the same private name.
+        if missing.iter().filter(|(_, d)| self.once(&format!("private {}", d.span.start))).count() == 0 {
+            return;
+        }
+        let path = &self.p.files[file as usize].name;
+        let is_private = missing.iter().any(|(name, _)| name == inside);
+        let others = words(missing.iter().filter(|(name, _)| name != inside).map(|(name, _)| format!("`{name}`")).collect());
+        let are = if missing.len() - usize::from(is_private) == 1 { "is" } else { "are" };
+        let message = match (is_private, others.is_empty()) {
+            (true, true) => format!("`{inside}` is private in `{path}`"),
+            (true, false) => format!("`{inside}` is private in `{path}`, and so {are} {others}, which it shows"),
+            _ => format!("`{prefix}.{inside}` shows {others}, which {are} private in `{path}`"),
+        };
+        let mut fix = format!("write {}", words(missing.iter().map(|(name, d)| format!("`pub {} {name}` on line {}", self.word_of(d.sym), line_mark(d.span.start))).collect()));
+        if is_private && matches!(self.names[file as usize][inside].sym, Sym::Func(_)) {
+            fix += ", or call a `pub` function";
+        }
+        self.report("C023", message, at, Some(fix));
     }
+
+    // ------------------------------------------------------------ names that are not known
 
     /// Reports a name that nothing here declares, if the files explain it: a private or an
     /// unknown name of another file, or a name of another file without the prefix. `what` is the
@@ -170,23 +359,30 @@ impl<'a> Checker<'a> {
         let Some(u) = self.use_of(prefix) else { return false };
         // Its C022 is the only report.
         let Some(file) = u.file else { return true };
+        if self.names[file as usize].get(inside).is_some_and(|d| self.hidden.places.contains(&d.span.start)) {
+            self.report_hidden(file, prefix, inside, at);
+            return true;
+        }
+        if !self.once(&format!("name {name}")) {
+            return true;
+        }
         let path = &self.p.files[file as usize].name;
-        let (code, message, fix) = match self.names[file as usize].get(inside) {
-            Some(d) => {
-                let other = if matches!(d.sym, Sym::Func(_)) { ", or call a `pub` function" } else { "" };
-                ("C023", format!("`{inside}` is private in `{path}`"), self.make_pub(inside, *d) + other)
+        // `lexer.Token` when `lexer.vet` only uses the file with `Token`.
+        let from = self.p.files[file as usize].uses.iter().filter_map(|u| u.file).find(|f| self.names[*f as usize].get(inside).is_some_and(|d| d.is_pub));
+        let (message, fix) = match from {
+            Some(from) => {
+                let message = format!("unknown {what} `{name}`: `{path}` uses it from `{}`, but passes nothing on", self.p.files[from as usize].name);
+                (message, self.p.write_name(self.p.viewer, from, inside))
             }
             None => {
                 let mut near: Vec<(u32, String)> = self.names[file as usize].iter().filter(|(_, d)| d.is_pub).map(|(n, d)| (d.span.start, format!("{prefix}.{n}"))).collect();
                 near.sort();
                 let fix = if self.own_names().contains_key(inside) { Some(format!("write `{inside}`, which this file declares")) } else { similar(name, near.iter().map(|(_, n)| n.as_str())) };
                 let fix = fix.unwrap_or_else(|| format!("write the right name, or declare `{inside}` with `pub` in `{path}`"));
-                ("C002", format!("unknown {what} `{name}`: `{path}` does not declare it"), fix)
+                (format!("unknown {what} `{name}`: `{path}` does not declare it"), fix)
             }
         };
-        if self.once(&format!("{what} {name}")) {
-            self.report(code, message, at, Some(fix));
-        }
+        self.report("C002", message, at, Some(fix));
         true
     }
 
@@ -194,85 +390,59 @@ impl<'a> Checker<'a> {
     fn is_without_prefix(&mut self, name: &str, what: &str, at: Span) -> bool {
         let viewer = self.p.viewer;
         if self.use_of(name).is_some() {
+            self.needed.insert((viewer, name.to_string()));
+            let what = if what == "name" { "value" } else { what };
             self.report("C003", format!("`{name}` is a file, not a {what}"), at, Some(format!("write `{name}.` and then a name that this file declares with `pub`")));
             return true;
         }
-        let uses = &self.p.files[viewer as usize].uses;
-        // `use lexer as lx;` and then `lexer.MAX`.
-        if let Some(prefix) = uses.iter().find(|u| u.path == name).map(|u| u.prefix.clone()) {
-            self.report("C002", format!("unknown {what} `{name}`"), at, Some(format!("write `{prefix}.`, the name of this file in its `use` line")));
-            self.needed.insert((viewer, prefix));
+        let ast = self.ast;
+        let file = &ast.files[viewer as usize];
+        // `lexer.MAX` without the `use` line, `use lexer as lx;` and then `lexer.MAX`, and
+        // `app.lexer.MAX`. A call or a type `lexer` would mean something else.
+        if what == "name" {
+            let parts = chain(&ast.text[at.start as usize..]);
+            if let Some(found) = file_in_chain(&parts, file, self.p.text_of_file(viewer)) {
+                if found.line.is_none() {
+                    self.needed.insert((viewer, found.prefix.clone()));
+                }
+                if self.once(&format!("name {name}")) {
+                    self.report("C002", format!("unknown name `{name}`"), at, Some(found.fix(name)));
+                }
+                return true;
+            }
+        }
+        let found = file.uses.iter().find_map(|u| Some((u.prefix.clone(), u.file.filter(|f| self.names[*f as usize].contains_key(name))?)));
+        let Some((prefix, from)) = found else { return false };
+        self.needed.insert((viewer, prefix.clone()));
+        if !self.once(&format!("name {name}")) {
             return true;
         }
-        let found = uses.iter().find_map(|u| Some((u.prefix.clone(), *self.names[u.file? as usize].get(name)?)));
-        let fix = match found {
-            Some((prefix, d)) => {
-                self.needed.insert((viewer, prefix.clone()));
-                let more = if d.is_pub { String::new() } else { format!(", and {}", self.make_pub(name, d)) };
-                format!("write `{prefix}.{name}`{more}")
-            }
-            // `lexer.MAX` without the `use` line. A call or a type `lexer` would mean something else.
-            None if what == "name" && self.p.files[viewer as usize].near.has(name) => format!("add `use {name};` at the top of the file"),
-            None => return false,
-        };
-        if self.once(&format!("{what} {name}")) {
-            self.report("C002", format!("unknown {what} `{name}`"), at, Some(fix));
-        }
+        let missing = self.private_behind(from, name);
+        missing.iter().for_each(|(_, d)| {
+            self.once(&format!("private {}", d.span.start));
+        });
+        let more: Vec<String> = missing.iter().map(|(name, d)| format!("`pub {} {name}` on line {}", self.word_of(d.sym), line_mark(d.span.start))).collect();
+        let more = if more.is_empty() { String::new() } else { format!(", and {}", words(more)) };
+        self.report("C002", format!("unknown {what} `{name}`"), at, Some(format!("write `{prefix}.{name}`{more}")));
         true
     }
+}
 
-    // ------------------------------------------------------------ what `pub` shows
-
-    /// C023 for each private type in this written type of a `pub` declaration.
-    pub(crate) fn no_private_types(&mut self, id: TypeId, owner: &str) {
-        let ast = self.ast;
-        let t = &ast.types[id as usize];
-        match &t.kind {
-            TypeKind::Named { name, args } => {
-                // The whole `Pair<Int, Text>` is the place of the type, but the name is enough.
-                let at = Span { start: t.span.start, end: t.span.end.min(t.span.start + name.len() as u32) };
-                self.no_private_type(name, at, owner);
-                args.iter().for_each(|a| self.no_private_types(*a, owner));
-            }
-            TypeKind::Array { elem, .. } | TypeKind::Run(elem) => self.no_private_types(*elem, owner),
-        }
+/// `a, b and c`.
+fn words(mut all: Vec<String>) -> String {
+    match all.pop() {
+        Some(last) if !all.is_empty() => format!("{} and {last}", all.join(", ")),
+        last => last.unwrap_or_default(),
     }
+}
 
-    /// Only the first place of each type: one word is the fix for all of them.
-    pub(crate) fn no_private_type(&mut self, name: &str, at: Span, owner: &str) {
-        let is_param = self.is_type_param(name);
-        let Some(d) = self.declared(name).filter(|d| !d.is_pub && !is_param) else { return };
-        if matches!(d.sym, Sym::Func(_) | Sym::Const(_)) || !self.once(&format!("private {name}")) {
-            return;
-        }
-        let message = format!("`{owner}` is `pub`, but the type `{name}` in it is private");
-        self.report("C023", message, at, Some(self.make_pub(name, d)));
-    }
+#[cfg(test)]
+mod tests {
+    use super::words;
 
-    /// C023 for what a caller in another file cannot call or name in the `requires` of the `pub`
-    /// function `f`.
-    pub(crate) fn no_private_conditions(&mut self, f: usize) {
-        let func = &self.p.funcs[f];
-        if !func.is_pub {
-            return;
-        }
-        let owner = func.name.clone();
-        let mut open: Vec<typed::ExprId> = func.requires.iter().rev().map(|c| c.expr).collect();
-        while let Some(id) = open.pop() {
-            open.extend(children(&self.p, id).into_iter().rev());
-            let at = self.p.exprs[id as usize].span;
-            let (name, span) = match &self.p.exprs[id as usize].kind {
-                TExprKind::Call { func, .. } if !self.p.funcs[*func as usize].is_pub => (self.p.funcs[*func as usize].name.clone(), self.p.funcs[*func as usize].span),
-                _ => match self.p.const_at(at) {
-                    Some((_, c)) if !c.is_pub => (c.name.clone(), c.span),
-                    _ => continue,
-                },
-            };
-            let Some(d) = self.declared(&name).filter(|d| d.span == span) else { continue };
-            if self.once(&format!("private {name}")) {
-                let message = format!("a `requires` of the `pub` function `{owner}` needs `{name}`, which is private, so another file cannot check it");
-                self.report("C023", message, at, Some(self.make_pub(&name, d)));
-            }
-        }
+    #[test]
+    fn lists_read_like_a_sentence() {
+        let of = |n: usize| words(["a", "b", "c"][..n].iter().map(|w| w.to_string()).collect());
+        assert_eq!([of(0), of(1), of(2), of(3)], ["", "a", "a and b", "a, b and c"]);
     }
 }

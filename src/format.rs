@@ -372,7 +372,7 @@ impl<'a> Fmt<'a> {
                     let mut word = pub_word(d.is_pub).to_string();
                     word.push_str(if matches!(item, Item::Error(_)) { "error " } else { "enum " });
                     let members = d.variants.iter().map(|v| (self.variant_text(v), v.span)).collect();
-                    self.braced(&word,&d.name, &d.type_params, d.span, members);
+                    self.braced(&word, &d.name, &d.type_params, d.span, members);
                 }
                 Item::Fn(f) => self.func(f),
             }

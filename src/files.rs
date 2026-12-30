@@ -26,7 +26,7 @@ use crate::report::Report;
 use crate::types::similar;
 use crate::uses::{header, last_part, Line};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// A file of the program, for the stages behind the parser.
@@ -256,8 +256,7 @@ impl Loader {
             return Ok(*known);
         }
         if !self.folders.has(&from.dir, path) {
-            let path = path.clone();
-            return Err(Kind::Missing { fix: self.fix_for_missing(file, &path) });
+            return Err(Kind::Missing { fix: self.fix_for_missing(file, line) });
         }
         let bytes = std::fs::read(&name).map_err(|e| Kind::Unreadable(format!("cannot read {name}: {e}")))?;
         let id = file_id(Path::new(&name));
@@ -273,16 +272,53 @@ impl Loader {
         Ok(found)
     }
 
-    fn fix_for_missing(&mut self, file: usize, path: &str) -> String {
+    /// The name in the folder that is `wanted` with some capital letters.
+    fn other_letters(&mut self, dir: &Path, wanted: &str) -> Option<String> {
+        self.folders.names(dir).iter().filter_map(|n| n.to_str()).filter(|n| *n != wanted && n.to_lowercase() == wanted).min().map(str::to_string)
+    }
+
+    fn fix_for_missing(&mut self, file: usize, line: usize) -> String {
+        let path = &self.files[file].lines[line].path.clone()[..];
         let (folder, last) = path.rsplit_once('/').map_or(("", path), |(folder, last)| (folder, last));
+        // The first part that is there with other letters, or that is something else.
+        let mut dir = self.files[file].dir.clone();
+        for part in folder.split('/').filter(|part| !part.is_empty()) {
+            if part != ".." && !self.folders.names(&dir).contains(OsStr::new(part)) {
+                if let Some(name) = self.other_letters(&dir, part) {
+                    return format!("rename the folder `{name}` to `{part}`");
+                }
+                break;
+            }
+            dir.push(part);
+        }
         let dir = self.files[file].dir.join(folder);
+        let wanted = format!("{last}.vet");
+        if self.folders.names(&dir).contains(OsStr::new(&wanted)) {
+            let place = dir.join(&wanted);
+            return if place.is_dir() {
+                format!("write a file `{wanted}`: this name is a folder now")
+            } else {
+                format!("correct the link `{wanted}`: it leads to no file")
+            };
+        }
+        if let Some(name) = self.other_letters(&dir, &wanted) {
+            return format!("rename the file `{name}` to `{wanted}`");
+        }
+        // `use app/lexer;` in a file that is in `app` itself.
         let own = last_part(self.files[file].name.trim_end_matches(".vet")).to_string();
+        let from = self.files[file].dir.clone();
+        let mut rest = path;
+        while let Some((_, shorter)) = rest.split_once('/').filter(|(first, _)| *first != "..") {
+            rest = shorter;
+            if rest != own && self.folders.has(&from, rest) {
+                let line = &self.files[file].lines[line];
+                let alias = line.alias.as_ref().map_or(String::new(), |alias| format!(" as {alias}"));
+                return format!("write `use {rest}{alias};`: the path begins at the folder of this file");
+            }
+        }
         let mut names: Vec<String> = self.folders.names(&dir).iter().filter_map(|n| Some(n.to_str()?.strip_suffix(".vet")?.to_string())).collect();
         // The order of a folder depends on the disk.
         names.sort();
-        if let Some(name) = names.iter().find(|n| n.to_lowercase() == last) {
-            return format!("rename the file `{name}.vet` to `{last}.vet`");
-        }
         let with_folder = |name: &String| if folder.is_empty() { name.clone() } else { format!("{folder}/{name}") };
         let names: Vec<String> = names.iter().filter(|n| **n != own || !folder.is_empty()).map(with_folder).collect();
         similar(path, names.iter().map(String::as_str)).unwrap_or_else(|| "write this file, or correct the path: it begins at the folder of the file with the `use` line".to_string())
@@ -330,12 +366,17 @@ impl Loader {
             Kind::Unreadable(why) => (why.clone(), "correct the path, or make the file readable".to_string()),
             Kind::Circle(circle) if circle.len() == 1 => ("a file cannot use itself".to_string(), "remove this line, and write the names of this file without a prefix".to_string()),
             Kind::Circle(circle) => {
-                let steps: Vec<String> = circle.iter().enumerate().map(|(i, (file, line))| {
+                // Of a long circle only the start and the end.
+                let is_shown = |i: usize| circle.len() <= 8 || i < 3 || i + 3 >= circle.len();
+                let mut steps: Vec<String> = circle.iter().enumerate().filter(|(i, _)| is_shown(*i)).map(|(i, (file, line))| {
                     let next = circle[(i + 1) % circle.len()].0;
                     let at = starts[*file] + self.files[*file].lines[*line].start as u32;
                     // No `line_mark`, because nobody remembers this report and each step names its file.
                     format!("{} line {} uses {}", self.files[*file].name, src.line_col(at).0, self.files[next].name)
                 }).collect();
+                if steps.len() < circle.len() {
+                    steps.insert(3, format!("{} more", circle.len() - steps.len()));
+                }
                 let fix = "move what both need into a third file, or put both into one file".to_string();
                 (format!("files use each other in a circle: {}", steps.join(", ")), fix)
             }

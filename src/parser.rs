@@ -67,7 +67,7 @@ use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 use crate::types::foreign_type;
-use crate::uses::{right_line, wrong_line, wrong_pub, Wrong};
+use crate::uses::{chain, file_in_chain, right_line, wrong_line, wrong_pub, InChain, Wrong};
 
 const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
@@ -733,13 +733,23 @@ impl<'a> Parser<'a> {
         if let ([file, _, ..], false) = (path, matches!(place, NamePlace::Plain | NamePlace::Effects)) {
             // All variants of an error stand in the clause together.
             let path = if matches!(place, NamePlace::Errors) { &path[..2] } else { path };
-            let is_used = self.prefixes.iter().any(|p| p == file);
-            if is_used || !is_upper(file) && self.near.has(file) {
-                let more = if is_used { String::new() } else { format!(", and add `use {file};` at the top of the file") };
-                return Err(c001("Vet has no `::`".to_string(), at, Some(format!("write `{}`{more}", path.join(".")))));
+            let fix = match self.prefixes.iter().any(|p| p == file) {
+                true => Some(format!("write `{}`", path.join("."))),
+                false if is_upper(file) => None,
+                false => self.file_in(path).map(|found| found.right_name()),
+            };
+            if fix.is_some() {
+                return Err(c001("Vet has no `::`".to_string(), at, fix));
             }
         }
         let fix = match (place, &names[..]) {
+            // `lexer.Kind::Word`: the first name has its file.
+            (NamePlace::Type, [ty, _]) if ty.contains('.') => format!("write `{ty}`"),
+            (NamePlace::Errors, [ty, _]) if ty.contains('.') => format!("write only `{ty}`, one time for all its variants"),
+            (NamePlace::Value, [ty, variant]) if ty.contains('.') => match self.peek_at(n) {
+                Some(T::LParen) => format!("write `{ty}.{variant} {{ .. }}` with the name of each field"),
+                _ => format!("write `{ty}.{variant}`"),
+            },
             (NamePlace::Type, [name]) if is_upper(name) => format!("write `{name}`"),
             (NamePlace::Type, [.., module, name]) if !is_upper(module) && is_upper(name) => format!("write `{name}`"),
             (NamePlace::Type, _) => "write only the name of the type".to_string(),
@@ -973,7 +983,8 @@ impl<'a> Parser<'a> {
     /// `lexer.lex(x)` and `lexer.Token` are no Vet without the `use` line.
     fn missing_use(&self, at: Span) -> Option<Box<Report>> {
         let end = self.toks.partition_point(|t| t.span.start <= at.start);
-        for n in end.saturating_sub(4)..end {
+        // `app.text.words.split(` has eight tokens, and the mistake is the last one.
+        for n in end.saturating_sub(8)..end {
             let Some([Token { kind: T::Ident(file), span }, Token { kind: T::Dot, .. }, Token { kind: T::Ident(_), .. }]) = self.toks.get(n..n + 3) else { continue };
             let is_field = n > 0 && self.toks[n - 1].kind == T::Dot;
             // The parser knows no variables, but each one is new somewhere.
@@ -985,19 +996,15 @@ impl<'a> Parser<'a> {
             if is_field || self.toks.windows(2).any(is_new) {
                 continue;
             }
-            // `use lexer as lx;` and then `lexer.lex(x)`.
-            let other = self.ast.items.iter().find_map(|item| match item {
-                Item::Use(u) if u.path == *file => u.alias.as_ref(),
-                _ => None,
-            });
-            let fix = match other {
-                Some(alias) => format!("write `{alias}.`, the name of this file in its `use` line"),
-                None if self.near.has(file) => format!("add `use {file};` at the top of the file"),
-                None => continue,
-            };
-            return Some(report("C002", format!("unknown name `{file}`"), *span, Some(fix)));
+            let Some(found) = self.file_in(&chain(&self.ast.text[span.start as usize..])) else { continue };
+            return Some(report("C002", format!("unknown name `{file}`"), *span, Some(found.fix(file))));
         }
         None
+    }
+
+    fn file_in(&self, parts: &[&str]) -> Option<InChain> {
+        let file = self.ast.files.last()?;
+        file_in_chain(parts, file, &self.ast.text[file.start as usize..self.eof.end as usize])
     }
 
     /// Goes behind this place in the text.
