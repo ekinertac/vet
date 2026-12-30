@@ -1,0 +1,128 @@
+// Speed test: counts the words of a text of 4 MB in a sorted list, and shows the most
+// frequent ones. Measures `append`, `byte_at`, parts of a text, comparisons of texts and
+// `insert` into a list of structs that own a text. The Rust version is words.rs, and run.py
+// compares both.
+//
+// Each round makes another text, so no round can use the result of an earlier one.
+const WORDS = 5000;
+const SIZE = 4000000;
+
+struct Count {
+  word: Text,
+  times: Int,
+}
+
+// The next number of a simple random formula, from 0 to 32767. The low bits of the seed
+// repeat too soon, so they are not used.
+fn next_random(edit seed: Int) -> Int
+  requires seed >= 0 && seed < 2147483648
+  ensures result >= 0 && result < 32768
+{
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed / 65536;
+}
+
+fn make_words(edit seed: Int) -> List<Text>
+  requires seed >= 0 && seed < 2147483648
+{
+  var words = list<Text> [];
+  for i in 0..WORDS {
+    var word = "";
+    for k in 0..2 + next_random(edit seed) % 9 {
+      push(edit word, 'a' + next_random(edit seed) % 26);
+    }
+    push(edit words, take word);
+  }
+  return words;
+}
+
+// The product of two random numbers makes the first words more frequent than the last ones,
+// as in a real text.
+fn make_text(read words: List<Text>, edit seed: Int) -> Text
+  requires len(words) == WORDS && seed >= 0 && seed < 2147483648
+{
+  var text = "";
+  while len(text) < SIZE {
+    let a = next_random(edit seed) % WORDS;
+    let b = next_random(edit seed) % WORDS;
+    append(edit text, words[a * b / WORDS]);
+    append(edit text, " ");
+  }
+  return text;
+}
+
+// The first place whose word is not before `word`.
+fn place_of(read counts: List<Count>, read word: Text) -> Int
+  ensures result >= 0 && result <= len(counts)
+  example place_of(list [Count { word: "b", times: 1 }], "a") == 0
+  example place_of(list [Count { word: "b", times: 1 }], "c") == 1
+{
+  var low = 0;
+  var high = len(counts);
+  while low < high {
+    let middle = (low + high) / 2;
+    if counts[middle].word < word {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low;
+}
+
+fn add(edit counts: List<Count>, read word: Text) {
+  let i = place_of(counts, word);
+  if i < len(counts) && counts[i].word == word {
+    counts[i].times = counts[i].times + 1;
+  } else {
+    insert(edit counts, i, Count { word: copy(word), times: 1 });
+  }
+}
+
+// Each word of `text` ends with a space.
+fn count_words(read text: Text) -> List<Count>
+  example count_words("b a b ")
+    == list [Count { word: "a", times: 1 }, Count { word: "b", times: 2 }]
+{
+  var counts = list<Count> [];
+  var start = 0;
+  for i in 0..len(text) {
+    if byte_at(text, i) == ' ' {
+      add(edit counts, text[start..i]);
+      start = i + 1;
+    }
+  }
+  return counts;
+}
+
+// The place of the most frequent word, and of the first one if several are equal.
+fn most_frequent(read counts: List<Count>) -> Int
+  requires len(counts) > 0
+  ensures result >= 0 && result < len(counts)
+{
+  var best = 0;
+  for i in 0..len(counts) {
+    if counts[i].times > counts[best].times {
+      best = i;
+    }
+  }
+  return best;
+}
+
+pub fn main()
+  effects Console
+{
+  var seed = 1;
+  for round in 0..5 {
+    let words = make_words(edit seed);
+    let text = make_text(words, edit seed);
+    var counts = count_words(text);
+    print(len(counts));
+    for rank in 0..20 {
+      let found = remove(edit counts, most_frequent(counts));
+      write(found.word);
+      write(" ");
+      print(found.times);
+    }
+  }
+}

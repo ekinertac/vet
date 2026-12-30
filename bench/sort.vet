@@ -1,0 +1,62 @@
+// Speed test: quicksort in place. Measures index checks, `swap` and parts of a list that a
+// function changes. The Rust version is sort.rs, and run.py compares both.
+//
+// Each round sorts other numbers, so no round can use the result of an earlier one.
+const COUNT = 2000000;
+
+// The next number of a simple random formula, from 0 to 2147483647.
+fn next_random(edit seed: Int) -> Int
+  requires seed >= 0 && seed < 2147483648
+{
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed;
+}
+
+fn sort<T>(edit items: [T])
+  where T: Order
+  example sort(edit list [3, 1, 2])
+{
+  if len(items) < 2 {
+    return;
+  }
+  let last = len(items) - 1;
+  swap(edit items, last / 2, last);
+  var p = 0;
+  for i in 0..last {
+    if items[i] < items[last] {
+      swap(edit items, i, p);
+      p = p + 1;
+    }
+  }
+  swap(edit items, p, last);
+  sort(edit items[0..p]);
+  sort(edit items[p + 1..len(items)]);
+}
+
+// A number that depends on the place of each element.
+fn checksum(read items: List<Int>) -> Int
+  example checksum(list [5, 7]) == 7
+{
+  var sum = 0;
+  for i in 0..len(items) {
+    sum = (sum + items[i] % 1000 * (i % 1000)) % 1000000007;
+  }
+  return sum;
+}
+
+pub fn main()
+  effects Console
+{
+  var seed = 1;
+  for round in 0..3 {
+    var items = list<Int> [];
+    for i in 0..COUNT {
+      push(edit items, next_random(edit seed));
+    }
+    sort(edit items);
+    print(items[0]);
+    print(items[COUNT / 2]);
+    print(items[COUNT - 1]);
+    print(checksum(items));
+  }
+}
