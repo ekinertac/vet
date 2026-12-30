@@ -163,3 +163,37 @@ How to read this:
 - `signature` and `struct` change a function and a type that a large part of the program uses, so these functions must run again. A changed comment inside a function also runs it and its users again.
 - The first check with an empty store costs less than 2 percent more. In the table this is not visible, because other work changed the times more. Measured again in turns with 200 runs, 1,141 lines took a median of 55.9 ms without a store, 56.8 ms with a new index and 56.9 ms with a new folder. For 100,694 lines, the median of the processor time of 4 runs was 37.50 s without and 37.68 s with an empty store.
 - The generated programs have no examples. Examples run in every check, so a program with many slow examples gains less.
+
+## Time of `vet check` for a program with many files
+
+Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/files.py rust --run`, on the same computer. The program has files of about 500 lines in folders of 50. Each file uses 3 to 5 earlier files, and one file is used everywhere. The numbers are the median in milliseconds of 10 runs of the whole command. A row that takes longer than 20 seconds in total has fewer runs, at least one.
+
+| Change | 10,631 lines in 23 files | 109,728 lines in 206 files | 1,103,696 lines in 2,042 files |
+| --- | --- | --- | --- |
+| first check | 170 | 1,572 | 15,196 |
+| body of a function that 10 others reach | 172 | 1,579 | 15,175 |
+| a new line | 171 | 1,591 | 15,135 |
+| signature of a function with 20 callers | 170 | 1,594 | 15,621 |
+| nothing | 173 | 1,586 | 15,026 |
+
+`vet check` remembers nothing for a program with several files, so each check is like the first one.
+
+The same program in Rust, once as one crate with a module for each file, and once with a crate for each folder. Cargo works on whole crates, so both forms are fair in their own way: a program of this size normally has several.
+
+| Command | 10,324 lines, one crate | 3 crates | 106,348 lines, one crate | 6 crates | 1,069,724 lines, one crate | 42 crates |
+| --- | --- | --- | --- | --- | --- | --- |
+| first `cargo check` | 394 | 430 | 3,052 | 3,550 | 32,680 | 28,736 |
+| body | 103 | 132 | 704 | 829 | 8,756 | 7,416 |
+| a new line | 109 | 142 | 729 | 822 | 8,364 | 7,398 |
+| signature | 122 | 182 | 727 | 896 | 8,545 | 7,639 |
+| nothing | 15 | 16 | 16 | 18 | 23 | 35 |
+| first `cargo run` | 759 | 853 | 5,197 | 4,395 | not measured | not measured |
+| `cargo run`, body | 375 | 417 | 1,598 | 1,261 | not measured | not measured |
+
+How to read this:
+
+- `cargo check` runs nothing. It finds type errors, and `vet check` also runs each function with about 250 inputs. So the two commands do not do the same work, and only the wait is compared.
+- Cargo decides from the times of the files that nothing changed. Its last row is what this costs.
+- The Rust rows with a million lines have 2 runs for each change.
+- The generated program has almost no bugs. A function with a bug costs more, because its input is made small.
+- The load average was between 4 and 11. Another task ran at the same time.

@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+# Time of `vet check` after a change in a program with many files, and of `cargo check` and
+# `cargo run` for the same program in Rust.
+#
+# Called by: a person, with
+#   python3 bench/files.py check [LINES...]        default 10000 100000 1000000
+#   python3 bench/files.py rust [--run] [LINES...] default 10000 100000
+#   python3 bench/files.py write vet|crate|crates LINES FOLDER
+# Depends on: `edit.py` (the templates of the functions), target/release/vet, `cargo` for Rust,
+# and only the standard library. RESULTS.md holds the numbers of the runs that count.
+#
+# The program: files of about 500 lines in folders of 50. Each file has two or three records with
+# the functions of `edit.py`, and uses 3 to 5 earlier files, mostly of its own folder, and
+# `shared`. Each `run_..` calls functions of these files. A file `area` in each folder calls
+# the `run_..` of its folder in groups of 8, and `main` calls all groups. So most files are far from
+# most others, and a few are used everywhere, as in a program that people write.
+#
+# Rust gets the same text in two forms: `crate` is one crate with a module for each file, and
+# `crates` has one crate for each folder, because Cargo works on whole crates.
+#
+# How it measures:
+# - Kinds of change: `body` replaces a number in one function that 10 others reach. `signature`
+#   adds a parameter to a function that 20 others call, in about 20 files. `line` adds a line
+#   above a function. `none` changes nothing. Each run has a new number, so no result fits.
+# - Only the files that change are written, because both tools look at the times of files.
+# - The first round of each kind only warms up. The last output is compared with that of a
+#   check without a store.
+# - Everything is in one temporary folder that is deleted at the end.
+#
+# Exit code: 1 if a program does not work or an output is wrong, and 0 for each result.
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from statistics import median
+
+from edit import BASE, MORE, NOUNS, RUN, SHARED, TYPES, VET, fill, mixed
+
+RUNS = 10
+# Milliseconds after which a kind gets no more runs. A slow one needs no 10 runs to be seen.
+ENOUGH = 20_000
+FILES_IN_FOLDER = 50
+LINES_IN_FILE = 500
+GROUP = 8
+CALLERS_OF_SCALE = 20
+KINDS = ["body", "line", "signature", "none"]
+
+
+def for_other_files(text):
+    """The templates of `edit.py` are for one file. Here others need these names."""
+    for word in ("struct @N {", "enum @NState", "error @NError", "fn step_@n"):
+        text = text.replace(word, "pub " + word)
+    for name in ("origin()", "distance(", "Point"):
+        text = text.replace(name, "shared." + name)
+    # Functions with a list or a text also get the arguments of examples.
+    return text.replace("fn middle_@n(read values: List<Int>) -> Int {", "fn middle_@n(read values: List<Int>) -> Int\n  example middle_@n(list []) == @A\n{")
+
+
+# `vet check` finds an overflow in nearly each function of `edit.py`. A program that people work on
+# has few reports, so these calculations get limits, in both languages.
+LIMITS = [
+    ("(x + step) % 1000", "(x % 1000 + step) % 1000"),
+    ("(x + tag) % 1000", "(x + tag % 1000 + 1000) % 1000"),
+    ("= item.count;", "= item.count % 1000;"),
+    ("item.price + amount", "item.price % 1000 + amount % 1000"),
+    ("=> count + @B", "=> count % 1000 + @B"),
+    ("in 0..steps", "in 0..steps % 50"),
+    ("seed >= 0", "seed >= 0 && seed < 1000000"),
+    ("a.x - b.x", "a.x % 1000 - b.x % 1000"),
+    ("a.y - b.y", "a.y % 1000 - b.y % 1000"),
+    ("out = point;", "out = Point { x: point.x % 1000, y: point.y % 1000 };"),
+]
+
+
+def with_limits(pair):
+    out = []
+    for text in pair:
+        for old, new in LIMITS:
+            text = text.replace(old, new)
+        out.append(text)
+    return out
+
+
+class Module:
+    """One record with its functions. In both texts, the number that changes is in `<<` and `>>`."""
+
+    def __init__(self, number, file, name):
+        self.number, self.file, self.name = number, file, name
+        self.texts = ["", ""]
+        self.calls = []
+
+
+class Program:
+    """The same program in both languages. `write` puts one of them into a folder."""
+
+    def __init__(self, lines):
+        rng = random.Random(lines)
+        count = max(4, round(lines / LINES_IN_FILE) - 1)
+        self.folders = [range(first, min(first + FILES_IN_FOLDER, count)) for first in range(0, count, FILES_IN_FOLDER)]
+        self.uses, self.files, self.modules = [], [], []
+        for file in range(count):
+            self.uses.append(self.chosen_uses(rng, file))
+            self.files.append([])
+            size = 0
+            while size < LINES_IN_FILE - 90:
+                module = self.module(rng, file)
+                self.modules.append(module)
+                self.files[file].append(module)
+                size += module.texts[0].count("\n")
+        self.groups = []
+        for folder in self.folders:
+            runs = [m for file in folder for m in self.files[file]]
+            self.groups.append([runs[i:i + GROUP] for i in range(0, len(runs), GROUP)])
+        self.callers_of_scale = rng.sample(self.modules, min(CALLERS_OF_SCALE, len(self.modules)))
+        self.changed = min(self.modules, key=lambda m: (abs(self.users(m) - 10), m.number))
+        self.step, self.lines, self.params = 1, 0, 0
+
+    def chosen_uses(self, rng, file):
+        near = range(file - file % FILES_IN_FOLDER, file)
+        far = range(0, file - file % FILES_IN_FOLDER)
+        chosen = set()
+        for _ in range(rng.randint(3, 5)):
+            place = far if far and (not near or rng.random() < 0.3) else near
+            if place:
+                chosen.add(rng.choice(place))
+        return sorted(chosen)
+
+    def module(self, rng, file):
+        number = len(self.modules)
+        noun = rng.choice(NOUNS)
+        module = Module(number, file, f"{noun.lower()}{number}")
+        names = {"N": f"{noun}{number}", "n": module.name, "k": number}
+        # Rust needs this line one time for each file, and `rust_texts` writes it.
+        texts = [[fill(for_other_files(TYPES[0]), names)], [fill(TYPES[1].replace("use crate::shared::*;\n\n", ""), names)]]
+        calls = ["", ""]
+        for template in BASE + rng.sample(MORE, rng.randint(3, 5)):
+            numbers = {name: rng.randint(low, high) for name, low, high in (("A", 11, 99), ("B", 2, 9), ("C", 10, 200), ("D", 100, 999))}
+            both = mixed(rng, with_limits(template[:2]))
+            both[0] = for_other_files(both[0])
+            for side in (0, 1):
+                text = both[side]
+                if template is BASE[3]:
+                    text = text.replace("let step = @A;", "let step = <<@A>>;")
+                texts[side].append(fill(text, {**names, **numbers, "extra": ""}))
+                if len(template) == 4:
+                    calls[side] += ("  " if side == 0 else "    ") + f"sum = sum + {fill(template[2 + side], {**names, **numbers})};\n"
+        places = [m for f in self.uses[file] for m in self.files[f]] + self.files[file]
+        for other in rng.sample(places, min(len(places), 3)):
+            module.calls.append(other)
+            prefix = "" if other.file == file else f"m{other.file:04}"
+            calls[0] += f"  sum = sum + {prefix}{'.' if prefix else ''}step_{other.name}(sum % 500);\n"
+            calls[1] += f"    sum = sum + {self.rust_path(other.file) if prefix else ''}step_{other.name}(sum % 500);\n"
+        number_of_item = rng.randint(1, 99)
+        for side in (0, 1):
+            texts[side].append(fill(with_limits(RUN)[side], {**names, "A": number_of_item, "calls": calls[side] + "@SCALE"}))
+            module.texts[side] = "\n".join(texts[side])
+        return module
+
+    def users(self, changed):
+        """How many functions reach `step_..` of this module, with `main`."""
+        runs = {m.number for m in self.modules if m is changed or changed in m.calls}
+        groups = sum(any(m.number in runs for m in group) for groups in self.groups for group in groups)
+        return len(runs) + groups + 1
+
+    @staticmethod
+    def rust_path(file):
+        # `@OUT` is `crate::` in one crate, and nothing with one crate for each folder.
+        return f"@OUTp{file // FILES_IN_FOLDER:02}::m{file:04}::"
+
+    # ------------------------------------------------------------ texts
+
+    def body(self, file, side):
+        """The modules of one file with the present changes."""
+        out = []
+        for m in self.files[file]:
+            text = m.texts[side]
+            scale = ""
+            if m in self.callers_of_scale:
+                scale = ("  sum = scale.scale(sum" if side == 0 else "    sum = @OUTshared::scale::scale(sum") + ", 0" * self.params + ");\n"
+            before, rest = text.split("<<", 1)
+            number, rest = rest.split(">>", 1)
+            if m is self.changed:
+                number = str(self.step)
+                word = "pub fn score_"
+                before = before.replace(word, "// one more line\n" * self.lines + word)
+            out.append(before + number + rest.replace("@SCALE", scale))
+        return "\n".join(out)
+
+    def scale(self, side):
+        ty = "Int" if side == 0 else "i64"
+        params = "".join(f", more{i}: {ty}" for i in range(self.params))
+        # The parameters hold any number, so the sum must not be able to overflow.
+        more = "".join(f" + more{i} % 10" for i in range(self.params))
+        return f"pub fn scale(x: {ty}{params}) -> {ty} {{\n  return x % 1000{more};\n}}\n"
+
+    def vet_texts(self):
+        shared = fill(with_limits(SHARED)[0], {"field": "", "value": "", "param": "", "use": ""})
+        for word in ("struct Point", "fn origin", "fn distance"):
+            shared = shared.replace(word, "pub " + word)
+        yield "shared.vet", shared
+        yield "scale.vet", self.scale(0)
+        for file in range(len(self.files)):
+            text = self.body(file, 0)
+            here = f"p{file // FILES_IN_FOLDER:02}"
+            uses = [f"use {'' if f'p{u // FILES_IN_FOLDER:02}' == here else f'../p{u // FILES_IN_FOLDER:02}/'}m{u:04};" for u in self.uses[file] if f"m{u:04}." in text]
+            uses += [f"use ../{name};" for name in ("shared", "scale") if f"{name}." in text]
+            yield f"{here}/m{file:04}.vet", "\n".join(uses) + "\n\n" + text
+        main = []
+        for k, groups in enumerate(self.groups):
+            uses = "".join(f"use m{file:04};\n" for file in self.folders[k])
+            texts = []
+            for i, group in enumerate(groups):
+                calls = "".join(f"  sum = sum + m{m.file:04}.run_{m.name}(seed % 100 + {j});\n" for j, m in enumerate(group))
+                texts.append(f"pub fn group_{i}(seed: Int) -> Int\n  requires seed >= 0 && seed < 1000000\n{{\n  var sum = 0;\n{calls}  return sum;\n}}\n")
+                main.append(f"  print(area{k:02}.group_{i}({i}));\n")
+            yield f"p{k:02}/area{k:02}.vet", uses + "\n" + "\n".join(texts)
+        uses = "".join(f"use p{k:02}/area{k:02};\n" for k in range(len(self.groups)))
+        yield "main.vet", uses + "\nfn main()\n  effects Console\n{\n" + "".join(main) + "}\n"
+
+    def rust_texts(self, form):
+        head = "#![allow(dead_code, unused_imports)]\n"
+        out = "crate::" if form == "crate" else ""
+        root = "src/{}" if form == "crate" else "{}"
+        lib = lambda name: f"src/{name}/mod.rs" if form == "crate" else f"{name}/src/lib.rs"
+        inside = lambda name, file: f"src/{name}/{file}.rs" if form == "crate" else f"{name}/src/{file}.rs"
+        top = "" if form == "crate" else head
+        shared = fill(with_limits(SHARED)[1], {"field": "", "value": "", "param": "", "use": ""})
+        yield lib("shared"), top + "pub mod point;\npub mod scale;\n"
+        yield inside("shared", "point"), shared
+        yield inside("shared", "scale"), self.scale(1)
+        own = lambda text, name: text.replace("@OUT" + name + "::", "crate::" + name + "::" if form == "crate" else "crate::").replace("@OUT", out)
+        main, needs = [], {}
+        for k, groups in enumerate(self.groups):
+            name = f"p{k:02}"
+            needs[name] = {"shared"}
+            files = [f"m{file:04}" for file in self.folders[k]]
+            yield lib(name), top + "".join(f"pub mod {file};\n" for file in [*files, "area"])
+            for file in self.folders[k]:
+                text = self.body(file, 1)
+                needs[name] |= {f"p{u // FILES_IN_FOLDER:02}" for u in self.uses[file] if f"@OUTp{u // FILES_IN_FOLDER:02}::m{u:04}::" in text} - {name}
+                yield inside(name, f"m{file:04}"), own(f"use @OUTshared::point::*;\n\n{text}", name)
+            texts = []
+            for i, group in enumerate(groups):
+                calls = "".join(f"    sum = sum + @OUT{name}::m{m.file:04}::run_{m.name}(seed % 100 + {j});\n" for j, m in enumerate(group))
+                texts.append(f"pub fn group_{i}(seed: i64) -> i64 {{\n    assert!(seed >= 0 && seed < 1000000);\n    let mut sum = 0;\n{calls}    return sum;\n}}\n")
+                main.append(f"    println!(\"{{}}\", {out}{name}::area::group_{i}({i}));\n")
+            yield inside(name, "area"), own("\n".join(texts), name)
+        package = lambda name, crates: f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n' + "".join(f'{c} = {{ path = "{"../" if name != "files" else ""}{c}" }}\n' for c in crates)
+        folders = ["shared", *needs]
+        text = head + ("".join(f"mod {f};\n" for f in folders) if form == "crate" else "") + "\nfn main() {\n" + "".join(main) + "}\n"
+        yield "src/main.rs", text
+        if form == "crate":
+            yield "Cargo.toml", package("files", [])
+            return
+        yield "Cargo.toml", package("files", folders) + "\n[workspace]\nmembers = [" + ", ".join(f'"{f}"' for f in folders) + "]\n"
+        yield "shared/Cargo.toml", package("shared", [])
+        for name, crates in needs.items():
+            yield f"{name}/Cargo.toml", package(name, sorted(crates))
+
+    def write(self, form, folder):
+        """Writes the files that differ, and returns the number of files and of lines."""
+        files = lines = 0
+        for name, text in self.vet_texts() if form == "vet" else self.rust_texts(form):
+            path = folder / name
+            files, lines = files + 1, lines + text.count("\n")
+            if not path.exists() or path.read_text() != text:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+        return files, lines
+
+    def alter(self, kind):
+        self.step += kind != "none"
+        self.lines = (self.lines + 1) % 5 if kind == "line" else self.lines
+        self.params += kind == "signature"
+
+
+# ---------------------------------------------------------------- measurement
+
+def timed(command, folder, env):
+    """Milliseconds of the whole command, and its result."""
+    start = time.perf_counter()
+    done = subprocess.run(command, cwd=folder, env={**os.environ, **env}, capture_output=True)
+    return (time.perf_counter() - start) * 1000, done
+
+
+def show(kind, times, more=""):
+    print(f"  {kind:12}{len(times):4}{min(times):9.0f}{median(times):9.0f}{more}", flush=True)
+
+
+def load():
+    print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}, milliseconds: runs, best, median", flush=True)
+
+
+def check(sizes, base):
+    for size in sizes:
+        folder, program = base / f"vet{size}", Program(size)
+        files, lines = program.write("vet", folder)
+        print(f"{lines} lines in {files} files, {program.users(program.changed)} functions reach the changed body")
+        store = {"VET_CACHE": str(folder / "cache")}
+        command = [VET, "check", "main.vet"]
+        first, done = timed(command, folder, store)
+        if done.returncode != 0:
+            sys.exit(f"the program has mistakes\n{done.stdout.decode()[:3000]}")
+        show("first", [first])
+        for kind in KINDS:
+            times = []
+            while len(times) < RUNS + 1 and sum(times) < ENOUGH:
+                program.alter(kind)
+                program.write("vet", folder)
+                times.append(timed(command, folder, store)[0])
+            show(kind, times[1:] or times)
+        with_store, without = timed(command, folder, store)[1], timed(command, folder, {"VET_CACHE": ""})
+        show("no store", [without[0]])
+        if (with_store.returncode, with_store.stdout, with_store.stderr) != (without[1].returncode, without[1].stdout, without[1].stderr):
+            sys.exit("the output with remembered results differs")
+        print(f"  {done.stdout.decode().splitlines()[-1]}")
+        shutil.rmtree(folder)
+
+
+def rust(sizes, base, runs_it):
+    for size in sizes:
+        for form in ("crate", "crates"):
+            folder, program = base / f"{form}{size}", Program(size)
+            files, lines = program.write(form, folder)
+            print(f"{lines} lines of Rust in {files} files, {'one crate' if form == 'crate' else f'{len(program.folders) + 2} crates'}")
+            env = {"CARGO_TARGET_DIR": str(folder / "target"), "CARGO_INCREMENTAL": "1"}
+            for word in ["check", "run"] if runs_it else ["check"]:
+                command = ["cargo", word, "--quiet", "--offline"]
+                first, done = timed(command, folder, env)
+                if done.returncode != 0:
+                    sys.exit(f"cargo {word} failed\n{done.stderr.decode()[:3000]}")
+                show(f"{word} first", [first])
+                for kind in KINDS:
+                    times = []
+                    while len(times) < RUNS + 1 and sum(times) < ENOUGH:
+                        program.alter(kind)
+                        program.write(form, folder)
+                        times.append(timed(command, folder, env)[0])
+                    show(f"{word} {kind}", times[1:] or times)
+            shutil.rmtree(folder)
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["write"] and len(args) == 4:
+        print(*Program(int(args[2])).write(args[1], Path(args[3])))
+        return
+    if args[:1] not in (["check"], ["rust"]):
+        sys.exit("usage: files.py check [LINES...] | rust [--run] [LINES...] | write vet|crate|crates LINES FOLDER")
+    sizes = [int(a) for a in args[1:] if a != "--run"]
+    base = Path(tempfile.mkdtemp(prefix="vet-files-"))
+    load()
+    try:
+        if args[0] == "check":
+            check(sizes or [10_000, 100_000, 1_000_000], base)
+        else:
+            rust(sizes or [10_000, 100_000], base, "--run" in args)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    load()
+
+
+if __name__ == "__main__":
+    main()
