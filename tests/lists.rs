@@ -2498,6 +2498,12 @@ fn loops_cost_steps() {
     // One step for each round, also for an empty body.
     let all = steps("  for x in xs {\n  }");
     assert!((100_000..100_020).contains(&all), "{all}");
+    // The name of a large plain element is a copy, and a list in a list is not copied.
+    let boards = |body: &str| steps(&format!("  let boards = list [board, board, board];\n  {body}")) as i64;
+    let copies = boards("for one in boards {\n  }") - boards("let k = 1;");
+    assert!((3 * 1000 / 16..3 * 1100 / 16 + 20).contains(&copies), "{copies}");
+    let looks = steps("  let all = list [copy(xs)];\n  for one in all {\n  }") as i64 - steps("  let all = list [copy(xs)];") as i64;
+    assert!(looks < 10, "{looks}");
     // The start costs the same for each length, and a part of an array only its own elements.
     assert!(steps("  for x in xs {\n    break;\n  }") < 20);
     assert!(steps("  let k = len(xs[10..90000]);") < 20);
