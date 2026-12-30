@@ -1328,7 +1328,8 @@ fn hash(bytes: &[u8]) -> [u8; 2] {
     ((h ^ (h >> 16) ^ (h >> 32) ^ (h >> 48)) as u16).to_be_bytes()
 }
 
-/// A seed for one function, so its inputs do not depend on the other functions.
+/// A seed for one function, so its inputs do not depend on how many inputs the functions
+/// before it used. The literals and examples of other functions still count.
 pub fn seed_for(seed: u64, name: &str) -> u64 {
     name.bytes().fold(Rng::new(seed).next(), |h, b| Rng::new(h ^ b as u64).next())
 }

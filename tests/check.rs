@@ -2397,10 +2397,11 @@ fn the_experiment_tries_a_shorter_list() {
     let r = check("shorter-list", &program(""));
     assert_has(&r, 1, &["error R003", "  fix       `requires` on line 2 allows `len(xs) - 1 = 1`, but `len(xs) - 1 >= 0 && len(xs) - 1 < len(list [7])` must hold here: correct the calculation, or correct that `requires`\n"]);
     assert_has(&check("shorter-list-fixed", &program(" && len(xs) - 1 < len(list [7])")), 0, &["no problems"]);
-    let program = |limit: &str| format!("fn f(read t: Text) -> Int\n  requires len(t) > 0{limit}\n{{\n  return [7][len(t) - 1];\n}}\n");
+    // `requires` also refuses "a", which the experiment always tries.
+    let program = |limit: &str| format!("fn f(read t: Text) -> Int\n  requires len(t) > 1{limit}\n{{\n  return [7, 8][len(t) - 1];\n}}\n");
     let r = check("shorter-text", &program(""));
-    assert_has(&r, 1, &["error R003", "  fix       `requires` on line 2 allows `len(t) - 1 = 1`, but the last index is 0: correct the index, or correct that `requires`\n"]);
-    assert_has(&check("shorter-text-fixed", &program(" && len(t) < 2")), 0, &["no problems"]);
+    assert_has(&r, 1, &["error R003", "  fix       `requires` on line 2 allows `len(t) - 1 = 2`, but the last index is 1: correct the index, or correct that `requires`\n"]);
+    assert_has(&check("shorter-text-fixed", &program(" && len(t) < 3")), 0, &["no problems"]);
 }
 
 #[test]
