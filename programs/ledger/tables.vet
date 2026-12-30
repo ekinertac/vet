@@ -1,0 +1,50 @@
+// A small table: a list of keys with their values, in the order of the first use.
+// Used by: main.vet.
+// A search looks at each row, which is right for some hundred keys.
+pub struct Row<K, V> {
+  key: K,
+  value: V,
+}
+
+pub fn find<K, V>(read rows: List<Row<K, V>>, read key: K) -> Option<Int>
+  where K: Equal
+  ensures match result {
+    Option.Some { value } => rows[value].key == key,
+    Option.None => true,
+  }
+  example find(list [Row { key: "a", value: 1 }, Row { key: "b", value: 2 }], "b")
+    == (Option.Some { value: 1 })
+{
+  for i in 0..len(rows) {
+    if rows[i].key == key {
+      return Option.Some { value: i };
+    }
+  }
+  return Option.None;
+}
+
+// The value of the key, or `other` if the table does not have it.
+pub fn get<K, V>(read rows: List<Row<K, V>>, read key: K, take other: V) -> V
+  where K: Equal
+  example get(list [Row { key: 'x', value: "ex" }], 'x', "none") == "ex"
+  example get(list [Row { key: 'x', value: "ex" }], 'y', "none") == "none"
+{
+  return match find(rows, key) {
+    Option.Some { value: i } => copy(rows[i].value),
+    Option.None => take other,
+  };
+}
+
+pub fn set<K, V>(edit rows: List<Row<K, V>>, read key: K, take value: V)
+  where K: Equal
+  ensures len(rows) >= old(len(rows)) && len(rows) <= old(len(rows)) + 1
+{
+  match find(rows, key) {
+    Option.Some { value: i } => {
+      rows[i].value = take value;
+    }
+    Option.None => {
+      push(edit rows, Row { key: copy(key), value: take value });
+    }
+  }
+}

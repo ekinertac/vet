@@ -145,6 +145,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 
 - Each type parameter is only a name, and a field uses it. An `error` has none.
 - A value gets its types from its position, or else from its fields, from the first field to the last: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`, `Pair<Int, Bool> { first: 1, second: true }`. A pattern has none: `Reply.Found { value }`.
+
 ## Text
 
 A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
@@ -282,7 +283,8 @@ fn sorted<T>(read items: List<T>) -> List<T>
 ## Expressions
 
 - Both sides of an operator have the same type: write `to_float(count) * 1.5`.
-- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true.- `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
+- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true.
+- `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right, and each value is read when its turn comes. An assignment checks the index of its target before it calculates the value.
 
 All built-in functions (no `abs`, `min`, `max` or `pow`):
@@ -308,7 +310,8 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down.- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, constants, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields. `Kind.Int | Kind.Float => true,` is one case for both, and gives no names.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down.
+- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, constants, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields. `Kind.Int | Kind.Float => true,` is one case for both, and gives no names.
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression or `fail` with a comma: `Option.None => fail E.Empty,`.
 - A `match` covers all cases, on `Int` and texts with `_`.
 
@@ -369,6 +372,7 @@ pub fn main()
 - Other files see only what is `pub` (C023). The signature and the fields of something `pub` name only `pub` types, and its `requires` only `pub` functions and constants, also in a program with one file.
 - Two files cannot use each other (C022). Move what both need into a third one.
 - `vet check main.vet` checks all three files, and `vet check tools/lists.last` one function.
+
 ## Arguments, input and exit code
 
 The full form of `main`:

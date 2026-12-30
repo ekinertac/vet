@@ -1,0 +1,118 @@
+// Reads a ledger from the standard input and prints the sum for each name and for all.
+// A line is `+ 100 salary` or `- 12.50 food`. Empty lines and lines with `#` do not count.
+// `-e` leaves out what has a sum of zero. A wrong line stops the program with exit code 1.
+// Example: vet run main.vet < ledger.txt
+//
+// The files: entry.vet reads a line, money.vet has the amounts, tables.vet the sums for each
+// name, and text/digits.vet the numbers.
+use entry;
+use money;
+use tables;
+use text/digits;
+
+struct Sums {
+  names: List<tables.Row<Text, money.Money>>,
+  total: money.Money,
+}
+
+const ZERO = 0;
+
+// The result is an empty text, because nothing is wrong with the line.
+fn add_line(edit sums: Sums, read line: Text) -> Text
+  errors entry.EntryError, money.MoneyError, digits.DigitError
+  requires money.is_valid(sums.total)
+  ensures money.is_valid(sums.total)
+{
+  if len(line) == 0 || byte_at(line, 0) == '#' {
+    return "";
+  }
+  let found = entry.parse(line)?;
+  let amount = entry.signed(found);
+  let before = tables.get(sums.names, found.name, money.Money { cents: ZERO });
+  // Always true, but a generated table can have any amount.
+  if !money.is_valid(before) {
+    fail money.MoneyError.TooMuch;
+  }
+  let sum = money.add(before, amount)?;
+  sums.total = money.add(sums.total, amount)?;
+  tables.set(edit sums.names, found.name, sum);
+  return "";
+}
+
+fn reason(take problem: Text, read detail: Text) -> Text
+  example reason("no amount: ", "x") == "no amount: x"
+{
+  var out = take problem;
+  append(edit out, detail);
+  return out;
+}
+
+// What is wrong with the line, or an empty text.
+fn problem_of(edit sums: Sums, read line: Text) -> Text
+  requires money.is_valid(sums.total)
+  ensures money.is_valid(sums.total)
+  example problem_of(edit Sums { names: list [], total: money.Money { cents: 0 } }, "- 1.5 x")
+    == "no amount: 1.5"
+  example problem_of(edit Sums { names: list [], total: money.Money { cents: 0 } }, "- 1 x") == ""
+{
+  return add_line(edit sums, line) catch {
+    entry.EntryError.NoSign => "no `+` or `-` at the start",
+    entry.EntryError.NoName => "no name",
+    money.MoneyError.NoAmount { text } => reason("no amount: ", text),
+    money.MoneyError.TooMuch => "too much money",
+    digits.DigitError.NoDigit { byte } => reason("no digit, but byte ", to_text(byte)),
+    digits.DigitError.Empty | digits.DigitError.TooLong => "no number",
+  };
+}
+
+fn print_sum(read name: Text, sum: money.Money)
+  effects Console
+  requires money.is_valid(sum)
+{
+  write(name);
+  write(" ");
+  print(money.show(sum));
+}
+
+pub fn main(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  ensures result <= 1
+  example main(list [], "+ 100 job\n# June\n- 12.50 food\n\n- 7.55 food\n") == 0
+    prints "job 100.00\nfood -20.05\ntotal 79.95\n"
+  example main(list ["-e"], "+ 3 a\n- 3 a\n+ 1 b") == 0 prints "b 1.00\ntotal 1.00\n"
+  example main(list [], "+ 1 a\n- x b\n") == 1
+    prints ""
+    prints_error "ledger: line 2: no digit, but byte 120\n"
+{
+  let is_short = len(args) == 1 && args[0] == "-e";
+  if len(args) > 0 && !is_short {
+    print_error("usage: ledger [-e] < FILE");
+    return 1;
+  }
+  var sums = Sums { names: list [], total: money.Money { cents: ZERO } };
+  var start = 0;
+  var number = 0;
+  while start < len(input) {
+    var end = start;
+    while end < len(input) && byte_at(input, end) != '\n' {
+      end = end + 1;
+    }
+    number = number + 1;
+    let problem = problem_of(edit sums, input[start..end]);
+    if problem != "" {
+      var message = reason("ledger: line ", to_text(number));
+      append(edit message, ": ");
+      append(edit message, problem);
+      print_error(message);
+      return 1;
+    }
+    start = end + 1;
+  }
+  for row in sums.names {
+    if !is_short || row.value.cents != ZERO {
+      print_sum(row.key, row.value);
+    }
+  }
+  print_sum("total", sums.total);
+  return 0;
+}

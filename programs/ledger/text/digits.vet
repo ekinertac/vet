@@ -1,0 +1,48 @@
+// Whole numbers in a text.
+// Used by: ../money.vet.
+// 12 digits are the limit, so a caller can multiply a number by 100 without overflow.
+pub const MOST_DIGITS = 12;
+
+pub error DigitError {
+  Empty,
+  NoDigit { byte: Int },
+  TooLong,
+}
+
+pub fn has(read text: Text, byte: Int) -> Bool
+  example has("a.b", '.')
+  example !has("ab", '.')
+{
+  for i in 0..len(text) {
+    if byte_at(text, i) == byte {
+      return true;
+    }
+  }
+  return false;
+}
+
+pub fn parse(read text: Text) -> Int
+  errors DigitError
+  ensures result >= 0 && result < 1000000000000
+  example parse("007") == 7
+  example parse("999999999999") == 999999999999
+  example parse("1000000000000") fails DigitError.TooLong
+  example parse("") fails DigitError.Empty
+  example parse("-1") fails DigitError.NoDigit
+{
+  if len(text) == 0 {
+    fail DigitError.Empty;
+  }
+  if len(text) > MOST_DIGITS {
+    fail DigitError.TooLong;
+  }
+  var number = 0;
+  for i in 0..len(text) {
+    let byte = byte_at(text, i);
+    if byte < '0' || byte > '9' {
+      fail DigitError.NoDigit { byte: byte };
+    }
+    number = number * 10 + byte - '0';
+  }
+  return number;
+}

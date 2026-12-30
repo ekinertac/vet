@@ -604,8 +604,7 @@ impl<'a> Rules<'a> {
             _ => false,
         });
         if !can_fail && !found.hole {
-            let def = &p.enums[id as usize];
-            let message = format!("this example expects `{}.{}`, but no call in it declares `{0}`", def.name, def.variants[variant as usize].name);
+            let message = format!("this example expects `{}.{}`, but no call in it declares `{0}`", self.error_name(id), p.enums[id as usize].variants[variant as usize].name);
             self.report("C005", message, e.span, None);
         }
     }

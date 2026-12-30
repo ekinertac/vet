@@ -1,0 +1,75 @@
+// One line of a ledger, such as `- 12.50 food`: a sign, an amount and a name.
+// Used by: main.vet.
+use money;
+use text/digits;
+
+pub enum Kind {
+  Income,
+  Expense,
+}
+
+pub struct Entry {
+  kind: Kind,
+  amount: money.Money,
+  name: Text,
+}
+
+pub error EntryError {
+  NoSign,
+  NoName,
+}
+
+// The place of the first space from `start`, or the length of the text.
+fn space_from(read line: Text, start: Int) -> Int
+  requires start >= 0 && start <= len(line)
+  ensures result >= start && result <= len(line)
+  example space_from("ab cd", 0) == 2
+  example space_from("ab cd", 3) == 5
+{
+  var i = start;
+  while i < len(line) && byte_at(line, i) != ' ' {
+    i = i + 1;
+  }
+  return i;
+}
+
+pub fn parse(read line: Text) -> Entry
+  errors EntryError, money.MoneyError, digits.DigitError
+  ensures money.is_valid(result.amount) && len(result.name) > 0
+  example parse("- 12.50 food")
+    == (Entry { kind: Kind.Expense, amount: money.Money { cents: 1250 }, name: "food" })
+  example parse("+ 9 a b")
+    == (Entry { kind: Kind.Income, amount: money.Money { cents: 900 }, name: "a b" })
+  example parse("12.50 food") fails EntryError.NoSign
+  example parse("- 12.50") fails EntryError.NoName
+  example parse("- 12.5 food") fails money.MoneyError.NoAmount
+  example parse("- food 12.50") fails digits.DigitError.NoDigit
+{
+  if len(line) < 2 || byte_at(line, 1) != ' ' {
+    fail EntryError.NoSign;
+  }
+  let kind = match byte_at(line, 0) {
+    '+' => Kind.Income,
+    '-' => Kind.Expense,
+    _ => fail EntryError.NoSign,
+  };
+  let end = space_from(line, 2);
+  let amount = money.parse(line[2..end])?;
+  if end + 1 >= len(line) {
+    fail EntryError.NoName;
+  }
+  return Entry { kind: kind, amount: amount, name: copy(line[end + 1..len(line)]) };
+}
+
+// The amount with its sign in a sum.
+pub fn signed(read entry: Entry) -> money.Money
+  requires money.is_valid(entry.amount)
+  ensures money.is_valid(result)
+  example signed(Entry { kind: Kind.Expense, amount: money.Money { cents: 5 }, name: "x" })
+    == (money.Money { cents: -5 })
+{
+  return match entry.kind {
+    Kind.Income => entry.amount,
+    Kind.Expense => money.Money { cents: -entry.amount.cents },
+  };
+}

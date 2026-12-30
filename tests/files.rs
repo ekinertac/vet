@@ -3,19 +3,20 @@
 //
 // Uses `tests/common` for the `vet` binary and for both kinds of native build. Everything here
 // goes through the binary, because the files must be on the disk. `tests/parser.rs` has the
-// syntax, `tests/quick.rs` the parts of a quick build, `tests/reference.rs` the sample of the
-// reference and `tests/programs.rs` the real program with several files.
+// syntax, `tests/quick.rs` the parts of a quick build, and `tests/reference.rs` the sample of the
+// reference. The real program with several files is `programs/ledger`.
 //
 // - `FILES` are the files of most tests. `main` uses them from the folder `app`.
-// - A fix is followed literally: `follow` puts its code into the program, and `check` then finds
-//   nothing.
-// - `both` compares the native reports with those of `vet check`, because no test runs the
-//   interpreter without the binary here. With `VET_CFLAGS` the native ones have the sanitizers.
+// - A fix is followed literally: its code is in the program that must then be right.
+// - `both` runs a program in the interpreter, as a quick build and as an optimized one. With
+//   `VET_CFLAGS` the native ones have the sanitizers.
 
 mod common;
 
 use common::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use vet::stack::on_big_stack;
+use vet::value::{Chars, Items, Value, NOWHERE};
 
 type Files<'a> = &'a [(&'a str, &'a str)];
 
@@ -471,18 +472,36 @@ fn reports_come_in_the_order_of_the_files() {
 
 // ---------------------------------------------------------------- both engines
 
-/// Runs `start` as a quick and as an optimized program. `err` is the start of stderr. Then
-/// `vet check` must not find a compile error.
+/// What the interpreter does with the program `start` in the folder. The names of the files
+/// are absolute here and lose the folder. `None` for a recursion that is too deep.
+fn interpreted(dir: &Path, start: &str, args: Vec<Value>) -> Option<End> {
+    let path = dir.join(start).to_string_lossy().into_owned();
+    let bytes = std::fs::read(&path).expect("readable");
+    let (out, err, code) = on_big_stack(|| {
+        let (src, ast) = vet::files::load(&path, bytes);
+        let ast = ast.unwrap_or_else(|r| panic!("does not parse: {r:#?}"));
+        let p = strip(&vet::types::check_types(&ast).unwrap_or_else(|r| panic!("does not check: {r:#?}")));
+        expected(&p, &src, p.main().expect("a `main`") as u32, args, 50_000_000)
+    }).expect("a thread")?;
+    Some((out, err.replace(&format!("{}/", dir.display()), ""), code))
+}
+
+/// Runs `start` as a quick and as an optimized program and in the interpreter. `err` is the
+/// start of stderr. Then `vet check` must not find a compile error.
 fn both(name: &str, files: Files, start: &str, out: &str, err: &str) -> String {
     let dir = place(name, files);
     let mut all = vec![];
+    if let Some(want) = interpreted(&dir, start, vec![]) {
+        assert_eq!((&want.0[..], want.2), (out, if err.is_empty() { 0 } else { 101 }), "{name}: {}", want.1);
+        all.push(want.1);
+    }
     for args in [&["run", start][..], &["run", "--release", start]] {
         let got = end(&vet(&dir, args));
         assert_eq!((&got.0[..], got.2), (out, if err.is_empty() { 0 } else { 101 }), "{name} {args:?}: {}", got.1);
         assert!(if err.is_empty() { got.1.is_empty() } else { got.1.starts_with(err) }, "{name} {args:?}: {}", got.1);
         all.push(got.1);
     }
-    assert_eq!(all[0], all[1], "{name}: a quick build has another report");
+    assert!(all.windows(2).all(|two| two[0] == two[1]), "{name}: the reports differ: {all:#?}");
     let (checked, _, _) = end(&vet(&dir, &["check", start]));
     assert!(!checked.contains("error C"), "{checked}");
     all.remove(0)
@@ -598,6 +617,24 @@ fn a_fix_adds_the_prefix_to_the_names_of_the_called_file() {
     accepted("prefix-right", &[("part.vet", part), ("main.vet", &right)], "main.vet");
 }
 
+/// An error passes through `middle`, and `main` has no `use` line for the file that declares
+/// it. Each fix is followed.
+#[test]
+fn an_error_of_a_file_that_is_not_used_here() {
+    let low = "pub error Bad {\n  Low,\n}\n\npub fn f(n: Int) -> Int\n  errors Bad\n{\n  if n < 0 {\n    fail Bad.Low;\n  }\n  return 1;\n}\n";
+    let middle = "use low;\n\npub fn g(n: Int) -> Int\n  errors low.Bad\n{\n  return low.f(n)?;\n}\n";
+    let run = |name: &str, main: &str| only(name, &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", main)], "app/main.vet");
+    let main = "use ../lib/middle;\n\nfn h(n: Int) -> Int {\n  return middle.g(n)?;\n}\n";
+    let got = run("passed", main);
+    assert_eq!([&got[0], &got[3]], ["C005", "write `errors low.Bad` in the signature of `h`, or use `catch`, and add `use ../lib/low;` at the top of the file"], "{got:?}");
+    let right = main.replace("use ../lib/middle;\n", "use ../lib/middle;\nuse ../lib/low;\n").replace("-> Int {", "-> Int\n  errors low.Bad\n{");
+    accepted("passed-right", &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", &right)], "app/main.vet");
+    // The message of an example has the name for this file.
+    let other = right.replace("  errors low.Bad\n", "  errors low.Bad\n  example 1 == 2 fails low.Bad.Low\n").replace("example 1 == 2", "example one()") + "\nfn one() -> Int {\n  return 1;\n}\n";
+    let (out, _) = check("passed-example", &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", &other)], &["app/main.vet"]);
+    assert!(out.starts_with("error C005: this example expects `low.Bad.Low`, but no call in it declares `low.Bad`\n"), "{out}");
+}
+
 /// Bugs in another file than the start: quick builds take the line from a group of lines, and
 /// deep recursion takes the function from its name in C, which is the same in two files here.
 #[test]
@@ -622,6 +659,93 @@ fn native_reports_name_the_file() {
             assert!(err.contains(&format!("\n  at        lib/{file}.down, line 7: down(n - 1)\n")) && err.ends_with("  blame     down\n"), "{err}");
         }
     }
+}
+
+/// The real program with five files: a type, a generic function, an error, a constant and an
+/// enum of other files. Each input gives the same in the interpreter and in both native builds.
+#[test]
+fn the_ledger_works() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs/ledger");
+    let names = ["text/digits.vet", "money.vet", "entry.vet", "tables.vet", "main.vet"];
+    let texts: Vec<String> = names.iter().map(|n| std::fs::read_to_string(dir.join(n)).expect("readable")).collect();
+    let files: Vec<(&str, &str)> = names.iter().zip(&texts).map(|(n, t)| (*n, &t[..])).collect();
+    let dir = place("ledger", &files);
+    assert_eq!(end(&vet(&dir, &[&["fmt", "--check"], &names[..]].concat())), (String::new(), String::new(), 0));
+    let (out, err, code) = end(&vet(&dir, &["check", "main.vet"]));
+    assert!(code == 0 && err.is_empty() && out.starts_with("checked 17 functions in 5 files with ") && out.contains(" inputs: no problems"), "{out}");
+    for name in names {
+        let (out, _, code) = end(&vet(&dir, &["check", name]));
+        assert!(code == 0 && out.contains(" inputs: no problems"), "{name}: {out}");
+    }
+    let builds = [&["build", "main.vet", "-o", "ledger"][..], &["build", "--quick", "main.vet", "-o", "quick"]].map(|args| {
+        assert_eq!(end(&vet(&dir, args)), (String::new(), String::new(), 0));
+        dir.join(args[args.len() - 1])
+    });
+    let long: String = (0..2000).map(|i| format!("{} {}.{:02} name{}\n", if i % 3 == 0 { "+" } else { "-" }, i, i % 100, i % 40)).collect();
+    let a_text = |t: &str| Value::Text(Chars::new(t.to_string()), NOWHERE);
+    for (args, input, want, code) in [
+        (&[][..], "", "total 0.00\n", 0),
+        (&[], "+ 100 job\n- 12.50 food\n# June\n\n- 7.55 food", "job 100.00\nfood -20.05\ntotal 79.95\n", 0),
+        (&["-e"], "+ 1.05 é\n- 1.05 é\n- 0.07 a b\n", "a b -0.07\ntotal -0.07\n", 0),
+        (&["-x"], "", "", 1),
+        (&[], "+ 1 a\n+ 1.5 b\n", "", 1),
+        (&[], "+ 1000000000 a\n+ 0.01 b\n", "", 1),
+        (&[], "+ 1000000000 a\n+ 0.01 a\n", "", 1),
+        (&[], "+ 1 a\r\n+\n", "", 1),
+        (&[], "+ 1", "", 1),
+        (&[], "+ 1234567890123 a", "", 1),
+        (&[], "+  a", "", 1),
+        (&[], &long, "", -1),
+    ] {
+        let list = Value::List(Items::new(args.iter().map(|a| a_text(a)).collect()), NOWHERE);
+        let seen = interpreted(&dir, "main.vet", vec![list, a_text(input)]).expect("it finishes");
+        assert!(code < 0 || (&seen.0[..], seen.2) == (want, code), "{input}: {seen:?}");
+        assert_eq!(seen.1.is_empty(), seen.2 == 0, "{seen:?}");
+        for program in &builds {
+            assert_eq!(ends(program, args, input.as_bytes()), seen, "{} {args:?} {input}", program.display());
+        }
+    }
+}
+
+/// A part of a quick build has functions of one file, so a change in one file leaves the parts
+/// of all others as they are, also when lines and functions move.
+#[test]
+fn a_part_belongs_to_one_file() {
+    let many = |name: &str, first: &str| {
+        let own: String = (0..40).map(|i| format!("pub fn {name}{i}(n: Int) -> Int {{\n  return n % {};\n}}\n\n", i + 2)).collect();
+        format!("{first}pub fn {name}_all<T>(take item: T) -> List<T> {{\n  return list [take item];\n}}\n\nfn same(n: Int) -> Int {{\n  return n;\n}}\n\n{own}")
+    };
+    let main = |uses: &str| format!("{uses}\nfn same(n: Int) -> Int {{\n  return n;\n}}\n\npub fn main()\n  effects Console\n{{\n  print(aa.aa0(1) + bb.bb0(1) + len(aa.aa_all(1)) + len(bb.bb_all(1)) + same(1));\n}}\n");
+    let parts = |name: &str, a: &str| -> Vec<String> {
+        let (b, main) = (many("bb", ""), main("use lib/aa;\nuse lib/bb;\n"));
+        let dir = place(name, &[("lib/aa.vet", a), ("lib/bb.vet", &b), ("main.vet", &main)]);
+        let path = dir.join("main.vet").to_string_lossy().into_owned();
+        let (src, ast) = vet::files::load(&path, std::fs::read(&path).expect("readable"));
+        let p = vet::types::check_types(&ast.expect("it parses")).expect("it checks");
+        vet::parts::parts(&p, &src, 1).into_iter().map(|part| part.text).collect()
+    };
+    // The names of functions that a part defines.
+    let defines = |part: &String| -> Vec<String> {
+        let heads = part.lines().filter(|l| l.ends_with('{') && !l.starts_with(' ') && l.contains('('));
+        heads.filter_map(|l| l.split('(').next()?.split([' ', '*']).next_back().map(str::to_string)).filter(|n| n.starts_with(['v', 'w', 'g'])).collect()
+    };
+    let before = parts("parts", &many("aa", ""));
+    let mut seen = 0;
+    for part in &before {
+        let names = defines(part);
+        let files = ["_aa", "_bb"].iter().filter(|f| names.iter().any(|n| n.contains(*f))).count() + usize::from(names.iter().any(|n| n.starts_with("v_")));
+        assert!(files <= 1, "{names:?}");
+        seen += usize::from(files == 1);
+    }
+    assert!(seen >= 6, "only {seen} parts have functions");
+    // The same folder, because the names in C come from the path.
+    let after = parts("parts", &many("aa", "// A line.\npub fn aa_new(n: Int) -> Int {\n  return n;\n}\n\n").replace("n % 9;", "n % 900;"));
+    let is_same = |file: &str| {
+        let of = |all: &[String]| all.iter().filter(|part| defines(part).iter().any(|n| n.contains(file))).cloned().collect::<Vec<_>>();
+        of(&before) == of(&after)
+    };
+    assert!(is_same("_bb") && is_same("v_main"));
+    assert!(!is_same("_aa"));
 }
 
 // ---------------------------------------------------------------- `vet check` and places
@@ -684,6 +808,17 @@ fn a_used_file_has_the_same_report_alone() {
     let alone = end(&vet(&dir, &["check", "part.vet"])).0;
     let whole = end(&vet(&dir, &["check", "main.vet"])).0;
     assert!(alone.contains("part.find, line 5") && whole.starts_with(&alone), "{alone}\n{whole}");
+    // What this costs: the text of an example helps only the functions of its own file. No
+    // generated text has 37 bytes, so only an example near the function finds this bug.
+    let long = "abcdefghijklmnopqrstuvwxyz01234567890";
+    let bug = "pub fn pick(read t: Text, n: Int) -> Int {\n  if len(t) == 37 && n == 7 {\n    return 1 / (n - 7);\n  }\n  return 0;\n}\n";
+    let example = format!("fn use_it() -> Int\n  example use_it() == 0\n{{\n  return PICK(\"{long}\", 6);\n}}\n");
+    let one = format!("{bug}\n{}", example.replace("PICK", "pick"));
+    let main = format!("use part;\n\n{}", example.replace("PICK", "part.pick"));
+    let (out, code) = check("near", &[("t.vet", &one)], &["t.vet"]);
+    assert!(code == 1 && out.starts_with("error R002"), "{out}");
+    let (out, code) = check("far", &[("part.vet", bug), ("main.vet", &main)], &["main.vet"]);
+    assert!(code == 0 && out.contains(": no problems"), "{out}");
 }
 
 /// Each place has the file of the place: the one of the bug, and the one where the value was

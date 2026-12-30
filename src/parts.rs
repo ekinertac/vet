@@ -16,6 +16,8 @@
 //   `runtime/vet_rt.h`. The last part also has `main` and the table for R006.
 // - A part declares only what it uses: the types, down to their fields, and the functions.
 //   So a changed struct or signature changes exactly the parts that need the new one.
+// - A part holds functions of one file only, and the hash of a name includes the path of its
+//   file. So a change moves no part of another file, and two files can declare equal names.
 //
 // Constraints:
 // - What a part uses is read from its text, not collected by the emitter. A name that is

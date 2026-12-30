@@ -1,0 +1,80 @@
+// Amounts of money in cents, from and to a text such as `12.50`.
+// Used by: entry.vet and main.vet.
+// No amount and no sum is above MOST, so nothing here can overflow.
+use text/digits;
+
+pub const MOST = 100000000000;
+
+pub struct Money {
+  cents: Int,
+}
+
+pub error MoneyError {
+  NoAmount { text: Text },
+  TooMuch,
+}
+
+pub fn is_valid(money: Money) -> Bool {
+  return money.cents >= -MOST && money.cents <= MOST;
+}
+
+// `12`, `12.5` is wrong, `12.50` is right.
+pub fn parse(read text: Text) -> Money
+  errors MoneyError, digits.DigitError
+  ensures is_valid(result) && result.cents >= 0
+  example parse("12") == (Money { cents: 1200 })
+  example parse("12.05") == (Money { cents: 1205 })
+  example parse("1000000000.00") == (Money { cents: MOST })
+  example parse("1000000000.01") fails MoneyError.TooMuch
+  example parse("12.5") fails MoneyError.NoAmount
+  example parse(".50") fails digits.DigitError.Empty
+  example parse("1x") fails digits.DigitError.NoDigit
+{
+  let size = len(text);
+  var cents = 0;
+  if size >= 3 && byte_at(text, size - 3) == '.' {
+    cents = digits.parse(text[0..size - 3])? * 100 + digits.parse(text[size - 2..size])?;
+  } else {
+    if digits.has(text, '.') {
+      fail MoneyError.NoAmount { text: copy(text) };
+    }
+    cents = digits.parse(text)? * 100;
+  }
+  if cents > MOST {
+    fail MoneyError.TooMuch;
+  }
+  return Money { cents: cents };
+}
+
+pub fn add(a: Money, b: Money) -> Money
+  errors MoneyError
+  requires is_valid(a) && is_valid(b)
+  ensures is_valid(result) && result.cents - a.cents == b.cents
+  example add(Money { cents: MOST }, Money { cents: 1 }) fails MoneyError.TooMuch
+{
+  let sum = Money { cents: a.cents + b.cents };
+  if !is_valid(sum) {
+    fail MoneyError.TooMuch;
+  }
+  return sum;
+}
+
+pub fn show(money: Money) -> Text
+  requires is_valid(money)
+  example show(Money { cents: 1205 }) == "12.05"
+  example show(Money { cents: -7 }) == "-0.07"
+{
+  var out = "";
+  var cents = money.cents;
+  if cents < 0 {
+    append(edit out, "-");
+    cents = -cents;
+  }
+  append(edit out, to_text(cents / 100));
+  append(edit out, ".");
+  if cents % 100 < 10 {
+    append(edit out, "0");
+  }
+  append(edit out, to_text(cents % 100));
+  return out;
+}
