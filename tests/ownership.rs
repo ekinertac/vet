@@ -2612,11 +2612,12 @@ struct Forms {
     lists: bool,
     loops: bool,
     generics: bool,
+    runs: bool,
     /// Only in clauses, so it has no `Group`.
     olds: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true, generics: true, olds: true };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true, generics: true, runs: true, olds: true };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -2634,7 +2635,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS, LOOPS, GENERICS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS, LOOPS, GENERICS, RUNS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -2931,6 +2932,15 @@ const LOOPS: Group = Group {
         (BIGS, 4, 0, |w, _| w.slice(BIGS, false)),
         (PACKS, 4, 0, |w, _| w.slice(PACKS, false)),
     ],
+};
+
+/// Parts that a function changes, `swap`, `list [x; n]` and loops over arrays. An edited part
+/// points into the list, so each mistake writes to memory that has moved or ended.
+const RUNS: Group = Group {
+    is_on: |f| f.runs,
+    statements: &[(5, 0, Writer::change_run), (1, 0, Writer::break_run)],
+    gives: &[],
+    looks: &[],
 };
 
 /// Types with type parameters. The same declaration gives an owned and a plain type.
@@ -3958,9 +3968,46 @@ fn raise_all(n: Int) -> Int {
 }
 ";
 
+/// Functions with a run, for `change_run` and `break_run`. `Writer::call` does not know them,
+/// because it has no argument for a run, and so none of them may print.
+const CHANGED_TOOLS: &str = "\
+fn turn<T>(edit items: [T]) {
+  for i in 0..len(items) / 2 {
+    swap(edit items, i, len(items) - 1 - i);
+  }
+}
+fn shifted<T>(edit items: [T], take x: T) -> T {
+  let was = copy(items[0]);
+  for i in 1..len(items) {
+    swap(edit items, i - 1, i);
+  }
+  items[len(items) - 1] = take x;
+  return was;
+}
+fn stopped<T>(edit items: [T], n: Int) -> Int
+  errors E
+{
+  for i in 0..len(items) {
+    items[i] = copy(items[(i + n) % len(items)]);
+    turn(edit items[0..i + 1]);
+    if i == n % 4 {
+      fail E.Stop { at: i };
+    }
+  }
+  return len(items);
+}
+fn first_from<T>(edit items: [T], n: Int, read all: List<T>) -> Int {
+  items[0] = copy(all[len(all) - 1]);
+  return n + len(items);
+}
+fn both_runs<T>(edit a: [T], edit b: [T]) {
+  a[0] = copy(b[0]);
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}{GENERIC_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}{GENERIC_TOOLS}{CHANGED_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -4048,7 +4095,12 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 66] = [
+const SHAPES: [&str; 71] = [
+    "a part of a list that a function changes",
+    "a part of an array that a function changes",
+    "a `swap`",
+    "a list of one value many times",
+    "a loop over an array",
     "a function with `where`",
     "a plain old value",
     "an old value of what the function changes",
@@ -4289,7 +4341,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         };
         // `call_inside` prefers early functions. At the end, where the program has them, the
         // copies would be rare, and at the start they would be in most programs.
-        let (copies, declared): (Vec<&Func>, Vec<&Func>) = tools.funcs.iter().partition(|f| !f.type_args.is_empty());
+        let (copies, declared): (Vec<&Func>, Vec<&Func>) = tools.funcs.iter().filter(|f| f.params.iter().all(|p| p.hold != Hold::EditRun)).partition(|f| !f.type_args.is_empty());
         let copies: Vec<&Func> = copies.into_iter().filter(|f| f.type_args != [FLOAT]).collect();
         let types = |name: &str| copies.iter().filter(|f| f.name == name).map(|f| f.type_args.as_slice()).collect::<BTreeSet<&[TyId]>>();
         assert_eq!(types("traded"), [&[INT][..], &[TEXT], &[BIG], &[DUO]].into());
@@ -5419,6 +5471,110 @@ impl Writer {
             2 => format!("for z in take {x} {{\n{show}(z);\n}}\n"),
             3 => format!("print(show_{list}_and({x}[0..2], eat_{list}(take {x})));\n"),
             _ => format!("show_{list}({x}[0..eat_{list}(take {x})]);\n"),
+        };
+        self.broken.push(text.clone());
+        Some(text)
+    }
+
+    // ------------------------------------------------------------ runs
+
+    /// An array of two in a variable that can change now, or a new one, with the statement
+    /// that makes it. Then the type of the elements.
+    fn array_to_change(&mut self) -> (String, String, TyId) {
+        let fit = self.editable(NAMES, true);
+        if fit.is_empty() || self.one_in(3) {
+            self.names += 1;
+            let q = format!("x{}", self.names);
+            return (format!("var {q} = two_bigs({});\n", self.rng.below(50)), q, BIG);
+        }
+        let (i, steps) = self.pick(&fit);
+        (String::new(), format!("{}{steps}", self.vars[i].name), TEXT)
+    }
+
+    /// Changes of a list or an array in place, all accepted.
+    fn change_run(&mut self, _: u32) -> Option<String> {
+        self.names += 1;
+        let z = format!("x{}", self.names);
+        let number = self.rng.below(50);
+        if self.one_in(3) {
+            let (make, a, elem) = self.array_to_change();
+            let (_, new, show) = owned_type(elem);
+            let form = self.rng.below(5);
+            self.shapes.insert(match form {
+                0 | 1 => "a loop over an array",
+                2 => "a `swap`",
+                _ => "a part of an array that a function changes",
+            });
+            return Some(make + &match form {
+                0 => format!("for {z} in {a} {{\n{show}({z});\n}}\n"),
+                1 => format!("for {z} in {} {{\n{show}({z});\n}}\n", if elem == BIG { format!("two_bigs({number})") } else { format!("make_names({number})") }),
+                2 => format!("swap(edit {a}, 1, 0);\n{show}({a}[0]);\n"),
+                3 => format!("turn(edit {a});\n{show}(shifted(edit {a}[place({number})..2], {new}({number})));\n"),
+                _ => format!("print(stopped(edit {a}[0..2], {number}) catch {{\n_ => 7,\n}});\n{show}({a}[1]);\n"),
+            });
+        }
+        let (i, steps, ty) = self.list_to_change()?;
+        let (list, elem) = match ty {
+            WORDS => ("words", TEXT),
+            BIGS => ("bigs", BIG),
+            _ => ("packs", PACK),
+        };
+        let x = format!("{}{steps}", self.vars[i].name);
+        let (_, new, show) = owned_type(elem);
+        let form = self.rng.below(12);
+        self.shapes.insert(match form {
+            0..=2 => "a `swap`",
+            3 | 9.. => "a list of one value many times",
+            _ => "a part of a list that a function changes",
+        });
+        Some(match form {
+            0 => format!("swap(edit {x}, 0, len({x}) - 1);\n{show}({x}[0]);\n"),
+            // The whole list is found after the indexes.
+            1 => format!("swap(edit {x}, 1, reset_{list}(edit {x}));\n{show}({x}[1]);\n"),
+            2 => format!("swap(edit {x}[len({x}) - 2..len({x})], 1, 0);\n"),
+            3 | 9.. if ty == BIGS => format!("{x} = list [{x}[1]; len({x})];\n"),
+            3 | 9.. => format!("var {z} = list [make_big({number}); 3];\nswap(edit {z}, 0, 2);\nshow_bigs({z});\n"),
+            4 => format!("turn(edit {x});\n{show}({x}[0]);\n"),
+            5 => format!("{show}(shifted(edit {x}[len({x}) - 2..len({x})], {new}({number})));\n"),
+            6 if ty == BIGS => format!("print(first_from(edit {x}[0..1], {x}[0].a, make_bigs({number})));\n"),
+            6 => format!("print(first_from(edit {x}[0..1], len({x}), make_{list}({number})));\n"),
+            7 => format!("print(stopped(edit {x}, {number}) catch {{\n_ => 7,\n}});\npush(edit {x}, {new}({number}));\npop(edit {x});\n"),
+            _ => format!("turn(edit {x}[1..1]);\nprint(stopped(edit {x}[1..len({x})], {number}) catch {{\n_ => 7,\n}});\n"),
+        })
+    }
+
+    /// Always breaks O7 or O8: a list or an array moves, ends or changes while a run or a loop
+    /// points into it.
+    fn break_run(&mut self, _: u32) -> Option<String> {
+        if !self.one_in(4) {
+            return None;
+        }
+        let text = if self.one_in(4) {
+            let (make, a, elem) = self.array_to_change();
+            let (_, new, show) = owned_type(elem);
+            make + &match self.rng.below(3) {
+                0 => format!("for z in {a} {{\n{a}[1] = {new}(5);\n{show}(z);\n}}\n"),
+                1 => format!("for z in {a} {{\nswap(edit {a}, 0, 1);\n{show}(z);\n}}\n"),
+                _ => format!("both_runs(edit {a}[0..1], edit {a}[1..2]);\n"),
+            }
+        } else {
+            let (i, steps, ty) = self.list_to_change()?;
+            let x = format!("{}{steps}", self.vars[i].name);
+            let (list, elem) = match ty {
+                WORDS => ("words", TEXT),
+                BIGS => ("bigs", BIG),
+                _ => ("packs", PACK),
+            };
+            let show = owned_type(elem).2;
+            match self.rng.below(7) {
+                0 => format!("both_runs(edit {x}[0..1], edit {x}[1..2]);\n"),
+                1 => format!("turn(edit {x}[0..reset_{list}(edit {x}) + 2]);\n"),
+                2 => format!("print(first_from(edit {x}[0..1], 1, {x}));\n"),
+                3 => format!("print(first_from(edit {x}[0..1], reset_{list}(edit {x}), make_{list}(3)));\n"),
+                4 => format!("swap(edit {x}[0..2], 1, reset_{list}(edit {x}));\n"),
+                5 => format!("for z in {x} {{\nturn(edit {x}[0..2]);\n{show}(z);\n}}\n"),
+                _ => format!("both_runs(edit {x}, edit {x});\n"),
+            }
         };
         self.broken.push(text.clone());
         Some(text)
