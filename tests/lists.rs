@@ -3626,29 +3626,34 @@ fn list_too_large_is_r008() {
     .expect("a thread");
 }
 
-/// A list that shares its elements with a copy gets its own ones, once, before a change
-/// through a run. An edited part costs the same for each length.
+/// `vet check` keeps the inputs for its report, so the list of a function shares its elements
+/// with one of them. It gets its own ones, once, before a change through a run, and the input
+/// stays the same. An edited part costs the same for each length.
 #[test]
 fn an_edited_part_costs_steps() {
-    let steps = |body: &str| {
+    let steps = |body: &str, is_shared: bool| {
         let src = Source::new("t.vet", &format!("{TOOLS}{RUNS}{VIEWS}{LISTS}fn f(edit xs: List<Int>, edit a: [Int; 1000]) -> Int {{\n{body}\n  return 1;\n}}\nfn main() {{\n}}\n"));
         on_big_stack(move || {
             let p = program(&src);
             let number = |n: i64| Value::Int(n, NOWHERE);
             let args = vec![Value::List(Items::new((0..100_000).map(number).collect()), NOWHERE), Value::Array((0..1000).map(number).collect())];
-            call_counted(&p, index_of(&p, "f"), args, &Limits { steps: 10_000_000, depth: 10 }, &mut String::new()).steps as i64
+            let input = if is_shared { args.clone() } else { vec![] };
+            let steps = call_counted(&p, index_of(&p, "f"), args, &Limits { steps: 10_000_000, depth: 10 }, &mut String::new()).steps as i64;
+            if let Some(Value::List(items, _)) = input.first() {
+                assert!(items.as_slice().iter().enumerate().all(|(i, x)| matches!(x, Value::Int(n, _) if *n == i as i64)), "the input changed");
+            }
+            steps
         })
         .expect("a thread")
     };
-    let shared = "  var ys = copy(xs);\n";
     let copies = 100_000 / 16;
     for change in ["fill(edit xs[5..7], 1);", "fill(edit xs[5..5], 1);", "swap(edit xs, 1, 99999);", "swap(edit xs[3..9], 1, 1);", "sort(edit xs[10..11]);", "fill(edit a[5..7], 1);", "swap(edit a, 1, 999);"] {
-        assert!(steps(&format!("  {change}")) < 60, "{change}: {}", steps(&format!("  {change}")));
-        assert!(steps(&format!("  {change}\n  push(edit xs, 1);\n  {change}")) < 120, "{change}");
+        assert!(steps(&format!("  {change}"), false) < 60, "{change}: {}", steps(&format!("  {change}"), false));
+        assert!(steps(&format!("  {change}\n  push(edit xs, 1);\n  {change}"), false) < 120, "{change}");
     }
-    for change in ["fill(edit xs[5..7], 1);", "swap(edit xs, 1, 99999);"] {
-        let once = steps(&format!("{shared}  {change}"));
-        let again = steps(&format!("{shared}  {change}\n  {change}"));
+    for change in ["fill(edit xs[5..7], 1);", "fill(edit xs[5..5], 1);", "swap(edit xs, 1, 99999);", "swap(edit xs, 1, 1);"] {
+        let once = steps(&format!("  {change}"), true);
+        let again = steps(&format!("  {change}\n  {change}"), true);
         assert!((copies..copies + 100).contains(&once), "{change}: {once}");
         assert!(again - once < 60, "{change}: {once} and {again}");
     }

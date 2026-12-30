@@ -5537,7 +5537,8 @@ impl Writer {
             4 => format!("turn(edit {x});\n{show}({x}[0]);\n"),
             5 => format!("{show}(shifted(edit {x}[len({x}) - 2..len({x})], {new}({number})));\n"),
             6 if ty == BIGS => format!("print(first_from(edit {x}[0..1], {x}[0].a, make_bigs({number})));\n"),
-            6 => format!("print(first_from(edit {x}[0..1], len({x}), make_{list}({number})));\n"),
+            // The nested call gives the list other memory before the run points into it.
+            6 => format!("print(first_from(edit {x}, reset_{list}(edit {x}), make_{list}({number})));\n"),
             7 => format!("print(stopped(edit {x}, {number}) catch {{\n_ => 7,\n}});\npush(edit {x}, {new}({number}));\npop(edit {x});\n"),
             _ => format!("turn(edit {x}[1..1]);\nprint(stopped(edit {x}[1..len({x})], {number}) catch {{\n_ => 7,\n}});\n"),
         })
