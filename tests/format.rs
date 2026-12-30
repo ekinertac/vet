@@ -338,6 +338,19 @@ fn generic_functions_parse_and_format() {
     assert_eq!(fmt_checked("fn f<A, // first\n B>() // last\n errors E { }"), "// first\nfn f<A, B>() // last\n  errors E\n{}\n");
 }
 
+/// One line, indented as the other clauses, and the `{` stands alone.
+#[test]
+fn where_is_canonical() {
+    let text = "fn first<K, V>(read all: List<Pair<K, V>>, read key: K) -> Int\n  where K: Equal\n{\n  return 1;\n}\n\nfn last<K, V>(read key: K, read value: V)\n  where V: Order, K: Equal\n  requires key == key\n{}\n";
+    assert_eq!(fmt_checked(text), text);
+    assert_eq!(fmt_checked("fn f<A,B>(read a:A,read b:B)where A:Order,B :Equal requires a<a{}"), "fn f<A, B>(read a: A, read b: B)\n  where A: Order, B: Equal\n  requires a < a\n{}\n");
+    // Comments go the way of those in another clause.
+    assert_eq!(
+        fmt_checked("fn f<A, B>(read a: A, read b: B) // header\n  // above\n  where // inside\n    A: Order, // first\n    B: Equal // last\n  // below\n{ }"),
+        "fn f<A, B>(read a: A, read b: B) // header\n  // above\n  // inside\n  // first\n  where A: Order, B: Equal // last\n  // below\n{}\n"
+    );
+}
+
 /// One more token at every place, or one token instead of another. Most results do not
 /// parse. The others are forms that nobody wrote down here: each must keep its meaning
 /// in the formatter, and the type checker must not panic.

@@ -468,6 +468,22 @@ impl<'a> Fmt<'a> {
     fn clause(&mut self, c: &Clause, limit: u32) {
         let span = c.span();
         let (prefix, expr, suffix) = match c {
+            Clause::Where { bounds, .. } => {
+                let mut line = pad(2);
+                line.push_str("where ");
+                for (i, (name, ability)) in bounds.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    line.push_str(&name.name);
+                    line.push_str(": ");
+                    line.push_str(&ability.name);
+                }
+                self.lead(2, span.start, &[(span.start, span.end)], &[]);
+                self.put(line, span.start, span.end);
+                self.trailing(span.end, limit);
+                return;
+            }
             Clause::Effects { names, .. } | Clause::Errors { names, .. } => {
                 let kw = if matches!(c, Clause::Effects { .. }) { "effects" } else { "errors" };
                 let list: Vec<&str> = names.iter().map(|n| n.name.as_str()).collect();

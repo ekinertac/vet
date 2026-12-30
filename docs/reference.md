@@ -225,12 +225,6 @@ pub fn main()
 ## Functions with type parameters
 
 ```vet
-fn exchange<T>(edit a: T, edit b: T) {
-  let kept = take a;
-  a = take b;
-  b = take kept;
-}
-
 fn first_or<T>(read items: List<T>, take other: T) -> T
   example first_or(list [4, 5], 0) == 4
   example first_or(list<Text> [], "none") == "none"
@@ -241,18 +235,26 @@ fn first_or<T>(read items: List<T>, take other: T) -> T
   return copy(items[0]);
 }
 
-fn reversed<T>(read items: List<T>) -> List<T> {
+fn sorted<T>(read items: List<T>) -> List<T>
+  where T: Order
+  example sorted(list [3, 1, 2]) == list [1, 2, 3]
+{
   var out = list<T> [];
-  for i in 0..len(items) {
-    push(edit out, copy(items[len(items) - 1 - i]));
+  for item in items {
+    var i = len(out);
+    while i > 0 && item < out[i - 1] {
+      i = i - 1;
+    }
+    insert(edit out, i, copy(item));
   }
   return out;
 }
 ```
 
-- A call names no types: `first_or(words, "none")`. The arguments give them, from left to right, so a parameter must use each type parameter.
-- In the body, `T` is always owned, also when each caller gives an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
-- The body can move, copy and drop a `T`, but not compare or print it. Let the caller do that, or write the function for one type.
+- A call names no types: `first_or(words, "none")`. The arguments give them, so a parameter must use each type parameter.
+- In the body, `T` is always owned, also for an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
+- The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`. There are no other abilities.
+- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
 - An `example` uses real types. The generated inputs of `vet check` have `Int` for each type parameter.
 
 ## Expressions
@@ -260,7 +262,7 @@ fn reversed<T>(read items: List<T>) -> List<T> {
 From weak to strong: `||`, `&&`, comparisons, `+ -`, `* / %`, unary `- !`, then calls, `[i]`, `.field`, `?` and `catch`.
 
 - Both sides of an operator have the same type: write `to_float(count) * 1.5`.
-- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int` and `Float`. Comparisons do not chain: `0 <= i && i < n`.
+- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true, so no sort can place it. Comparisons do not chain: `0 <= i && i < n`.
 - `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right, and each value is read when its turn comes. An assignment checks the index of its target before it calculates the value.
 - `Int` overflow, `Int` division by zero and a bad index stop the program. `1.0 / 0.0` is `inf`.
@@ -323,6 +325,7 @@ Clauses come after the result type, in this order:
 
 | Clause | Meaning |
 | --- | --- |
+| `where T: Order` | What a type parameter can do |
 | `effects Console` | It prints, maybe through a call. |
 | `errors A, B` | It can fail with these errors. |
 | `requires condition` | True before each call. The caller makes sure of it. |
@@ -421,6 +424,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
 | C018 | A value is taken or edited while something else uses it |
 | C019 | The type of a value such as `Option.None` or `list []` is not known, or no field or parameter uses a type parameter |
+| C020 | A type has no `Equal` or `Order` |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |

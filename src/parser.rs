@@ -9,6 +9,7 @@
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
 //   the first two tokens of a parameter, of an argument (`edit`) or of a value (`take`).
+//   `where` is a name too, and starts a clause only where a clause can start.
 // - `Name <` starts types only if the matching `>` stands before a `.` or a `{`, which can
 //   follow no comparison. Before a `(` it is C001 if the names between can only be types. Everything else is a
 //   comparison, so no program without types changes its meaning.
@@ -31,6 +32,9 @@
 // - A bad character ends the tokens. The errors before it are reported too, but not
 //   an error that depends on what follows (`looked_past_end`). So a look at a token
 //   goes through `peek_at`.
+// - The names in a `where` are checked in `copies.rs`, so the body still gets its reports.
+//   Only a form that is no name, such as `Ord + Clone`, is C001 here. Both use `ability`
+//   and `right_where`.
 // - Forms of other languages for a value that can be missing (`if let`, `T?`,
 //   `Some(x) =>`) are refused here, because they are no Vet syntax. A call such as
 //   `Some(x)` or `o.unwrap()` parses or is C001 as any other call, and `types.rs`
@@ -69,6 +73,120 @@ pub(crate) fn foreign_generic(name: &str) -> Option<&'static str> {
         "Optional" | "Maybe" | "Nullable" => Some("Option"),
         "Vec" | "Vector" | "ArrayList" | "Array" => Some("List"),
         _ => None,
+    }
+}
+
+/// What `where` promises about a type. Each one also gives those before it.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub(crate) enum Ability {
+    /// Move, copy and drop, as each type.
+    Nothing,
+    Equal,
+    Order,
+}
+
+impl Ability {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Ability::Nothing => "",
+            Ability::Equal => "Equal",
+            Ability::Order => "Order",
+        }
+    }
+}
+
+/// The ability that a writer means with this name, also from Rust, Go, Java, C# and Swift.
+/// `None` for a name that nobody knows. A `Hash` of Rust says nothing about `==`.
+pub(crate) fn ability(name: &str) -> Option<Ability> {
+    match name {
+        "Equal" | "Eq" | "PartialEq" | "Equatable" | "Hashable" | "IEquatable" | "comparable" => Some(Ability::Equal),
+        "Order" | "Ord" | "PartialOrd" | "Ordered" | "Comparable" | "IComparable" => Some(Ability::Order),
+        "Copy" | "Clone" | "Cloneable" | "Sized" | "Send" | "Sync" | "Default" | "Hash" | "Debug" | "Display" | "any" | "Any" => Some(Ability::Nothing),
+        _ => None,
+    }
+}
+
+/// The whole `where` for these type parameters, each once with its strongest ability.
+/// Empty if none has one.
+pub(crate) fn where_line(bounds: &[(String, Ability)]) -> String {
+    let mut out: Vec<(&str, Ability)> = vec![];
+    for (name, ability) in bounds.iter().filter(|(_, ability)| *ability != Ability::Nothing) {
+        match out.iter_mut().find(|(other, _)| other == name) {
+            Some((_, known)) if *known < *ability => *known = *ability,
+            Some(_) => {}
+            None => out.push((name, *ability)),
+        }
+    }
+    let out: Vec<String> = out.into_iter().map(|(name, ability)| format!("{name}: {}", ability.word())).collect();
+    if out.is_empty() { String::new() } else { format!("where {}", out.join(", ")) }
+}
+
+/// The fix for the wrong `where` with the text `old`. `None` for bounds that nobody knows.
+pub(crate) fn right_where(old: &str, bounds: Option<&[(String, Ability)]>) -> String {
+    let Some(bounds) = bounds else {
+        return "the abilities are `Equal` for `==`, and `Order` for `==` and `<`: write one of them, such as `where T: Order`".to_string();
+    };
+    match where_line(bounds) {
+        line if !line.is_empty() => format!("write `{line}`"),
+        _ if old.contains("Display") || old.contains("Debug") => format!("remove `{old}`, and let the caller make the text of a `T`"),
+        _ => format!("remove `{old}`"),
+    }
+}
+
+/// The parts between the commas outside all brackets.
+fn split_at_commas(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut out = vec![];
+    let mut rest = tokens;
+    while let Some(end) = find_in_types(rest, &T::Comma) {
+        out.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    out.push(rest);
+    out
+}
+
+/// The first place of a token outside all brackets, where `<` and `>` are brackets too.
+fn find_in_types(tokens: &[Token], wanted: &T) -> Option<usize> {
+    let mut open = 0;
+    for (n, t) in tokens.iter().enumerate() {
+        if open == 0 && t.kind == *wanted {
+            return Some(n);
+        }
+        match t.kind {
+            T::Lt | T::LParen | T::LBracket => open += 1,
+            T::Gt | T::RParen | T::RBracket => open -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether this token follows a complete `where`.
+fn ends_where(t: &T) -> bool {
+    matches!(t, T::LBrace | T::Effects | T::Errors | T::Requires | T::Ensures | T::Example | T::Debug) || matches!(t, T::Ident(word) if word == "where")
+}
+
+/// The ability in `Ord + Clone`,`Comparable<T>` or `cmp.Ordered`: the strongest one.
+fn ability_in(tokens: &[Token]) -> Option<Ability> {
+    let mut best = Ability::Nothing;
+    let mut rest = tokens;
+    loop {
+        let end = find_in_types(rest, &T::Plus).unwrap_or(rest.len());
+        // The types behind the name say nothing that Vet needs.
+        let path = &rest[..find_in_types(&rest[..end], &T::Lt).unwrap_or(end)];
+        let is_name = |t: &Token| matches!(t.kind, T::Ident(_));
+        if path.iter().any(|t| !is_name(t) && !matches!(t.kind, T::Dot | T::Colon)) || path.windows(2).any(|t| is_name(&t[0]) && is_name(&t[1])) {
+            return None;
+        }
+        let T::Ident(name) = &path.last()?.kind else { return None };
+        let found = ability(name)?;
+        if found > best {
+            best = found;
+        }
+        if end == rest.len() {
+            return Some(best);
+        }
+        rest = &rest[end + 1..];
     }
 }
 
@@ -722,7 +840,7 @@ impl<'a> Parser<'a> {
             Some(T::Struct) => {
                 self.pos += 1;
                 let name = self.ident()?;
-                let type_params = self.type_params()?;
+                let type_params = self.type_params(false)?;
                 self.expect(&T::LBrace)?;
                 let fields = self.delimited(&T::RBrace, |p| p.field_decl())?;
                 if fields.is_empty() {
@@ -739,7 +857,7 @@ impl<'a> Parser<'a> {
                     let fix = if types.is_empty() { None } else { Some(format!("remove `{types}`, and give each field a type such as `Int` or `Text`")) };
                     return Err(c001("an `error` has no type parameters".to_string(), self.here(), fix));
                 }
-                let type_params = self.type_params()?;
+                let type_params = self.type_params(false)?;
                 self.expect(&T::LBrace)?;
                 let variants = self.delimited(&T::RBrace, |p| p.variant_decl())?;
                 if variants.is_empty() {
@@ -774,14 +892,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `<A, B>` after the name of a struct, an enum or a function, or nothing.
-    fn type_params(&mut self) -> R<Vec<Ident>> {
+    /// `<A, B>` after the name of a struct, an enum or a function, or nothing. Only a
+    /// function can have a `where`.
+    fn type_params(&mut self, is_fn: bool) -> R<Vec<Ident>> {
         let start = self.pos;
         let mut out = Vec::new();
         // `[T]`, and `[K comparable, V any]` of Go.
         if self.at(&T::LBracket) {
-            if let Some(names) = self.names_of_params(start) {
-                let fix = format!("write `<{}>`", names.join(", "));
+            if let Some(fix) = self.only_names(start, is_fn) {
                 return Err(c001("type parameters stand between `<` and `>`".to_string(), self.here(), Some(fix)));
             }
         }
@@ -795,33 +913,112 @@ impl<'a> Parser<'a> {
                 out.push(self.ident()?);
                 // `<T: Ord>`, `<T = Int>`, `<T extends Foo>` and `<typename T>`.
                 if matches!(self.peek(), Some(T::Colon | T::Eq | T::Ident(_))) {
-                    let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
-                    return Err(c001("a type parameter is only a name".to_string(), self.here(), fix));
+                    return Err(c001("a type parameter is only a name".to_string(), self.here(), self.only_names(start, is_fn)));
                 }
                 let comma = self.here();
                 if !self.eat(&T::Comma) {
                     break;
                 }
                 if self.at(&T::Gt) {
-                    let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
-                    return Err(c001("no `,` stands before the `>` of type parameters".to_string(), comma, fix));
+                    return Err(c001("no `,` stands before the `>` of type parameters".to_string(), comma, self.only_names(start, is_fn)));
                 }
             }
             self.expect(&T::Gt)?;
         }
-        self.no_where()?;
+        if self.at_word("where") {
+            if is_fn {
+                return Err(self.where_is_early());
+            }
+            let conditions = one_line(self.text_of(self.up_to_block(0)));
+            let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
+            return Err(c001("only a function has `where`".to_string(), self.here(), fix));
+        }
         Ok(out)
     }
 
-    /// `where T: Ord` of Rust, in front of the `{` or of a clause.
-    fn no_where(&self) -> R<()> {
-        if !self.at_word("where") {
-            return Ok(());
+    fn where_is_early(&self) -> Box<Report> {
+        let fix = "write `where` after the `)` and the result type, before the other clauses";
+        c001("`where` stands after the result type".to_string(), self.here(), Some(fix.to_string()))
+    }
+
+    /// How to write the type parameters whose first bracket is the token `open`, without
+    /// what stands behind a name. For a function, also the `where` with the same meaning.
+    fn only_names(&self, open: usize, is_fn: bool) -> Option<String> {
+        let names = self.names_of_params(open)?;
+        let mut fix = format!("write `<{}>`", names.join(", "));
+        let inside = &self.toks[open + 1..];
+        let close = if self.toks[open].kind == T::Lt { T::Gt } else { T::RBracket };
+        let inside = &inside[..find_in_types(inside, &close).unwrap_or(0)];
+        let mut bounds = vec![];
+        for (name, part) in names.iter().zip(split_at_commas(inside)) {
+            // `T: Ord`, `T extends Ord` and `T Ord`.
+            let ability = match part {
+                [_, colon, rest @ ..] if colon.kind == T::Colon || matches!(&colon.kind, T::Ident(n) if n == "extends") => ability_in(rest),
+                [_, rest @ ..] => ability_in(rest),
+                [] => None,
+            };
+            bounds.push((name.to_string(), ability.unwrap_or(Ability::Nothing)));
         }
-        let is_clause = |t: &Token| matches!(t.kind, T::Effects | T::Errors | T::Requires | T::Ensures | T::Example | T::Debug);
-        let conditions = one_line(self.text_of(self.up_to_block(0).split(is_clause).next().unwrap_or(&[])));
-        let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
-        Err(c001("Vet has no `where`".to_string(), self.here(), fix))
+        let line = where_line(&bounds);
+        if is_fn && !line.is_empty() {
+            fix.push_str(&format!(", and add `{line}` to the signature, before its other clauses"));
+        }
+        Some(fix)
+    }
+
+    /// `T: Equal, K: Order`, behind the `where` that is the token `start`.
+    fn bounds(&mut self, start: usize) -> R<Vec<(Ident, Ident)>> {
+        let form = |mut r: Box<Report>| {
+            r.fix = Some("write the name of a type parameter, `:` and its ability, as in `where T: Order`".to_string());
+            r
+        };
+        let mut out = vec![];
+        loop {
+            let name = self.ident().map_err(form)?;
+            self.expect(&T::Colon).map_err(form)?;
+            let ability = self.ident().map_err(form)?;
+            match self.peek() {
+                Some(T::Comma) => {}
+                Some(t) if ends_where(t) => {}
+                Some(T::Ident(_)) | None => return Err(self.expected("`,`, a clause or `{`")),
+                Some(T::Arrow) => return Err(self.where_is_early()),
+                Some(T::Plus) => return Err(c001("a type parameter has one ability".to_string(), self.here(), Some(self.meant_where(start)))),
+                _ => return Err(c001("an ability is only a name".to_string(), self.here(), Some(self.meant_where(start)))),
+            }
+            out.push((name, ability));
+            let comma = self.here();
+            if !self.eat(&T::Comma) {
+                return Ok(out);
+            }
+            if self.peek().is_some_and(ends_where) {
+                return Err(c001("no `,` stands at the end of `where`".to_string(), comma, Some(self.meant_where(start))));
+            }
+        }
+    }
+
+    /// The fix for the wrong `where` that is the token `start`: the whole line as Vet writes
+    /// it.
+    fn meant_where(&self, start: usize) -> String {
+        let inside = &self.toks[start + 1..];
+        let end = inside.iter().position(|t| ends_where(&t.kind));
+        if end.is_none() {
+            self.looked_past_end.set(true);
+        }
+        let all = &self.toks[start..=start + end.unwrap_or(inside.len())];
+        let mut parts = split_at_commas(&all[1..]);
+        if parts.last().is_some_and(|part| part.is_empty()) {
+            parts.pop();
+        }
+        let mut bounds = vec![];
+        for part in parts {
+            let found = match part {
+                [name, colon, rest @ ..] if colon.kind == T::Colon => ability_in(rest).map(|ability| (self.text(name.span).to_string(), ability)),
+                _ => None,
+            };
+            let Some(found) = found else { return right_where("", None) };
+            bounds.push(found);
+        }
+        right_where(&one_line(self.text_of(all)), Some(&bounds))
     }
 
     /// The names in `<T: Copy, U = Int>` or `[T any]`, whose first bracket is the token
@@ -880,7 +1077,7 @@ impl<'a> Parser<'a> {
         let is_pub = self.eat(&T::Pub);
         self.expect(&T::Fn)?;
         let name = self.ident()?;
-        let type_params = self.type_params()?;
+        let type_params = self.type_params(true)?;
         let header = self.params_and_result();
         // `main` has only one form, so the report shows it and not a step on the way to it.
         let (params, ret) = header.map_err(|mut r| {
@@ -925,24 +1122,25 @@ impl<'a> Parser<'a> {
     }
 
     fn clauses(&mut self) -> R<Vec<Clause>> {
-        const ORDER: &str = "effects, errors, requires, ensures, example";
+        const ORDER: &str = "where, effects, errors, requires, ensures, example";
         let mut out = Vec::new();
         let mut last: Option<(u8, &str)> = None;
         loop {
-            self.no_where()?;
+            let first = self.pos;
             let cstart = self.start();
             let kw_span = self.here();
             let debug = self.eat(&T::Debug);
             let (rank, name) = match self.peek() {
-                Some(T::Effects) => (0u8, "effects"),
-                Some(T::Errors) => (1, "errors"),
-                Some(T::Requires) => (2, "requires"),
-                Some(T::Ensures) => (3, "ensures"),
-                Some(T::Example) => (4, "example"),
+                Some(T::Ident(word)) if !debug && word == "where" => (0u8, "where"),
+                Some(T::Effects) => (1, "effects"),
+                Some(T::Errors) => (2, "errors"),
+                Some(T::Requires) => (3, "requires"),
+                Some(T::Ensures) => (4, "ensures"),
+                Some(T::Example) => (5, "example"),
                 _ if debug => return Err(self.expected("`requires` or `ensures` after `debug`")),
                 _ => break,
             };
-            if debug && !(rank == 2 || rank == 3) {
+            if debug && !(rank == 3 || rank == 4) {
                 return Err(c001("only `requires` and `ensures` can be marked `debug`".to_string(), kw_span, None));
             }
             if let Some((l, lname)) = last {
@@ -953,7 +1151,7 @@ impl<'a> Parser<'a> {
                         kw_span,
                         Some(format!("write the clauses in this order: {ORDER}")),
                     ));
-                } else if rank == l && rank < 2 {
+                } else if rank == l && rank < 3 {
                     self.reports.push(*report(
                         "C014",
                         format!("`{name}` appears twice"),
@@ -967,19 +1165,23 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let clause = match rank {
-                0 | 1 => {
-                    let place = if rank == 0 { NamePlace::Effects } else { NamePlace::Errors };
+                0 => {
+                    let bounds = self.bounds(first)?;
+                    Clause::Where { bounds, span: self.span_from(cstart) }
+                }
+                1 | 2 => {
+                    let place = if rank == 1 { NamePlace::Effects } else { NamePlace::Errors };
                     let mut names = vec![self.ident_at(place)?];
                     while self.eat(&T::Comma) {
                         names.push(self.ident_at(place)?);
                     }
                     let span = self.span_from(cstart);
-                    if rank == 0 { Clause::Effects { names, span } } else { Clause::Errors { names, span } }
+                    if rank == 1 { Clause::Effects { names, span } } else { Clause::Errors { names, span } }
                 }
-                2 | 3 => {
+                3 | 4 => {
                     let expr = self.header_expr()?;
                     let span = self.span_from(cstart);
-                    if rank == 2 { Clause::Requires { debug, expr, span } } else { Clause::Ensures { debug, expr, span } }
+                    if rank == 3 { Clause::Requires { debug, expr, span } } else { Clause::Ensures { debug, expr, span } }
                 }
                 _ => {
                     self.in_example = true;
@@ -2707,6 +2909,10 @@ pub fn dump(ast: &Ast) -> String {
                 out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name.clone() + &type_params_str(&f.type_params)));
                 for c in &f.clauses {
                     let line = match c {
+                        Clause::Where { bounds, .. } => {
+                            let bounds: Vec<String> = bounds.iter().map(|(name, ability)| format!("{}: {}", name.name, ability.name)).collect();
+                            format!("(where {})", bounds.join(", "))
+                        }
                         Clause::Effects { names: n, .. } => format!("(effects {})", names(n)),
                         Clause::Errors { names: n, .. } => format!("(errors {})", names(n)),
                         Clause::Requires { debug, expr, .. } => {

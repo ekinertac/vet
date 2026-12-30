@@ -169,6 +169,9 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub enum Clause {
+    /// The type parameters of the function and their abilities, at least one: `T` and
+    /// `Order`. Both are only names here, and `copies.rs` checks them.
+    Where { bounds: Vec<(Ident, Ident)>, span: Span },
     Effects { names: Vec<Ident>, span: Span },
     Errors { names: Vec<Ident>, span: Span },
     Requires { debug: bool, expr: ExprId, span: Span },
@@ -179,8 +182,9 @@ pub enum Clause {
 impl Clause {
     pub fn span(&self) -> Span {
         match self {
-            Clause::Effects { span, .. }
-            | Clause::Errors { span, .. }
+            Clause::Where { span, .. }
+            | Clause::Effects { span, .. }
+            |Clause::Errors { span, .. }
             | Clause::Requires { span, .. }
             | Clause::Ensures { span, .. }
             | Clause::Example { span, .. } => *span,

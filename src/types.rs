@@ -1,8 +1,8 @@
 // Type checker: resolves every name and type of a syntax tree and builds the
 // typed tree of `typed.rs`. Reports C002, C003, C009, C010, C012, C013, C015, C019,
-// C021 for a parameter with a wrong or missing mode, and C001 for the two
-// syntax rules that need context (`break` outside a loop, empty braces on a plain variant)
-// and for the function `swap`, whose name is reserved for a later version.
+// C020 (in `copies.rs`), C021 for a parameter with a wrong or missing mode, and C001 for
+// the two syntax rules that need context (`break` outside a loop, empty braces on a plain
+// variant) and for the function `swap`, whose name is reserved for a later version.
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
@@ -1019,6 +1019,7 @@ impl<'a> Checker<'a> {
         for (number, f) in decls.enumerate() {
             self.func_name = Some(f.name.name.clone());
             self.read_params_of_function(number as u32, f);
+            self.read_where(number as u32, f);
             let is_main = f.name.name == "main";
             let mut params = vec![];
             for (n, p) in f.params.iter().enumerate() {
@@ -1332,11 +1333,12 @@ impl<'a> Checker<'a> {
                     self.type_params = types;
                     self.p.funcs[i].examples.push(example);
                 }
-                Clause::Effects { .. } | Clause::Errors { .. } => {}
+                Clause::Where { .. } | Clause::Effects { .. } | Clause::Errors { .. } => {}
             }
         }
         self.part = Part::Body;
         let body = self.block(&f.body);
+        self.report_lacks(f);
         self.p.funcs[i].body = body;
         self.p.funcs[i].locals = std::mem::take(&mut self.locals);
         if self.copies_of_functions.is_second_round {
@@ -3118,16 +3120,15 @@ impl<'a> Checker<'a> {
         }
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-        for ty in [lt, rt] {
-            if let (true, Some(param)) = (compares, self.type_param_in(ty)) {
-                let fix = match (self.is_none(lhs), self.is_none(rhs)) {
-                    (true, false) if equality => format!("write `{}`", self.none_or_not(rhs, op == BinOp::Eq)),
-                    (false, true) if equality => format!("write `{}`", self.none_or_not(lhs, op == BinOp::Eq)),
-                    _ => format!("`{param}` can be any type: let the caller compare and pass the result as a `Bool`, or write the function for one type"),
-                };
-                self.report("C003", format!("`{}` does not work on `{}`", op.symbol(), self.p.type_name(ty)), at, Some(fix));
-                return self.add(kind, UNKNOWN, at);
-            }
+        let is_param = |ty: TyId| matches!(self.p.types.get(ty as usize), Some(Ty::Param(_)));
+        let (is_left_param, is_right_param) = (is_param(lt), is_param(rt));
+        if compares && lt == rt && lt != UNKNOWN && (equality || is_left_param) {
+            let is_none = match (self.is_none(lhs), self.is_none(rhs)) {
+                (true, false) => Some(self.none_or_not(rhs, op == BinOp::Eq)),
+                (false, true) => Some(self.none_or_not(lhs, op == BinOp::Eq)),
+                _ => None,
+            };
+            self.need_for_operator(op, lt, at, is_none);
         }
         for (byte, other) in [(lhs, rhs), (rhs, lhs)] {
             if let (true, ExprKind::Char(c)) = (compares, &self.ast.exprs[other as usize].kind) {
@@ -3141,6 +3142,10 @@ impl<'a> Checker<'a> {
                 _ if equality && self.inside_option(rt) == Some(lt) => Some(self.wrapped(lhs, lt, true)),
                 _ if self.inside_option(lt) == Some(rt) => Some(self.unwrapped(lhs, rt)),
                 _ if self.inside_option(rt) == Some(lt) => Some(self.unwrapped(rhs, lt)),
+                _ if compares && (is_left_param || is_right_param) => {
+                    let param = self.p.type_name(if is_left_param { lt } else { rt });
+                    Some(format!("`{param}` can be any type: compare with another `{param}`, such as a parameter `read other: {param}`"))
+                }
                 // `%` works only on `Int`, so here the `Float` side changes.
                 (INT, _) if op == BinOp::Rem => self.convert(rhs, rt, INT),
                 (_, INT) if op == BinOp::Rem => self.convert(lhs, lt, INT),
@@ -3156,7 +3161,11 @@ impl<'a> Checker<'a> {
             ty = UNKNOWN;
         } else if ty != UNKNOWN && !equality {
             // `%` on `Float` is refused: no decision gives it a meaning.
-            let (fits, on) = if op == BinOp::Rem { (ty == INT, "`Int`") } else { (ty == INT || ty == FLOAT, "`Int` and `Float`") };
+            let (fits, on) = match op {
+                BinOp::Rem => (ty == INT, "`Int`"),
+                _ if compares => (matches!(ty, INT | FLOAT | TEXT) || is_left_param || is_right_param, "`Int`, `Float` and `Text`"),
+                _ => (ty == INT || ty == FLOAT, "`Int` and `Float`"),
+            };
             if !fits {
                 let fix = self.inside_option(ty).map(|_| "take the value out of each side with a `match` first".to_string());
                 self.report("C003", format!("`{}` works on {on}, not on `{}`", op.symbol(), self.p.type_name(ty)), at, fix);

@@ -109,6 +109,29 @@ fn clause_order() {
 }
 
 #[test]
+fn where_comes_first() {
+    let ast = ok("fn f<T, K>(read x: T, read y: K) where T: Equal, K: Order effects Console requires true { }");
+    let Item::Fn(f) = &ast.items[0] else { panic!() };
+    let Clause::Where { bounds, span } = &f.clauses[0] else { panic!("{:?}", f.clauses[0]) };
+    let names: Vec<(&str, &str)> = bounds.iter().map(|(name, ability)| (name.name.as_str(), ability.name.as_str())).collect();
+    assert_eq!(names, [("T", "Equal"), ("K", "Order")]);
+    assert_eq!(&ast.text[span.start as usize..span.end as usize], "where T: Equal, K: Order");
+    assert!(dump(&ast).contains("  (where T: Equal, K: Order)\n  (effects Console)\n"), "{}", dump(&ast));
+    let order = "write the clauses in this order: where, effects, errors, requires, ensures, example";
+    for (clauses, message, fix) in [
+        ("requires true where T: Order", "`where` must not come after `requires`", order),
+        ("effects Console where T: Order", "`where` must not come after `effects`", order),
+        ("example f(1) where T: Order", "`where` must not come after `example`", order),
+        ("where T: Order where K: Equal", "`where` appears twice", "list all names on one `where` line, separated by commas"),
+    ] {
+        let r = errs(&format!("fn f<T, K>(read x: T, read y: K) {clauses} {{ }}"));
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref())).collect::<Vec<_>>(), [("C014", message, Some(fix))], "{clauses}");
+    }
+    // `where` is a word only in this place.
+    ok("struct Order { a: Int } fn where(where: Int) -> Int requires where > 0 { let Equal = where; return where(Equal); }");
+}
+
+#[test]
 fn clauses_are_kept_in_written_order_with_debug() {
     let ast = ok("fn f(a: Int) -> Int effects Console errors E debug requires a > 0 requires a < 9 ensures true example f(1) == 1 { return a; }");
     let Item::Fn(f) = &ast.items[0] else { panic!() };
@@ -116,6 +139,7 @@ fn clauses_are_kept_in_written_order_with_debug() {
         .clauses
         .iter()
         .map(|c| match c {
+            Clause::Where { .. } => "where",
             Clause::Effects { .. } => "effects",
             Clause::Errors { .. } => "errors",
             Clause::Requires { debug: true, .. } => "debug requires",
@@ -1005,7 +1029,6 @@ fn forms_outside_this_grammar_are_c001() {
         "error E<T> { A { value: T } }",
         "fn f(edit a: [Int]) { }",
         "fn f() { let a = list [0; n]; }",
-        "fn f() where T: Order { }",
         "fn f(a: List<>) { }",
         "fn f(a: List<Int,>) { }",
         "fn f(a: List<Int) { }",

@@ -3,7 +3,8 @@
 //
 // Called by: `types.rs`, for the signatures, for each call and for the second round. This is
 // a part of the type checker that has its own file, as `infer.rs` for types with type
-// parameters, which it uses. Depends on: `typed.rs` (`Func::type_args`, `Program::declared`).
+// parameters, which it uses. Depends on: `typed.rs` (`Func::type_args`, `Program::declared`)
+// and `parser.rs` (`ability` and the text of a right `where`).
 //
 // Constraints:
 // - A program with such a function is checked in two rounds. In the first one `T` is a type
@@ -22,10 +23,14 @@
 //   whose list would not end.
 // - The parameters of two functions with the same name and place are the same `Ty::Param`.
 //   So a type with a parameter of the called function must never be seen in the caller.
+//   For the same reason `where` belongs to the signature and not to the type.
+// - `where` is checked only in the first round (C020), for each comparison and for each call.
+//   So a copy never compares a type without an order, and `emit_c.rs` relies on this.
 
-use crate::ast::FnDecl;
+use crate::ast::{BinOp, Clause, FnDecl, Ident};
 use crate::infer::{matches, MAX_COPIES};
 use crate::lexer::Span;
+use crate::parser::{ability, right_where, where_line, Ability};
 use crate::typed::*;
 use crate::types::Checker;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +48,8 @@ pub(crate) struct Copies {
     asked: Vec<Asked>,
     /// How types go from function to function, for `check_endless`.
     steps: Vec<Step>,
+    /// Of the function that is checked now.
+    lacks: Vec<Lack>,
     /// The report of the second round is complete.
     is_blamed: bool,
 }
@@ -53,8 +60,20 @@ struct Signature {
     count: usize,
     params: Vec<Local>,
     ret: TyId,
-    /// A type parameter has a report, so the calls have none.
+    /// What `where` promises, by the place of the type parameter.
+    abilities: Vec<Ability>,
+    /// A type parameter or the `where` has a report, so the calls have none.
     is_refused: bool,
+}
+
+/// A place in a body or a contract that needs more than `where` promises. The reports wait
+/// until the end of the function, because the fix is one `where` for all of them.
+struct Lack {
+    /// The places of the type parameters.
+    params: Vec<usize>,
+    ability: Ability,
+    message: String,
+    at: Span,
 }
 
 /// The first call that needs a copy.
@@ -74,6 +93,10 @@ struct Step {
     /// The type is more than the parameter alone, such as `List<T>`.
     grows: bool,
     at: Span,
+}
+
+fn all_of(names: Vec<&str>) -> String {
+    format!("`{}`", names.join("` and `"))
 }
 
 impl<'a> Checker<'a> {
@@ -107,7 +130,181 @@ impl<'a> Checker<'a> {
             let at = Span { start: first.span.start, end: last.span.end };
             self.report("C015", "`main` cannot have type parameters".to_string(), at, Some(format!("remove `<{}>`", names.join(", "))));
         }
-        self.copies_of_functions.signatures.insert(n, Signature { count: f.type_params.len(), is_refused, ..Signature::default() });
+        let abilities = vec![Ability::Nothing; f.type_params.len()];
+        self.copies_of_functions.signatures.insert(n, Signature { count: f.type_params.len(), abilities, is_refused, ..Signature::default() });
+    }
+
+    /// Reads the `where` of the function `n`, after `read_params_of_function`. All wrong
+    /// names in it are one mistake, because the fix is the whole line.
+    pub(crate) fn read_where(&mut self, n: u32, f: &'a FnDecl) {
+        let Some((bounds, span)) = f.clauses.iter().find_map(|c| if let Clause::Where { bounds, span } = c { Some((bounds, *span)) } else { None }) else { return };
+        // C015 removes the type parameters of `main`, and then this line has its own report.
+        if f.name.name == "main" && !f.type_params.is_empty() {
+            return;
+        }
+        let place_of = |name: &str| f.type_params.iter().position(|p| p.name == name);
+        let mut abilities = vec![Ability::Nothing; f.type_params.len()];
+        let mut is_wrong = false;
+        for (name, word) in bounds {
+            let meant = ability(&word.name).unwrap_or(Ability::Nothing);
+            let (code, message, at, fix) = match place_of(&name.name) {
+                None => ("C002", format!("unknown type parameter `{}`", name.name), name.span, self.unknown_param(f, &name.name, bounds, span)),
+                Some(_) if meant.word() != word.name => ("C002", format!("unknown ability `{}`", word.name), word.span, self.meant_where(bounds, span)),
+                Some(place) if abilities[place] != Ability::Nothing => {
+                    ("C010", format!("`{}` appears twice in this `where`: one name has one ability", name.name), name.span, self.meant_where(bounds, span))
+                }
+                Some(place) => {
+                    abilities[place] = meant;
+                    continue;
+                }
+            };
+            self.report(code, message, at, Some(fix));
+            // With the right line the body can perhaps do all that it does.
+            abilities.fill(Ability::Order);
+            is_wrong = true;
+            break;
+        }
+        if let Some(signature) = self.copies_of_functions.signatures.get_mut(&n) {
+            signature.is_refused |= is_wrong;
+            signature.abilities = abilities;
+        }
+    }
+
+    /// The fix for a `where` with wrong abilities.
+    fn meant_where(&self, bounds: &[(Ident, Ident)], at: Span) -> String {
+        let meant: Option<Vec<(String, Ability)>> = bounds.iter().map(|(name, word)| Some((name.name.clone(), ability(&word.name)?))).collect();
+        right_where(&self.source_of(at), meant.as_deref())
+    }
+
+    /// The fix for a `where` with a name that is no type parameter of `f`.
+    fn unknown_param(&mut self, f: &FnDecl, name: &str, bounds: &[(Ident, Ident)], at: Span) -> String {
+        let owner = &f.name.name;
+        let params: Vec<&str> = f.type_params.iter().map(|p| p.name.as_str()).collect();
+        let is_free = self.taken_for_param(name).is_none();
+        if is_free && f.params.iter().any(|p| self.names_type(p.ty, name)) {
+            // The declaration is the only mistake, so the type itself has no report.
+            self.once(&format!("type {name}"));
+            return format!("write `{owner}<{}>`", [&params[..], &[name]].concat().join(", "));
+        }
+        if params.is_empty() {
+            return format!("remove `{}`: `{owner}` has no type parameters", self.source_of(at));
+        }
+        let mut right = bounds.to_vec();
+        match params[..] {
+            _ if !is_free => right.retain(|(other, _)| other.name != name),
+            [param] => right.iter_mut().filter(|(other, _)| other.name == name).for_each(|(other, _)| other.name = param.to_string()),
+            _ => return format!("the type parameters of `{owner}` are {}", all_of(params)),
+        }
+        self.meant_where(&right, at)
+    }
+
+    // ------------------------------------------------------------ abilities
+
+    /// The places of the type parameters in this type that have less than `needed` in the
+    /// function that is checked now.
+    fn lacking(&self, ty: TyId, needed: Ability) -> Vec<usize> {
+        // The first round has checked all of this.
+        if self.copies_of_functions.is_second_round || self.type_param_in(ty).is_none() {
+            return vec![];
+        }
+        let Some(signature) = self.copies_of_functions.signatures.get(&(self.func as u32)) else { return vec![] };
+        let mut places: Vec<usize> = self.p.params_in(ty).into_iter().map(|i| self.p.params[i as usize].place as usize).collect();
+        places.retain(|place| signature.abilities[*place] < needed);
+        places.sort_unstable();
+        places
+    }
+
+    /// Checks that `where` allows a comparison of two values with the type `ty`. `is_none`
+    /// is the comparison with `Option.None` as a `match`, which needs no ability.
+    pub(crate) fn need_for_operator(&mut self, op: BinOp, ty: TyId, at: Span, is_none: Option<String>) {
+        let needed = if matches!(op, BinOp::Eq | BinOp::Ne) { Ability::Equal } else { Ability::Order };
+        let params = self.lacking(ty, needed);
+        if params.is_empty() {
+            return;
+        }
+        let mut message = format!("`{}` on `{}` needs `{}`", op.symbol(), self.p.type_name(ty), needed.word());
+        if !matches!(self.p.types[ty as usize], Ty::Param(_)) {
+            message.push_str(&format!(" for {}", all_of(params.iter().map(|place| self.type_params[*place].0).collect())));
+        }
+        match is_none {
+            Some(code) => self.report("C020", message, at, Some(format!("write `{code}`"))),
+            None => self.copies_of_functions.lacks.push(Lack { params, ability: needed, message, at }),
+        }
+    }
+
+    /// Checks that the types of a call have the abilities that the called function needs.
+    fn need_for_call(&mut self, f: u32, types: &[TyId], at: Span) {
+        if self.copies_of_functions.is_second_round {
+            return;
+        }
+        let abilities = self.copies_of_functions.signatures[&f].abilities.clone();
+        for (place, (ty, needed)) in types.iter().zip(abilities).enumerate() {
+            let (func, shown) = (&self.p.funcs[f as usize], self.p.type_name(*ty));
+            let (name, param) = (func.name.clone(), func.type_params[place].clone());
+            let mut message = format!("`{name}` needs `{}` for `{param}`", needed.word());
+            if needed == Ability::Order && !matches!(self.p.types[*ty as usize], Ty::Int | Ty::Float | Ty::Text | Ty::Param(_)) {
+                message.push_str(&format!(", but `{shown}` has none"));
+                let how = match self.field_with_order(*ty) {
+                    Some(field) => format!("compare a field there, such as `{field}`"),
+                    None => "decide there which value comes first".to_string(),
+                };
+                let fix = format!("only `Int`, `Float` and `Text` have an order: write a function such as `{name}` for `{shown}`, and {how}");
+                self.report("C020", message, at, Some(fix));
+                continue;
+            }
+            let params = self.lacking(*ty, needed);
+            if !params.is_empty() {
+                if shown != param {
+                    message.push_str(&format!(", which is `{shown}` here"));
+                }
+                self.copies_of_functions.lacks.push(Lack { params, ability: needed, message, at });
+            }
+        }
+    }
+
+    fn field_with_order(&self, ty: TyId) -> Option<&str> {
+        let Ty::Struct(s) = self.p.types[ty as usize] else { return None };
+        self.p.structs[s as usize].fields.iter().find(|f| matches!(f.ty, INT | FLOAT | TEXT)).map(|f| f.name.as_str())
+    }
+
+    /// C020 at the end of the function `f`. Each type parameter has one report, at the first
+    /// place that needs the most, and each fix is the `where` for all places together. So
+    /// one correction is enough, and two fixes never disagree.
+    pub(crate) fn report_lacks(&mut self, f: &FnDecl) {
+        let lacks = std::mem::take(&mut self.copies_of_functions.lacks);
+        if lacks.is_empty() {
+            return;
+        }
+        let mut most = vec![Ability::Nothing; f.type_params.len()];
+        for (lack, place) in lacks.iter().flat_map(|lack| lack.params.iter().map(move |place| (lack, *place))) {
+            if most[place] < lack.ability {
+                most[place] = lack.ability;
+            }
+        }
+        let old = f.clauses.iter().find_map(|c| if let Clause::Where { bounds, span } = c { Some((bounds, *span)) } else { None });
+        let mut bounds: Vec<(String, Ability)> = vec![];
+        if let Some((old, _)) = old {
+            bounds.extend(old.iter().map(|(name, word)| (name.name.clone(), ability(&word.name).unwrap_or(Ability::Nothing))));
+        }
+        bounds.extend(f.type_params.iter().map(|p| p.name.clone()).zip(most.iter().copied()));
+        let line = where_line(&bounds);
+        let fix = match old {
+            Some((_, at)) => format!("write `{line}` instead of `{}`", self.source_of(at)),
+            None if f.clauses.is_empty() => format!("add `{line}` to the signature of `{}`", f.name.name),
+            None => format!("add `{line}` to the signature of `{}`, before its other clauses", f.name.name),
+        };
+        for lack in lacks {
+            let mut is_first = false;
+            for place in lack.params {
+                if most[place] == lack.ability {
+                    most[place] = Ability::Nothing;
+                    is_first = true;
+                }
+            }
+            if is_first {
+                self.report("C020", lack.message, lack.at, Some(fix.clone()));
+            }
+        }
     }
 
     /// The report for a type that no argument can give. Without a type between `<` and `>`,
@@ -134,8 +331,8 @@ impl<'a> Checker<'a> {
     }
 
     /// Gives each declared function with type parameters the type `Int` for all of them.
-    /// `vet check` runs this copy: the body can only move and copy a `T`, so another type
-    /// would show the same bugs.
+    /// `vet check` runs this copy: the body can only move, copy and compare a `T`, so another
+    /// type would show the same bugs.
     pub(crate) fn declare_with_int(&mut self) {
         for n in 0..self.p.declared {
             if let Some(signature) = self.copies_of_functions.signatures.get(&n) {
@@ -214,6 +411,7 @@ impl<'a> Checker<'a> {
         self.typed_by = None;
         let Some(types) = known.into_iter().collect::<Option<Vec<TyId>>>().filter(|types| !types.contains(&UNKNOWN)) else { return (values, None) };
         self.note_steps(f, &types, at);
+        self.need_for_call(f, &types, at);
         let known: Vec<Option<TyId>> = types.iter().map(|ty| Some(*ty)).collect();
         let ret = self.substitute(signature.ret, &known, at).unwrap_or(UNKNOWN);
         let reports = self.reports.len();

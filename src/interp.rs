@@ -25,10 +25,11 @@
 //   a long literal or a printed text its length divided by the same. Otherwise a
 //   loop that copies a large array would run for minutes inside its step limit,
 //   and a loop that prints could fill the memory. Making, copying and comparing a
-//   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used. For a
-//   list, `copy` and `==` cost `Value::full_size`, and `insert` and `remove` the elements
-//   that they move, divided by `COPY_PER_STEP`. A part of a list shares its elements and
-//   costs 1, and a part of an array also `Value::size` of its elements, as a copy does.
+//   text costs its bytes divided by `BYTES_PER_STEP`, before the memory is used. `<` and
+//   its relatives cost the bytes of the shorter text. For a list, `copy` and `==` cost
+//   `Value::full_size`, and `insert` and `remove` the elements that they move, divided by
+//   `COPY_PER_STEP`. A part of a list shares its elements and costs 1, and a part of an
+//   array also `Value::size` of its elements, as a copy does.
 // - A path such as `a.b[i]` is read in place, and only its last part is copied. It is
 //   read when its turn comes, from left to right. An expression can change a variable
 //   with `take` and `edit`, and such a change after it does not change what it gave
@@ -1407,6 +1408,11 @@ impl<'a> Machine<'a, '_> {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x, _), Value::Int(y, _)) => Value::Bool(compare(op, x, y), origin),
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Float(x, _), Value::Float(y, _)) => Value::Bool(compare(op, x, y), origin),
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Text(x, _), Value::Text(y, _)) => {
+                self.spend_bytes(x.as_str().len().min(y.as_str().len()))?;
+                // Byte by byte, as `vet_less_text` in C.
+                Value::Bool(compare(op, &x.as_str(), &y.as_str()), origin)
+            }
             (_, Value::Float(x, _), Value::Float(y, _)) => {
                 let r = match op {
                     BinOp::Add => x + y,

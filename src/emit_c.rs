@@ -1680,10 +1680,16 @@ impl<'a> Emitter<'a> {
                 INT => format!("vet_{name}_int({a}, {b})"),
                 FLOAT => format!("vet_{name}_float({a}, {b})"),
                 BOOL => format!("vet_{name}_bool({a}, {b})"),
-                _ => {
-                    let same = self.same(ty, a, b);
-                    if op == BinOp::Eq { same } else { format!("!{same}") }
-                }
+                _ => match op {
+                    BinOp::Eq => self.same(ty, a, b),
+                    BinOp::Ne => format!("!{}", self.same(ty, a, b)),
+                    _ if ty != TEXT => unreachable!("the checker allows no order for this type"),
+                    // Both sides are ready, so their places can change.
+                    BinOp::Lt => format!("vet_less_text({a}, {b})"),
+                    BinOp::Gt => format!("vet_less_text({b}, {a})"),
+                    BinOp::Le => format!("!vet_less_text({b}, {a})"),
+                    _ => format!("!vet_less_text({a}, {b})"),
+                },
             };
             return self.temp(BOOL, &test);
         }

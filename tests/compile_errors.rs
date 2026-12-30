@@ -1,5 +1,5 @@
 // Tests for the type checker and the rules: each compile error code from C002
-// to C015 and C019 with its line, one report per mistake, the fixes, and the facts
+// to C015, C019 and C020 with its line, one report per mistake, the fixes, and the facts
 // that the typed tree must hold for the interpreter and the C emitter. Also programs
 // with changed tokens, which must never stop the checker.
 // Calls `vet::types::check_types`; depends on the parser and `vet::typed`.
@@ -855,7 +855,9 @@ fn text_types() {
     ok("fn f(read a: Text) -> Text\n  effects Console\n{\n  print(\"hi\");\n  print(a);\n  let b = \"hi\";\n  let n = len(b) + len(\"hi\");\n  return to_text(n);\n}\n");
     one(&body("  let a = \"a\" == 1;"), "C003", 2);
     one(&body("  let a = \"a\" + \"b\";"), "C003", 2);
-    one(&body("  let a = \"a\" < \"b\";"), "C003", 2);
+    ok(&body("  let a = \"a\" < \"b\" && \"a\" >= \"b\"[0..1];"));
+    let r = one(&body("  let a = true < false;"), "C003", 2);
+    assert_eq!(r.message, "`<` works on `Int`, `Float` and `Text`, not on `Bool`");
     one(&body("  let a = \"a\"[0];"), "C003", 2);
     one(&body("  let a = to_text(\"a\");"), "C003", 2);
     one(&body("  let a = to_text([n]);"), "C003", 2);
@@ -1168,7 +1170,9 @@ fn declarations_of_other_languages_have_right_fixes() {
     for (wrong, message, fix, right) in [
         ("struct P<T: Copy> { a: T }", "a type parameter is only a name", "write `<T>`", "struct P<T> { a: T }"),
         ("struct P<T: Copy + Into<Int>, U = Int> { a: T, b: U }", "a type parameter is only a name", "write `<T, U>`", "struct P<T, U> { a: T, b: U }"),
-        ("struct P<T> where T: Copy { a: T }", "Vet has no `where`", "remove `where T: Copy`", "struct P<T> { a: T }"),
+        ("struct P<T: Ord> { a: T }", "a type parameter is only a name", "write `<T>`", "struct P<T> { a: T }"),
+        ("struct P<T> where T: Copy { a: T }", "only a function has `where`", "remove `where T: Copy`", "struct P<T> { a: T }"),
+        ("enum P<T> where T: Order { A { a: T } }", "only a function has `where`", "remove `where T: Order`", "enum P<T> { A { a: T } }"),
         ("struct P[T, U] { a: T, b: U }", "type parameters stand between `<` and `>`", "write `<T, U>`", "struct P<T, U> { a: T, b: U }"),
         ("struct P<> { a: Int }", "`<>` needs at least one type parameter", "remove `<>`", "struct P { a: Int }"),
         ("error P<T> { A { value: T } }", "an `error` has no type parameters", "remove `<T>`, and give each field a type such as `Int` or `Text`", "error P { A { value: Int } }"),
@@ -1647,11 +1651,10 @@ fn main_has_no_type_parameters() {
     assert_eq!(codes("fn main<T>(read x: T) {\n}\n"), [("C015", 1), ("C015", 1)]);
 }
 
-/// A `T` can be any type, so only the caller can print or compare it.
+/// A `T` can be any type, so only the caller can print it.
 #[test]
 fn print_of_t_is_c003() {
     let print = "`T` can be any type: let the caller make the text and pass it as another parameter, such as `read shown: Text`";
-    let compare = "`T` can be any type: let the caller compare and pass the result as a `Bool`, or write the function for one type";
     let around = |s: &str| format!("fn f<T>(read x: T, read y: T, read o: Option<T>, read xs: List<T>, n: Int) effects Console {{ {s} print(n); }} fn g() effects Console {{ f(1, 2, Option.None, list [], 3); }}");
     let takes = |name: &str, what: &str, ty: &str| format!("`{name}` takes {what}, not `{ty}`");
     let printable = "an `Int`, a `Float`, a `Bool` or a text";
@@ -1662,13 +1665,10 @@ fn print_of_t_is_c003() {
         ("let s = to_text(x);", takes("to_text", "an `Int`, a `Float` or a `Bool`", "T"), print),
         ("print(xs[0]);", takes("print", printable, "T"), print),
         ("print(len(x));", takes("len", "an array, a list or a text", "T"), ""),
-        ("let b = x == y;", "`==` does not work on `T`".to_string(), compare),
-        ("let b = x != y;", "`!=` does not work on `T`".to_string(), compare),
-        ("let b = x == 1;", "`==` does not work on `T`".to_string(), compare),
-        ("let b = 1 == x;", "`==` does not work on `T`".to_string(), compare),
-        ("let b = xs == xs;", "`==` does not work on `List<T>`".to_string(), compare),
-        ("let b = o == o;", "`==` does not work on `Option<T>`".to_string(), compare),
-        ("let b = x < y;", "`<` does not work on `T`".to_string(), compare),
+        // No `where` makes these right.
+        ("let b = x == 1;", "`==` needs the same type on both sides, found `T` and `Int`".to_string(), "`T` can be any type: compare with another `T`, such as a parameter `read other: T`"),
+        ("let b = 1 == x;", "`==` needs the same type on both sides, found `Int` and `T`".to_string(), "`T` can be any type: compare with another `T`, such as a parameter `read other: T`"),
+        ("let b = xs < xs;", "`<` works on `Int`, `Float` and `Text`, not on `List<T>`".to_string(), ""),
         ("let b = x + y;", "`+` works on `Int` and `Float`, not on `T`".to_string(), ""),
         ("match x { _ => { } }", "`match` works on `Int`, `Bool`, texts, enums and errors, not on `T`".to_string(), ""),
         ("let b = x.a;", "`T` has no fields".to_string(), ""),
@@ -1679,16 +1679,202 @@ fn print_of_t_is_c003() {
     }
     // `!= Option.None` needs a type with `==`, so a `match` tells whether there is a value.
     let is_some = "write `match o { Option.None => false, _ => true }`";
-    for (wrong, message, fix, right) in [
-        ("if o { }", "expected `Bool`, found `Option<T>`", is_some, "if match o { Option.None => false, _ => true } { }"),
-        ("let b = !o;", "expected `Bool`, found `Option<T>`", is_some, "let b = !match o { Option.None => false, _ => true };"),
-        ("let b = n > 0 && !o;", "expected `Bool`, found `Option<T>`", is_some, "let b = n > 0 && !match o { Option.None => false, _ => true };"),
-        ("let b = o != Option.None && n > 0;", "`!=` does not work on `Option<T>`", is_some, "let b = match o { Option.None => false, _ => true } && n > 0;"),
-        ("let b = o == Option.None;", "`==` does not work on `Option<T>`", "write `match o { Option.None => true, _ => false }`", "let b = match o { Option.None => true, _ => false };"),
-        ("let b = o != Option.None;", "`!=` does not work on `Option<T>`", is_some, "let b = match o { Option.None => false, _ => true };"),
+    let equal = |op: &str| format!("`{op}` on `Option<T>` needs `Equal` for `T`");
+    for (wrong, code, message, fix, right) in [
+        ("if o { }", "C003", "expected `Bool`, found `Option<T>`".to_string(), is_some, "if match o { Option.None => false, _ => true } { }"),
+        ("let b = !o;", "C003", "expected `Bool`, found `Option<T>`".to_string(), is_some, "let b = !match o { Option.None => false, _ => true };"),
+        ("let b = n > 0 && !o;", "C003", "expected `Bool`, found `Option<T>`".to_string(), is_some, "let b = n > 0 && !match o { Option.None => false, _ => true };"),
+        ("let b = o != Option.None && n > 0;", "C020", equal("!="), is_some, "let b = match o { Option.None => false, _ => true } && n > 0;"),
+        ("let b = o == Option.None;", "C020", equal("=="), "write `match o { Option.None => true, _ => false }`", "let b = match o { Option.None => true, _ => false };"),
+        ("let b = o != Option.None;", "C020", equal("!="), is_some, "let b = match o { Option.None => false, _ => true };"),
     ] {
-        function_fixes(&[(&around(wrong), "C003", message, fix, &around(right))]);
+        function_fixes(&[(&around(wrong), code, &message, fix, &around(right))]);
     }
+    // With the ability, the comparison is right.
+    ok(&format!("{}{PAIR}", around("let b = o == Option.None || Option.Some { value: copy(x) } != o;").replace("n: Int)", "n: Int) where T: Equal")));
+}
+
+/// `f` with these clauses and this body, and calls that fit each ability.
+fn comparing(clauses: &str, body: &str) -> String {
+    format!("fn f<T, U>(read x: T, read y: T, read u: U, read xs: List<T>, read p: Pair<T, U>) -> Bool {clauses} {{ {body} }} fn g() {{ let a = f(1, 2, \"a\", list [3], Pair {{ a: 1, b: \"a\" }}); }}")
+}
+
+/// T3 and row P3: the report has the whole `where` line that the function needs, so its
+/// first fix is also the last one.
+#[test]
+fn c020_gives_the_where_line() {
+    let add = |line: &str| format!("add `{line}` to the signature of `f`");
+    let t_equal = add("where T: Equal");
+    let t_order = add("where T: Order");
+    for (body, message, fix, line) in [
+        ("return x == y;", "`==` on `T` needs `Equal`", &t_equal, "where T: Equal"),
+        ("return x != y;", "`!=` on `T` needs `Equal`", &t_equal, "where T: Equal"),
+        ("return x < y;", "`<` on `T` needs `Order`", &t_order, "where T: Order"),
+        ("return x >= xs[0];", "`>=` on `T` needs `Order`", &t_order, "where T: Order"),
+        ("return xs == xs;", "`==` on `List<T>` needs `Equal` for `T`", &t_equal, "where T: Equal"),
+        ("return xs[0..1] == xs;", "`==` on `List<T>` needs `Equal` for `T`", &t_equal, "where T: Equal"),
+        ("return Option.Some { value: copy(x) } == Option.Some { value: copy(y) };", "`==` on `Option<T>` needs `Equal` for `T`", &t_equal, "where T: Equal"),
+        ("return p == p;", "`==` on `Pair<T, U>` needs `Equal` for `T` and `U`", &add("where T: Equal, U: Equal"), "where T: Equal, U: Equal"),
+        ("return [copy(u)] == [copy(u)];", "`==` on `[U; 1]` needs `Equal` for `U`", &add("where U: Equal"), "where U: Equal"),
+        // The strongest need of all places.
+        ("let a = x == y; let b = xs == xs; return x < y;", "`<` on `T` needs `Order`", &t_order, "where T: Order"),
+        ("let a = x < y; let b = x > y; return x == y;", "`<` on `T` needs `Order`", &t_order, "where T: Order"),
+    ] {
+        function_fixes(&[(&comparing("", body), "C020", message, fix, &comparing(line, body))]);
+    }
+    // Two type parameters are two mistakes with one line for both.
+    let both = "return x < y && u == u;";
+    let r = errs(&format!("{}{PAIR}", comparing("", both)));
+    let fix = add("where T: Order, U: Equal");
+    assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref())).collect::<Vec<_>>(), [("C020", "`<` on `T` needs `Order`", Some(fix.as_str())), ("C020", "`==` on `U` needs `Equal`", Some(fix.as_str()))]);
+    ok(&format!("{}{PAIR}", comparing("where T: Order, U: Equal", both)));
+    // A line that is there changes, and all other clauses follow it.
+    let less = "return x < y;";
+    for (before, fix, after) in [
+        ("where T: Equal", "write `where T: Order` instead of `where T: Equal`", "where T: Order"),
+        ("where U: Order", "write `where U: Order, T: Order` instead of `where U: Order`", "where U: Order, T: Order"),
+        ("where U: Equal, T: Equal requires len(xs) > 0", "write `where U: Equal, T: Order` instead of `where U: Equal, T: Equal`", "where U: Equal, T: Order requires len(xs) > 0"),
+        ("debug requires len(xs) > 0", "add `where T: Order` to the signature of `f`, before its other clauses", "where T: Order debug requires len(xs) > 0"),
+    ] {
+        function_fixes(&[(&comparing(before, less), "C020", "`<` on `T` needs `Order`", fix, &comparing(after, less))]);
+    }
+    // `Order` gives `==` too, and a clause can compare.
+    ok(&format!("{}{PAIR}", comparing("where T: Order requires x == y ensures result == (x <= y) && xs == xs", less)));
+    function_fixes(&[(&comparing("ensures x == y", "return true;"), "C020", "`==` on `T` needs `Equal`", "add `where T: Equal` to the signature of `f`, before its other clauses", &comparing("where T: Equal ensures x == y", "return true;"))]);
+    // A side without a type can be right, so its own report is the only one.
+    for unknown in ["missing < x", "x < missing", "missing == x", "xs != missing"] {
+        one(&format!("fn f<T>(read x: T, read xs: List<T>) -> Bool {{\n  return {unknown};\n}}\n"), "C002", 2);
+    }
+    // Two functions with the same name for a type parameter have nothing to do with each other.
+    let r = one("fn f<T>(read x: T) -> Bool\n  where T: Order\n{\n  return x < x;\n}\nfn g<T>(read x: T) -> Bool {\n  return x < x;\n}\n", "C020", 7);
+    assert_eq!((r.func.as_deref(), r.fix.as_deref()), (Some("g"), Some("add `where T: Order` to the signature of `g`")));
+}
+
+/// A call needs what the called function needs, from the types of its own function.
+#[test]
+fn c020_at_a_call() {
+    let tools = "fn most<T>(read xs: List<T>) -> T where T: Order { return copy(xs[0]); } fn same<A, B>(read a: A, read b: B, read c: B) -> Bool where B: Equal { return b == c; } ";
+    let f = |clauses: &str, body: &str| format!("{tools}fn f<T, U>(read xs: List<T>, read x: T, read u: U) {clauses} {{ {body} }} fn g() {{ f(list [1], 2, \"a\"); }}");
+    let add = |line: &str| format!("add `{line}` to the signature of `f`");
+    for (body, message, fix, line) in [
+        ("let a = most(xs);", "`most` needs `Order` for `T`", add("where T: Order"), "where T: Order"),
+        ("let a = most(list [copy(u)]);", "`most` needs `Order` for `T`, which is `U` here", add("where U: Order"), "where U: Order"),
+        ("let a = same(1, x, x);", "`same` needs `Equal` for `B`, which is `T` here", add("where T: Equal"), "where T: Equal"),
+        ("let a = same(1, xs, xs);", "`same` needs `Equal` for `B`, which is `List<T>` here", add("where T: Equal"), "where T: Equal"),
+        ("let a = same(x, u, u);", "`same` needs `Equal` for `B`, which is `U` here", add("where U: Equal"), "where U: Equal"),
+        ("let a = same(x, Pair { a: copy(x), b: copy(u) }, Pair { a: copy(x), b: copy(u) });", "`same` needs `Equal` for `B`, which is `Pair<T, U>` here", add("where T: Equal, U: Equal"), "where T: Equal, U: Equal"),
+    ] {
+        function_fixes(&[(&f("", body), "C020", message, &fix, &f(line, body))]);
+    }
+    function_fixes(&[(&f("where T: Equal", "let a = most(xs);"), "C020", "`most` needs `Order` for `T`", "write `where T: Order` instead of `where T: Equal`", &f("where T: Order", "let a = most(xs);"))]);
+    ok(&format!("{}{PAIR}", f("where T: Order", "let a = same(1, x, x) && x == most(xs);")));
+    // Each type has `Equal`.
+    ok(&format!("{tools}fn g() {{ let a = same(1, Pair {{ a: 1, b: list [\"a\"] }}, Pair {{ a: 1, b: list [\"b\"] }}) || same(1, true, false) || same(1, [1.5], [1.5]); let b = most(list [1]); let c = most(list [1.5]); let d = most(list [\"a\"]); }}{PAIR}"));
+    // A function that calls itself.
+    ok("fn f<T>(take x: T, n: Int) -> Bool where T: Order { if n > 0 { return f(copy(x), n - 1); } return x < x; }");
+    // Before the function that it calls.
+    one("fn f<T>(read x: T) -> Bool {\n  return g(x);\n}\nfn g<U>(read x: U) -> Bool\n  where U: Order\n{\n  return x < x;\n}\n", "C020", 2);
+}
+
+/// Only `Int`, `Float` and `Text` have an order, and no `where` gives one to another type.
+#[test]
+fn a_type_without_an_order_is_c020() {
+    let types = "enum Kind { A, B } struct Item { name: List<Int>, price: Int } struct Box { kind: Kind }\n";
+    let most = "fn most<T>(read xs: List<T>) -> T where T: Order { return copy(xs[0]); }\n";
+    let decide = "decide there which value comes first";
+    for (value, ty, how) in [
+        ("Item { name: list [], price: 1 }", "Item", "compare a field there, such as `price`"),
+        ("Box { kind: Kind.A }", "Box", decide),
+        ("Kind.A", "Kind", decide),
+        ("true", "Bool", decide),
+        ("list [1]", "List<Int>", decide),
+        ("Option.Some { value: 1 }", "Option<Int>", decide),
+    ] {
+        let r = one(&format!("{types}{most}fn g() {{\n  let a = most(list [{value}]);\n}}\n"), "C020", 4);
+        let fix = format!("only `Int`, `Float` and `Text` have an order: write a function such as `most` for `{ty}`, and {how}");
+        assert_eq!((r.message, r.fix), (format!("`most` needs `Order` for `T`, but `{ty}` has none"), Some(fix)));
+    }
+    // Also a list of a `T` with an order, and in an example.
+    let r = one(&format!("{most}fn g<T>(read xs: List<T>)\n  where T: Order\n{{\n  let a = most(list [copy(xs)]);\n}}\n"), "C020", 5);
+    assert_eq!(r.message, "`most` needs `Order` for `T`, but `List<T>` has none");
+    one("fn most<T>(read xs: List<T>) -> T\n  where T: Order\n  example most(list [true]) == true\n{\n  return copy(xs[0]);\n}\n", "C020", 3);
+    // A mistake in the argument is one mistake.
+    one(&format!("{most}fn g() {{\n  let a = most(missing);\n}}\n"), "C002", 3);
+}
+
+/// What agents write for an ability. Each fix is the whole line, and it compiles.
+#[test]
+fn abilities_of_other_languages_have_right_fixes() {
+    let f = |clause: &str| format!("fn f<T, U>(read x: T, read y: U) {clause} {{ }}");
+    let order = "write `where T: Order`";
+    let equal = "write `where T: Equal`";
+    let unknown = |name: &str| format!("unknown ability `{name}`");
+    for (wrong, code, message, fix, right) in [
+        ("where T: Ord", "C002", unknown("Ord"), order, "where T: Order"),
+        ("where T: PartialOrd", "C002", unknown("PartialOrd"), order, "where T: Order"),
+        ("where T: Comparable", "C002", unknown("Comparable"), order, "where T: Order"),
+        ("where T: Eq", "C002", unknown("Eq"), equal, "where T: Equal"),
+        ("where T: comparable", "C002", unknown("comparable"), equal, "where T: Equal"),
+        ("where T: Copy", "C002", unknown("Copy"), "remove `where T: Copy`", ""),
+        ("where T: Display", "C002", unknown("Display"), "remove `where T: Display`, and let the caller make the text of a `T`", ""),
+        ("where T: Copy, U: Eq", "C002", unknown("Copy"), "write `where U: Equal`", "where U: Equal"),
+        ("where T: Ord, U: Equal requires true", "C002", unknown("Ord"), "write `where T: Order, U: Equal`", "where T: Order, U: Equal requires true"),
+        ("where T: PartialOrd + Clone", "C001", "a type parameter has one ability".to_string(), order, "where T: Order"),
+        ("where T: Clone + Copy", "C001", "a type parameter has one ability".to_string(), "remove `where T: Clone + Copy`", ""),
+        ("where T: Equal + Order, U: Eq + Hash", "C001", "a type parameter has one ability".to_string(), "write `where T: Order, U: Equal`", "where T: Order, U: Equal"),
+        ("where T: Comparable<T>", "C001", "an ability is only a name".to_string(), order, "where T: Order"),
+        ("where T: cmp.Ordered", "C001", "an ability is only a name".to_string(), order, "where T: Order"),
+        ("where T: Order,", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order"),
+        ("where T: Ord, requires true", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order requires true"),
+        ("where T: Equal, T: Order", "C010", "`T` appears twice in this `where`: one name has one ability".to_string(), order, "where T: Order"),
+        ("where T: Equal, U: Equal, T: Equal", "C010", "`T` appears twice in this `where`: one name has one ability".to_string(), "write `where T: Equal, U: Equal`", "where T: Equal, U: Equal"),
+    ] {
+        function_fixes(&[(&f(wrong), code, &message, fix, &f(right))]);
+    }
+    // Nobody knows what the writer means.
+    let words = "the abilities are `Equal` for `==`, and `Order` for `==` and `<`: write one of them, such as `where T: Order`";
+    for (wrong, code, message) in [("where T: Number", "C002", unknown("Number")), ("where T: Iterator<Int>", "C001", "an ability is only a name".to_string()), ("where T: Fn(Int) -> Int", "C001", "an ability is only a name".to_string())] {
+        function_fixes(&[(&f(wrong), code, &message, words, &f(""))]);
+    }
+    let form = "write the name of a type parameter, `:` and its ability, as in `where T: Order`";
+    for (wrong, message) in [
+        ("where T Order", "expected `:`, found `Order`"),
+        ("where Order<T>", "expected `:`, found `<`"),
+        ("where List<T>: Equal", "expected `:`, found `<`"),
+        ("where", "expected a name, found `{`"),
+        ("where T:", "expected a name, found `{`"),
+    ] {
+        function_fixes(&[(&f(wrong), "C001", message, form, &f("where T: Order"))]);
+    }
+    // The body has no second report about the same mistake, and neither has a call.
+    let body = |line: &str| format!("fn f<T>(read x: T) -> Bool {line} {{ return x < x && list [copy(x)] == list []; }} fn g() {{ let a = f(true) || f(1); }}");
+    for (wrong, fix) in [("where T: Ord", order), ("where T: Copy", "remove `where T: Copy`"), ("where T: Number", words)] {
+        let r = errs(&body(wrong));
+        assert_eq!((r.len(), r[0].code, r[0].fix.as_deref()), (1, "C002", Some(fix)), "{r:#?}");
+    }
+}
+
+/// The name in `where` must be a type parameter of this function.
+#[test]
+fn an_unknown_name_in_where() {
+    let unknown = |name: &str| format!("unknown type parameter `{name}`");
+    for (wrong, name, fix, right) in [
+        ("fn f(n: Int) where T: Order { }", "T", "remove `where T: Order`: `f` has no type parameters", "fn f(n: Int) { }"),
+        ("fn f(n: Int) where Int: Order { }", "Int", "remove `where Int: Order`: `f` has no type parameters", "fn f(n: Int) { }"),
+        ("fn f(read x: List<T>) where T: Order { }", "T", "write `f<T>`", "fn f<T>(read x: List<T>) where T: Order { }"),
+        ("fn f<T>(read x: List<T>, read y: U) where U: Order { }", "U", "write `f<T, U>`", "fn f<T, U>(read x: List<T>, read y: U) where U: Order { }"),
+        ("fn f<T>(read x: T) where U: Order { }", "U", "write `where T: Order`", "fn f<T>(read x: T) where T: Order { }"),
+        ("fn f<T>(read x: T, n: Int) where T: Order, Int: Order { }", "Int", "write `where T: Order`", "fn f<T>(read x: T, n: Int) where T: Order { }"),
+        ("fn f<T>(read x: T, n: Int) where Int: Order { }", "Int", "remove `where Int: Order`", "fn f<T>(read x: T, n: Int) { }"),
+        ("fn f<A, B>(read x: A, read y: B) where U: Order { }", "U", "the type parameters of `f` are `A` and `B`", "fn f<A, B>(read x: A, read y: B) where A: Order { }"),
+        ("fn main() where T: Order { }", "T", "remove `where T: Order`: `main` has no type parameters", "fn main() { }"),
+    ] {
+        function_fixes(&[(wrong, "C002", &unknown(name), fix, right)]);
+    }
+    // The first mistake has the report, and it does not hide the type of the second one.
+    assert_eq!(codes("fn f<T>(read x: T,\n  read y: U)\n  where T: Ord, U: Ord\n{\n}\n"), [("C002", 2), ("C002", 3)]);
+    // The body and the calls say nothing about the missing declaration.
+    one("fn f(read xs: List<T>) -> T\n  where T: Order\n{\n  if xs[0] < xs[1] {\n    return copy(xs[0]);\n  }\n  return copy(xs[1]);\n}\nfn g() -> Int {\n  return f(list [1, 2]);\n}\n", "C002", 2);
 }
 
 /// T5: never a hang, on whatever way the types grow. Each call that makes a type larger and
@@ -1762,11 +1948,15 @@ fn a_large_type_in_a_copy_has_its_report_at_the_call() {
 /// The fix is one line, however the writer broke the condition.
 #[test]
 fn a_where_on_its_own_line() {
-    for text in ["fn f<T>(read x: T)\n  where T: Ord\n{\n}\n", "fn f<T>(read x: T)\nwhere\n    T: Ord, // to compare\n{\n}\n"] {
-        let r = parse(&Source::new("t.vet", text)).expect_err(text);
-        let fix = r[0].fix.as_deref().expect("a fix");
-        assert!(fix.starts_with("remove `where T: Ord") && !fix.contains('\n') && !fix.contains("//"), "{fix}");
-        assert_eq!(r.len(), 1);
+    let f = |clause: &str| format!("fn f<T>(read x: T)\n{clause}{{\n}}\n");
+    for (clause, code, line, fix) in [
+        ("where\n    T: Copy\n", "C002", 3, "remove `where T: Copy`"),
+        ("where\n    T: Ord, // to compare\n", "C001", 3, "write `where T: Order`"),
+        ("where // to compare\n    T: Clone + Copy\n", "C001", 3, "remove `where T: Clone + Copy`"),
+    ] {
+        let src = Source::new("t.vet", &f(clause));
+        let r = parse(&src).and_then(|ast| check_types(&ast)).expect_err(clause);
+        assert_eq!(r.iter().map(|r| (r.code, src.line_col(r.at.start).0, r.fix.as_deref())).collect::<Vec<_>>(), [(code, line, Some(fix))]);
     }
 }
 
@@ -1789,24 +1979,26 @@ fn generic_functions_of_other_languages_have_right_fixes() {
     let only_name = "a type parameter is only a name";
     let f = "fn f<T>(read x: T) { }";
     function_fixes(&[
-        ("fn f<T: Ord>(read x: T) { }", "C001", only_name, "write `<T>`", f),
-        ("fn f<T: Copy + Ord, U>(read x: T, read y: U) { }", "C001", only_name, "write `<T, U>`", "fn f<T, U>(read x: T, read y: U) { }"),
+        ("fn f<T: Copy>(read x: T) { }", "C001", only_name, "write `<T>`", f),
+        ("fn f<T: Ord>(read x: T) { }", "C001", only_name, "write `<T>`, and add `where T: Order` to the signature, before its other clauses", "fn f<T>(read x: T) where T: Order { }"),
+        ("fn f<T: Copy + Ord, U>(read x: T, read y: U) { }", "C001", only_name, "write `<T, U>`, and add `where T: Order` to the signature, before its other clauses", "fn f<T, U>(read x: T, read y: U) where T: Order { }"),
+        ("fn f<T: Order, U: Equal>(read x: T, read y: U) requires true { }", "C001", only_name, "write `<T, U>`, and add `where T: Order, U: Equal` to the signature, before its other clauses", "fn f<T, U>(read x: T, read y: U) where T: Order, U: Equal requires true { }"),
+        ("fn f<T extends Comparable<T>>(read x: T) { }", "C001", only_name, "write `<T>`, and add `where T: Order` to the signature, before its other clauses", "fn f<T>(read x: T) where T: Order { }"),
         ("fn f<T extends Foo>(read x: T) { }", "C001", only_name, "write `<T>`", f),
         ("fn f<T extends Foo<Int>, U>(read x: T, read y: U) { }", "C001", only_name, "write `<T, U>`", "fn f<T, U>(read x: T, read y: U) { }"),
         ("fn f<T = Int>(read x: T) { }", "C001", only_name, "write `<T>`", f),
         ("fn f<typename T>(read x: T) { }", "C001", only_name, "write `<T>`", f),
         ("fn f[T](read x: T) { }", "C001", "type parameters stand between `<` and `>`", "write `<T>`", f),
         ("fn f[T any](read x: T) { }", "C001", "type parameters stand between `<` and `>`", "write `<T>`", f),
-        ("fn f[K comparable, V any](read x: K, read y: V) { }", "C001", "type parameters stand between `<` and `>`", "write `<K, V>`", "fn f<K, V>(read x: K, read y: V) { }"),
+        ("fn f[K comparable, V any](read x: K, read y: V) { }", "C001", "type parameters stand between `<` and `>`", "write `<K, V>`, and add `where K: Equal` to the signature, before its other clauses", "fn f<K, V>(read x: K, read y: V) where K: Equal { }"),
+        ("fn f[T cmp.Ordered](read x: T) { }", "C001", "type parameters stand between `<` and `>`", "write `<T>`, and add `where T: Order` to the signature, before its other clauses", "fn f<T>(read x: T) where T: Order { }"),
         ("fn f<>(n: Int) { }", "C001", "`<>` needs at least one type parameter", "remove `<>`", "fn f(n: Int) { }"),
         ("fn f<T,>(read x: T) { }", "C001", "no `,` stands before the `>` of type parameters", "write `<T>`", f),
         // A number is no type, so nothing right is known.
         ("fn f<const N: usize>(read x: [Int; N]) { }", "C001", only_name, "", "fn f(x: [Int; 3]) { }"),
         ("template<typename T> fn f(read x: T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `template`", "remove `template<typename T>`, and write the type parameters after the name, as in `fn name<T>(..)`", f),
         ("func f[T any](x T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `func`", "write `fn`", f),
-        ("fn f<T>(read x: T) where T: Ord { }", "C001", "Vet has no `where`", "remove `where T: Ord`", f),
-        ("fn f<T>(read x: T, n: Int) -> Int where T: Ord requires n > 0 { return n; }", "C001", "Vet has no `where`", "remove `where T: Ord`", "fn f<T>(read x: T, n: Int) -> Int requires n > 0 { return n; }"),
-        ("fn f<T>(read x: T, n: Int) requires n > 0 where T: Ord { }", "C001", "Vet has no `where`", "remove `where T: Ord`", "fn f<T>(read x: T, n: Int) requires n > 0 { }"),
+        ("fn f<T> where T: Order (read x: T) { }", "C001", "`where` stands after the result type", "write `where` after the `)` and the result type, before the other clauses", "fn f<T>(read x: T) where T: Order { }"),
         ("fn f<T>(read x: T) { } fn g() { f::<Int>(1); }", "C001", "Vet has no `::`", "remove `::<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
         ("fn f<T>(read x: T) { } fn g() { f<Int>(1); }", "C001", "a call does not name types", "remove `<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
         ("fn f<T>(read x: T) { } fn g() { let a = f<List<Int>>(list [1]); }", "C001", "a call does not name types", "remove `<List<Int>>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(list [1]); }"),
@@ -2293,9 +2485,12 @@ const GENERIC_FUNCTIONS: &str = "struct Pair<A, B> { a: A, b: B } struct Plain {
     push(edit xs, copy(got)); let old = renew(edit xs[0], got, copy(got), 1); insert(edit xs, 0, take old); return got; } \
     fn both<T>(read x: T, read y: T) -> [T; 2] { let one = found(list [Pair { a: copy(x), b: list [copy(y)] }], y, 0) catch { _ => Pair { a: copy(y), b: list [] } }; \
     let two = turned(Pair { a: 1, b: take one.a }); return [take two.a, copy(y)]; } \
+    fn place<T, U>(read xs: List<T>, read x: T, read u: U) -> Int where T: Equal { for i in 0..len(xs) { if xs[i] == x || xs[i..i + 1] != list [copy(x)] || (Option.Some { value: copy(x) }) == Option.None { return i; } } return 0; } \
+    fn less<T>(read x: T, read y: T) -> Bool where T: Order { return x < y || x >= y && x == y; } \
+    fn after<T>(read xs: List<T>, read x: T) -> Bool where T: Order requires len(xs) > 0 ensures result || less(x, xs[0]) { return less(xs[0], x) || place(xs, x, 1) > 0; } \
     fn main() { var t = \"a\"; var n = 1; var p = Plain { m: 1, n: [1, 2, 3] }; var d = Pair { a: \"b\", b: 2 }; var xs = list [\"x\", copy(t)]; \
     let a = renew(edit t, \"b\", copy(d.a), n); let b = renew(edit n, n, 2, n); let c = renew(edit p, p, p, b); let s = copy(d); let e = renew(edit d, s, copy(s), 1); \
-    let f = pulled(edit xs, take t); let g = both(p, c); let h = both(e, d); let i = both(n, b); let j = turned(turned(copy(d))); let k = both(xs, list [take f]); }";
+    let f = pulled(edit xs, take t); let g = both(p, c); let h = both(e, d); let i = both(n, b); let j = turned(turned(copy(d))); let k = both(xs, list [take f]); let l = place(xs, \"a\", 1); let m = after(xs, \"b\") || after(list [1], n); }";
 
 /// Programs with up to three tokens replaced, removed, doubled or exchanged, through the
 /// whole checker: no panic, no endless search, and each refusal has a report in the text.
@@ -2356,9 +2551,15 @@ fn each_type_fits_into_each_generic_body() {
         for y in values {
             ok(&format!(
                 "{functions} fn main() {{ var x = {x}; let y = {y}; let a = renew(edit x, {x}, {x}, 1); let b = turned(Pair {{ a: {x}, b: {y} }}); \
-                 let c = found(list [Pair {{ a: {x}, b: {y} }}], {x}, 0) catch {{ _ => Pair {{ a: {x}, b: {y} }} }}; var xs = list [{x}]; let d = pulled(edit xs, {x}); let e = both(x, a); let f = both(b, b); let g = both(c, c); }}"
+                 let c = found(list [Pair {{ a: {x}, b: {y} }}], {x}, 0) catch {{ _ => Pair {{ a: {x}, b: {y} }} }}; var xs = list [{x}]; let d = pulled(edit xs, {x}); let e = both(x, a); let f = both(b, b); let g = both(c, c); \
+                 let h = place(xs, a, d) + place(list [Pair {{ a: {y}, b: {x} }}], b, c); }}"
             ));
         }
+    }
+    // Only a type with an order gets into a body with `<`, also through another function.
+    for x in values {
+        let program = format!("{functions} fn main() {{\n  let a = after(list [{x}], {x});\n}}\n");
+        if matches!(x, "1" | "1.5" | "\"a\"") { drop(ok(&program)) } else { drop(one(&program, "C020", 2)) }
     }
 }
 

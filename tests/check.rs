@@ -259,6 +259,24 @@ fn a_bug_in_a_generic_function_is_reported_once() {
     assert_has(&r, 1, &["\"types\":\"checked with `K = Int`, `V = Int`\"", "\"blame\":\"f\""]);
 }
 
+/// `where` changes nothing in how the function runs: `vet check` uses `Int`, and a contract
+/// that calls another function with `where` finds the bug.
+#[test]
+fn a_generic_sort_is_checked_with_int() {
+    let program = |sign: &str| {
+        format!("fn is_sorted<T>(read items: List<T>) -> Bool\n  where T: Order\n{{\n  for i in 1..len(items) {{\n    if items[i] < items[i - 1] {{\n      return false;\n    }}\n  }}\n  return true;\n}}\n\
+                 fn sorted<T>(read items: List<T>) -> List<T>\n  where T: Order\n  ensures is_sorted(result)\n  example sorted(list [\"b\", \"b\"]) == list [\"b\", \"b\"]\n{{\n  var out = list<T> [];\n  for item in items {{\n    var i = len(out);\n    \
+                 while i > 0 && item {sign} out[i - 1] {{\n      i = i - 1;\n    }}\n    insert(edit out, i, copy(item));\n  }}\n  return out;\n}}\n")
+    };
+    let dir = folder("where-sort", &program("<"));
+    let r = vet(&dir, &["check", "t.vet"]);
+    assert_has(&r, 0, &["checked 2 functions with ", ": no problems (generic functions with `T = Int`)\n"]);
+    std::fs::remove_dir_all(&dir).expect("removable");
+    let r = check("where-sort-wrong", &program(">"));
+    assert_has(&r, 1, &["error R013", "is_sorted(result)", "  value     items = list [", "  types     checked with `T = Int`\n", "  blame     sorted\n"]);
+    assert_eq!(count(&r, "error"), 1, "{}", r.out);
+}
+
 /// The arguments of a call belong to one copy. `vet check` runs the function with `Int`, so
 /// it gets variants of a call with `Int` and none of a call with `Text`.
 #[test]

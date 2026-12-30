@@ -609,6 +609,13 @@ VET_INLINE bool vet_eq_text(vet_str a, vet_str b) {
   return a.size == b.size && memcmp(a.text, b.text, a.size) == 0;
 }
 
+// Byte by byte, and the shorter text first after an equal beginning. This is also the order
+// of the character numbers, because of the form of UTF-8.
+VET_INLINE bool vet_less_text(vet_str a, vet_str b) {
+  int order = memcmp(a.text, b.text, a.size < b.size ? a.size : b.size);
+  return order < 0 || (order == 0 && a.size < b.size);
+}
+
 VET_INLINE int64_t vet_len_text(vet_str s) {
   return vet_len((int64_t)s.size);
 }

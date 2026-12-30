@@ -2120,6 +2120,198 @@ fn no_memory_is_r008() {
     assert!(text(&out.stderr).starts_with(want), "{}", text(&out.stderr));
 }
 
+// ---------------------------------------------------------------- `where` and the order of texts
+
+/// Each comparison of `a` and `b`, as one line of `1` and `0`.
+const COMPARE: &str = "\
+fn bit(b: Bool) -> Text {
+  return match b { true => \"1\", false => \"0\" };
+}
+
+fn order<T>(read a: T, read b: T) -> Text
+  where T: Order
+{
+  var out = \"\";
+  append(edit out, bit(a < b));
+  append(edit out, bit(a <= b));
+  append(edit out, bit(a > b));
+  append(edit out, bit(a >= b));
+  append(edit out, bit(a == b));
+  append(edit out, bit(a != b));
+  return out;
+}
+
+fn direct(read a: Text, read b: Text) -> Text {
+  var out = \"\";
+  append(edit out, bit(a < b));
+  append(edit out, bit(a <= b));
+  append(edit out, bit(a > b));
+  append(edit out, bit(a >= b));
+  append(edit out, bit(a == b));
+  append(edit out, bit(a != b));
+  return out;
+}
+
+";
+
+const BEFORE: &str = "110001";
+const AFTER: &str = "001101";
+const SAME: &str = "010110";
+
+/// Byte by byte, and the shorter one first after an equal beginning. The values of the
+/// texts are literals, made texts and parts, whose bytes go on behind the end.
+#[test]
+fn text_order() {
+    let pairs = [
+        ("", ""), ("", "a"), ("a", "a"), ("a", "b"), ("a", "ab"), ("ab", "b"), ("ab", "abc"), ("abd", "abcd"), ("Z", "a"), ("10", "9"), ("z", "é"), ("é", "ê"), ("é", "€"),
+        // The order of UTF-16 has these two the other way round.
+        ("\u{ffff}", "😀"), ("a", "a\\n"), ("same start 1", "same start 2"), ("\u{7f}", "\u{80}"),
+    ];
+    let mut body = String::new();
+    let mut wanted = String::new();
+    for (a, b) in pairs {
+        let read = |t: &str| t.replace("\\n", "\n");
+        for (a, b) in [(a, b), (b, a)] {
+            let relation = match read(a).as_bytes().cmp(read(b).as_bytes()) {
+                std::cmp::Ordering::Less => BEFORE,
+                std::cmp::Ordering::Equal => SAME,
+                std::cmp::Ordering::Greater => AFTER,
+            };
+            let part = |t: &str| format!("\"{t}x\"[0..{}]", read(t).len());
+            for call in ["direct", "order"] {
+                for (a, b) in [(format!("\"{a}\""), format!("copy(\"{b}\")")), (part(a), part(b)), (part(a), format!("\"{b}\""))] {
+                    body.push_str(&format!("  print({call}({a}, {b}));\n"));
+                    wanted.push_str(&format!("{relation}\n"));
+                }
+            }
+        }
+    }
+    assert_eq!(prints("text-order", COMPARE, &body), wanted);
+}
+
+/// The program of `COMPARE` tells `<` from `!=` and from `<=` only if the numbers do too.
+#[test]
+fn numbers_in_a_function_with_order() {
+    let body = "  print(order(1, 2));\n  print(order(2, 1));\n  print(order(-1, -1));\n  print(order(1.5, 2.5));\n  print(order(0.0, -0.0));\n  let nan = 0.0 / 0.0;\n  print(order(nan, 1.0));\n  print(order(1.0, nan));\n  print(order(nan, nan));\n  print(order(1.0 / 0.0, 1.0));";
+    let none = "000001";
+    assert_eq!(prints("number-order", COMPARE, body), format!("{BEFORE}\n{AFTER}\n{SAME}\n{BEFORE}\n{SAME}\n{none}\n{none}\n{none}\n{AFTER}\n"));
+}
+
+const SORT: &str = "\
+fn is_sorted<T>(read items: List<T>) -> Bool
+  where T: Order
+{
+  for i in 1..len(items) {
+    if items[i] < items[i - 1] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn largest<T>(read items: List<T>) -> Option<T>
+  where T: Order
+  example largest(list<Int> []) == Option.None
+  example largest(list [\"b\", \"é\", \"a\"]) == (Option.Some { value: \"é\" })
+{
+  if len(items) == 0 {
+    return Option.None;
+  }
+  var best = 0;
+  for i in 0..len(items) {
+    if items[best] < items[i] {
+      best = i;
+    }
+  }
+  return Option.Some { value: copy(items[best]) };
+}
+
+fn index_of<T>(read items: List<T>, read wanted: T) -> Int
+  where T: Equal
+{
+  for i in 0..len(items) {
+    if items[i] == wanted {
+      return i;
+    }
+  }
+  return -1;
+}
+
+pub fn sorted<T>(read items: List<T>) -> List<T>
+  where T: Order
+  ensures len(result) == len(items)
+  ensures is_sorted(result)
+{
+  var out = list<T> [];
+  for item in items {
+    var place = len(out);
+    while place > 0 && item < out[place - 1] {
+      place = place - 1;
+    }
+    insert(edit out, place, copy(item));
+  }
+  return out;
+}
+
+";
+
+#[test]
+fn largest_of_a_list() {
+    let body = "  print(largest(list [3, 9, -1, 4]) == Option.Some { value: 9 });\n  print(largest(list [1.5, -2.0]) == Option.Some { value: 1.5 });\n  \
+        match largest(list [make_text(10), make_text(9), make_text(100)]) {\n    Option.Some { value } => {\n      print(value);\n    }\n    Option.None => {\n    }\n  }\n  \
+        print(largest(list<Text> []) == Option.None);\n  let nan = 0.0 / 0.0;\n  match largest(list [nan, 1.0]) {\n    Option.Some { value } => {\n      print(value);\n    }\n    Option.None => {\n    }\n  }\n  \
+        match largest(list [1.0, nan, 2.0]) {\n    Option.Some { value } => {\n      print(value);\n    }\n    Option.None => {\n    }\n  }";
+    // Nothing is larger than a `nan`, and a `nan` is larger than nothing.
+    assert_eq!(prints("largest", SORT, body), "true\ntrue\n9\ntrue\nnan\n2.0\n");
+}
+
+#[test]
+fn sorted_with_a_contract() {
+    let show = "  for x in sorted(#) {\n    print(x);\n  }\n";
+    let body: String = ["list [3, 1, 2, 1]", "list [2.5, -1.0]", "list [make_text(20), make_text(3), \"é\", \"\", \"20\", \"2\"]", "list<Text> []"].iter().map(|list| show.replace('#', list)).collect();
+    assert_eq!(prints("sorted", SORT, &body), "1\n1\n2\n3\n-1.0\n2.5\n\n2\n20\n20\n3\né\n");
+    // The contract stops a sort that is wrong, for each type and in both engines.
+    let wrong = SORT.replace("item < out[place - 1]", "out[place - 1] < item");
+    for (i, list) in ["list [1, 2]", "list [1.5, 2.5]", "list [\"a\", \"b\"]"].iter().enumerate() {
+        let (out, err) = assert_same(&format!("sorted-wrong-{i}"), &format!("{TOOLS}{wrong}{}", main_with(&format!("  print(len(sorted({list})));"))));
+        assert!(out.is_empty() && err.starts_with("error R013") && err.contains("is_sorted(result)"), "{out}{err}");
+    }
+    // A `nan` has no place in an order, so no sort can satisfy the contract with every list.
+    let nan = "  let nan = 0.0 / 0.0;\n  print(is_sorted(list [2.0, nan, 1.0]));\n  for x in sorted(list [2.0, nan, 1.0]) {\n    print(x);\n  }";
+    assert_eq!(prints("sorted-nan", SORT, nan), "true\n2.0\nnan\n1.0\n");
+}
+
+/// `Equal` works for each type, plain and owned, also when `T` is inside another type.
+#[test]
+fn equal_and_order_with_text() {
+    let functions = format!(
+        "{SORT}fn same_list<T>(read a: List<T>, read b: List<T>) -> Bool\n  where T: Equal\n{{\n  return a == b && a[0..len(a)] == b;\n}}\n\
+         fn same_value<T>(read a: Option<T>, read b: T) -> Bool\n  where T: Order\n{{\n  return a == Option.Some {{ value: copy(b) }} && a != Option.None;\n}}\n\
+         fn same_pair<A, B>(read a: Pair<A, B>, read b: Pair<A, B>) -> Bool\n  where B: Order, A: Equal\n{{\n  return a == b && a.b <= b.b && [copy(a)] == [copy(b)];\n}}\n"
+    );
+    let body = "  let words = list [make_text(1), make_text(2)];\n  print(index_of(words, \"2\"));\n  print(index_of(words, \"3\"));\n  print(index_of(words[1..2], \"2\"));\n  print(index_of(list [named(1), named(2)], named(2)));\n  \
+        print(index_of(list [list [1], list [2]], list [2]));\n  print(index_of(list [true, false], false));\n  print(index_of(list [0.0 / 0.0], 0.0 / 0.0));\n  \
+        print(same_list(words, list [\"1\", \"2\"]));\n  print(same_list(words, list [\"1\"]));\n  print(same_value(Option.Some { value: make_text(5) }, \"5\"));\n  print(same_value(Option<Int>.None, 5));\n  \
+        print(same_pair(named(1), named(1)));\n  print(same_pair(named(1), named(2)));";
+    assert_eq!(prints("equal-order", &format!("{GENERICS}{functions}"), body), "1\n-1\n0\n1\n1\n1\n-1\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\n");
+}
+
+/// A long comparison costs steps, and only for the bytes that both texts have.
+#[test]
+fn the_order_of_long_texts_costs_steps() {
+    let steps = |line: &str| {
+        let text = format!("fn f(read a: Text, read b: Text) -> Bool {{\n  return {line};\n}}\n");
+        let src = Source::new("t.vet", &text);
+        let long = |n: usize| Value::Text(Chars::new("a".repeat(n)), NOWHERE);
+        let run = call_counted(&program(&src), 0, vec![long(64_000), long(128_000)], &Limits { steps: 100_000, depth: 10 }, &mut String::new());
+        assert!(matches!(run.outcome, Outcome::Done(_)), "{:?}", run.outcome);
+        run.steps
+    };
+    assert!((1000..1020).contains(&steps("a < b")), "{}", steps("a < b"));
+    assert!((1000..1020).contains(&steps("b < a")), "{}", steps("b < a"));
+    assert!(steps("a < \"b\"") < 20);
+}
+
 // ---------------------------------------------------------------- lists
 
 /// Functions for the programs with lists. A `Row` has 40 bytes, so it is passed as a
