@@ -3345,3 +3345,329 @@ fn loops_cost_steps() {
     let without = steps("  var all = list [copy(xs[0..50000])];\n  push(edit all[0], 1);") as i64;
     assert!((text - without).abs() < 10, "{text} and {without}");
 }
+
+// ---------------------------------------------------------------- `[T]`, `swap`, `list [x; n]`, loops over arrays
+
+/// Functions that change the elements of a run in place.
+const RUNS: &str = "\
+fn sort<T>(edit items: [T])
+  where T: Order
+{
+  if len(items) < 2 {
+    return;
+  }
+  let last = len(items) - 1;
+  swap(edit items, last / 2, last);
+  var p = 0;
+  for i in 0..last {
+    if items[i] < items[last] {
+      swap(edit items, i, p);
+      p = p + 1;
+    }
+  }
+  swap(edit items, p, last);
+  sort(edit items[0..p]);
+  sort(edit items[p + 1..len(items)]);
+}
+fn fill(edit items: [Int], n: Int) -> Int {
+  for i in 0..len(items) {
+    items[i] = n;
+  }
+  return len(items);
+}
+fn count_up(edit items: [Int], stop: Int) -> Int
+  errors E
+{
+  for i in 0..len(items) {
+    if i == stop {
+      fail E.Stop { at: items[i] };
+    }
+    items[i] = items[i] + 100;
+  }
+  return len(items);
+}
+fn mark(edit items: [Text], n: Int) {
+  for i in 0..len(items) {
+    append(edit items[i], to_text(n));
+  }
+}
+fn inner(edit items: [Text]) {
+  mark(edit items[1..len(items) - 1], 0);
+}
+fn kept(edit items: [Int]) -> List<Int> {
+  return copy(items);
+}
+fn first_and(edit items: [Int], n: Int) -> Int {
+  items[0] = 0;
+  return n;
+}
+fn run_total(edit items: [Int]) -> Int {
+  var all = 0;
+  for x in items {
+    all = all + x;
+  }
+  return all + total(items) + total(items[0..1]);
+}
+struct Board {
+  name: Text,
+  cells: [Int; 8],
+  rows: List<[Int; 3]>,
+}
+fn board() -> Board {
+  return Board { name: to_text(1), cells: [5, 3, 8, 1, 7, 2, 6, 4], rows: list [[3, 2, 1], [6, 5, 4]] };
+}
+";
+
+fn runs(name: &str, functions: &str, body: &str) -> String {
+    views(name, &format!("{RUNS}{functions}"), body)
+}
+
+#[test]
+fn edit_a_part() {
+    let out = runs(
+        "run-sort",
+        "",
+        "  var xs = list [5, 3, 9, 1, 5, 2, 8];\n  sort(edit xs);\n  show_ints(xs);\n  xs = list [5, 3, 9, 1, 5, 2, 8];\n  sort(edit xs[1..5]);\n  show_ints(xs);\n  sort(edit xs[3..3]);\n  sort(edit xs[7..7]);\n  var none = list<Int> [];\n  sort(edit none);\n  sort(edit none[0..0]);\n  show_ints(none);\n  \
+         var ws = list [to_text(30), to_text(4), to_text(200), to_text(1)];\n  sort(edit ws);\n  show_words(ws);\n  push(edit ws, to_text(5));\n  sort(edit ws[2..5]);\n  show_words(ws);\n  \
+         var fs = [2.5, 1.5, 0.5];\n  sort(edit fs);\n  print(fs[0]);\n  print(fs[2]);",
+    );
+    assert_eq!(out, "1 2 3 5 5 8 9 \n5 1 3 5 9 2 8 \n\n1 200 30 4 \n1 200 30 4 5 \n0.5\n2.5\n");
+}
+
+/// The caller sees the changes from before the error, and its list has its whole length
+/// again.
+#[test]
+fn edit_a_part_after_an_error() {
+    let out = runs(
+        "run-error",
+        "fn pass(edit items: [Int], stop: Int) -> Int\n  errors E\n{\n  let n = count_up(edit items[1..len(items)], stop)?;\n  items[0] = 7;\n  return n;\n}\nfn sum_of(edit xs: List<Int>, stop: Int) -> Int\n  errors E\n{\n  let n = pass(edit xs[2..6], stop)?;\n  push(edit xs, n);\n  return n;\n}\n",
+        "  var xs = ints(6);\n  print(count_up(edit xs[1..4], 2) catch {\n    E.Stop { at } => at,\n  });\n  show_ints(xs);\n  push(edit xs, 9);\n  show_ints(xs);\n  print(sum_of(edit xs, 1) catch {\n    E.Stop { at } => at,\n  });\n  show_ints(xs);\n  print(sum_of(edit xs, 9) catch {\n    E.Stop { at } => at,\n  });\n  show_ints(xs);\n  \
+         var a = [1, 2, 3];\n  print(count_up(edit a[1..3], 1) catch {\n    E.Stop { at } => at,\n  });\n  print(count_up(edit a, 2) catch {\n    E.Stop { at } => at,\n  });\n  print(a[0] * 1000000 + a[1] * 1000 + a[2]);",
+    );
+    assert_eq!(out, "4\n1 102 103 4 5 6 \n1 102 103 4 5 6 9 \n5\n1 102 103 104 5 6 9 \n3\n1 102 7 204 105 106 9 3 \n3\n3\n101202003\n");
+}
+
+#[test]
+fn edit_part_of_a_part() {
+    let out = runs(
+        "run-part-part",
+        "",
+        "  var ws = words(6);\n  inner(edit ws[1..5]);\n  show_words(ws);\n  inner(edit ws);\n  show_words(ws);\n  push(edit ws, to_text(7));\n  var ts = [to_text(1), to_text(2), to_text(3), to_text(4)];\n  inner(edit ts[0..3]);\n  print(join(ts[0..4]));\n  print(len(ws));",
+    );
+    assert_eq!(out, "1 2 30 40 5 6 \n1 20 300 400 50 6 \n1,20,3,4,\n7\n");
+}
+
+#[test]
+fn edit_a_whole_array_and_list_as_a_run() {
+    let out = runs(
+        "run-whole",
+        "fn deep(edit b: Board, i: Int) {\n  sort(edit b.rows[i]);\n  sort(edit b.cells[0..4]);\n  append(edit b.name, \"!\");\n}\n",
+        "  var a = [4, 2, 3, 1];\n  let before = a;\n  sort(edit a);\n  show_ints(a[0..4]);\n  show_ints(before[0..4]);\n  var b = board();\n  let was = copy(b);\n  sort(edit b.cells);\n  show_ints(b.cells[0..8]);\n  show_ints(was.cells[0..8]);\n  b = board();\n  deep(edit b, 1);\n  show_ints(b.cells[0..8]);\n  show_ints(b.rows[0][0..3]);\n  show_ints(b.rows[1][0..3]);\n  \
+         sort(edit b.rows[0][1..3]);\n  show_ints(b.rows[0][0..3]);\n  print(b.name);\n  push(edit b.rows, [9, 8, 7]);\n  sort(edit b.rows[2]);\n  show_ints(b.rows[2][0..3]);\n  var g = list [list [3, 1, 2], list [6, 5]];\n  sort(edit g[0]);\n  sort(edit g[1][0..2]);\n  push(edit g[0], 4);\n  show_ints(g[0]);\n  show_ints(g[1]);\n  \
+         var zs = ints(3);\n  print(run_total(edit zs));\n  var rs = [a, before];\n  print(fill(edit rs[1], 6));\n  show_ints(rs[0][0..4]);\n  show_ints(rs[1][0..4]);\n  show_ints(before[0..4]);\n  let copied = kept(edit rs[1][1..3]);\n  var more = kept(edit rs[0]);\n  push(edit more, len(copied));\n  show_ints(more);\n  var xs = ints(4);\n  more = kept(edit xs[1..3]);\n  push(edit more, 0);\n  push(edit xs, 5);\n  more[0] = 50;\n  show_ints(more);\n  show_ints(xs);",
+    );
+    assert_eq!(out, "1 2 3 4 \n4 2 3 1 \n1 2 3 4 5 6 7 8 \n5 3 8 1 7 2 6 4 \n1 3 5 8 7 2 6 4 \n3 2 1 \n4 5 6 \n3 1 2 \n1!\n7 8 9 \n1 2 3 4 \n5 6 \n13\n4\n1 2 3 4 \n6 6 6 6 \n4 2 3 1 \n1 2 3 4 2 \n50 3 0 \n1 2 3 4 5 \n");
+}
+
+/// The other arguments are read before the call, and the ends of the part before the
+/// arguments behind it.
+#[test]
+fn plain_element_and_an_edited_part() {
+    let out = runs(
+        "run-order",
+        "fn note(edit log: List<Int>, n: Int) -> Int {\n  push(edit log, n);\n  return n;\n}\nfn two_runs(edit a: [Int], n: Int, edit b: [Int]) -> Int {\n  a[0] = n + b[0];\n  return len(a) * 10 + len(b);\n}\n",
+        "  var xs = ints(4);\n  print(first_and(edit xs[0..2], xs[0]));\n  show_ints(xs);\n  var a = [7, 8];\n  print(first_and(edit a, a[0] + a[1]));\n  print(a[0]);\n  var log = list<Int> [];\n  var ys = ints(5);\n  print(two_runs(edit xs[note(edit log, 1)..note(edit log, 3)], note(edit log, 5), edit ys[note(edit log, 2)..len(ys)]));\n  show_ints(log);\n  show_ints(xs);\n  \
+         var from = 1;\n  print(first_and(edit xs[from..up(edit from) + 1], from));\n  show_ints(xs);\n  var g = list [ints(3), ints(2)];\n  var i = 0;\n  print(first_and(edit g[i], up(edit i)));\n  show_ints(g[0]);",
+    );
+    assert_eq!(out, "1\n0 2 3 4 \n15\n0\n23\n1 3 5 2 \n0 8 3 4 \n2\n0 0 3 4 \n1\n0 2 3 \n");
+}
+
+/// A bad part stops the program before the next argument and before any change.
+#[test]
+fn an_edited_part_out_of_range() {
+    let max = "9223372036854775807";
+    let mut cases = vec![];
+    for make in ["ints(5)", "numbers()"] {
+        for (from, to) in [("0 - 1", "3"), ("2", "6"), ("3", "2"), ("6", "7"), (max, max), ("0 - 9223372036854775807 - 1", max)] {
+            cases.push(format!("  var xs = {make};\n  let a = {from};\n  let b = {to};\n  print(fill(edit xs[a..b], 1));"));
+        }
+    }
+    let first = cases.len();
+    cases.extend(
+        [
+            "  var xs = ints(5);\n  print(first_and(edit xs[2..9], 1 / (len(xs) - 5)));",
+            "  var xs = ints(5);\n  print(first_and(edit xs[2..4], 1 / (len(xs) - 5)));",
+            "  var ws = words(4);\n  mark(edit ws[1..5], 1);",
+            "  var ws = words(4);\n  inner(edit ws[0..1]);",
+            "  var b = board();\n  sort(edit b.cells[0..9]);",
+            "  var b = board();\n  sort(edit b.rows[2]);",
+            "  var b = board();\n  sort(edit b.rows[1][1..4]);",
+            "  var xs = ints(3);\n  print(first_and(edit xs[1..1], 2));",
+        ]
+        .map(String::from),
+    );
+    let all = bugs("run-range", &format!("{LISTS}{VIEWS}{RUNS}"), &cases);
+    for (i, what) in [(0, "a list"), (6, "an array")] {
+        assert!(all[i].starts_with(&format!("error R003: part -1..3 is outside {what} of length 5\n")), "{}", all[i]);
+        assert!(all[i].ends_with(&format!(": xs[a..b]\n  value     a = -1\n  value     b = 3\n  value     len(xs) = 5\n  blame     case_{i}\n")), "{}", all[i]);
+    }
+    for (i, want) in ["R003: part 2..9 is outside a list of length 5", "R002: division by zero", "R003: part 1..5 is outside a list of length 4", "R003: part 1..0 is outside a list of length 1", "R003: part 0..9 is outside an array of length 8", "R003: index 2 is outside a list of length 2", "R003: part 1..4 is outside an array of length 3", "R003: index 0 is outside a list of length 0"].iter().enumerate() {
+        assert!(all[first + i].starts_with(&format!("error {want}")), "{}", all[first + i]);
+    }
+}
+
+#[test]
+fn swap_in_list_array_and_run() {
+    let out = runs(
+        "run-swap",
+        "fn turn(edit items: [Text]) {\n  for i in 0..len(items) / 2 {\n    swap(edit items, i, len(items) - 1 - i);\n  }\n}\n",
+        "  var xs = ints(4);\n  swap(edit xs, 0, 3);\n  swap(edit xs, 1, 1);\n  show_ints(xs);\n  swap(edit xs, xs[1], len(xs) - 1);\n  show_ints(xs);\n  var ws = words(5);\n  swap(edit ws, 2, 2);\n  swap(edit ws, 0, 4);\n  show_words(ws);\n  turn(edit ws[1..5]);\n  show_words(ws);\n  var ts = texts();\n  swap(edit ts, 0, 2);\n  turn(edit ts);\n  swap(edit ts, 1, 0);\n  print(join(ts[0..3]));\n  \
+         var rs = rows(3);\n  swap(edit rs, 0, 2);\n  show_rows(rs);\n  var them = list [named(1), named(2)];\n  swap(edit them, 1, 0);\n  swap(edit them[0].rows, 0, 1);\n  print(them[0].name);\n  show_rows(them[0].rows);\n  show_rows(them[1].rows);\n  var b = board();\n  swap(edit b.cells, 0, 7);\n  swap(edit b.rows, 0, 1);\n  swap(edit b.rows[0], 0, 2);\n  show_ints(b.cells[0..8]);\n  show_ints(b.rows[0][0..3]);\n  \
+         swap(edit xs[1..4], 0, 2);\n  show_ints(xs);\n  var bs = [true, false];\n  swap(edit bs, 0, 1);\n  print(bs[1]);\n  let kept_ws = copy(ws);\n  swap(edit ws, 0, 1);\n  show_words(kept_ws);\n  show_words(ws);",
+    );
+    assert_eq!(out, "4 2 3 1 \n4 2 1 3 \n5 2 3 4 1 \n5 1 4 3 2 \n8,7,9,\n76543 65432 54321 \n2\n65432 54321 \n54321 \n4 3 8 1 7 2 6 5 \n4 5 6 \n4 3 1 2 \ntrue\n5 1 4 3 2 \n1 5 4 3 2 \n");
+    let max = "9223372036854775807";
+    let cases = [
+        "  var xs = ints(3);\n  let i = 3;\n  let j = 0;\n  swap(edit xs, i, j);".to_string(),
+        "  var xs = ints(3);\n  let i = 0;\n  let j = 0 - 1;\n  swap(edit xs, i, j);".to_string(),
+        "  var xs = numbers();\n  let i = 5;\n  let j = 9;\n  swap(edit xs, i, j);".to_string(),
+        "  var xs = ints(0);\n  swap(edit xs, 0, 0);".to_string(),
+        format!("  var xs = ints(3);\n  swap(edit xs, 1, {max});"),
+        "  var ts = texts();\n  swap(edit ts[1..3], 0, 2);".to_string(),
+        "  var ws = words(4);\n  swap(edit ws[1..3], 2, 0);".to_string(),
+        "  var xs = ints(3);\n  swap(edit xs, 7, 1 / (len(xs) - 3));".to_string(),
+        "  var xs = numbers();\n  swap(edit xs, 7, 0);".to_string(),
+    ];
+    let all = bugs("run-swap-range", &format!("{LISTS}{VIEWS}{RUNS}"), &cases);
+    for (i, want) in [
+        "R003: index 3 is outside a list of length 3\n",
+        "R003: index -1 is outside a list of length 3\n",
+        "R003: index 5 is outside an array of length 5\n",
+        "R003: index 0 is outside a list of length 0\n",
+        "R003: index 9223372036854775807 is outside a list of length 3\n",
+        "R003: index 2 is outside an array of length 2\n",
+        "R003: index 2 is outside a list of length 2\n",
+        "R002: division by zero",
+        "R003: index 7 is outside an array of length 5\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(all[i].starts_with(&format!("error {want}")), "{}", all[i]);
+    }
+    assert!(all[0].ends_with(": swap(edit xs, i, j)\n  value     i = 3\n  value     j = 0\n  value     len(xs) = 3\n  blame     case_0\n"), "{}", all[0]);
+}
+
+#[test]
+fn for_over_an_array() {
+    let out = runs(
+        "for-array",
+        "fn sum_of(xs: [Int; 5]) -> Int {\n  var all = 0;\n  for x in xs {\n    all = all + x;\n  }\n  return all;\n}\nfn longest(read ts: [Text; 3]) -> Int {\n  var most = 0;\n  for t in ts {\n    if len(t) > most {\n      most = len(t);\n    }\n  }\n  return most;\n}\nfn doubled(edit xs: [Int; 3]) -> Int {\n  var all = 0;\n  for x in xs {\n    all = all + x;\n  }\n  xs[0] = all;\n  return all;\n}\n",
+        "  let xs = numbers();\n  for x in xs {\n    print(x);\n    if x == 20 {\n      break;\n    }\n  }\n  print(sum_of(xs));\n  let ts = texts();\n  print(longest(ts));\n  for t in ts {\n    print(t);\n  }\n  for x in [1, 2, 3] {\n    print(x);\n  }\n  for t in texts() {\n    if t == \"8\" {\n      continue;\n    }\n    print(t);\n  }\n  for x in [4; 2] {\n    print(x);\n  }\n  \
+         let b = board();\n  var all = 0;\n  for c in b.cells {\n    all = all * 10 + c;\n  }\n  print(all);\n  for r in b.rows {\n    for x in r {\n      print(x);\n    }\n  }\n  for r in [row(1), row(2)] {\n    print(sum(r));\n  }\n  for r in [ints(1), ints(2)] {\n    show_ints(r);\n  }\n  var a = [1, 2, 3];\n  print(doubled(edit a));\n  print(a[0]);\n  for t in texts() {\n    print(t);\n    break;\n  }",
+    );
+    assert_eq!(out, "10\n20\n150\n1\n7\n8\n9\n1\n2\n3\n7\n9\n4\n4\n53817264\n3\n2\n1\n6\n5\n4\n54321\n65432\n1 \n1 2 \n6\n6\n7\n");
+}
+
+#[test]
+fn list_repeat() {
+    let out = runs(
+        "list-repeat",
+        "fn zeros(n: Int) -> List<Int> {\n  return list [0; n];\n}\n",
+        "  for n in list [0, 1, 1000] {\n    let xs = zeros(n);\n    print(len(xs));\n    print(total(xs));\n  }\n  var xs = list [7; 3];\n  xs[1] = 0;\n  push(edit xs, 9);\n  show_ints(xs);\n  xs = list [xs[0] + 1; len(xs) - 2];\n  show_ints(xs);\n  let rs = list [row(1); 2];\n  show_rows(rs);\n  var g = list [[0; 3]; 2];\n  g[0][1] = 5;\n  print(g[0][1] + g[1][1]);\n  let bs = list<Bool> [true; 2];\n  print(bs[1]);\n  \
+         for x in list [4; 2] {\n    print(x);\n  }\n  print(total(list [6; 5]));\n  print(len(list<Float> [0.5; 0]));\n  let os = list [Option.Some { value: 3 }; 2];\n  print(match os[1] { Option.Some { value } => value, Option.None => 0 });\n  var e = list [1; 0];\n  push(edit e, 2);\n  show_ints(e);\n  var log = 0;\n  print(len(list [up(edit log); log + 2]));\n  sort(edit xs);",
+    );
+    assert_eq!(out, "0\n0\n1\n0\n1000\n0\n7 0 7 9 \n8 8 \n54321 54321 \n5\ntrue\n4\n4\n30\n0\n3\n2 \n3\n");
+    let all = bugs(
+        "list-repeat-below",
+        LISTS,
+        &[
+            "  let n = 0 - 1;\n  print(len(list [0; n]));".to_string(),
+            "  let xs = ints(2);\n  print(len(list [row(1); len(xs) - 5]));".to_string(),
+            "  let n = 0 - 9223372036854775807 - 1;\n  print(len(list [[0; 100]; n]));".to_string(),
+            "  let n = 0;\n  print(len(list [1 / n; n - 1]));".to_string(),
+        ],
+    );
+    assert!(all[0].starts_with("error R009: a list cannot have the length -1\n") && all[0].contains(": list [0; n]\n  value     n = -1\n"), "{}", all[0]);
+    assert!(all[1].starts_with("error R009: a list cannot have the length -3\n") && all[1].contains("  value     len(xs) - 5 = -3\n"), "{}", all[1]);
+    assert!(all[2].starts_with("error R009: a list cannot have the length -9223372036854775808\n"), "{}", all[2]);
+    assert!(all[3].starts_with("error R002"), "{}", all[3]);
+}
+
+/// Only native code asks for the memory. The interpreter stops at its limit of steps.
+#[test]
+fn list_too_large_is_r008() {
+    let dir = folder("list-repeat-r008");
+    for (body, at) in [
+        ("list [0; 4000000000000000000]", "list [0; 4000000000000000000]"),
+        ("list [0; 9223372036854775807]", "list [0; 9223372036854775807]"),
+        ("list [true; 9223372036854775807]", "list [true; 9223372036854775807]"),
+        // The number of bytes is larger than 2^64 and wraps to a small one.
+        ("list [[0; 4]; 576460752303423489]", "list [[0; 4]; 576460752303423489]"),
+    ] {
+        std::fs::write(dir.join("t.vet"), main_with(&format!("  print(1);\n  let xs = {body};\n  print(len(xs));"))).expect("writable");
+        let out = vet(&dir, &["run", "t.vet"]);
+        let err = text(&out.stderr);
+        assert_eq!((text(&out.stdout).as_str(), out.status.code()), ("1\n", Some(101)), "{err}");
+        assert!(err.starts_with("error R008: the program needs more memory than it can get\n") && err.contains(&format!(": {at}\n")), "{err}");
+    }
+    let src = Source::new("t.vet", "fn f(n: Int) -> Int {\n  let xs = list [0; n];\n  return len(xs);\n}\nfn main() {\n}\n");
+    on_big_stack(move || {
+        let p = program(&src);
+        let run = |n: i64| call(&p, 0, vec![Value::Int(n, NOWHERE)], &Limits { steps: 1_000_000, depth: 10 }, &mut String::new());
+        assert!(matches!(run(4_000_000_000_000_000_000), Outcome::NotFinished) && matches!(run(i64::MAX), Outcome::NotFinished));
+        assert!(matches!(run(1_000_000), Outcome::Done(Value::Int(1_000_000, _))));
+    })
+    .expect("a thread");
+}
+
+/// A list that shares its elements with a copy gets its own ones, once, before a change
+/// through a run. An edited part costs the same for each length.
+#[test]
+fn an_edited_part_costs_steps() {
+    let steps = |body: &str| {
+        let src = Source::new("t.vet", &format!("{TOOLS}{RUNS}{VIEWS}{LISTS}fn f(edit xs: List<Int>, edit a: [Int; 1000]) -> Int {{\n{body}\n  return 1;\n}}\nfn main() {{\n}}\n"));
+        on_big_stack(move || {
+            let p = program(&src);
+            let number = |n: i64| Value::Int(n, NOWHERE);
+            let args = vec![Value::List(Items::new((0..100_000).map(number).collect()), NOWHERE), Value::Array((0..1000).map(number).collect())];
+            call_counted(&p, index_of(&p, "f"), args, &Limits { steps: 10_000_000, depth: 10 }, &mut String::new()).steps as i64
+        })
+        .expect("a thread")
+    };
+    let shared = "  var ys = copy(xs);\n";
+    let copies = 100_000 / 16;
+    for change in ["fill(edit xs[5..7], 1);", "fill(edit xs[5..5], 1);", "swap(edit xs, 1, 99999);", "swap(edit xs[3..9], 1, 1);", "sort(edit xs[10..11]);", "fill(edit a[5..7], 1);", "swap(edit a, 1, 999);"] {
+        assert!(steps(&format!("  {change}")) < 60, "{change}: {}", steps(&format!("  {change}")));
+        assert!(steps(&format!("  {change}\n  push(edit xs, 1);\n  {change}")) < 120, "{change}");
+    }
+    for change in ["fill(edit xs[5..7], 1);", "swap(edit xs, 1, 99999);"] {
+        let once = steps(&format!("{shared}  {change}"));
+        let again = steps(&format!("{shared}  {change}\n  {change}"));
+        assert!((copies..copies + 100).contains(&once), "{change}: {once}");
+        assert!(again - once < 60, "{change}: {once} and {again}");
+    }
+}
+
+/// `[T]` in generic code: the type of the elements follows from a list, an array and a part.
+#[test]
+fn a_generic_function_with_a_run() {
+    let out = runs(
+        "run-generic",
+        "fn put<T>(edit items: [T], i: Int, take x: T) -> T {\n  let old_one = copy(items[i]);\n  items[i] = x;\n  return old_one;\n}\nfn turn_all<T>(edit items: [T]) {\n  for i in 0..len(items) / 2 {\n    swap(edit items, i, len(items) - 1 - i);\n  }\n}\nfn turn_two<T>(edit rows: List<[T; 2]>, edit more: [T; 3]) {\n  for i in 0..len(rows) {\n    turn_all(edit rows[i]);\n  }\n  turn_all(edit more[1..3]);\n  turn_all(edit rows);\n}\n",
+        "  var xs = ints(5);\n  print(put(edit xs[2..4], 1, 9));\n  turn_all(edit xs);\n  show_ints(xs);\n  var ts = texts();\n  print(put(edit ts, 0, \"a\"));\n  turn_all(edit ts[0..2]);\n  print(join(ts[0..3]));\n  var rs = [[to_text(1), to_text(2)], [to_text(3), to_text(4)]];\n  turn_all(edit rs);\n  print(join(rs[0][0..2]));\n  var pairs = list [[1, 2], [3, 4]];\n  var more = [5, 6, 7];\n  turn_two(edit pairs, edit more);\n  show_ints(pairs[0][0..2]);\n  show_ints(more[0..3]);",
+    );
+    assert_eq!(out, "4\n5 9 3 2 1 \n7\n8,a,9,\n3,4,\n4 3 \n5 7 6 \n");
+}
+
+/// The contracts of a public function read a run as they read a list.
+#[test]
+fn contracts_with_a_run() {
+    let functions = "pub fn halve(edit items: [Int]) -> Int\n  requires len(items) > 1\n  ensures items[0] <= 10\n{\n  for i in 0..len(items) {\n    items[i] = items[i] / 2;\n  }\n  return len(items);\n}\n";
+    let code = |body: &str| format!("{TOOLS}{LISTS}{functions}{}", main_with(body));
+    assert_eq!(assert_same("run-contract", &code("  var xs = list [4, 6, 8];\n  print(halve(edit xs[0..2]));\n  show_ints(xs);")).0, "2\n2 3 8 \n");
+    let err = report("run-requires", &code("  var xs = ints(3);\n  print(halve(edit xs[2..3]));"));
+    assert!(err.starts_with("error R012") && err.contains("  value     items = list [3]\n"), "{err}");
+    let err = report("run-ensures", &code("  var a = [40, 50, 60];\n  print(halve(edit a[1..3]));"));
+    assert!(err.starts_with("error R013") && err.contains("items"), "{err}");
+}
