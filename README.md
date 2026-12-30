@@ -33,7 +33,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 **Bugs.** `programs/bugs` has 32 programs with one planted bug each. The first 20 were written before the generator was tuned. The first run found 19, with an older generator that did not yet repeat a number within one input. The other 12 (21 to 32) work on lists and texts. All 12 were written before any of them ran, and none was changed to suit the checker. `vet check` found all 12, with each of the seeds 1 to 20. A bug counts as found only if the report has the expected code and names the function with the bug. The one missed bug needs one exact number out of 2^64. We planted these bugs ourselves, and each of the 12 shows with an empty list, an empty text or a short list.
 
-Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`, `cut` and `grep`, and `vet check` found 7. In the lexer that is written in Vet it found 5 of 12, all of them through an `example`. A bug that only gives a wrong result is invisible when no contract and no example says what the right result is, and `vet check` does not look at printed text.
+Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`, `cut` and `grep`, and `vet check` finds 13 with every seed, 12 of them through an `example`. It finds one more with about half of the seeds. In the lexer that is written in Vet it found 5 of 12, all of them through an `example`. A bug that only gives a wrong result is invisible when no contract and no example says what the right result is, and `vet check` does not look at printed text.
 
 **Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target was at most 1.10.
 
