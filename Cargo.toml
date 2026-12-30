@@ -16,3 +16,8 @@ path = "src/main.rs"
 # assertions and overflow checks stay on, and the test profile takes over this value.
 [profile.dev]
 opt-level = 1
+
+# With more units, an unrelated change can move the code that copies values out of the loop
+# that runs a program. That once made `vet check` of a large array 19% slower.
+[profile.release]
+codegen-units = 1
