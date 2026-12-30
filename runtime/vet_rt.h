@@ -191,8 +191,8 @@ static void vet_print_line(vet_str line) {
   vet_print_text(text, line.size + 1);
 }
 
-// `write`. On a terminal the text appears at once, because a prompt or the points of a
-// progress line have no line end.
+// `write`. On a terminal the text appears at once, so that a person sees the progress of a
+// long run: its points or numbers have no line end.
 static void vet_part_str(vet_str s) {
   vet_print_text(s.text, s.size);
 }
