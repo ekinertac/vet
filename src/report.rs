@@ -126,19 +126,35 @@ fn origin_text(src: &Source, span: Span) -> String {
     t.strip_suffix(';').unwrap_or(t).trim().to_string()
 }
 
-/// A control character as text. Vet has no such escape, and a report shows a real
+/// A hidden character as text. Vet has no such escape, and a report shows a real
 /// backslash of a value as `\\`, so nobody takes one for the other.
 /// `vet_err_quoted` in the C runtime writes the same.
 pub(crate) fn control_text(c: char) -> String {
     format!("\\u{{{:x}}}", c as u32)
 }
 
-/// The text without characters that a terminal obeys. A literal or comment in the
-/// source can hold them. Line ends and tabs stay.
+/// The first and the last of the characters that nobody can see, or that a terminal obeys:
+/// control characters, characters without width, spaces other than the usual one, and those
+/// that change the direction of text. They are `Default_Ignorable_Code_Point` and
+/// `White_Space` of Unicode, the marks U+FFF9 to U+FFFB and the blank of Braille.
+/// `vet_hidden` in the C runtime has the same numbers, because both write the same reports.
+const HIDDEN: [(u32, u32); 22] = [
+    (0, 0x1F), (0x7F, 0xA0), (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x1680, 0x1680),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F), (0x2800, 0x2800),
+    (0x3000, 0x3000), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+];
+
+fn is_hidden(c: char) -> bool {
+    HIDDEN.iter().any(|(first, last)| (*first..=*last).contains(&(c as u32)))
+}
+
+/// The text with each hidden character as a number. A literal or comment in the source can
+/// hold them, and two texts that differ must not look equal. Line ends and tabs stay.
 pub(crate) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && c != '\n' && c != '\t' {
+        if is_hidden(c) && c != '\n' && c != '\t' {
             out.push_str(&control_text(c));
         } else {
             out.push(c);
@@ -207,8 +223,8 @@ fn json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // JSON needs this only below 0x20. The others are for a terminal.
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // JSON needs this only below 0x20. The others are for a terminal and a reader.
+            c if is_hidden(c) => c.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out.push_str(&format!("\\u{unit:04x}"))),
             c => out.push(c),
         }
     }

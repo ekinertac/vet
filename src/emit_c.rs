@@ -82,7 +82,7 @@ const RUNTIME: &str = include_str!("../runtime/vet_rt.h");
 
 /// Stands for a number that is known only when the program runs. No message that
 /// has such a number holds source text, so the first mark is never from the source. It
-/// is no control character, because `to_text` replaces those.
+/// is no hidden character, because `to_text` replaces those.
 const NUMBER: char = '\u{ffff}';
 
 /// The C text of a program that `check_types` returned. `src` is its source; the

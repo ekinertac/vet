@@ -329,7 +329,8 @@ fn write_fields(p: &Program, defs: &[FieldDef], fields: &[Value], left: &mut u32
 const SHOWN_CHARACTERS: usize = 60;
 
 /// A text as in the source, with its escapes. A long one is cut: `"abc" ... 40 more
-/// bytes`. `vet_err_quoted` in the C runtime does the same.
+/// bytes`. `visible` in `report.rs` shows the other hidden characters, and `vet_err_quoted`
+/// in the C runtime does both.
 pub(crate) fn quoted_text(text: &str) -> String {
     let end = text.char_indices().nth(SHOWN_CHARACTERS).map_or(text.len(), |(i, _)| i);
     let mut out = String::from('"');

@@ -769,7 +769,23 @@ static void vet_print_str(vet_str s) {
   vet_print_text("\n", 1);
 }
 
-// The same text as `quoted_text` in `src/value.rs`.
+// The first and the last of the characters that a report shows as numbers. The same as
+// `HIDDEN` in `src/report.rs`.
+static const uint32_t vet_hidden[][2] = {
+    {0, 0x1F}, {0x7F, 0xA0}, {0xAD, 0xAD}, {0x34F, 0x34F}, {0x61C, 0x61C}, {0x115F, 0x1160}, {0x1680, 0x1680},
+    {0x17B4, 0x17B5}, {0x180B, 0x180F}, {0x2000, 0x200F}, {0x2028, 0x202F}, {0x205F, 0x206F}, {0x2800, 0x2800},
+    {0x3000, 0x3000}, {0x3164, 0x3164}, {0xFE00, 0xFE0F}, {0xFEFF, 0xFEFF}, {0xFFA0, 0xFFA0}, {0xFFF0, 0xFFFB},
+    {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A}, {0xE0000, 0xE0FFF},
+};
+
+static __attribute__((cold)) bool vet_is_hidden(int64_t c) {
+  for (size_t i = 0; i < sizeof vet_hidden / sizeof *vet_hidden; i++) {
+    if (c >= vet_hidden[i][0] && c <= vet_hidden[i][1]) return true;
+  }
+  return false;
+}
+
+// The same text as `quoted_text` in `src/value.rs`, after `visible` in `src/report.rs`.
 static __attribute__((cold)) void vet_err_quoted(vet_str s) {
   size_t end = 0;
   for (int shown = 0; end < s.size; end++) {
@@ -777,14 +793,9 @@ static __attribute__((cold)) void vet_err_quoted(vet_str s) {
     if ((s.text[end] & 0xC0) != 0x80 && shown++ == VET_SHOWN_CHARACTERS) break;
   }
   vet_err("\"", 1);
-  for (size_t i = 0; i < end; i++) {
-    uint8_t c = s.text[i];
-    // The control characters from 0x80 to 0x9F are C2 and then the number itself.
-    if (c == 0xC2 && s.text[i + 1] < 0xA0) c = s.text[++i];
-    else if (c >= 0x80) {
-      vet_err(s.text + i, 1);
-      continue;
-    }
+  for (int64_t i = 0; i < (int64_t)end;) {
+    int64_t start = i;
+    int64_t c = vet_next_char(s, &i);
     switch (c) {
       case '\n': vet_err("\\n", 2); break;
       case '\t': vet_err("\\t", 2); break;
@@ -792,13 +803,14 @@ static __attribute__((cold)) void vet_err_quoted(vet_str s) {
       case '\\': vet_err("\\\\", 2); break;
       case '"': vet_err("\\\"", 2); break;
       default:
-        if (c >= ' ' && c < 0x7F) {
-          vet_err(s.text + i, 1);
+        if (!vet_is_hidden(c)) {
+          vet_err(s.text + start, (size_t)(i - start));
           break;
         }
         vet_err("\\u{", 3);
-        if (c >= 16) vet_err(&"0123456789abcdef"[c / 16], 1);
-        vet_err(&"0123456789abcdef"[c % 16], 1);
+        int shift = 0;
+        while (c >> shift >= 16) shift += 4;
+        for (; shift >= 0; shift -= 4) vet_err(&"0123456789abcdef"[c >> shift & 15], 1);
         vet_err("}", 1);
     }
   }

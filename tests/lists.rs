@@ -729,7 +729,7 @@ fn values_of_a_text_in_a_report() {
         ("report-slashes", "\"a // b\"".to_string(), "t = \"a // b\"".to_string()),
         // Control characters would reach the terminal. C1 has two bytes in UTF-8, and
         // `é` starts with a byte that is near.
-        ("report-control", "\"\u{0}\u{1b}[31m\u{7f}\u{80}\u{9b}\u{9f}\u{a0}é\"".to_string(), "t = \"\\u{0}\\u{1b}[31m\\u{7f}\\u{80}\\u{9b}\\u{9f}\u{a0}é\"".to_string()),
+        ("report-control", "\"\u{0}\u{1b}[31m\u{7f}\u{80}\u{9b}\u{9f}\u{a0}é\"".to_string(), "t = \"\\u{0}\\u{1b}[31m\\u{7f}\\u{80}\\u{9b}\\u{9f}\\u{a0}é\"".to_string()),
         ("report-no-control", r#""\\u{1b}""#.to_string(), r#"t = "\\u{1b}""#.to_string()),
         ("report-60", format!("\"{}\"", "x".repeat(60)), format!("t = \"{}\"", "x".repeat(60))),
         ("report-wide-60", format!("\"{}😀\"", "x".repeat(59)), format!("t = \"{}😀\"", "x".repeat(59))),
@@ -740,6 +740,23 @@ fn values_of_a_text_in_a_report() {
     for (name, start) in [("report-61", "x".repeat(60)), ("report-wide-61", format!("{}😀", "x".repeat(59)))] {
         assert_eq!(report_of(name, &format!("\"{start}é\"")), format!("t = \"{start}\" ... 2 more bytes"));
     }
+}
+
+/// The ends of each range of hidden characters, and the characters next to them, which stay.
+/// The interpreter and the C runtime have a table each, and `report_of` compares them.
+#[test]
+fn hidden_characters_of_a_text_in_a_report() {
+    let ranges = [
+        (0x7f, 0xa0), (0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160), (0x1680, 0x1680), (0x17b4, 0x17b5), (0x180b, 0x180f),
+        (0x2000, 0x200f), (0x2028, 0x202f), (0x205f, 0x206f), (0x2800, 0x2800), (0x3000, 0x3000), (0x3164, 0x3164), (0xfe00, 0xfe0f),
+        (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff0, 0xfffb), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
+    ];
+    let text = |numbers: Vec<u32>| numbers.into_iter().map(|n| char::from_u32(n).expect("a character")).collect::<String>();
+    let ends = text(ranges.iter().flat_map(|(first, last)| [*first, *last]).collect());
+    let numbers: String = ends.chars().map(|c| format!("\\u{{{:x}}}", c as u32)).collect();
+    assert_eq!(report_of("report-hidden", &format!("\"{ends}\"")), format!("t = \"{numbers}\""));
+    let around = text(ranges.iter().flat_map(|(first, last)| [first - 1, last + 1]).collect());
+    assert_eq!(report_of("report-not-hidden", &format!("\"{around}\"")), format!("t = \"{around}\""));
 }
 
 /// A report also shows source text, which can hold such a character in a literal.
