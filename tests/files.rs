@@ -385,9 +385,14 @@ fn unused(n: Int) -> Int {
   return n % 3;
 }
 
+const LEAST = 4;
+
 pub fn g(n: Int) -> Int
   requires n > -50 && match kind_of(n) {
-    Kind.Small => n != LOW,
+    Kind.Small => match n {
+      LEAST => false,
+      _ => n != LOW,
+    },
     Kind.Big => (Pair { x: n, y: 1 }) != (Pair { x: 11, y: 1 }),
   }
 {
@@ -402,7 +407,7 @@ pub fn g(n: Int) -> Int
         (low, "fn f(n: Int) -> Int\n  errors lib.Low\n{\n  if n == 7 {\n    fail lib.Low.At { n: 1 };\n  }\n  return lib.g(n)?;\n}\n", "`Low` is private in `lib.vet`", "write `pub error Low` on line 1 in lib.vet"),
         (low, "fn f(n: Int) -> Int {\n  return lib.g(n) catch {\n    lib.Low.At { n: k } => k % 5,\n  };\n}\n", "`lib.g` shows `Low`, which is private in `lib.vet`", "write `pub error Low` on line 1 in lib.vet"),
         // Patterns, types and literals in a `requires`, and what the functions in it need.
-        (rule, "fn f() -> Int {\n  return lib.g(5);\n}\n", "`lib.g` shows `LOW`, `Kind`, `Pair`, `kind_of` and `LIMIT`, which are private in `lib.vet`", "write `pub const LOW` on line 1 in lib.vet, `pub enum Kind` on line 3 in lib.vet, `pub struct Pair` on line 8 in lib.vet, `pub fn kind_of` on line 13 in lib.vet and `pub const LIMIT` on line 22 in lib.vet"),
+        (rule, "fn f() -> Int {\n  return lib.g(5);\n}\n", "`lib.g` shows `LOW`, `Kind`, `Pair`, `kind_of`, `LIMIT` and `LEAST`, which are private in `lib.vet`", "write `pub const LOW` on line 1 in lib.vet, `pub enum Kind` on line 3 in lib.vet, `pub struct Pair` on line 8 in lib.vet, `pub fn kind_of` on line 13 in lib.vet, `pub const LIMIT` on line 22 in lib.vet and `pub const LEAST` on line 28 in lib.vet"),
         (rule, "fn f() -> Int {\n  return lib.unused(5);\n}\n", "`unused` is private in `lib.vet`", "write `pub fn unused` on line 24 in lib.vet, or call a `pub` function"),
         (pair, "fn f(read pair: lib.Pair<Int, Bool>) -> Int {\n  return pair.a % 9;\n}\n", "`lib.Pair` shows `P`, which is private in `lib.vet`", "write `pub struct P` on line 1 in lib.vet"),
         (pair, "fn f() -> Int {\n  let pair = lib.Pair<Int, Bool> { a: 1, b: true, more: list [] };\n  return pair.a;\n}\n", "`lib.Pair` shows `P`, which is private in `lib.vet`", "write `pub struct P` on line 1 in lib.vet"),
@@ -1045,6 +1050,36 @@ fn a_report_about_another_file_has_its_places() {
     // `main.f` gives a value of `user` to `lib`.
     let one = of("main.f");
     assert_eq!([field(&one, "at"), field(&one, "created")], ["lib.share, line 6: 100 / token.n", "user.zero, line 4: made = l.Token { n: n - n }"]);
+}
+
+/// `vet check` remembers results by the names of declarations, which two files can both have. So
+/// it remembers nothing for a program with several files, and a change in one of them counts.
+#[test]
+fn a_change_in_one_of_two_files_with_equal_names_counts() {
+    let part = |divisor: &str| format!("const BASE = 1;\n\nfn low(n: Int) -> Int {{\n  return {divisor};\n}}\n\npub fn share(n: Int) -> Int {{\n  return 100 / low(n) + BASE;\n}}\n");
+    let (right, wrong) = (part("7"), part("n % 3"));
+    let main = "use a;\nuse b;\n\nfn f() -> Int {\n  return a.share(1) + b.share(1);\n}\n";
+    let dir = place("two-changed", &[("a.vet", &right), ("b.vet", &right), ("main.vet", main)]);
+    let entries = || std::fs::read_dir(dir.join("cache")).map_or(0, |all| all.count());
+    let run = |target: &str| {
+        let (out, err, code) = end(&vet(&dir, &["check", target]));
+        assert_eq!(err, "");
+        (out, code)
+    };
+    for (a, b, want) in [(&right, &right, ""), (&right, &wrong, "b"), (&wrong, &right, "a"), (&right, &right, ""), (&right, &wrong, "b")] {
+        write(&dir, &[("a.vet", a), ("b.vet", b)]);
+        let (out, code) = run("main.vet");
+        if want.is_empty() {
+            assert!(code == 0 && out.starts_with("checked 5 functions in 3 files"), "{out}");
+        } else {
+            assert_eq!((code, field(&out, "at")), (1, format!("{want}.share, line 8: 100 / low(n)")), "{out}");
+        }
+    }
+    assert_eq!(entries(), 0, "a program with several files has no store");
+    // Alone, a file has one, and the next check gives the same.
+    let first = run("b.vet");
+    assert!(first.1 == 1 && entries() > 0);
+    assert_eq!(run("b.vet"), first);
 }
 
 /// Forms of the command line for a file in a folder. A path can have dots.
