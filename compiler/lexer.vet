@@ -675,7 +675,7 @@ fn char_token(read source: Text, start: Int) -> Token
   return Token { kind: Kind.Char { number: number }, start: start, end: at + 1 };
 }
 
-// ---------------------------------------------------------------- fixes for `&` and `|`
+// ---------------------------------------------------------------- fixes for `&` and `#define`
 
 const NO_REFERENCE = "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
 const NO_PART_REFERENCE = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
@@ -977,7 +977,7 @@ fn bad_character(read source: Text, start: Int, read before: List<Token>) -> Pro
   };
 }
 
-// `before` has the tokens before this one. Only the fix for `&` and `|` needs them.
+// `before` has the tokens before this one. Only the fix for `&` needs them.
 fn sign_token(read source: Text, start: Int, read before: List<Token>) -> Token
   errors LexError
   requires start >= 0 && start < len(source) && is_border(source, start)

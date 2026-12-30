@@ -616,6 +616,10 @@ fn constants_in_patterns() {
     assert_eq!((code, at.as_str(), message.as_str()), ("C003", "HALF", "a pattern cannot be a `Float`"));
     let (code, at, _, fix) = wrong(&f("LIMTI => 1, _ => 2"));
     assert_eq!((code, at.as_str(), fix.as_str()), ("C002", "LIMTI", "did you mean `LIMIT`?"));
+    // In a field a name is always new, so a constant there would look like a comparison.
+    let field = "const LIMIT = 100;\nfn g(o: Option<Int>) -> Int {\n  return match o { Option.Some { value: LIMIT } => 1, _ => 2 };\n}\n";
+    let (code, at, _, fix) = wrong(field);
+    assert_eq!((code, at.as_str(), fix.as_str()), ("C001", "LIMIT", "write `value`, and use a second `match` on `value` inside the case"));
     // A small name binds nothing and is no constant.
     let (code, at, _, _) = wrong(&f("limit => 1, _ => 2"));
     assert_eq!((code, at.as_str()), ("C001", "=>"));
