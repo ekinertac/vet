@@ -1,0 +1,26 @@
+// bug: line 21
+// Removes the repeated numbers from a list of ids. The first of each number stays, in the same order.
+fn has_repeat(read items: List<Int>) -> Bool {
+  for i in 0..len(items) {
+    for j in i + 1..len(items) {
+      if items[i] == items[j] {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+fn unique(read ids: List<Int>) -> List<Int>
+  ensures !has_repeat(result)
+  example unique(list [1, 1, 2, 3, 3]) == list [1, 2, 3]
+  example unique(list<Int> []) == list<Int> []
+{
+  var out = list<Int> [];
+  for id in ids {
+    if len(out) == 0 || out[len(out) - 1] != id {
+      push(edit out, id);
+    }
+  }
+  return out;
+}

@@ -16,7 +16,7 @@ use std::process::Command;
 
 /// The code each planted bug must be reported with. `20_rare_id` needs one id out
 /// of 2^64 and is expected to be missed; the table states the code it would have.
-const EXPECTED: [(&str, &str); 20] = [
+const EXPECTED: [(&str, &str); 32] = [
     ("01_board_cell.vet", "R003"),
     ("02_largest_jump.vet", "R003"),
     ("03_ring_queue.vet", "R003"),
@@ -37,7 +37,25 @@ const EXPECTED: [(&str, &str); 20] = [
     ("18_countdown.vet", "R006"),
     ("19_tiles.vet", "R004"),
     ("20_rare_id.vet", "R002"),
+    // The second set (21 to 32) works on lists and texts. It was written before any of
+    // it ran, and no program was tuned for the checker.
+    ("21_last_order.vet", "R003"),
+    ("22_remove_sold.vet", "R003"),
+    ("23_merge.vet", "R013"),
+    ("24_insert_sorted.vet", "R013"),
+    ("25_mean.vet", "R002"),
+    ("26_first_word.vet", "R003"),
+    ("27_initial.vet", "R007"),
+    ("28_trim.vet", "R003"),
+    ("29_unique.vet", "R013"),
+    ("30_undo.vet", "R012"),
+    ("31_fields.vet", "R013"),
+    ("32_move_song.vet", "R003"),
 ];
+
+/// How many of the 12 bugs of the second set (21 to 32) `vet check` finds today. A later
+/// change may only raise it.
+const FOUND_IN_SECOND_SET: usize = 12;
 
 fn files(dir: &str) -> Vec<PathBuf> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs").join(dir);
@@ -98,9 +116,9 @@ fn function_range(source: &str, line: usize) -> (usize, usize) {
 }
 
 #[test]
-fn finds_at_least_16_of_20() {
+fn finds_the_planted_bugs() {
     let bugs = files("bugs");
-    assert_eq!(bugs.len(), 20, "20 planted bugs");
+    assert_eq!(bugs.len(), 32, "32 planted bugs");
     let mut missed = Vec::new();
     for path in &bugs {
         let name = path.file_name().expect("a name").to_string_lossy().into_owned();
@@ -111,15 +129,19 @@ fn finds_at_least_16_of_20() {
             missed.push(name);
         }
     }
-    let found = bugs.len() - missed.len();
-    println!("found {found} of {}; missed: {missed:?}", bugs.len());
-    assert!(found >= 16, "found {found} of 20; missed: {missed:?}");
+    let missed_first = missed.iter().filter(|n| n.as_str() < "21").count();
+    let missed_second = missed.len() - missed_first;
+    let found_first = 20 - missed_first;
+    let found_second = 12 - missed_second;
+    println!("found {found_first} of 20 and {found_second} of 12; missed: {missed:?}");
+    assert!(found_first >= 16, "found {found_first} of the first 20; missed: {missed:?}");
+    assert!(found_second >= FOUND_IN_SECOND_SET, "found {found_second} of the second 12; missed: {missed:?}");
 }
 
 #[test]
 fn fixed_versions_are_clean() {
     let fixed = files("fixed");
-    assert_eq!(fixed.len(), 20, "20 fixed programs");
+    assert_eq!(fixed.len(), 32, "32 fixed programs");
     let mut dirty = Vec::new();
     for path in &fixed {
         let (code, text) = run(path, &[]);

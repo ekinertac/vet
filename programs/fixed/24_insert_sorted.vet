@@ -1,0 +1,25 @@
+// fixed: see bugs/24_insert_sorted.vet
+// Keeps a list of high scores sorted from low to high. Gives the place where the new score went in.
+fn is_sorted(read items: List<Int>) -> Bool {
+  for i in 1..len(items) {
+    if items[i - 1] > items[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn insert_sorted(edit scores: List<Int>, value: Int) -> Int
+  requires is_sorted(scores)
+  ensures is_sorted(scores)
+  ensures result >= 0 && result < len(scores) && scores[result] == value
+  example insert_sorted(edit list [10, 30, 50], 40) == 2
+  example insert_sorted(edit list [10, 30, 50], 5) == 0
+{
+  var at = 0;
+  while at < len(scores) && scores[at] < value {
+    at = at + 1;
+  }
+  insert(edit scores, at, value);
+  return at;
+}

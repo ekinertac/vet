@@ -1,0 +1,18 @@
+// bug: line 17
+// An editor keeps the values of a setting in a history, newest last. `undo` drops the newest and tells which value is current now.
+fn top(read history: List<Int>) -> Int
+  requires len(history) > 0
+{
+  return history[len(history) - 1];
+}
+
+fn undo(edit history: List<Int>) -> Option<Int>
+  example undo(edit list [1, 2, 3]) == (Option.Some { value: 2 })
+  example undo(edit list<Int> []) == Option.None
+{
+  if len(history) == 0 {
+    return Option.None;
+  }
+  pop(edit history);
+  return Option.Some { value: top(history) };
+}

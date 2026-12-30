@@ -1,0 +1,17 @@
+// bug: line 9
+// Takes the first word of a line: the text before the first space.
+fn first_word(read line: Text) -> Text
+  ensures len(result) <= len(line)
+  example first_word("hello world") == "hello"
+  example first_word("a b c") == "a"
+{
+  var end = 0;
+  while byte_at(line, end) != ' ' {
+    end = end + 1;
+  }
+  return copy(line[0..end]);
+}
+
+fn is_command(read line: Text) -> Bool {
+  return first_word(line) == "run";
+}

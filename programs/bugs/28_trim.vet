@@ -1,0 +1,17 @@
+// bug: line 9
+// Removes the spaces at the end of a line that a user typed.
+fn trim_end(read line: Text) -> Text
+  ensures len(result) <= len(line)
+  example trim_end("hi  ") == "hi"
+  example trim_end("hi") == "hi"
+{
+  var end = len(line);
+  while byte_at(line, end - 1) == ' ' {
+    end = end - 1;
+  }
+  return copy(line[0..end]);
+}
+
+fn is_blank(read line: Text) -> Bool {
+  return len(trim_end(line)) == 0;
+}

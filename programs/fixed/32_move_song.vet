@@ -1,0 +1,18 @@
+// fixed: see bugs/32_move_song.vet
+// Changes the order of a playlist. `move_song` puts the song at place `from` before the song that is at place `to`. `to` equal to the length of the list means the end.
+fn move_song(read songs: List<Text>, from: Int, to: Int) -> List<Text>
+  requires from >= 0 && from < len(songs)
+  requires to >= 0 && to <= len(songs)
+  ensures len(result) == len(songs)
+  example move_song(list ["a", "b", "c"], 2, 0) == list ["c", "a", "b"]
+  example move_song(list ["a", "b", "c"], 1, 1) == list ["a", "b", "c"]
+{
+  var order = copy(songs);
+  let song = remove(edit order, from);
+  var at = to;
+  if to > from {
+    at = to - 1;
+  }
+  insert(edit order, at, take song);
+  return order;
+}

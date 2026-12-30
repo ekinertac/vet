@@ -1,0 +1,28 @@
+// fixed: see bugs/22_remove_sold.vet
+// The stock of a shop is a list of counts, one for each product. Products with a count of 0 are sold out and leave the list.
+fn drop_sold_out(edit stock: List<Int>) -> Int
+  ensures result >= 0
+  example drop_sold_out(edit list [4, 2, 0]) == 1
+  example drop_sold_out(edit list [4, 2]) == 0
+{
+  var removed = 0;
+  var i = 0;
+  while i < len(stock) {
+    if stock[i] == 0 {
+      remove(edit stock, i);
+      removed = removed + 1;
+    } else {
+      i = i + 1;
+    }
+  }
+  return removed;
+}
+
+fn has_sold_out(read stock: List<Int>) -> Bool {
+  for count in stock {
+    if count == 0 {
+      return true;
+    }
+  }
+  return false;
+}

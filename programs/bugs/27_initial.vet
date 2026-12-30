@@ -1,0 +1,21 @@
+// bug: line 9
+// Makes the initials of a person for a name tag: "Ada Lovelace" gives "A.L.".
+fn initial(read name: Text) -> Text
+  requires len(name) > 0
+  ensures len(result) >= 1 && len(result) <= len(name)
+  example initial("Ada") == "A"
+  example initial("Grace") == "G"
+{
+  return copy(name[0..1]);
+}
+
+fn initials(read first: Text, read last: Text) -> Text
+  requires len(first) > 0 && len(last) > 0
+  example initials("Ada", "Lovelace") == "A.L."
+{
+  var out = initial(first);
+  append(edit out, ".");
+  append(edit out, initial(last));
+  append(edit out, ".");
+  return out;
+}

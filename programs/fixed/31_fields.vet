@@ -1,0 +1,28 @@
+// fixed: see bugs/31_fields.vet
+// Splits a line of a CSV file at its commas. Each field can be empty: "a,,b" has 3 fields.
+fn count_commas(read line: Text) -> Int {
+  var n = 0;
+  for i in 0..len(line) {
+    if byte_at(line, i) == ',' {
+      n = n + 1;
+    }
+  }
+  return n;
+}
+
+fn split_fields(read line: Text) -> List<Text>
+  ensures len(result) == count_commas(line) + 1
+  example split_fields("a,b,c") == list ["a", "b", "c"]
+  example split_fields("a,,b") == list ["a", "", "b"]
+{
+  var out = list<Text> [];
+  var start = 0;
+  for i in 0..len(line) {
+    if byte_at(line, i) == ',' {
+      push(edit out, copy(line[start..i]));
+      start = i + 1;
+    }
+  }
+  push(edit out, copy(line[start..len(line)]));
+  return out;
+}

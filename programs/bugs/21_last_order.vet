@@ -1,0 +1,18 @@
+// bug: line 11
+// The orders of a shop, oldest first. Tells how much the newest order costs and whether it is big.
+struct Order {
+  id: Int,
+  cents: Int,
+}
+
+fn newest_cents(read orders: List<Order>) -> Int
+  example newest_cents(list [Order { id: 1, cents: 250 }, Order { id: 2, cents: 990 }]) == 990
+{
+  return orders[len(orders) - 1].cents;
+}
+
+fn is_big(read orders: List<Order>) -> Bool
+  example is_big(list [Order { id: 7, cents: 25000 }]) == true
+{
+  return newest_cents(orders) > 10000;
+}

@@ -1,0 +1,29 @@
+// bug: line 22
+// The mean of a list of ratings. Each rating is a number between 0 and 1,000,000.
+fn is_rating_list(read ratings: List<Int>) -> Bool {
+  for r in ratings {
+    if r < 0 || r > 1000000 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn mean(read ratings: List<Int>) -> Int
+  requires is_rating_list(ratings)
+  ensures result >= 0 && result <= 1000000
+  example mean(list [2, 4, 6]) == 4
+  example mean(list [7]) == 7
+{
+  var sum = 0;
+  for r in ratings {
+    sum = sum + r;
+  }
+  return sum / len(ratings);
+}
+
+fn is_above_mean(read ratings: List<Int>, rating: Int) -> Bool
+  requires is_rating_list(ratings)
+{
+  return rating > mean(ratings);
+}
