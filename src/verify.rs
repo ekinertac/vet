@@ -130,9 +130,16 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     // needs them all too. Else it would get other inputs than in a check of the whole file.
     let needs_all = !opts.examples_only && funcs.clone().any(|f| has_owned_input(p, f));
     let watched = if needs_all { 0..p.funcs.len() as u32 } else { funcs.clone() };
-    let mut results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32));
-    let seen: Vec<Seen> = results.iter_mut().map(|(_, seen)| std::mem::take(seen)).collect();
-    let mut found: Vec<Found> = results.into_iter().zip(watched.clone()).filter(|(_, f)| funcs.contains(f)).flat_map(|((found, _), _)| found).collect();
+    // Each function has the same share, so the number of threads does not matter.
+    let share = MOST_COLLECTED / watched.len().max(1) as u64;
+    let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32, share));
+    let (mut found, mut seen) = (vec![], vec![]);
+    for (func, (reports, calls)) in watched.clone().zip(results) {
+        if funcs.contains(&func) {
+            found.extend(reports);
+        }
+        seen.push(calls);
+    }
     let mut inputs = 0;
     if !opts.examples_only {
         let calls = calls_of(p, watched.start, seen);
@@ -152,10 +159,15 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
 /// The most arguments from examples that one function gets as inputs.
 const MOST_CALLS: usize = 24;
 
+/// The size of all arguments that the examples of a program can collect, in values and bytes
+/// of texts: less than 100 MB, also if all are short texts. All examples run before
+/// `MOST_CALLS` can drop any.
+const MOST_COLLECTED: u64 = 1_000_000;
+
 /// The different arguments that each function got while the examples ran: first those from its
 /// own examples, which show the function best. `seen` has one entry for each function from
 /// `first` on.
-fn calls_of(p: &Program, first: u32, seen: Vec<Seen>) -> Vec<Vec<Vec<Value>>> {
+fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<Vec<Vec<Value>>> {
     let mut calls: Vec<Vec<Vec<Value>>> = vec![vec![]; p.funcs.len()];
     let from = |by: usize| first as usize + by;
     let (own, others): (Vec<_>, Vec<_>) = seen.into_iter().enumerate().flat_map(|(by, seen)| seen.into_iter().map(move |call| (by, call))).partition(|(by, (func, _))| from(*by) == *func as usize);
@@ -241,14 +253,13 @@ impl Checker<'_> {
 
     // ------------------------------------------------------------ examples
 
-    /// Runs the examples of one function. Also returns the arguments that all functions got.
-    fn examples(&self, func: u32) -> (Vec<Found>, Seen) {
-        let (mut found, mut seen) = (vec![], vec![]);
+    /// Runs the examples of one function. Also returns the arguments that all functions got,
+    /// up to a size of `share`.
+    fn examples(&self, func: u32, share: u64) -> (Vec<Found>, Vec<(u32, Vec<Value>)>) {
+        let (mut found, mut seen) = (vec![], Seen::new(share));
         for (i, example) in self.func(func).examples.iter().enumerate() {
             let text = example_text(self.p, example);
-            let (outcome, calls) = watch_example(self.p, func, i as u32, &LIMITS, &mut String::new());
-            seen.extend(calls);
-            let report = match outcome {
+            let report = match watch_example(self.p, func, i as u32, &LIMITS, &mut String::new(), &mut seen) {
                 Outcome::Bug(mut report) => {
                     report.fix = fix(self.p, &report, &[], &[]);
                     if report.code != "R014" {
@@ -266,7 +277,7 @@ impl Checker<'_> {
             };
             found.push(self.found(report, func, true));
         }
-        (found, seen)
+        (found, seen.calls)
     }
 
     // ------------------------------------------------------------ generated inputs

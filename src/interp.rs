@@ -56,7 +56,7 @@ use crate::report::{Created, Report};
 use crate::rules::{children, has_edit};
 use crate::typed::*;
 use crate::value::{float_text, value_text, Chars, Items, Origin, Value, INPUT};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
 /// depth 1.
@@ -130,24 +130,38 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
 /// Runs one `example` of a function. `Done` means that it holds. A broken example
 /// is the bug R014. A bug in a function that the example calls is that bug.
 pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String) -> Outcome {
-    judged(p, func, index, limits, out, None).0
+    judged(p, func, index, limits, out, None)
 }
 
-/// The arguments of calls that a run made: the function and one value for each parameter.
-pub type Seen = Vec<(u32, Vec<Value>)>;
+/// The arguments of calls that `watch_example` kept.
+pub struct Seen {
+    /// The function and one value for each parameter.
+    pub calls: Vec<(u32, Vec<Value>)>,
+    /// How much more fits, in the unit of `LARGEST_SEEN`.
+    left: u64,
+    /// The calls of each function in this example.
+    counts: BTreeMap<u32, u32>,
+}
 
-/// The most calls of one function that `watch_example` keeps, and the largest arguments, as
+impl Seen {
+    pub fn new(most: u64) -> Seen {
+        Seen { calls: vec![], left: most, counts: BTreeMap::new() }
+    }
+}
+
+/// The most calls of one function that count in one example, and the largest arguments, as
 /// `Value::full_size` with the bytes of the texts. An example can make 100,000 calls.
-const MOST_SEEN: usize = 4;
+const MOST_SEEN: u32 = 4;
 const LARGEST_SEEN: u64 = 500;
 
-/// `run_example` that also tells which arguments the functions got, for the functions with a
-/// text or a list as a parameter. The outcome and the steps are the same.
-pub fn watch_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String) -> (Outcome, Seen) {
-    judged(p, func, index, limits, out, Some(vec![]))
+/// `run_example` that also adds the arguments that the functions got to `seen`, for the
+/// functions with a text or a list as a parameter. The outcome and the steps are the same.
+pub fn watch_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String, seen: &mut Seen) -> Outcome {
+    seen.counts.clear();
+    judged(p, func, index, limits, out, Some(seen))
 }
 
-fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String, seen: Option<Seen>) -> (Outcome, Seen) {
+fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String, seen: Option<&mut Seen>) -> Outcome {
     let f = &p.funcs[func as usize];
     let example = &f.examples[index as usize];
     // The example runs in a frame of its own function, because its patterns have
@@ -172,17 +186,14 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
         Some((_, lhs, rhs)) => m.eval_all([lhs, rhs].into_iter()),
         None => m.tasks.push(Task::Eval(example.expr)),
     }
-    let outcome = match (m.go(Ok(())), example.fails) {
+    match (m.go(Ok(())), example.fails) {
         (Outcome::Failed(ty, Value::Enum { variant, .. }), Some(expected)) if expected == (ty, variant) => Outcome::Done(Value::Unit),
         (Outcome::Failed(ty, value), _) => {
             let error = ("error".to_string(), value_text(p, ty, &value));
             *m.broken_example(example, vec![error], m.common_origin(&value))
         }
         (other, _) => other,
-    };
-    let mut seen = m.seen.unwrap_or_default();
-    seen.retain(|(_, args)| !args.is_empty());
-    (outcome, seen)
+    }
 }
 
 /// Work that remains. `Expr` numbers point into `Program::exprs`, `Stmt` numbers
@@ -298,7 +309,7 @@ struct Machine<'a, 'o> {
     /// Those of all frames.
     loans: Vec<Loan<'a>>,
     /// For `watch_example` only.
-    seen: Option<Seen>,
+    seen: Option<&'o mut Seen>,
 }
 
 impl<'a> Machine<'a, '_> {
@@ -847,12 +858,20 @@ impl<'a> Machine<'a, '_> {
     fn see(&mut self, func: u32, first: usize) {
         let (p, args) = (self.p, &self.values[first..]);
         let Some(seen) = &mut self.seen else { return };
-        let has_room = seen.iter().filter(|(f, _)| *f == func).count() < MOST_SEEN;
-        if has_room && p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty)) {
-            // A large one counts too, without its values. To measure it can take long, and it
-            // comes again in each round of a loop.
-            let is_small = args.iter().map(|v| v.full_size() + v.text_bytes() as u64).sum::<u64>() <= LARGEST_SEEN;
-            seen.push((func, if is_small { args.iter().map(Value::as_input).collect() } else { vec![] }));
+        if !p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty)) {
+            return;
+        }
+        // One that is too large counts too. To measure it can take long, and it comes again in
+        // each round of a loop.
+        let count = seen.counts.entry(func).or_default();
+        if *count == MOST_SEEN {
+            return;
+        }
+        *count += 1;
+        let size = args.iter().map(|v| v.full_size() + v.text_bytes() as u64).sum::<u64>();
+        if size <= LARGEST_SEEN.min(seen.left) {
+            seen.left -= size;
+            seen.calls.push((func, args.iter().map(Value::as_input).collect()));
         }
     }
 
@@ -1759,6 +1778,45 @@ mod tests {
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");
         !matches!(m.slots[t], Value::Unit)
+    }
+
+    /// A program whose function `f` has one example, and what `watch_example` keeps of it.
+    fn seen_calls(text: &str, most: u64) -> Vec<Vec<Value>> {
+        let p = check_types(&parse(&Source::new("t.vet", text)).expect("it parses")).expect("it checks");
+        let func = p.funcs.iter().position(|f| f.name == "f").expect("a function `f`") as u32;
+        let limits = Limits { steps: 100_000, depth: MAX_DEPTH };
+        let mut seen = Seen::new(most);
+        assert!(matches!(watch_example(&p, func, 0, &limits, &mut String::new(), &mut seen), Outcome::Done(_)));
+        seen.calls.into_iter().filter(|(called, _)| *called != func).map(|(_, args)| args).collect()
+    }
+
+    /// If the kept arguments shared their bytes with the program, `append` would copy the
+    /// text first, and an example near the limit would not finish.
+    #[test]
+    fn watching_costs_no_steps() {
+        let text = "fn grow(edit t: Text, edit xs: List<Int>) {\n  append(edit t, \"!\");\n  insert(edit xs, 0, 1);\n}\nfn f(n: Int) -> Int\n  example f(200) == 402\n{\n  var t = \"\";\n  var xs = list<Int> [];\n  for i in 0..n {\n    append(edit t, \"0\");\n  }\n  for i in 0..n {\n    push(edit xs, i);\n  }\n  grow(edit t, edit xs);\n  return len(t) + len(xs);\n}\n";
+        let p = check_types(&parse(&Source::new("t.vet", text)).expect("it parses")).expect("it checks");
+        let ends = |steps: u64, is_watched: bool| {
+            let limits = Limits { steps, depth: MAX_DEPTH };
+            let outcome = if is_watched { watch_example(&p, 1, 0, &limits, &mut String::new(), &mut Seen::new(10_000)) } else { run_example(&p, 1, 0, &limits, &mut String::new()) };
+            matches!(outcome, Outcome::Done(_))
+        };
+        let needed = (1..100_000).find(|steps| ends(*steps, false)).expect("it ends");
+        assert!(ends(needed, true) && !ends(needed - 1, true));
+        assert_eq!(seen_calls(text, 10_000).len(), 1);
+    }
+
+    #[test]
+    fn only_a_few_small_arguments_are_kept() {
+        let program = |size: usize| format!("fn g(read t: Text) -> Int {{\n  return len(t);\n}}\nfn h(n: Int) -> Int {{\n  return n;\n}}\nfn f(n: Int) -> Int\n  example f(9) == 0\n{{\n  var t = \"\";\n  for i in 0..{size} {{\n    append(edit t, \"0\");\n  }}\n  for i in 0..n {{\n    g(t);\n    h(i);\n    append(edit t, \"1\");\n  }}\n  return 0;\n}}\n");
+        // `h` has no text, and only the first calls of `g` count.
+        let calls = seen_calls(&program(0), 10_000);
+        let texts: Vec<String> = calls.iter().map(|args| if let [Value::Text(t, _)] = &args[..] { t.as_str().to_string() } else { panic!("{args:?}") }).collect();
+        assert_eq!(texts, ["", "1", "11", "111"]);
+        // The text has one unit more than its bytes. The first two calls fit.
+        assert_eq!(seen_calls(&program(LARGEST_SEEN as usize - 2), 10_000).len(), 2);
+        // Together they are as large as the caller allows.
+        assert_eq!(seen_calls(&program(0), 1 + 2 + 3).len(), 3);
     }
 
     #[test]

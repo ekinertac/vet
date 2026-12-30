@@ -797,10 +797,11 @@ fn a_fix_for_a_cut_says_where_it_goes() {
     let to = |name: &str, end: &str| format!("var {name} = {end}; while {name} < len(t) && byte_at(t, {name}) / 64 == 2 {{ {name} = {name} + 1; }}");
     for (i, (program, fix, fixed)) in [
         (
-            "fn f(read t: Text) -> Int {\n  var i = 0;\n  while i + 2 <= len(t) && t[i..i + 2] != \"--\" {\n    i = i + 1;\n  }\n  return i;\n}\n",
-            format!("move the end to the start of a character: use `while true {{`, write `{}` inside an `if` in the body, so that it runs only when the part runs now, and cut at `at`, and `break` when the condition is false", to("at", "i")),
-            // The next report is about the end, with the name `at2`.
-            format!("fn f(read t: Text) -> Int\n  example f(\"éa--\") == 3\n  example f(\"--\") == 0\n  example f(\"€\") == 2\n{{\n  var i = 0;\n  while true {{\n    if i + 2 > len(t) {{\n      break;\n    }}\n    {}\n    {}\n    if t[at..at2] == \"--\" {{\n      break;\n    }}\n    i = i + 1;\n  }}\n  return i;\n}}\n", to("at", "i"), to("at2", "i + 2")),
+            // The start of the part is inside a character only if the text begins with `é`.
+            "fn f(read t: Text) -> Int\n  requires len(t) == 0 || byte_at(t, 0) < 128\n{\n  var i = 0;\n  while i + 2 <= len(t) && t[i..i + 2] != \"--\" {\n    i = i + 1;\n  }\n  return i;\n}\n",
+            format!("move the end to the start of a character: use `while true {{`, write `{}` inside an `if` in the body, so that it runs only when the part runs now, and cut at `at`, and `break` when the condition is false", to("at", "i + 2")),
+            // The next report is about the start, with the name `at2`.
+            format!("fn f(read t: Text) -> Int\n  requires len(t) == 0 || byte_at(t, 0) < 128\n  example f(\"aé--\") == 3\n  example f(\"--\") == 0\n  example f(\"a€\") == 3\n{{\n  var i = 0;\n  while true {{\n    if i + 2 > len(t) {{\n      break;\n    }}\n    {}\n    {}\n    if t[at2..at] == \"--\" {{\n      break;\n    }}\n    i = i + 1;\n  }}\n  return i;\n}}\n", to("at", "i + 2"), to("at2", "i")),
         ),
         (
             "fn f(read t: Text) -> Int {\n  var i = 2;\n  while t[0..match (len(t) < 2) { true => 0, false => 2 }] == \"ab\" && i < 4 {\n    i = i + 1;\n  }\n  return i;\n}\n",
@@ -2346,19 +2347,18 @@ fn texts_hold_numbers() {
     assert_has(&r, 1, &["error R002", "  value     t = \""]);
 }
 
-/// The parameters of one call belong together: a word that is in the line, a character that
-/// is in the text, a number that is in the list, and texts that differ in one place.
+/// The parameters of one call belong together: a word that is in the line, and texts that
+/// differ in one place.
 #[test]
 fn parameters_share_content() {
-    let find = "fn starts_at(read line: Text, read word: Text, at: Int) -> Bool\n  requires at >= 0\n{\n  if at + len(word) > len(line) {\n    return false;\n  }\n  return line[at..at + len(word)] == word;\n}\n";
-    // Bytes that are equal cut no character, so the part above is right only for these.
-    let find = find.replace("  return line[at..at + len(word)] == word;\n", "  for i in 0..len(word) {\n    if byte_at(line, at + i) != byte_at(word, i) {\n      return false;\n    }\n  }\n  return true;\n");
-    let r = check_with("share-word", &format!("{find}{}", bug_in("read line: Text, read word: Text) -> Int", "  if len(word) > 2 && starts_at(line, word, 1) {\n    return 1 / 0;\n  }")), &["t.f"]);
-    assert_has(&r, 1, &["error R002", "  value     line = \"aaaa\"\n", "  value     word = \"aaa\"\n"]);
-    let r = check("share-element", &bug_in("read xs: List<Int>, x: Int) -> Int\n  requires x > 50", "  if len(xs) > 2 && xs[2] == x {\n    return 1 / 0;\n  }"));
-    assert_has(&r, 1, &["error R002", "  value     xs = list [0, 0, 51]\n", "  value     x = 51\n"]);
-    let r = check("share-near", &bug_in("read a: Text, read b: Text) -> Int\n  requires len(a) == len(b) && a != b", "  if len(a) > 3 && a[0..1] == b[0..1] && a[3..len(a)] == b[3..len(b)] {\n    return 1 / 0;\n  }").replace("fn f(", "fn is_plain(read t: Text) -> Bool {\n  for c in t {\n    if c > 127 {\n      return false;\n    }\n  }\n  return true;\n}\nfn f(").replace("a != b\n", "a != b && is_plain(a) && is_plain(b)\n"));
-    assert_has(&r, 1, &["error R002"]);
+    let find = "fn starts_at(read line: Text, read word: Text, at: Int) -> Bool\n  requires at >= 0 && at <= len(line) - len(word)\n{\n  for i in 0..len(word) {\n    if byte_at(line, at + i) != byte_at(word, i) {\n      return false;\n    }\n  }\n  return true;\n}\n";
+    // Two different characters at the start, because texts of one character are often equal.
+    let word = bug_in("read line: Text, read word: Text) -> Int", "  if len(word) < 4 || byte_at(word, 0) == byte_at(word, 1) {\n    return 0;\n  }\n  for at in 0..len(line) - len(word) + 1 {\n    if starts_at(line, word, at) {\n      return 1 / 0;\n    }\n  }");
+    let r = check_with("share-word", &format!("{find}{word}"), &["t.f", "--seed", "1"]);
+    assert_has(&r, 1, &["error R002", "  value     word = \""]);
+    let near = bug_in("read a: Text, read b: Text) -> Int", "  if len(a) != len(b) || len(a) < 4 {\n    return 0;\n  }\n  var different = 0;\n  for i in 0..len(a) {\n    if byte_at(a, i) != byte_at(b, i) {\n      different = different + 1;\n    }\n  }\n  if different == 1 || different == 2 {\n    return 1 / 0;\n  }");
+    let r = check_with("share-near", &near, &["t.f", "--seed", "1"]);
+    assert_has(&r, 1, &["error R002", "  value     b = \""]);
 }
 
 /// A `requires` that wants order: random elements almost never have it.
@@ -2375,7 +2375,7 @@ fn ordered_lists_are_not_skipped() {
 #[test]
 fn variants_of_example_inputs() {
     let date = "fn is_date(read t: Text) -> Bool {\n  return len(t) == 10 && byte_at(t, 4) == '-' && byte_at(t, 7) == '-' && byte_at(t, 0) == '2' && byte_at(t, 1) == '0';\n}\n";
-    let inner = "fn day(read t: Text) -> Int\n  requires is_date(t)\n{\n  if byte_at(t, 9) == '7' {\n    return 1 / 0;\n  }\n  return byte_at(t, 9);\n}\n";
+    let inner = "fn day(read t: Text) -> Int\n  requires is_date(t)\n{\n  if byte_at(t, 8) != '3' || byte_at(t, 9) != '0' {\n    return 1 / 0;\n  }\n  return byte_at(t, 9);\n}\n";
     let outer = "pub fn first(read rows: List<Text>) -> Int\n  example first(list [\"2026-12-30\"]) == '0'\n{\n  for row in rows {\n    if is_date(row) {\n      return day(row);\n    }\n  }\n  return 0;\n}\n";
     let text = format!("{date}{inner}{outer}");
     let r = check_with("example-variants", &text, &["t.day"]);

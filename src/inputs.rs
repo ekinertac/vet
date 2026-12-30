@@ -314,8 +314,6 @@ pub struct Inputs<'a> {
     /// The lengths of the texts and lists of this input so far, and some of its texts.
     lengths: Vec<i64>,
     texts: Vec<String>,
-    /// The length of the last list that is not inside a list.
-    last_list: Option<usize>,
     /// How many lists are around the value.
     depth: u32,
     rng: Rng,
@@ -377,7 +375,6 @@ impl<'a> Inputs<'a> {
             made: 0,
             lengths: vec![],
             texts: vec![],
-            last_list: None,
             depth: 0,
             rng,
         }
@@ -399,7 +396,6 @@ impl<'a> Inputs<'a> {
         self.made = 0;
         self.lengths.clear();
         self.texts.clear();
-        self.last_list = None;
         let params = &self.p.funcs[func as usize].params;
         if !self.examples.is_empty() && self.rng.below(5) == 0 {
             return self.variant(params, range);
@@ -408,17 +404,10 @@ impl<'a> Inputs<'a> {
         for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| self.p.is_owned(l.ty)) {
             *arg = self.value(l.ty, range);
         }
-        let shared = if is_related && self.rng.below(3) < 2 {
-            // An element of a list, so that a search for the number finds it.
-            let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
-            Some(if repeats { self.rng.pick(&self.earlier) } else { self.number(range, true) })
-        } else {
-            None
-        };
+        let shared = if is_related && self.rng.below(3) < 2 { Some(self.number(range)) } else { None };
         for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| !self.p.is_owned(l.ty)) {
             *arg = match shared {
                 Some(n) if l.ty == INT => int(n),
-                None if l.ty == INT && !is_related => int(self.number(range, true)),
                 _ => self.value(l.ty, range),
             };
         }
@@ -426,9 +415,8 @@ impl<'a> Inputs<'a> {
     }
 
     /// An Int that can depend on the texts and lists of this input: a position in one of
-    /// them, or a character of a text. A parameter is also often -1, which stands for "not
-    /// found" in many programs. Without a text or a list it is `int`.
-    fn number(&mut self, range: Range, is_param: bool) -> i64 {
+    /// them, or a character of a text. Without a text or a list it is `int`.
+    fn number(&mut self, range: Range) -> i64 {
         if self.lengths.is_empty() {
             return self.int(range);
         }
@@ -443,8 +431,7 @@ impl<'a> Inputs<'a> {
                     _ => self.rng.between(0, len),
                 }
             }
-            8..=10 if is_param => -1,
-            11 if !self.texts.is_empty() => {
+            8 if !self.texts.is_empty() => {
                 let chars: Vec<char> = self.earlier_text().chars().collect();
                 if chars.is_empty() { 0 } else { self.rng.pick(&chars) as i64 }
             }
@@ -483,7 +470,7 @@ impl<'a> Inputs<'a> {
             (Value::Int(n, _), _) => match self.rng.below(4) {
                 0 => int(n.saturating_add(1)),
                 1 => int(n.saturating_sub(1)),
-                _ => int(self.number(range, true)),
+                _ => int(self.number(range)),
             },
             (Value::Text(t, _), _) => {
                 let new = self.changed_text(t.as_str());
@@ -523,11 +510,11 @@ impl<'a> Inputs<'a> {
         match self.p.types[ty as usize] {
             Ty::Int if self.is_related => {
                 let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
-                let n = if repeats { self.earlier[self.rng.below(self.earlier.len() as u64) as usize] } else { self.number(range, false) };
+                let n = if repeats { self.earlier[self.rng.below(self.earlier.len() as u64) as usize] } else { self.number(range) };
                 self.earlier.push(n);
                 int(n)
             }
-            Ty::Int => int(self.number(range, false)),
+            Ty::Int => int(self.number(range)),
             Ty::Float => float(self.float(range)),
             Ty::Bool => bool_value(self.rng.below(2) == 1),
             Ty::Array { elem, len } => Value::Array(self.array(elem, len, range)),
@@ -554,23 +541,27 @@ impl<'a> Inputs<'a> {
 
     /// A third comes from the source: a bug behind `name == "admin"` needs that text. Others
     /// belong to an earlier text of the same input, such as a word that is in the line. The
-    /// rest has the shapes that break programs: numbers, empty and equal lines, only spaces,
-    /// one character again and again, and characters of 2, 3 and 4 bytes.
+    /// rest has the shapes that break programs: numbers, only spaces, one character again and
+    /// again, and characters of 2, 3 and 4 bytes.
     fn text(&mut self, range: Range) -> String {
-        let most = if range == Range::Tiny { 4 } else { 13 };
+        // Long texts are few for the same reason as long lists.
+        let most = match range {
+            Range::Tiny => 4,
+            _ if self.rng.below(4) == 0 => 13,
+            _ => 6,
+        };
         let characters: &[char] = match self.rng.below(24) {
             0..=7 if !self.all_words.texts.is_empty() => return self.literal_text(),
             8..=11 if !self.texts.is_empty() => return self.related_text(),
             12 | 13 if self.reads_digits => return self.digits(range),
             // The function itself reads the number.
-            20 | 21 if self.own_words.chars.iter().any(char::is_ascii_digit) => return self.digits(range),
-            14 => {
+            14 | 15 if self.own_words.chars.iter().any(char::is_ascii_digit) => return self.digits(range),
+            16 => {
                 let one = self.character();
                 return (0..self.rng.below(most)).map(|_| one).collect();
             }
-            15 => &[' '],
-            16..=18 => &['a', ' ', '\n'],
-            19..=21 => &['a', ' ', 'é', '€', '😀'],
+            17 => &[' '],
+            18..=20 => &['a', ' ', 'é', '€', '😀'],
             _ => return self.characters(most),
         };
         (0..self.rng.below(most)).map(|_| self.rng.pick(characters)).collect()
@@ -683,16 +674,13 @@ impl<'a> Inputs<'a> {
         self.depth += 1;
         let items = self.elements(elem, len, range);
         self.depth -= 1;
-        if self.depth == 0 {
-            self.last_list = Some(items.len());
-        }
         self.lengths.push(items.len() as i64);
         items
     }
 
     /// The empty list and one element break most programs, and some bugs need more elements
-    /// than a person writes in an example. Two lists often have the same length, because a
-    /// function that reads both at one index asks for that.
+    /// than a person writes in an example. Long lists are few, because the cost of a loop grows
+    /// with them.
     fn list_len(&mut self, range: Range) -> usize {
         if range == Range::Tiny {
             return self.rng.below(4) as usize;
@@ -700,13 +688,10 @@ impl<'a> Inputs<'a> {
         if self.depth > 0 {
             return self.rng.below(5) as usize;
         }
-        if let (Some(len), 0) = (self.last_list, self.rng.below(4)) {
-            return len;
-        }
         match self.rng.below(16) {
             0 | 1 => 0,
             2 | 3 => 1,
-            12..=14 => self.rng.between(6, 12) as usize,
+            14 => self.rng.between(6, 12) as usize,
             15 => {
                 let named: Vec<i64> = self.own.ints.iter().copied().filter(|n| (2..=LONGEST_FROM_LITERAL).contains(n)).collect();
                 if named.is_empty() { 5 } else { self.rng.pick(&named) as usize + self.rng.below(2) as usize }
@@ -943,9 +928,10 @@ pub fn shrink(p: &Program, func: u32, args: Vec<Value>, fails: &mut dyn FnMut(&[
 /// The most Ints for which `Shrinker::pairs` tries every pair.
 const PAIRED: usize = 8;
 
-/// Adds the path of every Int that is not zero, until there are too many.
-fn int_paths(v: &Value, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-    if out.len() > PAIRED {
+/// Adds the path of every Int that is not zero, until there are too many. `skipped` is the
+/// path of a value whose Ints do not count, or empty.
+fn int_paths(v: &Value, path: &mut Vec<usize>, skipped: &[usize], out: &mut Vec<Vec<usize>>) {
+    if out.len() > PAIRED || path == skipped {
         return;
     }
     if matches!(v, Value::Int(n, _) if *n != 0) {
@@ -953,7 +939,7 @@ fn int_paths(v: &Value, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     }
     for (i, part) in v.parts().iter().enumerate() {
         path.push(i);
-        int_paths(part, path, out);
+        int_paths(part, path, skipped, out);
         path.pop();
     }
 }
@@ -1114,11 +1100,12 @@ impl Shrinker<'_, '_> {
         if self.still_fails() {
             return true;
         }
+        // Without its own Ints: a long list has more than `PAIRED`, and then the index is not
+        // among them.
         let mut ints = vec![];
         for (i, v) in old.iter().enumerate() {
-            int_paths(v, &mut vec![i], &mut ints);
+            int_paths(v, &mut vec![i], path, &mut ints);
         }
-        ints.retain(|p| !p.starts_with(path));
         let mut is_moved = false;
         for p in ints {
             let n = self.int_at(&p);
@@ -1233,7 +1220,7 @@ impl Shrinker<'_, '_> {
     fn pairs(&mut self) {
         let mut paths = vec![];
         for (i, v) in self.args.iter().enumerate() {
-            int_paths(v, &mut vec![i], &mut paths);
+            int_paths(v, &mut vec![i], &[], &mut paths);
         }
         if paths.len() > PAIRED {
             return;
@@ -1708,7 +1695,7 @@ mod tests {
         let literals = Literals::new(&p);
         let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
         let mut lengths = [false; 13];
-        for i in 0..400 {
+        for i in 0..2000 {
             let range = if i % 2 == 0 { Range::Small } else { Range::Tiny };
             let args = inputs.args(0, range, false);
             let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
@@ -1767,6 +1754,60 @@ mod tests {
         let has_b = &mut |args: &[Value]| matches!(&args[0], Value::Text(t, _) if t.as_str().contains('b'));
         let small = shrink(&p, 0, vec![text("a béa".to_string())], has_b);
         assert!(small[0].same(&text("b".to_string())), "{small:?}");
+    }
+
+    /// The list has more Ints than `PAIRED`, all of them behind the cut. The index must still
+    /// get smaller with it, also if it is not the first argument after the list.
+    #[test]
+    fn an_index_into_a_long_list_shrinks_with_it() {
+        for params in ["read xs: List<Int>, i: Int", "read xs: List<Int>, n: Int, i: Int", "i: Int, read xs: List<Int>"] {
+            let p = program(params);
+            let place = |ty: TyId| p.funcs[0].params.iter().rposition(|l| (l.ty == INT) == (ty == INT)).unwrap();
+            let (index, xs) = (place(INT), place(UNIT));
+            let mut args = vec![int(20); p.funcs[0].params.len()];
+            args[index] = int(13);
+            args[xs] = list((0..15).map(|n| int(100 + n)).collect());
+            let is_ascending = |all: &[Value]| all.windows(2).all(|w| order(&w[0], &w[1]).is_lt());
+            // The index is the place before the last one, so no cut keeps the bug alone.
+            let small = shrink(&p, 0, args, &mut |args| {
+                let (Value::Int(i, _), all) = (&args[index], args[xs].parts()) else { panic!() };
+                is_ascending(all) && *i > 1 && *i as usize + 2 == all.len()
+            });
+            assert!(small[index].same(&int(2)) && small[xs].parts().len() == 4, "{params}: {small:?}");
+        }
+    }
+
+    /// Counts the inputs of 1000 for which `is_wanted` holds.
+    fn count(source: &str, is_wanted: impl Fn(&[Value]) -> bool) -> usize {
+        let p = crate::types::check_types(&crate::parser::parse(&Source::new("t.vet", source)).unwrap()).unwrap();
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
+        (0..1000).filter(|_| is_wanted(&inputs.args(0, Range::Small, false))).count()
+    }
+
+    #[test]
+    fn a_number_is_often_a_character_of_the_text() {
+        let found = count("fn f(read t: Text, c: Int) {\n}\n", |args| {
+            let [Value::Text(t, _), Value::Int(c, _)] = args else { panic!() };
+            *c > 31 && t.as_str().chars().any(|x| x as i64 == *c)
+        });
+        assert!(found > 15, "{found}");
+    }
+
+    /// A buffer of 40 elements breaks at 40 or at 41.
+    #[test]
+    fn a_list_has_the_length_that_the_source_names() {
+        for len in [40, 41] {
+            let found = count("fn f(read xs: List<Int>) -> Bool {\n  return len(xs) > 40;\n}\n", |args| args[0].parts().len() == len);
+            assert!(found > 10, "{len}: {found}");
+        }
+        assert_eq!(count("fn f(read xs: List<Int>) -> Bool {\n  return len(xs) > 101;\n}\n", |args| args[0].parts().len() > 12), 0);
+    }
+
+    #[test]
+    fn a_list_often_has_equal_elements() {
+        let found = count("fn f(read xs: List<Int>) {\n}\n", |args| args[0].parts().len() > 3 && args[0].parts().windows(2).all(|w| w[0].same(&w[1])));
+        assert!(found > 20, "{found}");
     }
 
     /// The bug needs the element and the numbers that point at it and behind it. All of them
