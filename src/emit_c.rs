@@ -1057,7 +1057,6 @@ impl<'a> Emitter<'a> {
                 // list or the array (C018). So no round needs a check of the index.
                 let looked = self.look(*items);
                 let ty = p.exprs[*items as usize].ty;
-                let (name, at) = (self.local(*local), format!("i{}", self.number()));
                 let (list, (elem, len)) = if let Some(elem) = p.list_elem(ty) {
                     let list = format!("t{}", self.number());
                     self.line(&format!("V{elem} {list} = {looked};"));
@@ -1066,7 +1065,7 @@ impl<'a> Emitter<'a> {
                     let found = self.elements(ty, &looked);
                     (looked, found)
                 };
-                let item = self.type_name(elem);
+                let (name, at, item) = (self.local(*local), format!("i{}", self.number()), self.type_name(elem));
                 self.open(&format!("for (int64_t {at} = 0; {at} < {len}; {at}++) {{"));
                 self.line(&format!("{item} {name} = {list}.a[{at}];"));
                 self.loop_body(body, exit_frees);

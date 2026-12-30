@@ -2464,6 +2464,62 @@ fn arguments_for_a_run() {
     }
 }
 
+/// A second report about a part would lead to a copy, and then the change is lost.
+#[test]
+fn an_edited_part_without_a_known_parameter_gets_one_report() {
+    let program = |line: &str| {
+        let more = "fn below(edit xs: [Int], lo: Int) {\n  xs[0] = lo;\n}\nfn swap_all<T>(edit xs: [T], lo: Int) {\n}\n";
+        lists(&format!("  var a = [1, 2, 3];\n  {line}")) + more
+    };
+    for part in ["a[0..2]", "xs[0..2]", "b.sizes[0..n]", "a", "xs"] {
+        for (wrong, code, message, fix) in [
+            ("below(edit PART);", "C003", "`below` takes 2 arguments, found 1", "the signature is `below(edit xs: [Int], lo: Int)`"),
+            ("swap_all(edit PART);", "C003", "`swap_all` takes 2 arguments, found 1", "the signature is `swap_all(edit xs: [T], lo: Int)`"),
+            ("belov(edit PART, 1);", "C002", "unknown function `belov`", "did you mean `below`?"),
+            ("swap(edit PART, 0);", "C003", "`swap` takes 3 arguments, found 2", "write `swap(edit items, i, j)`"),
+        ] {
+            one(&program(&wrong.replace("PART", part)), code, 3, message, fix);
+        }
+    }
+    // The type of the parameter is the mistake.
+    let r = check("fn g(edit x: Nope) {\n}\nfn f() {\n  var a = [1, 2];\n  g(edit a[0..1]);\n}\n");
+    assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C002"], "{r:#?}");
+}
+
+/// The fix for an `edit` that the parameter does not want, or for a value that it does not take.
+#[test]
+fn edit_for_another_parameter() {
+    let program = |line: &str| {
+        let more = "fn any<T>(read xs: List<T>) -> Int {\n  return len(xs);\n}\nfn more<T>(edit xs: List<T>) {\n}\nfn says(read t: Text) {\n}\n";
+        lists(&format!("  var a = [1, 2, 3]; var t = make();\n  {line}")) + more
+    };
+    let keep = |name: &str, elem: &str, copy: &str| format!("if `{name}` keeps the length, declare `edit xs: [{elem}]` in it. If not, store `copy({copy})` in a `var` first, and pass that with `edit`");
+    for (wrong, code, message, fix, right) in [
+        ("let k = grow(edit a);", "C003", "expected `List<Int>`, found `[Int; 3]`", keep("grow", "Int", "a[0..len(a)]"), "var part = copy(a[0..len(a)]); let k = grow(edit part);"),
+        ("more(edit a);", "C003", "expected `List<T>`, found `[Int; 3]`", keep("more", "T", "a[0..len(a)]"), "var part = copy(a[0..len(a)]); more(edit part);"),
+        ("let k = count(edit a[0..2]);", "C021", "`count` does not change `a[0..2]`", "remove `edit`".to_string(), "let k = count(a[0..2]);"),
+        ("let k = count(edit xs[0..2]);", "C021", "`count` does not change `xs[0..2]`", "remove `edit`".to_string(), "let k = count(xs[0..2]);"),
+        ("let k = any(edit a[0..2]);", "C021", "`any` does not change `a[0..2]`", "remove `edit`".to_string(), "let k = any(a[0..2]);"),
+        ("says(edit t[0..1]);", "C021", "`says` does not change `t[0..1]`", "remove `edit`".to_string(), "says(t[0..1]);"),
+        ("let k = len(edit xs[0..2]);", "C021", "`len` does not change `xs[0..2]`", "remove `edit`".to_string(), "let k = len(xs[0..2]);"),
+        ("let k = byte_at(edit t[0..1], 0);", "C021", "`byte_at` does not change `t[0..1]`", "remove `edit`".to_string(), "let k = byte_at(t[0..1], 0);"),
+        ("append(edit t, edit ss[0][0..1]);", "C021", "`append` does not change `ss[0][0..1]`", "remove `edit`".to_string(), "append(edit t, ss[0][0..1]);"),
+        ("let k = eat_list(edit a[0..2]);", "C021", "`eat_list` takes `a[0..2]`, and does not change it for the caller", "write `copy(a[0..2])`".to_string(), "let k = eat_list(copy(a[0..2]));"),
+        ("let k = eat_list(edit a);", "C003", "expected `List<Int>`, found `[Int; 3]`", String::new(),"let k = eat_list(copy(a[0..len(a)]));"),
+    ] {
+        one(&program(wrong), code, 3, message, &fix);
+        ok(&program(right));
+    }
+    // Two mistakes, and the first fix corrects both.
+    let r = check(&program("let k = count(edit a);"));
+    assert_eq!(r.iter().map(|r| (r.code, r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [("C003", "write `a[0..len(a)]`"), ("C021", "remove `edit`")]);
+    ok(&program("let k = count(a[0..len(a)]);"));
+    // The C003 is the only report for a run where another type is wanted.
+    let run = |param: &str, elem: &str| format!("fn g(edit cells: {param}) {{\n}}\nfn f(edit items: [{elem}]) {{\n  g(edit items);\n}}\n");
+    one(&run("[Int; 3]", "Int"), "C003", 4, "expected `[Int; 3]`, found `List<Int>`", "");
+    one(&run("List<Text>", "Int"), "C003", 4, "expected `List<Text>`, found `List<Int>`", "");
+}
+
 /// O8: two parts of one list always count as the same bytes.
 #[test]
 fn two_parts_overlap() {
@@ -2550,6 +2606,9 @@ fn runs_from_other_languages() {
         ("xs[0], xs[n + 1] = xs[n + 1], xs[0];", "C001", "write `swap(edit xs, 0, n + 1)`", "swap(edit xs, 0, n + 1);"),
         ("b.rows[0], b.rows[1] = b.rows[1], b.rows[0];", "C001", "write `swap(edit b.rows, 0, 1)`", "swap(edit b.rows, 0, 1);"),
         ("(xs[0], xs[1]) = (xs[1], xs[0]);", "C001", "write `swap(edit xs, 0, 1)`", "swap(edit xs, 0, 1);"),
+        ("xs.swapAt(0, n);", "C001", "write `swap(edit xs, 0, n)`", "swap(edit xs, 0, n);"),
+        ("[xs[0], xs[1]] = [xs[1], xs[0]];", "C001", "write `swap(edit xs, 0, 1)`", "swap(edit xs, 0, 1);"),
+        ("[xs[0], n] = [n, xs[0]];", "C001", "write one assignment for each, and store a value that is needed later in a `let` first", "xs[0] = n;"),
         ("xs[0], xs[1] = xs[1], xs[2];", "C001", "write one assignment for each, and store a value that is needed later in a `let` first", "let k = xs[2]; xs[0] = xs[1]; xs[1] = k;"),
         ("swap(&mut xs[0], &mut xs[1]);", "C001", "write `edit xs[0]`", "swap(edit xs, 0, 1);"),
         ("let part = edit xs[0..2];", "C021", "write `edit xs[0..2]` as an argument of a call, or change `xs` by its indexes", "zero(edit xs[0..2]);"),

@@ -127,6 +127,8 @@ pub(crate) enum Change {
     Run,
     /// An `edit` for this parameter of a declared function, which is a whole list.
     List { function: u32, param: u32 },
+    /// An `edit` where nothing changes. `own.rs` reports the word, so a part has no mistake.
+    Nothing,
     /// Any other `edit`. It can change the length.
     Edit,
 }
@@ -1753,16 +1755,17 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => (*base, &e.kind),
             // Only for an `edit`: the parser refuses a part as the target of an assignment.
-            ExprKind::Part { base, from, to } if change == Change::Run => {
+            ExprKind::Part { base, from, to } if matches!(change, Change::Run | Change::Nothing) => {
                 let place = self.place(*base, change, inside);
                 let [from, to] = [from, to].map(|end| self.wanted(*end, INT));
                 inside.extend([from, to]);
                 let (mut place, ty) = place?;
-                if ty == TEXT {
+                if ty == TEXT && change == Change::Run {
                     self.no_change_of_part(id, ty, change);
                     return None;
                 }
                 let ty = match self.p.elem(ty) {
+                    _ if ty == TEXT => TEXT,
                     Some(UNKNOWN) => return None,
                     Some(elem) => self.list_of(elem),
                     None => {
@@ -1836,6 +1839,16 @@ impl<'a> Checker<'a> {
         let param = &function.params[param as usize];
         let elem = self.p.list_elem(param.ty).expect("only a list has this fix");
         format!("if `{}` keeps the length, declare `edit {}: [{}]` in it. If not", function.name, param.name, self.p.type_name(elem))
+    }
+
+    /// The message for an array of the type `ty` where a parameter is a whole list. `None` if
+    /// its elements do not fit either.
+    fn array_for_list(&self, function: u32, param: u32, ty: TyId) -> Option<String> {
+        let Some(Ty::Array { elem, .. }) = self.p.types.get(ty as usize) else { return None };
+        let list = self.p.funcs[function as usize].params[param as usize].ty;
+        let wanted = self.p.list_elem(list)?;
+        let fits = matches(&self.p, wanted, *elem, &mut vec![None; self.p.params.len()]);
+        fits.then(|| format!("expected `{}`, found `{}`", self.p.type_name(list), self.p.type_name(ty)))
     }
 
     fn fixed_length(&mut self, name: &str, at: Span, fix: String) {
@@ -2499,6 +2512,8 @@ impl<'a> Checker<'a> {
     /// How to turn an array into a list, or a list literal into an array. `looks` is for a
     /// position that only looks: there a part of the array is enough, and nothing is copied.
     fn between_array_and_list(&self, id: typed::ExprId, got: TyId, want: TyId, looks: bool) -> Option<String> {
+        // The code in the fix replaces the whole argument, and only looks or copies.
+        let id = if let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind { x } else { id };
         let kind = &self.ast.exprs[id as usize].kind;
         if let (ExprKind::List { items, .. }, Some(Ty::Array { elem, len })) = (kind, self.p.types.get(want as usize)) {
             let items: Vec<String> = items.iter().map(|i| self.source(*i)).collect();
@@ -2696,7 +2711,8 @@ impl<'a> Checker<'a> {
                 }
                 if self.is_plain_copy(ty) { e } else { self.add(TExprKind::Take(e), ty, at) }
             }
-            ExprKind::Edit(x) => self.edit(*x, at, want, Change::Edit),
+            // When nobody knows the parameter, the part is perhaps right.
+            ExprKind::Edit(x) => self.edit(*x, at, want, if want == Some(UNKNOWN) { Change::Run } else { Change::Edit }),
             // `foreign_output` reports it and never asks for its value.
             ExprKind::Named { .. } => self.hole(UNKNOWN, at, vec![]),
             ExprKind::List { elem, items } => {
@@ -2985,6 +3001,15 @@ impl<'a> Checker<'a> {
                     self.fixed_length(&name, self.span(x), fix);
                     return self.hole(UNKNOWN, at, inside);
                 }
+                if let Change::List { function, param } = change {
+                    if let Some(message) = self.array_for_list(function, param, ty) {
+                        // The way that reaches the array comes first, as for a part.
+                        let part = self.all_of(x).unwrap_or_else(|| self.source(x));
+                        let fix = format!("{}, store `copy({part})` in a `var` first, and pass that with `edit`", self.keeps_length(function, param));
+                        self.report("C003", message, self.span(x), Some(fix));
+                        return self.hole(UNKNOWN, at, inside);
+                    }
+                }
                 let ty = lent(self, ty);
                 self.add(TExprKind::Edit { place, init: None }, ty, at)
             }
@@ -3015,6 +3040,18 @@ impl<'a> Checker<'a> {
             (Hold::EditRun, _) => self.run_argument(id, want),
             (Hold::Edit, ExprKind::Edit(x)) if self.p.list_elem(param.ty).is_some() => {
                 let e = self.edit(*x, self.span(id), want, Change::List { function: f, param: n as u32 });
+                (e, self.ty(e))
+            }
+            (Hold::Look | Hold::Own, _) => self.looked(id, want),
+            _ => self.value(id, want),
+        }
+    }
+
+    /// `value` for an argument that the function does not change for the caller.
+    pub(crate) fn looked(&mut self, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
+        match self.ast.exprs[id as usize].kind {
+            ExprKind::Edit(x) if matches!(self.ast.exprs[x as usize].kind, ExprKind::Part { .. }) => {
+                let e = self.edit(x, self.span(id), want, Change::Nothing);
                 (e, self.ty(e))
             }
             _ => self.value(id, want),

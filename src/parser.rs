@@ -1727,7 +1727,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let first = self.pos;
-                if self.at(&T::LParen) {
+                if self.at(&T::LParen) || self.at(&T::LBracket) {
                     if let Some(r) = self.two_assignments(first) {
                         return Err(r);
                     }
@@ -1763,15 +1763,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The report for `xs[i], xs[j] = xs[j], xs[i];` and `(a, b) = (b, a);` of other languages,
-    /// for the statement that starts at the token `first`. `None` for everything else.
+    /// The report for `xs[i], xs[j] = xs[j], xs[i];`, `(a, b) = (b, a);` and `[a, b] = [b, a];`
+    /// of other languages, for the statement that starts at the token `first`. `None` for everything else.
     fn two_assignments(&self, first: usize) -> Option<Box<Report>> {
         let all = &self.toks[first..];
         let end = find_outside(all, |t| t[0].kind == T::Semi)?;
         let equal = find_outside(&all[..end], |t| t[0].kind == T::Eq)?;
         let pair = |mut side: &'a [Token]| {
-            if let [Token { kind: T::LParen, .. }, inside @ .., Token { kind: T::RParen, .. }] = side {
-                if closing(inside).is_none() {
+            if let [Token { kind: T::LParen | T::LBracket, .. }, inside @ .., Token { kind: T::RParen | T::RBracket, .. }] = side {
+                if find_outside(inside, |t| matches!(t[0].kind, T::RParen | T::RBracket)).is_none() {
                     side = inside;
                 }
             }
@@ -2763,7 +2763,7 @@ impl<'a> Parser<'a> {
             ("pop", []) => format!("write `pop(edit {x})`"),
             ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
             ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
-            ("swap", [i, j]) => format!("write `swap(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*j)),
+            ("swap" | "swapAt", [i, j]) => format!("write `swap(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*j)),
             ("iter" | "into_iter" | "iter_mut", []) if name != "iter_mut" || self.is_before_rev() => {
                 let start = self.ast.exprs[base as usize].span.start;
                 let first = self.toks[..self.pos].partition_point(|t| t.span.start < start);

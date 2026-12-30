@@ -107,7 +107,7 @@ impl Checker<'_> {
             return self.change_call(func, UNIT, args, vec![items, i, j], at);
         }
         if func == Builtin::ByteAt {
-            let (text, ty) = self.value(args[0], Some(TEXT));
+            let (text, ty) = self.looked(args[0], Some(TEXT));
             if !matches!(ty, TEXT | UNKNOWN) {
                 self.wrong_argument(name, takes, args[0], ty);
             }
@@ -127,7 +127,7 @@ impl Checker<'_> {
             }
             _ => None,
         };
-        let (e, ty) = self.value(arg, want);
+        let (e, ty) = self.looked(arg, want);
         if func == Builtin::Copy && self.is_plain_copy(ty) {
             return e;
         }
@@ -194,7 +194,7 @@ impl Checker<'_> {
             return self.append_to_list(args, text, to, at);
         }
         self.expect(args[0], to, TEXT);
-        let (more, ty) = self.value(args[1], Some(TEXT));
+        let (more, ty) = self.looked(args[1], Some(TEXT));
         if ty == INT && self.is_character_in_a_loop(args[1]) {
             let fix = format!("write `push({}, {})`", self.source(args[0]), self.source(args[1]));
             self.expect_with(args[1], ty, TEXT, Some(fix));

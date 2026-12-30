@@ -1258,8 +1258,9 @@ impl Owner<'_> {
                 (Use::Wrong | Use::Look, _) => self.look(a, name),
                 (Use::Keep, _) => self.give(a),
                 (Use::Edit, _) => {
-                    // `types.rs` refuses it: the function could change the length.
-                    debug_assert!(*hold == Hold::EditRun || self.shared_place(a, how).is_none_or(|place| !place.steps.is_empty() || self.local(place.local).hold != Hold::EditRun));
+                    // `types.rs` refuses it: the function could change the length. With another
+                    // type the C003 is the report, and the argument stays in the tree.
+                    debug_assert!(*hold == Hold::EditRun || self.p.exprs[a as usize].ty != *ty || self.shared_place(a, how).is_none_or(|place| !place.steps.is_empty() || self.local(place.local).hold != Hold::EditRun));
                     self.walk(a);
                 }
             }

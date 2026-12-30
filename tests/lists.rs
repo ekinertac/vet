@@ -3610,6 +3610,17 @@ fn list_repeat() {
     assert!(all[3].starts_with("error R002"), "{}", all[3]);
 }
 
+/// Each value is read when its turn comes, so a later argument does not change it.
+#[test]
+fn values_are_read_before_a_later_edit() {
+    let out = runs(
+        "run-order",
+        "fn bump(edit n: Int) -> Int {\n  n = n + 1;\n  return n;\n}\n",
+        "  var n = 2;\n  let ys = list [n; bump(edit n)];\n  show_ints(ys);\n  print(n);\n  var xs = ints(3);\n  var i = 0;\n  swap(edit xs, i, bump(edit i));\n  show_ints(xs);\n  print(i);",
+    );
+    assert_eq!(out, "2 2 2 \n3\n2 1 3 \n1\n");
+}
+
 /// Only native code asks for the memory. The interpreter stops at its limit of steps.
 #[test]
 fn list_too_large_is_r008() {
