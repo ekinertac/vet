@@ -21,8 +21,8 @@ fn count_primes(limit: Int) -> Int
     n = n + 1;
   }
   var count = 0;
-  for i in 0..limit {
-    if prime[i] {
+  for is_prime in prime[0..limit] {
+    if is_prime {
       count = count + 1;
     }
   }
