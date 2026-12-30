@@ -501,6 +501,7 @@ impl<'a> Checker<'a> {
             console_span: declared.console_span,
             requires: vec![],
             ensures: vec![],
+            olds: vec![],
             examples: vec![],
             body: vec![],
         }

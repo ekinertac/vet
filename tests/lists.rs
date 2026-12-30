@@ -1080,6 +1080,125 @@ fn contracts_with_edit() {
     assert!(err.starts_with("error R013") && err.contains("n = 4"), "{err}");
 }
 
+// ---------------------------------------------------------------- old
+
+/// Structs, and `half`, which looks at a text in a contract.
+const OLD: &str = "\
+struct User {
+  name: Text,
+  age: Int,
+}
+
+struct Board {
+  cells: [Int; 40],
+}
+
+fn half(read t: Text) -> Text {
+  return copy(t[0..len(t) / 2]);
+}
+
+";
+
+/// Rows H9a and F7 use private and public functions with `old`. Native code has the contracts
+/// of the public ones only.
+#[test]
+fn old_values_in_ensures() {
+    let run = |name: &str, functions: &str, body: &str| prints(name, &format!("{OLD}{functions}"), body);
+    let functions = "pub fn add(edit items: List<Int>, x: Int)\n  ensures len(items) == old(len(items)) + 1\n{\n  push(edit items, x);\n}\n\
+        pub fn grow(edit t: Text, n: Int) -> Int\n  ensures t[0..len(old(copy(t)))] == old(copy(t))\n  ensures n == old(n) && result == old(n + len(t)) && len(t) > old(len(half(t)))\n{\n  let size = len(t);\n  append(edit t, to_text(n));\n  return n + size;\n}\n\
+        pub fn rename(take u: User, edit b: Board, edit users: List<User>) -> User\n  ensures old(copy(u)).age == result.age && old(copy(u.name)) != result.name && old(b).cells[3] + 1 == b.cells[3]\n  ensures old(copy(users))[0].name == old(copy(users[0].name)) && old(len(users)) == len(users) + 1\n{\n  b.cells[3] = b.cells[3] + 1;\n  let first = remove(edit users, 0);\n  return User { name: take first.name, age: u.age };\n}\n";
+    let body = "  var items = list [1, 2];\n  add(edit items, 5);\n  print(items[2]);\n  var t = to_text(1234);\n  print(grow(edit t, 7));\n  print(t);\n  \
+        var b = Board { cells: [4; 40] };\n  var users = list [User { name: to_text(77), age: 1 }, User { name: to_text(78), age: 2 }];\n  let u = rename(User { name: to_text(5), age: 9 }, edit b, edit users);\n  print(u.name);\n  print(u.age);\n  print(b.cells[3]);\n  print(len(users));";
+    assert_eq!(run("old", functions, body), "5\n11\n12347\n77\n9\n5\n1\n");
+    // The same without `pub`: nothing of it is in native code.
+    assert_eq!(run("old-private", &functions.replace("pub fn", "fn"), body), "5\n11\n12347\n77\n9\n5\n1\n");
+}
+
+/// A `match` and a value that is made for a moment, both inside `old` and around it.
+#[test]
+fn old_with_a_match() {
+    let functions = "pub fn put(edit o: Option<Text>, take next: Text)\n  \
+        ensures old(match copy(o) { Option.Some { value } => copy(value), Option.None => to_text(0) }) != old(copy(next))\n  \
+        ensures old(match o { Option.Some { value } => len(value), Option.None => 0 }) < 5\n  \
+        ensures match old(copy(o)) { Option.Some { value } => len(value) < 5, Option.None => true }\n  \
+        ensures match o { Option.Some { value } => value == old(copy(next)), Option.None => false }\n{\n  o = Option.Some { value: take next };\n}\n";
+    let body = "  var o = Option<Text>.None;\n  put(edit o, to_text(12));\n  put(edit o, to_text(345));\n  match o {\n    Option.Some { value } => {\n      print(value);\n    }\n    Option.None => {}\n  }";
+    assert_eq!(prints("old-match", functions, body), "345\n");
+}
+
+/// H9a: each way out frees the old values once. `VET_COUNT` counts what is left. H9b: a
+/// private function has none in native code.
+#[test]
+fn old_values_end_on_each_way_out() {
+    let function = "fn f(take t: Text, n: Int) -> Text\n  errors E\n  ensures len(result) > len(old(copy(t))) && old(copy(t)) != result\n{\n  let more = to_text(n);\n  for i in 0..3 {\n    if i == n {\n      fail E.Stop { at: i };\n    }\n    let other = to_text(i);\n    if i == n - 4 {\n      break;\n    }\n  }\n  \
+        let last = risky(n - 5)?;\n  if n == 4 {\n    return joined(t, more);\n  }\n  var all = take t;\n  append(edit all, last);\n  return all;\n}\nfn joined(read a: Text, read b: Text) -> Text {\n  var out = copy(a);\n  append(edit out, b);\n  return out;\n}\n";
+    let body = "  for n in 0..10 {\n    let t = f(to_text(500), n) catch {\n      E.Stop { at } => to_text(0 - at),\n    };\n    print(t);\n  }";
+    let want = "0\n-1\n-2\n500-200\n5004\n5000\n500100\n500200\n-3\n-4\n";
+    assert_eq!(prints("H9a", &format!("pub {function}"), body), want);
+    assert_eq!(prints("H9b", function, body), want);
+    // The end of a function without a result, and a `return` in the middle.
+    let shrink = "pub fn shrink(edit t: Text, n: Int)\n  ensures len(t) <= len(old(copy(t)))\n{\n  if n == 0 {\n    return;\n  }\n  t = to_text(n);\n}\n";
+    assert_eq!(prints("old-end", shrink, "  var t = to_text(123);\n  shrink(edit t, 0);\n  shrink(edit t, 45);\n  print(t);"), "45\n");
+}
+
+/// The value of a `debug` clause is in no native program, and the one of its neighbour is.
+#[test]
+fn old_in_a_debug_clause() {
+    let function = "pub fn f(edit t: Text)\n  errors E\n  debug ensures old(copy(t)) != \"debug\"\n  ensures len(old(copy(t))) < len(t)\n  debug ensures old(len(t)) < len(t)\n{\n  let more = risky(len(t))?;\n  append(edit t, more);\n}\n";
+    let body = "  var t = to_text(12);\n  for i in 0..2 {\n    f(edit t) catch {\n      _ => print(\"stop\"),\n    };\n    print(t);\n  }";
+    assert_eq!(prints("old-debug", function, body), "12200\nstop\n12200\n");
+    let c = |text: &str| {
+        let src = Source::new("t.vet", text);
+        emit_c(&program(&src), &src)
+    };
+    // The text of the source is in a report only.
+    let whole = format!("{TOOLS}{function}{}", main_with(body));
+    let olds = |c: &str| c.lines().filter(|l| ["vet_text o", "int64_t o"].iter().any(|start| l.trim().strip_prefix(start).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))).count();
+    assert_eq!(olds(&c(&whole)), 1);
+    // Without a clause that native code has, the C text is that of a function with no `ensures`.
+    // The other clauses stay as comments, so that all numbers of lines are equal.
+    let debug = whole.replace("  ensures len", "  // ensures len");
+    let none = debug.replace("  debug ensures", "  // debug ensures");
+    // An old value has a number too, so the ones after it are higher.
+    let rename = |text: String| text.replace("v3_more", "v1_more").replace("v4_more", "v1_more");
+    assert_eq!(rename(c(&debug)), rename(c(&none)));
+    let private = whole.replace("pub fn f(", "fn f(");
+    assert_eq!(rename(c(&private)), rename(c(&none.replace("pub fn f(", "fn f("))));
+}
+
+/// `T` is an Int, a text and a list. The copy for `Int` has no owned value.
+#[test]
+fn old_in_a_generic_function() {
+    // `==` does not work on `T`, so `count` reads the values.
+    let functions = "fn count<T>(read a: T, read b: T) -> Int {\n  return len(list [copy(a), copy(b)]);\n}\npub fn swap_in<T>(edit place: T, take next: T) -> T\n  ensures count(result, old(copy(place))) == 2 && count(old(copy(next)), place) == 2\n{\n  let before = take place;\n  place = take next;\n  return before;\n}\n\
+        pub fn add<T>(edit items: List<T>, take x: T)\n  ensures len(items) == old(len(items)) + 1 && count(items[len(items) - 1], old(copy(x))) == 2\n{\n  push(edit items, take x);\n}\n";
+    let body = "  var n = 1;\n  print(swap_in(edit n, 2));\n  var t = to_text(3);\n  print(swap_in(edit t, to_text(4)));\n  print(t);\n  var ts = list [to_text(5)];\n  add(edit ts, to_text(6));\n  let was = swap_in(edit ts, list [to_text(7)]);\n  print(was[1]);\n  print(ts[0]);\n  var ns = list [8];\n  add(edit ns, 9);\n  print(ns[1]);";
+    assert_eq!(prints("old-generic", functions, body), "1\n3\n4\n6\n7\n9\n");
+}
+
+/// A broken contract shows each `old(..)` with its value, and a bug inside `old` stops both
+/// engines before the body runs, in the order of the text.
+#[test]
+fn reports_with_old() {
+    let functions = format!("{OLD}pub fn add(edit items: List<Int>, read u: User, times: Int)\n  requires times < 9\n  ensures len(items) == old(len(items)) + times && old(copy(u)).age == 1 && old(copy(u.name)) != \"\"\n{{\n  print_nothing();\n  push(edit items, 4);\n}}\nfn print_nothing() {{\n}}\n");
+    let main = |times: i64| main_with(&format!("  var items = list [1, 2, 3];\n  add(edit items, User {{ name: to_text(6), age: 1 }}, {times});\n  print(len(items));"));
+    assert_eq!(assert_same("old-right", &format!("{functions}{}", main(1))).0, "4\n");
+    let err = report("old-broken", &format!("{functions}{}", main(2)));
+    for part in ["error R013: contract broken: len(items) == old(len(items)) + times && ", "  value     old(len(items)) = 3\n", "  value     old(copy(u)).age = 1\n", "  value     old(copy(u.name)) = \"6\"\n", "  value     times = 2\n", "  blame     add\n"] {
+        assert!(err.contains(part), "{part}\n{err}");
+    }
+    let first = "pub fn first(edit xs: List<Int>, d: Int)\n  effects Console\n  ensures len(xs) == 0 || old(xs[0]) == xs[0] || old(10 / d) == 1\n  ensures old(xs[1]) == 1\n{\n  print(\"body\");\n}\n";
+    let main = |xs: &str, d: i64| main_with(&format!("  var xs = {xs};\n  first(edit xs, {d});"));
+    for (n, (xs, d, want)) in [("list<Int> []", 0, "error R003: index 0 is outside"), ("list [1]", 0, "error R002: division by zero"), ("list [1]", 1, "error R003: index 1 is outside")].into_iter().enumerate() {
+        let (out, err) = assert_same(&format!("old-bug-{n}"), &format!("{first}{}", main(xs, d)));
+        assert!(out.is_empty() && err.starts_with(want) && err.contains("  blame     first\n"), "{out}{err}");
+    }
+    assert_eq!(assert_same("old-no-bug", &format!("{first}{}", main("list [1, 1]", 2))).0, "body\n");
+    // `requires` comes first.
+    let checked = first.replace("  ensures len", "  requires len(xs) > 1\n  ensures len");
+    assert!(report("old-requires", &format!("{checked}{}", main("list [1]", 0))).starts_with("error R012"));
+}
+
 // ---------------------------------------------------------------- parts and characters
 
 /// Functions for the tests with parts. `cut` makes a text of its own, `count` counts

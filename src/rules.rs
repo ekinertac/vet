@@ -82,10 +82,10 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
     let mut reports = vec![];
     for (i, func) in p.funcs.iter().enumerate() {
         let mut r = Rules { p, func, facts: &facts, reports: &mut reports };
-        for c in func.requires.iter().chain(&func.ensures) {
+        for e in contracts(func) {
             let mut found = Found::default();
-            find_in_expr(p, c.expr, &mut found);
-            r.cases_in_expr(c.expr);
+            find_in_expr(p, e, &mut found);
+            r.cases_in_expr(e);
             r.handlers(&found);
         }
         for e in &func.examples {
@@ -153,7 +153,7 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
 /// The expressions directly inside an expression, in source order.
 pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     match &p.exprs[id as usize].kind {
-        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result => vec![],
+        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => vec![],
         TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Hole(items) => items.clone(),
         TExprKind::Repeat { elem, .. } => vec![*elem],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
@@ -266,10 +266,16 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
 pub(crate) fn has_hole(p: &Program, func: &Func) -> bool {
     let mut found = Found::default();
     find_in_block(p, &func.body, &mut found);
-    for e in func.requires.iter().chain(&func.ensures).map(|c| c.expr).chain(func.examples.iter().map(|e| e.expr)) {
+    for e in contracts(func).chain(func.examples.iter().map(|e| e.expr)) {
         find_in_expr(p, e, &mut found);
     }
     found.hole
+}
+
+/// The conditions of `requires` and `ensures`, and what stands in each `old(..)`, which is no
+/// child of its condition.
+fn contracts(func: &Func) -> impl Iterator<Item = ExprId> + '_ {
+    func.requires.iter().chain(&func.ensures).map(|c| c.expr).chain(func.olds.iter().map(|o| o.expr))
 }
 
 /// Whether the statement after this list can never run.

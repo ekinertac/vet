@@ -9,6 +9,8 @@
 //   After `take s.a`, the list has the other owned fields of `s` one by one.
 //   An `edit` parameter is freed only before it gets a new value: the rest belongs to
 //   the caller. `append` and `push` can move its text to larger memory.
+// - The value of an `old(..)`: `Emitter::function` after the last `ensures`, and `frees` when
+//   an error leaves the function.
 // - Temporaries: `Emitter::alive` holds each owned one that has a value, in the order
 //   in which they were made. `value` adds a value that a call or an operation made, or
 //   that `take` moved out of a variable. A position that keeps the value removes it
@@ -87,7 +89,7 @@ impl Emitter<'_> {
     pub(crate) fn look(&mut self, id: ExprId) -> String {
         let e = &self.p.exprs[id as usize];
         match &e.kind {
-            TExprKind::Local(l) => self.look_at_local(*l),
+            TExprKind::Local(l) | TExprKind::Old(l) => self.look_at_local(*l),
             TExprKind::Text(text) => format!("(vet_str){{{}}}", sized(text)),
             TExprKind::Part { base, from, to } => self.part(id, *base, *from, *to),
             _ => {
@@ -336,10 +338,15 @@ impl Emitter<'_> {
     // ------------------------------------------------------------ variables
 
     /// Frees variables and fields, as `own.rs` decided. In a contract, the report must not show a
-    /// name after its value has ended. There the list also has names that only look.
+    /// name after its value has ended. There the list also has names that only look. The list of
+    /// an error has each `old(..)`, also one that native code does not calculate.
     pub(crate) fn frees(&mut self, paths: &[OwnPath]) {
+        let func = &self.p.funcs[self.func as usize];
         for path in paths {
-            let local = &self.p.funcs[self.func as usize].locals[path.local as usize];
+            if func.olds.iter().any(|o| o.local == path.local && !self.has_old(self.func, o)) {
+                continue;
+            }
+            let local = &func.locals[path.local as usize];
             if local.hold != Hold::Look {
                 let (mut place, mut ty) = (self.local(path.local), local.ty);
                 for f in &path.fields {

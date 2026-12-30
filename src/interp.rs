@@ -242,7 +242,7 @@ enum Task<'a> {
     Free(&'a [OwnPath]),
     /// The case of this pattern has ended: clear its names, see the header.
     Forget(&'a TPattern),
-    /// All `requires` hold and the body starts.
+    /// All `requires` hold: calculate each `old(..)`, and then the body starts.
     Start,
     If(StmtId),
     /// Start the next round of a `while`.
@@ -486,6 +486,10 @@ impl<'a> Machine<'a, '_> {
             Task::Start => {
                 let (frame, f) = (self.frame(), self.func());
                 self.slots[frame.slots + f.params.len()..].fill(Value::Unit);
+                for old in f.olds.iter().rev() {
+                    self.tasks.push(Task::Store(old.local));
+                    self.tasks.push(Task::Eval(old.expr));
+                }
                 Ok(())
             }
             Task::Select(e) => {
@@ -894,7 +898,7 @@ impl<'a> Machine<'a, '_> {
         self.frames.push(Frame { func, call, slots, tasks: self.tasks.len(), values: first, loans });
         self.tasks.push(Task::End);
         self.tasks.push(Task::Block(&f.body));
-        if !f.requires.is_empty() {
+        if !f.requires.is_empty() || !f.olds.is_empty() {
             self.tasks.push(Task::Start);
         }
         for (i, c) in f.requires.iter().enumerate().rev() {
@@ -1056,7 +1060,7 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Store(place.local));
                 self.tasks.push(Task::Eval(*value));
             }
-            TExprKind::Local(_) | TExprKind::Result => return self.load(id),
+            TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => return self.load(id),
             TExprKind::Field { .. } | TExprKind::Index { .. } => {
                 self.tasks.push(Task::Load(id));
                 self.eval_path(id);
@@ -1457,8 +1461,8 @@ impl<'a> Machine<'a, '_> {
 
     // ------------------------------------------------------------ paths
 
-    /// For a chain of fields and indexes: whether it starts at a variable or at
-    /// `result`, and how many indexes it has.
+    /// For a chain of fields and indexes: whether it starts at a variable, at `result` or at
+    /// `old(..)`, and how many indexes it has.
     fn path(&self, mut id: ExprId) -> (bool, usize) {
         let mut indexes = 0;
         loop {
@@ -1468,7 +1472,7 @@ impl<'a> Machine<'a, '_> {
                     indexes += 1;
                     id = base;
                 }
-                TExprKind::Local(_) | TExprKind::Result => return (true, indexes),
+                TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => return (true, indexes),
                 _ => return (false, indexes),
             }
         }
@@ -1486,7 +1490,7 @@ impl<'a> Machine<'a, '_> {
                     self.tasks.push(Task::Eval(index));
                     id = base;
                 }
-                TExprKind::Local(_) | TExprKind::Result => return,
+                TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => return,
                 _ => return self.tasks.push(Task::Eval(id)),
             }
         }
@@ -1498,7 +1502,7 @@ impl<'a> Machine<'a, '_> {
         let result = self.result_slot();
         let base = self.frame().slots;
         let from = |root: &TExprKind| match root {
-            TExprKind::Local(l) => &self.slots[base + *l as usize],
+            TExprKind::Local(l) | TExprKind::Old(l) => &self.slots[base + *l as usize],
             TExprKind::Result => &self.slots[result],
             _ => &self.values[first - 1],
         };
@@ -1631,7 +1635,7 @@ impl<'a> Machine<'a, '_> {
     /// `a.b.c` with its value, or `None` for any other expression.
     fn field_path(&self, id: ExprId) -> Option<(String, &Value)> {
         match self.expr(id).kind {
-            TExprKind::Local(l) => Some((self.func().locals[l as usize].name.clone(), &self.slots[self.slot(l)])),
+            TExprKind::Local(l) | TExprKind::Old(l) => Some((self.func().locals[l as usize].name.clone(), &self.slots[self.slot(l)])),
             TExprKind::Result => Some(("result".to_string(), &self.slots[self.result_slot()])),
             TExprKind::Field { base, field } => {
                 let (name, value) = self.field_path(base)?;

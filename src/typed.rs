@@ -35,6 +35,9 @@
 //   and the called function gets it when all arguments are there. `insert` and `remove`
 //   check their index only then, because an argument can change the list. A `Part` evaluates its
 //   text, `from` and `to`, and then checks the range and both cuts.
+// - All `Func::olds` are calculated once, after the last `requires` and before the body, also
+//   if `ensures` skips the place of one. They live until the last `ensures`, or until an error
+//   leaves the function.
 // - Each owned value (`Program::owned`) has one owner at each point. `own.rs` checks
 //   that and then writes into the tree where values are freed: `TStmtKind::Free`,
 //   `frees` and `exit_frees`. Both engines only follow these lists. A program
@@ -253,7 +256,7 @@ pub struct Func {
     pub params: Vec<Local>,
     /// Every local of the function, one slot per declaration. The parameters
     /// come first, in order. Names bound by a `match` or `catch` inside a
-    /// contract or an example also have a slot here.
+    /// contract or an example, and the values of `olds`, also have a slot here.
     pub locals: Vec<Local>,
     /// `UNIT` when there is no `->`.
     pub ret: TyId,
@@ -266,6 +269,8 @@ pub struct Func {
     pub console_span: Option<Span>,
     pub requires: Vec<Contract>,
     pub ensures: Vec<Contract>,
+    /// The values for `ensures` from before the body, in the order of the text.
+    pub olds: Vec<Old>,
     /// Empty in a copy that is not a declared function: an example has its own types.
     pub examples: Vec<Example>,
     pub body: Vec<StmtId>,
@@ -277,6 +282,19 @@ pub struct Contract {
     pub expr: ExprId,
     pub debug: bool,
     pub span: Span,
+}
+
+/// One `old(..)` of a function.
+#[derive(Clone, Debug)]
+pub struct Old {
+    /// What stands between the parentheses.
+    pub expr: ExprId,
+    /// Keeps the value. Its name is the source text `old(..)`, for the lines of a report, so
+    /// no name of the program is equal to it.
+    pub local: LocalId,
+    /// The number of the `ensures` that it stands in. Native code has no value for a clause
+    /// that it does not check.
+    pub ensures: u32,
 }
 
 /// Without `fails`, `expr` is a `Bool` and must be true, or it is `UNIT` and must end
@@ -439,6 +457,9 @@ pub enum TExprKind {
     Local(LocalId),
     /// The returned value, only inside `ensures`.
     Result,
+    /// `old(..)`, only inside `ensures`: the value of this local, see `Func::olds`. The
+    /// expression that gives it is not a child, because it runs somewhere else.
+    Old(LocalId),
     Array(Vec<ExprId>),
     /// The elements of a new list, maybe none.
     List(Vec<ExprId>),
@@ -539,7 +560,7 @@ impl Program {
     /// where it stands can keep it. A variable and a field, an element or a part of any
     /// value do not. A `match` that looks at a made value owns its fields.
     pub fn makes_value(&self, id: ExprId) -> bool {
-        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
+        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
     }
 
     /// The type of the elements, if this is a list.

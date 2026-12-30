@@ -72,6 +72,9 @@ const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"]
 /// it is an example.
 const NONE_WITH_TYPE: &str = "write `Option<Int>.None` with the right type";
 const OPTION_FORMS: &str = "write `Option.None` or `Option.Some { value: .. }`";
+const OLD_ONLY: &str = "`old` is only known in `ensures`";
+/// The fix for the forms of other languages. An owned value also needs `copy`, so it is no code.
+const USE_OLD: &str = "the value from before the body is `old(..)`, with the value between the parentheses";
 const OR_OPTION: &str = "if this can be missing, give it the type `Option<";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,6 +176,8 @@ pub(crate) struct Checker<'a> {
     /// The number of the next name for a fix. The ones before it are used or given.
     next_name: Cell<u32>,
     pub(crate) part: Part,
+    /// Inside an `old(..)`: the number of the first local that is declared in it.
+    old: Option<LocalId>,
     locals: Vec<Local>,
     // shortcut: searched from the end, fine under ~1k visible names; use a map if this grows.
     scope: Vec<LocalId>,
@@ -227,6 +232,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         words: OnceCell::new(),
         next_name: Cell::new(0),
         part: Part::Body,
+        old: None,
         locals: vec![],
         scope: vec![],
         c009: HashSet::new(),
@@ -1045,6 +1051,7 @@ impl<'a> Checker<'a> {
                 console_span: None,
                 requires: vec![],
                 ensures: vec![],
+                olds: vec![],
                 examples: vec![],
                 body: vec![],
             };
@@ -2792,7 +2799,16 @@ impl<'a> Checker<'a> {
     }
 
     fn name(&mut self, n: &str, at: Span, want: Option<TyId>) -> typed::ExprId {
-        if let Some(l) = self.lookup(n) {
+        let local = self.lookup(n);
+        // Only parameters and names from inside the `old(..)` have a value before the body.
+        let params = self.p.funcs[self.func].params.len();
+        let is_later = self.old.is_some_and(|first| local.map_or(n == "result", |l| l as usize >= params && l < first));
+        if is_later {
+            let of = if local.is_some() { " of a pattern around it" } else { "" };
+            self.report("C002", format!("`old(..)` is calculated before the body, so it cannot use `{n}`{of}"), at, Some("use only parameters inside `old(..)`".to_string()));
+            return self.hole(UNKNOWN, at, vec![]);
+        }
+        if let Some(l) = local {
             return self.add(TExprKind::Local(l), self.locals[l as usize].ty, at);
         }
         let func = &self.p.funcs[self.func];
@@ -2832,6 +2848,7 @@ impl<'a> Checker<'a> {
                     let fix = self.of_argv(n, behind);
                     let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())));
                     let fix = fix.or_else(|| Self::of_main(n).map(str::to_string));
+                    let fix = if n == "old" && self.part == Part::Ensures { Some(USE_OLD.to_string()) } else { fix };
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
                 }
             }
@@ -3181,8 +3198,56 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------ calls
 
+    /// Whether this call is the `old(..)` of a contract. The name can also be one of a variable,
+    /// but not of a parameter or a function, which have their C010.
+    fn is_old(&self, name: &str) -> bool {
+        let is_variable = |l: LocalId| l as usize >= self.p.funcs[self.func].params.len();
+        name == "old" && !self.lookup(name).is_some_and(is_variable)
+    }
+
+    /// `old(..)`: the value that `args` has before the body. `own.rs` checks who owns it.
+    fn old(&mut self, args: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
+        let refused = match self.part {
+            Part::Ensures if self.old.is_some() => Some(("`old` cannot stand inside another `old`", "remove the inner `old`")),
+            Part::Ensures => None,
+            Part::Requires => Some((OLD_ONLY, "remove the word `old`: `requires` is checked at the start, so each value is the old one")),
+            Part::Example => Some((OLD_ONLY, "write a value, because an example chooses its own inputs")),
+            Part::Body => Some((OLD_ONLY, "store the value in a `let` before it changes, and use that name here")),
+        };
+        if let Some((message, fix)) = refused {
+            // A call of a function `old` is right after its C010 is corrected.
+            if self.part == Part::Ensures || self.p.funcs.iter().all(|f| f.name != "old") {
+                self.report("C002", message.to_string(), at, Some(fix.to_string()));
+            }
+            // The fix for an example replaces the whole call, and a parameter in it would get
+            // the same report.
+            let inside = if self.part == Part::Example { vec![] } else { self.values_of_mistake(args.iter().copied()) };
+            return self.hole(UNKNOWN, at, inside);
+        }
+        let [arg] = args else {
+            self.report("C003", format!("`old` takes 1 argument, found {}", args.len()), at, Some("write `old(value)`".to_string()));
+            let inside = self.values_of_mistake(args.iter().copied());
+            return self.hole(UNKNOWN, at, inside);
+        };
+        self.old = Some(self.locals.len() as LocalId);
+        let (expr, ty) = self.value(*arg, want);
+        self.old = None;
+        if ty == UNKNOWN {
+            return self.hole(UNKNOWN, at, vec![expr]);
+        }
+        let local = self.locals.len() as LocalId;
+        // Not in `scope`, because no name of the program means it.
+        self.locals.push(Local { name: self.source_of(at), span: at, ty, is_var: false, hold: Hold::Own });
+        let func = &mut self.p.funcs[self.func];
+        func.olds.push(Old { expr, local, ensures: func.ensures.len() as u32 });
+        self.add(TExprKind::Old(local), ty, at)
+    }
+
     fn call(&mut self, callee: &Ident, args: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
         let name = &callee.name;
+        if self.is_old(name) {
+            return self.old(args, at, want);
+        }
         if let Some(b) = builtin(name) {
             return self.builtin_call(b, name, args, at, want);
         }
@@ -3242,6 +3307,7 @@ impl<'a> Checker<'a> {
                     let fix = similar(name, FUNC_NAMES.into_iter().filter(|n| builtin(n).is_some()).chain(self.p.funcs.iter().map(|f| f.name.as_str())));
                     let fix = fix.or_else(|| match name.as_str() {
                         "exit" | "abort" | "quit" => Some(self.of_exit(args)),
+                        "before" | "pre" | "prev" | "previous" | "original" | "Old" if self.part == Part::Ensures => Some(USE_OLD.to_string()),
                         _ => Self::of_main(name).map(str::to_string),
                     });
                     self.unknown(format!("fn {name}"), format!("unknown function `{name}`"), callee.span, fix);

@@ -54,6 +54,8 @@
 // - `emit_c.rs` also calls `changes` and `place_of`, on the finished tree, and
 //   `verify.rs` and `advice.rs` call `changes` to choose the fix for a mistake.
 // - One mistake gives one report, so a variable counts as present after its C017.
+// - The value of an `old(..)` ends after the last `ensures`. No statement stands there, so the
+//   C output frees it. The lists of `fail` and `?` have it, because they skip `ensures`.
 
 use crate::advice;
 use crate::ast::BinOp;
@@ -129,7 +131,7 @@ struct Loop {
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Ensures,
-    /// `requires` or an example.
+    /// `requires`, `old(..)` or an example.
     Other,
     Body,
 }
@@ -170,11 +172,13 @@ struct Owner<'a> {
     p: &'a mut Program,
     func: usize,
     part: Part,
-    /// Whether the clause of this part reads `result`.
-    reads_result: bool,
+    /// What stands in the `old(..)` of this walk. Only for the text of a fix.
+    old: Option<ExprId>,
     state: State,
     /// The variables in scope that the function owns.
     scope: Vec<LocalId>,
+    /// How many of them, at the start, are the values of `old(..)`.
+    olds: usize,
     /// The owned `edit` parameters. They can be gone too, but no way out frees them, so
     /// they are not in `scope`. Only the ways that meet and an assignment do.
     edits: Vec<LocalId>,
@@ -202,9 +206,10 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
         p,
         func: 0,
         part: Part::Body,
-        reads_result: false,
+        old: None,
         state: State::default(),
         scope: vec![],
+        olds: 0,
         edits: vec![],
         stmt_at: Span { start: 0, end: 0 },
         loops: vec![],
@@ -355,10 +360,6 @@ enum By {
     Edit,
     /// An assignment of this value.
     Value(ExprId),
-}
-
-fn reads_result(p: &Program, id: ExprId) -> bool {
-    matches!(p.exprs[id as usize].kind, TExprKind::Result) || children(p, id).into_iter().any(|c| reads_result(p, c))
 }
 
 /// Whether these statements give the variable a new value, or end the function, before
@@ -586,6 +587,7 @@ impl Owner<'_> {
         let mut body = std::mem::take(&mut func.body);
         let ensures: Vec<ExprId> = func.ensures.iter().map(|c| c.expr).collect();
         let others: Vec<ExprId> = func.requires.iter().map(|c| c.expr).chain(func.examples.iter().map(|e| e.expr)).collect();
+        let olds: Vec<(ExprId, LocalId)> = func.olds.iter().map(|o| (o.expr, o.local)).collect();
         let params = func.params.len() as LocalId;
         // Nothing is gone inside a contract, so the scope holds only names that own a
         // part of a made value.
@@ -594,17 +596,30 @@ impl Owner<'_> {
             self.part = part;
             for e in exprs {
                 self.state = State::default();
-                self.reads_result = reads_result(self.p, e);
                 self.walk(e);
             }
         }
+        self.part = Part::Other;
+        for (e, _) in &olds {
+            self.state = State::default();
+            self.old = Some(*e);
+            self.give(*e);
+        }
+        self.old = None;
         self.part = Part::Body;
         self.state = State::default();
         self.edits = (0..params).filter(|l| self.local(*l).hold == Hold::Edit && self.p.is_owned(self.local(*l).ty)).collect();
+        // The body does not free the old values: `ensures` still needs them. Only an error does,
+        // because no `ensures` runs after it.
+        for (_, l) in olds {
+            self.declare(l);
+        }
+        self.olds = self.scope.len();
         for l in 0..params {
             self.declare(l);
         }
-        self.block(&mut body, 0);
+        self.block(&mut body, self.olds);
+        self.scope.clear();
         let end = format!("the end of `{}`", self.p.funcs[f].name);
         self.way_out(&end, None, None);
         self.p.funcs[f].body = body;
@@ -729,7 +744,8 @@ impl Owner<'_> {
         let owns = self.p.makes_value(scrutinee) && self.p.is_owned(self.p.exprs[scrutinee as usize].ty);
         let is_made = match self.p.exprs[root(self.p, scrutinee) as usize].kind {
             TExprKind::Local(l) => self.brief.contains(&l),
-            TExprKind::Result => false,
+            // It lives until the last `ensures`.
+            TExprKind::Result | TExprKind::Old(_) => false,
             _ => true,
         };
         Subject { at, owns, place: place_of(self.p, scrutinee), is_made, is_renewed: false }
@@ -905,7 +921,7 @@ impl Owner<'_> {
                     self.give_out(*v, "return");
                 }
                 self.way_out("this `return`", Some(self.stmt_at), None);
-                *frees = self.alive(0);
+                *frees = self.alive(self.olds);
                 self.state = State::dead();
             }
             TStmtKind::Fail { value, frees } => {
@@ -944,6 +960,7 @@ impl Owner<'_> {
         let fix = match taken {
             Some(place) => format!("write `copy({})`", self.without_take(at, span, &place)),
             None if self.part == Part::Body && place_of(self.p, id).is_some_and(|place| self.can_take(&place)) => format!("write `take {text}` to give it away, or `copy({text})`"),
+            None if self.old == Some(id) => format!("write `old(copy({text}))`"),
             None => format!("write `copy({text})`"),
         };
         // All calls can use a plain type, so the text says why this one counts as owned.
@@ -1073,14 +1090,18 @@ impl Owner<'_> {
         let is_param = (l as usize) < self.p.funcs[self.func].params.len();
         if self.part == Part::Ensures && is_param && self.local(l).hold == Hold::Own {
             let message = format!("`{}` is gone when `ensures` is checked, because the function takes it", self.name(l));
-            // `requires` has no `result`.
-            let fix = if self.reads_result {
-                let name = self.name(l);
-                format!("declare `{name}` with `read`, or remove `{name}` from this `ensures`: a taken value cannot be compared with `result`")
-            } else {
-                "write this check into `requires`".to_string()
+            // Not more than the parameter and its fields: an index can use `result`. The report
+            // points at the text that the fix replaces.
+            let fields = place.steps.iter().take_while(|s| matches!(s.kind, StepKind::Field(_))).last();
+            let (at, ty) = fields.map_or((at, self.local(l).ty), |s| (s.span, s.ty));
+            let text = self.source(at);
+            let around = self.calls.last().filter(|call| [format!("len({text})"), format!("copy({text})")].contains(&self.source(**call)));
+            let (at, value) = match around {
+                Some(call) => (*call, self.source(*call)),
+                None if self.p.is_owned(ty) => (at, format!("copy({text})")),
+                None => (at, text),
             };
-            self.report("C017", message, at, fix);
+            self.report("C017", message, at, format!("write `old({value})`"));
             return true;
         }
         let path = path_of(place);
@@ -1284,7 +1305,7 @@ impl Owner<'_> {
         let mut kind = std::mem::replace(&mut self.p.exprs[id as usize].kind, TExprKind::Hole(vec![]));
         let at = self.p.exprs[id as usize].span;
         match &mut kind {
-            TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Result => {}
+            TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Result | TExprKind::Old(_) => {}
             TExprKind::Local(_) => unreachable!("a variable is a place"),
             TExprKind::Array(items) | TExprKind::List(items) => items.iter().for_each(|i| self.give(*i)),
             TExprKind::Repeat { elem, .. } => self.give(*elem),

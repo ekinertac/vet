@@ -45,6 +45,7 @@
 //   v_NAME        function, field or variant of the user
 //   g7_NAME       the function with the number 7, one copy of a function with type parameters
 //   v3_NAME       local with the number 3, so equal names in two blocks stay apart
+//   o3            the same for the value of an `old(..)`, which has no name
 //   L7, V5        the list with the type number 7, and a look at a list of type 5
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
@@ -57,7 +58,8 @@
 //                 a list
 //
 // Constraints:
-// - Native code has only the contracts of `pub` functions, without `debug`.
+// - Native code has only the contracts of `pub` functions, without `debug`, and each
+//   `old(..)` only for a clause that it has (`has_old`).
 // - `requires` is checked in the caller just before the call, because the report
 //   names the call.
 // - Clang must have no warning. The runtime has functions for the operators for this
@@ -678,6 +680,10 @@ impl<'a> Emitter<'a> {
                 let local = &self.p.funcs[self.func as usize].locals[l as usize];
                 Some((local.name.clone(), self.look_at_local(l), self.bound.contains(&l).then_some(l)))
             }
+            TExprKind::Old(l) => {
+                let name = self.p.funcs[self.func as usize].locals[l as usize].name.clone();
+                Some((name, self.look_at_local(l), None))
+            }
             TExprKind::Result => Some(("result".to_string(), self.look_at(self.p.exprs[id as usize].ty, "result"), None)),
             TExprKind::Field { base, field } => {
                 // A look at a struct is its place, so it can go on to a field.
@@ -814,6 +820,24 @@ impl<'a> Emitter<'a> {
         f.is_pub && f.ensures.iter().any(|c| !c.debug)
     }
 
+    /// Whether native code of the function `f` has this value: only for a clause that it checks.
+    pub(crate) fn has_old(&self, f: u32, old: &Old) -> bool {
+        let f = &self.p.funcs[f as usize];
+        f.is_pub && !f.ensures[old.ensures as usize].debug
+    }
+
+    /// Declares a variable with the value of an expression.
+    fn keep(&mut self, local: LocalId, init: ExprId) {
+        let alive = self.alive.len();
+        let ty = self.type_name(self.p.exprs[init as usize].ty);
+        let name = self.local(local);
+        self.line(&format!("{ty} {name};"));
+        self.scoped(|e| {
+            e.into(init, &name);
+            e.free_down_to(alive);
+        });
+    }
+
     fn function(&mut self, f: u32) {
         let func = &self.p.funcs[f as usize];
         let signature = self.signature(f);
@@ -822,6 +846,10 @@ impl<'a> Emitter<'a> {
         if checks && func.ret != UNIT {
             let ty = self.type_name(func.ret);
             self.line(&format!("{ty} result;"));
+        }
+        let olds: Vec<&Old> = func.olds.iter().filter(|o| self.has_old(f, o)).collect();
+        for o in &olds {
+            self.keep(o.local, o.expr);
         }
         self.block(&func.body);
         if func.ret != UNIT {
@@ -832,6 +860,13 @@ impl<'a> Emitter<'a> {
             self.line("finish:;");
             for c in func.ensures.iter().filter(|c| !c.debug) {
                 self.contract(c.expr, "R013");
+            }
+            for o in olds {
+                let ty = func.locals[o.local as usize].ty;
+                if self.p.is_owned(ty) {
+                    let name = self.local(o.local);
+                    self.free_value(ty, &name);
+                }
             }
         }
         if func.ret == UNIT || checks {
@@ -965,15 +1000,7 @@ impl<'a> Emitter<'a> {
         let p = self.p;
         let alive = self.alive.len();
         match &p.stmts[id as usize].kind {
-            TStmtKind::Let { local, init } => {
-                let ty = self.type_name(p.exprs[*init as usize].ty);
-                let name = self.local(*local);
-                self.line(&format!("{ty} {name};"));
-                self.scoped(|e| {
-                    e.into(*init, &name);
-                    e.free_down_to(alive);
-                });
-            }
+            TStmtKind::Let { local, init } => self.keep(*local, *init),
             TStmtKind::Assign { place, value, frees } => self.scoped(|e| {
                 e.assign(place, *value, frees);
                 e.free_down_to(alive);
@@ -1389,6 +1416,9 @@ impl<'a> Emitter<'a> {
     pub(crate) fn local(&mut self, l: LocalId) -> String {
         let func = &self.p.funcs[self.func as usize];
         let local = &func.locals[l as usize];
+        if func.olds.iter().any(|o| o.local == l) {
+            return format!("o{l}");
+        }
         let name = format!("v{l}_{}", local.name);
         if local.hold == Hold::Edit {
             return format!("(*{name})");
@@ -1510,7 +1540,7 @@ impl<'a> Emitter<'a> {
             // `{:e}` gives the shortest digits that read back, and C reads them.
             TExprKind::Float(f) => format!("{f:e}"),
             TExprKind::Bool(b) => b.to_string(),
-            TExprKind::Local(l) => self.local(*l),
+            TExprKind::Local(l) | TExprKind::Old(l) => self.local(*l),
             TExprKind::Result => "result".to_string(),
             TExprKind::Field { base, field } => {
                 let place = self.whole(*base);

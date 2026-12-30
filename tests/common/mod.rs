@@ -31,7 +31,7 @@ use vet::native::build_with;
 use vet::parser::parse;
 use vet::report::to_text;
 use vet::stack::on_big_stack;
-use vet::typed::Program;
+use vet::typed::{ExprId, Program, TExpr, TExprKind, TEXT};
 use vet::types::check_types;
 use vet::value::Value;
 
@@ -147,6 +147,12 @@ pub fn strip(p: &Program) -> Program {
     let mut p = p.clone();
     for f in &mut p.funcs {
         let public = f.is_pub;
+        // Each way out by an error ends the old values, so the interpreter needs one here. It
+        // is a literal, which costs nothing and has no bug.
+        for o in f.olds.iter_mut().filter(|o| !public || f.ensures[o.ensures as usize].debug) {
+            p.exprs.push(TExpr { kind: TExprKind::Text(String::new()), ty: TEXT, span: f.span });
+            o.expr = p.exprs.len() as ExprId - 1;
+        }
         f.requires.retain(|c| public && !c.debug);
         f.ensures.retain(|c| public && !c.debug);
     }

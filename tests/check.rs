@@ -2535,6 +2535,55 @@ fn the_experiment_tries_a_shorter_list() {
     assert_has(&check("shorter-text-fixed", &program(" && len(t) < 3")), 0, &["no problems"]);
 }
 
+// ---------------------------------------------------------------- old
+
+/// The value of `old(..)` stands in the report under its source text, in a small input that
+/// the replay finds again.
+#[test]
+fn old_is_shown_in_the_report() {
+    let text = "fn add(edit items: List<Int>, x: Int)\n  ensures len(items) == old(len(items)) + 1\n{\n  if x == 3 {\n    return;\n  }\n  push(edit items, x);\n}\n";
+    let r = check("old-report", text);
+    let expected = "\
+error R013: contract broken: len(items) == old(len(items)) + 1
+  at        t.add, line 2: len(items) == old(len(items)) + 1
+  value     items = list []
+  value     old(len(items)) = 0
+  value     x = 3
+  created   t.add, generated input
+  blame     add
+  fix       correct the body so that `len(items) == old(len(items)) + 1` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`
+  replay    vet check t.add --replay TOKEN
+";
+    assert!(without_token(&r.out).starts_with(expected), "{}", r.out);
+    assert_eq!(r.code, 1);
+    let dir = folder("old-report-replay", text);
+    let again = vet(&dir, &replay_args(&r.out).iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::remove_dir_all(&dir).expect("removable");
+    assert!(without_token(&again.out).starts_with(expected), "{}", again.out);
+    // Three elements, because each shorter list is right.
+    let text = "fn cut(edit items: List<Int>)\n  ensures len(items) + 1 >= old(len(items))\n{\n  while len(items) > 1 {\n    pop_one(edit items);\n  }\n}\nfn pop_one(edit items: List<Int>) {\n  let last = pop(edit items);\n}\n";
+    assert_has(&check("old-shrunk", text), 1, &["error R013", "  value     old(len(items)) = 3\n", "  value     items (input of cut) = list [0, 0, 0]\n"]);
+}
+
+/// Row F7: `&&` and `||` do not protect the value inside `old`, so a check beside it, which is
+/// the usual fix, does not help.
+#[test]
+fn a_bug_inside_old_says_when_it_runs() {
+    let program = |clauses: &str| format!("fn first(edit xs: List<Int>, d: Int) -> Int\n  {clauses}\n{{\n  if len(xs) == 0 {{\n    return 0;\n  }}\n  return xs[0];\n}}\n");
+    let fix = |of: &str| format!("  fix       make `{of}` safe for each input, or add a `requires`: `old(..)` is always calculated, also when `&&` or `||` skips it\n");
+    let r = check("old-index", &program("ensures len(xs) == 0 || result == old(xs[0])"));
+    assert_has(&r, 1, &["error R003", "  at        t.first, line 2: xs[0]\n", "  blame     first\n", &fix("xs[0]")]);
+    assert_eq!(count(&r, "error"), 1, "{}", r.out);
+    // Both ways of the fix.
+    assert_has(&check("old-index-requires", &program("requires len(xs) > 0\n  ensures len(xs) == 0 || result == old(xs[0])")), 0, &["no problems"]);
+    assert_has(&check("old-index-safe", &program("ensures result == old(match len(xs) { 0 => 0, _ => xs[0] })")), 0, &["no problems"]);
+    let r = check("old-division", &program("ensures d != 0 && old(1 + 6 / d) > 9 || true"));
+    assert_has(&r, 1, &["error R002: division by zero: 6 / d\n", &fix("1 + 6 / d")]);
+    // The same bug next to `old` has the usual fix.
+    let r = check("old-beside", &program("ensures old(d) == d && 6 / d < 9"));
+    assert_has(&r, 1, &["error R002", "  fix       add `requires d != 0` above this clause\n"]);
+}
+
 #[test]
 fn ok_programs_have_no_errors() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

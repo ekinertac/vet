@@ -599,6 +599,12 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         advice::store(advice::spot(p, p.exprs[store[0] as usize].span), &names, &rest)
     };
     let quoted = |ids: &[ExprId]| ids.iter().map(|e| kept(*e)).collect::<Vec<_>>();
+    // A check beside `old(..)` does not protect what is in it, so the usual fixes are wrong there.
+    let holds = |s: Span| s.start <= report.at.start && report.at.end <= s.end;
+    if let Some(old) = func.olds.iter().find(|o| holds(p.exprs[o.expr as usize].span)) {
+        let or = if is_main { "" } else { ", or add a `requires`" };
+        return Some(format!("make `{}` safe for each input{or}: `old(..)` is always calculated, also when `&&` or `||` skips it", text(old.expr)));
+    }
     match report.code {
         "R001" => {
             let operands: Vec<ExprId> = match at(|k| matches!(k, TExprKind::Binary { .. } | TExprKind::Unary { .. }))? {
@@ -1223,7 +1229,7 @@ fn is_param_path(p: &Program, func: &Func, e: ExprId) -> bool {
 /// True when the value is the same in every run, so no check can change it.
 fn is_constant(p: &Program, e: ExprId) -> bool {
     match &p.exprs[e as usize].kind {
-        TExprKind::Local(_) | TExprKind::Result | TExprKind::Call { .. } | TExprKind::Edit { init: None, .. } => false,
+        TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) | TExprKind::Call { .. } | TExprKind::Edit { init: None, .. } => false,
         // The length of an array is in its type, whatever the array holds.
         TExprKind::Builtin { func: Builtin::Len, args } if matches!(p.types[p.exprs[args[0] as usize].ty as usize], Ty::Array { .. }) => true,
         _ => children(p, e).into_iter().all(|c| is_constant(p, c)),

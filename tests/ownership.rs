@@ -338,15 +338,118 @@ fn contract_cannot_take() {
     one(&program("requires eat(take t) > 0"), "C012", 2, message, "write `copy(t)`");
     one(&program("ensures eat(take t) > 0"), "C012", 2, message, "write `copy(t)`");
     ok(&program("requires eat(copy(t)) > 0"));
-    let gone = "`t` is gone when `ensures` is checked, because the function takes it";
-    one(&program("ensures len(t) > 0"), "C017", 2, gone, "write this check into `requires`");
-    // `requires` has no `result`, so that advice would lead to C002.
-    let compared = "declare `t` with `read`, or remove `t` from this `ensures`: a taken value cannot be compared with `result`";
-    one(&program("ensures len(t) == result"), "C017", 2, gone, compared);
-    one(&program("ensures len(t) > 0 && (true || result > 1)"), "C017", 2, gone, compared);
-    // Each clause for itself.
-    one(&program("ensures result > 0\n  ensures len(t) > 0"), "C017", 3, gone, "write this check into `requires`");
     ok("fn f(read t: Text) -> Int\n  ensures len(t) == result\n{\n  return len(t);\n}\n");
+}
+
+/// The fix of each report is text to write instead of what the report points at, so here it
+/// is also written.
+#[test]
+fn take_parameter_in_ensures_names_old() {
+    let program = |clause: &str| format!("fn f(take t: Text, take u: User, take xs: List<Text>) -> Int\n  {clause}\n{{\n  return eat(take t);\n}}\n{TYPES}");
+    let gone = |name: &str| format!("`{name}` is gone when `ensures` is checked, because the function takes it");
+    let cases = [
+        ("len(t) > 0", "t", "old(len(t))", "old(len(t)) > 0"),
+        ("len(t) == result", "t", "old(len(t))", "old(len(t)) == result"),
+        ("t == \"a\"", "t", "old(copy(t))", "old(copy(t)) == \"a\""),
+        ("copy(t) == \"a\"", "t", "old(copy(t))", "old(copy(t)) == \"a\""),
+        ("show(t) > result", "t", "old(copy(t))", "show(old(copy(t))) > result"),
+        ("t[0..result] == \"a\"", "t", "old(copy(t))", "old(copy(t))[0..result] == \"a\""),
+        ("result > 0\n  ensures len(t) > 0", "t", "old(len(t))", "result > 0\n  ensures old(len(t)) > 0"),
+        ("u.age > result", "u", "old(u.age)", "old(u.age) > result"),
+        ("len(u.name) > result", "u", "old(len(u.name))", "old(len(u.name)) > result"),
+        ("len(xs[result]) > 0", "xs", "old(copy(xs))", "len(old(copy(xs))[result]) > 0"),
+        ("len(xs[old(len(xs)) - 1]) > 0", "xs", "old(copy(xs))", "len(old(copy(xs))[old(len(xs)) - 1]) > 0"),
+    ];
+    for (wrong, name, fix, right) in cases {
+        let line = 2 + wrong.matches('\n').count() as u32;
+        one(&program(&format!("ensures {wrong}")), "C017", line, &gone(name), &format!("write `{fix}`"));
+        ok(&program(&format!("ensures {right}")));
+    }
+}
+
+// ---------------------------------------------------------------- old
+
+/// A function with `edit t`, `edit xs`, `read u`, `n` and a result. The clause is on line 2.
+fn with_old(clause: &str) -> String {
+    format!("fn f(edit t: Text, edit xs: List<Int>, read u: User, n: Int) -> Int\n  {clause}\n{{\n  return n;\n}}\n{TYPES}")
+}
+
+#[test]
+fn old_outside_ensures() {
+    let message = "`old` is only known in `ensures`";
+    let same = "remove the word `old`: `requires` is checked at the start, so each value is the old one";
+    one(&with_old("requires old(n) > 0"), "C002", 2, message, same);
+    one(&with_old("requires len(t) > 0 && old(len(t)) > 1"), "C002", 2, message, same);
+    one(&with_old("example f(edit \"a\", edit list [1], make_user(), old(n)) == 1"), "C002", 2, message, "write a value, because an example chooses its own inputs");
+    let kept = "store the value in a `let` before it changes, and use that name here";
+    one("fn f(edit t: Text) -> Int {\n  t = \"\";\n  return old(len(t));\n}\n", "C002", 3, message, kept);
+    // A mistake inside has its own report.
+    let r = check("fn f() -> Int {\n  return old(nope);\n}\n");
+    assert_eq!(r.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), [message, "unknown name `nope`"], "{r:#?}");
+    // The name of a value is no contract.
+    one(&body("  let old = take t;\n  return old(n);"), "C003", 3, "`old` is not a function", "");
+}
+
+#[test]
+fn old_of_an_owned_path_needs_copy() {
+    for (path, line) in [("t", "=="), ("u.name", "=="), ("t[0..1]", "==")] {
+        one(&with_old(&format!("ensures old({path}) {line} \"a\"")), "C016", 2, &is_owned(path), &format!("write `old(copy({path}))`"));
+        ok(&with_old(&format!("ensures old(copy({path})) {line} \"a\"")));
+    }
+    one(&with_old("ensures old(xs) == xs"), "C016", 2, &is_owned("xs"), "write `old(copy(xs))`");
+    // A part inside is no operand of `old`.
+    let part = "ensures old(match u.name { \"a\" => t, _ => \"b\" }) == \"a\"";
+    one(&with_old(part), "C016", 2, &is_owned("t"), "write `copy(t)`");
+    ok(&with_old("ensures old(match u.name { \"a\" => copy(t), _ => \"b\" }) == \"a\""));
+    // Made values and plain ones need nothing.
+    ok(&with_old("ensures old(to_text(n)) == t && old(n) == n && old(xs[0] + 1) == xs[0] && old(u.age) == u.age && old(t == u.name)"));
+    let array = "fn f(edit a: [Int; 3], take b: [Text; 2])\n  ensures old(a) == a && old(b[1] == \"\") && old(a)[0] == 1\n{\n}\n";
+    ok(array);
+    one("fn f(edit a: [Int; 3])\n  ensures old(a[0..2]) == a[0..2]\n{\n}\n", "C016", 2, &is_owned("a[0..2]"), "write `old(copy(a[0..2]))`");
+    // `T` can be owned.
+    let generic = |old: &str| format!("fn f<T>(edit a: T, take b: T)\n  ensures looks({old})\n{{\n}}\nfn looks<T>(read a: T) -> Bool {{\n  return true;\n}}\n");
+    let message = "`b` has the type `T`, which can be an owned type, so it is not copied here";
+    one(&generic("old(b)"), "C016", 2, message, "write `old(copy(b))`");
+    one(&generic("b"), "C017", 2, "`b` is gone when `ensures` is checked, because the function takes it", "write `old(copy(b))`");
+    ok(&generic("old(copy(b))"));
+}
+
+#[test]
+fn old_cannot_use_result_or_a_pattern_name() {
+    let only = "use only parameters inside `old(..)`";
+    one(&with_old("ensures old(result) == 1"), "C002", 2, "`old(..)` is calculated before the body, so it cannot use `result`", only);
+    one(&with_old("ensures old(xs[result] + 1) == 1"), "C002", 2, "`old(..)` is calculated before the body, so it cannot use `result`", only);
+    let named = |inside: &str| with_old(&format!("ensures match (Option.Some {{ value: n }}) {{ Option.Some {{ value }} => {inside}, Option.None => false }}"));
+    one(&named("old(value) == 1"), "C002", 2, "`old(..)` is calculated before the body, so it cannot use `value` of a pattern around it", only);
+    ok(&named("old(n) == value"));
+    // A name of a pattern inside is fine, and so is `result` next to `old`.
+    ok(&with_old("ensures old(match (Option.Some { value: n }) { Option.Some { value } => value, Option.None => 0 }) == result"));
+    let nested = "`old` cannot stand inside another `old`";
+    one(&with_old("ensures old(old(n)) == 1"), "C002", 2, nested, "remove the inner `old`");
+    one(&with_old("ensures old(n + old(len(t))) == 1"), "C002", 2, nested, "remove the inner `old`");
+}
+
+#[test]
+fn old_takes_one_value() {
+    one(&with_old("ensures old() == 1"), "C003", 2, "`old` takes 1 argument, found 0", "write `old(value)`");
+    one(&with_old("ensures old(n, n) == 1"), "C003", 2, "`old` takes 1 argument, found 2", "write `old(value)`");
+    one(&with_old("ensures old(n) == \"a\""), "C003", 2, "`==` needs the same type on both sides, found `Int` and `Text`", "write `'a'` if `old(n)` is the number of a character");
+    // A mistake inside is one mistake, also when the type around it is known.
+    one(&with_old("ensures old(len(nope)) == 1"), "C002", 2, "unknown name `nope`", "");
+    one(&with_old("ensures old(print(n)) == 1"), "C012", 2, "a contract cannot call `print`, because it has the effect `Console`", "");
+    one(&with_old("ensures old(edit n) == 1"), "C012", 2, "a contract cannot change a value", "");
+    one(&with_old("ensures old(match (Option.Some { value: n }) { Option.Some { value } => value }) == 1"), "C004", 2, "this `match` misses `Option.None`", "add `Option.None => ..`, or `_ => ..` for all other cases");
+    // Forms of other languages.
+    let form = "the value from before the body is `old(..)`, with the value between the parentheses";
+    one(&with_old("ensures before(n) == 1"), "C002", 2, "unknown function `before`", form);
+    one(&with_old("ensures old.n == 1"), "C002", 2, "unknown name `old`", form);
+    one(&with_old("requires before(n) == 1"), "C002", 2, "unknown function `before`", "");
+    // The word is free for names of values.
+    ok("fn f(n: Int) -> Int {\n  let old = n;\n  return old;\n}\n");
+    for text in ["fn old(n: Int) -> Int {\n  return n;\n}\nfn f(n: Int) -> Int\n  ensures old(n) == 1\n{\n  return old(n);\n}\n", "fn f(old: Int) -> Int\n  ensures old(old) == 1\n{\n  return old;\n}\n"] {
+        let r = check(text);
+        assert_eq!((r.len(), r[0].code), (1, "C010"), "{r:#?}");
+    }
 }
 
 #[test]
@@ -682,7 +785,7 @@ fn a_field_needs_the_whole() {
     }
     one(&typed("  u.age = eat_user(take u);\n  return 1;"), "C017", 2, gone, fix);
     ok(&typed("  let old = take u;\n  u = User { name: \"\", age: old.age };\n  u.name = \"b\";\n  return u.age;"));
-    one(&format!("fn f(take u: User) -> Int\n  ensures u.age > 0\n{{\n  return 1;\n}}\n{TYPES}"), "C017", 2, "`u` is gone when `ensures` is checked, because the function takes it", "write this check into `requires`");
+    one(&format!("fn f(take u: User) -> Int\n  ensures u.age > 0\n{{\n  return 1;\n}}\n{TYPES}"), "C017", 2, "`u` is gone when `ensures` is checked, because the function takes it", "write `old(u.age)`");
 }
 
 // ---------------------------------------------------------------- names of a pattern
