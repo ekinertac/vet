@@ -2062,6 +2062,10 @@ impl<'a> Checker<'a> {
                 seen.wildcard = true;
                 return TPattern { kind: TPatternKind::Wildcard, span: at };
             }
+            PatternKind::Or(sides) => {
+                let sides: Vec<TPattern> = sides.iter().map(|p| self.pattern(p, subject, hold, seen)).collect();
+                return TPattern { kind: TPatternKind::Or(sides), span: at };
+            }
             PatternKind::Int { negative, magnitude } => {
                 if known && subject != Some(INT) {
                     let message = expected(self, "a number");
@@ -2447,8 +2451,10 @@ impl<'a> Checker<'a> {
     /// `byte_and_character` for the cases of a `match`.
     fn byte_and_cases<'p>(&mut self, scrutinee: typed::ExprId, cases: impl Iterator<Item = &'p Pattern>) {
         for pat in cases {
-            if let PatternKind::Char(c) = pat.kind {
-                self.byte_and_character(scrutinee, c, pat.span);
+            match &pat.kind {
+                PatternKind::Char(c) => self.byte_and_character(scrutinee, *c, pat.span),
+                PatternKind::Or(sides) => self.byte_and_cases(scrutinee, sides.iter()),
+                _ => {}
             }
         }
     }

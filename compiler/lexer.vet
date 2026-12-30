@@ -80,6 +80,7 @@ enum Kind {
   Ge,
   AndAnd,
   OrOr,
+  Bar,
   Bang,
 }
 
@@ -932,8 +933,8 @@ fn loop_reference_fix(read rest: Text) -> Text
   };
 }
 
-// What to write in place of `&` and `|`, which other languages have. `after` is the byte
-// after this character.
+// What to write in place of `&`, which other languages have. `after` is the byte after this
+// character.
 fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int) -> Option<Text>
   requires is_border(source, after)
   example operator_fix('&', "a & b", lex("a ").tokens, 3)
@@ -942,11 +943,7 @@ fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int)
     == (Option.Some { value: no_part_reference() })
 {
   let is_operator = len(before) > 0 && ends_value(before[len(before) - 1].kind);
-  if c == '|' && is_operator {
-    return Option.Some {
-      value: "for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits",
-    };
-  } else if c != '&' {
+  if c != '&' {
     return Option.None;
   }
   if is_operator {
@@ -1009,6 +1006,7 @@ fn sign_kind(byte: Int) -> Option<Kind>
     '<' => Option.Some { value: Kind.Lt },
     '>' => Option.Some { value: Kind.Gt },
     '!' => Option.Some { value: Kind.Bang },
+    '|' => Option.Some { value: Kind.Bar },
     _ => Option.None,
   };
 }
@@ -1214,6 +1212,7 @@ fn kind_name(read kind: Kind) -> Text
     Kind.Ge => "Ge",
     Kind.AndAnd => "AndAnd",
     Kind.OrOr => "OrOr",
+    Kind.Bar => "Bar",
     Kind.Bang => "Bang",
   };
 }

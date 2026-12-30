@@ -385,13 +385,12 @@ fn a_bad_character_causes_no_other_report() {
 #[test]
 fn single_and_double_characters_have_a_fix() {
     let and = "for two conditions write `&&`; Vet has no operators on bits";
-    let or = "for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits";
+    let or = "for two conditions write `||`; Vet has no operators on bits";
     for (wrong, fix, right) in [
         ("if a & b { }", and, "if a && b { }"),
         ("if g(a) & b { }", and, "if g(a) && b { }"),
         ("if x[0] & true { }", and, "if x[0] && true { }"),
         ("if a | b { }", or, "if a || b { }"),
-        ("match n { 1 | 2 => { } _ => { } }", or, "match n { 1 => { } 2 => { } _ => { } }"),
         ("g(&a);", "remove the `&`: Vet has no references, and a call never copies a text or a list", "g(a);"),
         // A change that the caller sees is `edit`.
         ("g(&mut a);", "write `edit a`", "g(edit a);"),

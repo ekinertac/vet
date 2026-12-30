@@ -423,7 +423,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// The same for `_` in a `catch`, which stands for all errors that are left. `result`
+    /// The same for `_` or several patterns in a `catch`, where the error can have each type. `result`
     /// is the result of a call of function `f`.
     pub(crate) fn free_error(&mut self, result: &str, f: u32) {
         let p = self.p;

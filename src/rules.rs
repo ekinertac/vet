@@ -382,7 +382,7 @@ impl<'a> Rules<'a> {
         for s in stmts {
             let stmt = &p.stmts[*s as usize];
             if let TStmtKind::Match { scrutinee, arms } = &stmt.kind {
-                let pats: Vec<&TPattern> = arms.iter().map(|a| &a.pat).collect();
+                let pats: Vec<&TPattern> = arms.iter().flat_map(|a| a.pat.sides()).collect();
                 self.match_cases(*scrutinee, stmt.span, &pats, "{ .. }");
             }
             let (exprs, blocks) = parts(p, *s);
@@ -400,11 +400,11 @@ impl<'a> Rules<'a> {
         let e = &p.exprs[id as usize];
         match &e.kind {
             TExprKind::Match { scrutinee, arms } => {
-                let pats: Vec<&TPattern> = arms.iter().map(|a| &a.pat).collect();
+                let pats: Vec<&TPattern> = arms.iter().flat_map(|a| a.pat.sides()).collect();
                 self.match_cases(*scrutinee, e.span, &pats, "..");
             }
             TExprKind::Catch { call, arms, .. } => {
-                let pats: Vec<&TPattern> = arms.iter().map(|a| &a.pat).collect();
+                let pats: Vec<&TPattern> = arms.iter().flat_map(|a| a.pat.sides()).collect();
                 if let Some(f) = callee(p, *call) {
                     let errors = &p.funcs[f as usize].errors;
                     if !errors.contains(&UNKNOWN) {
@@ -441,11 +441,11 @@ impl<'a> Rules<'a> {
                 continue;
             }
             let TExprKind::Catch { arms, .. } = &p.exprs[u.expr as usize].kind else { continue };
-            for a in arms {
-                if let TPatternKind::Variant { id, .. } = a.pat.kind {
+            for pat in arms.iter().flat_map(|a| a.pat.sides()) {
+                if let TPatternKind::Variant { id, .. } = pat.kind {
                     if !raises.contains(&id) {
                         let message = format!("`{}` cannot fail with `{}`", callee.name, self.error_name(id));
-                        self.report("C003", message, a.pat.span, Some("remove this case".to_string()));
+                        self.report("C003", message, pat.span,Some("remove this case".to_string()));
                     }
                 }
             }

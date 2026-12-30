@@ -568,6 +568,19 @@ pub enum TPatternKind {
     /// `id` is an index into `Program::enums`. In a `catch` the arms can belong
     /// to different error types.
     Variant { id: u32, variant: u32, binds: Vec<Bind> },
+    /// Two or more of the others, without `Wildcard` and without `binds`. If the `match`
+    /// or `catch` owns the value, the whole value ends at the start of the case.
+    Or(Vec<TPattern>),
+}
+
+impl TPattern {
+    /// The patterns between the `|`, or only this one.
+    pub fn sides(&self) -> &[TPattern] {
+        match &self.kind {
+            TPatternKind::Or(sides) => sides,
+            _ => std::slice::from_ref(self),
+        }
+    }
 }
 
 /// Gives a local the value of one field of the variant: a copy of a plain one, and an

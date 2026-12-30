@@ -1309,14 +1309,18 @@ impl<'a> Emitter<'a> {
         };
         self.open(&format!("switch ({on}) {{"));
         for (i, (pattern, b)) in arms.iter().enumerate() {
-            let case = match pattern.kind {
+            let case = |pattern: &TPattern| match pattern.kind {
+                TPatternKind::Int(n) => format!("case {}", int_text(n)),
+                TPatternKind::Variant { variant, .. } => format!("case {variant}"),
+                _ => unreachable!("`_` is the last arm, and only a Bool has Bool arms"),
+            };
+            let case = match pattern.sides() {
                 // The arms cover every value. Clang does not know that, so the last
                 // one takes the rest.
                 _ if i + 1 == arms.len() => "default".to_string(),
-                TPatternKind::Int(n) => format!("case {}", int_text(n)),
-                TPatternKind::Text(_) => format!("case {i}"),
-                TPatternKind::Variant { variant, .. } => format!("case {variant}"),
-                _ => unreachable!("`_` is the last arm, and only a Bool has Bool arms"),
+                // `text_case` gives all texts of an arm the number of the arm.
+                [TPattern { kind: TPatternKind::Text(_), .. }, ..] => format!("case {i}"),
+                sides => sides.iter().map(case).collect::<Vec<_>>().join(": "),
             };
             self.arm(&case, pattern, value, |e| {
                 if let Some(ty) = owned {
@@ -1343,11 +1347,13 @@ impl<'a> Emitter<'a> {
         let text = if is_owned { self.look_at(TEXT, value) } else { value.to_string() };
         let case = self.temp(INT, "-1");
         for (i, pattern) in patterns.enumerate() {
-            match &pattern.kind {
-                TPatternKind::Text(wanted) => self.line(&format!("if ({case} < 0 && vet_eq_text({text}, (vet_str){{{}}})) {case} = {i};", sized(wanted))),
-                // Clang warns about a part that nothing reads.
-                _ if i == 0 => self.line(&format!("(void){text};")),
-                _ => {}
+            for side in pattern.sides() {
+                match &side.kind {
+                    TPatternKind::Text(wanted) => self.line(&format!("if ({case} < 0 && vet_eq_text({text}, (vet_str){{{}}})) {case} = {i};", sized(wanted))),
+                    // Clang warns about a part that nothing reads.
+                    _ if i == 0 => self.line(&format!("(void){text};")),
+                    _ => {}
+                }
             }
         }
         if is_owned {
@@ -1403,17 +1409,18 @@ impl<'a> Emitter<'a> {
         // through `e0` (C11 6.5.2.3, common initial sequence).
         self.open(&format!("switch ((uint64_t){result}.tag << 32 | {result}.u.e0.tag) {{"));
         for (i, a) in arms.iter().enumerate() {
-            let (key, place) = match a.pat.kind {
-                TPatternKind::Variant { id, variant, .. } => {
+            let mut keys = vec![];
+            let mut place = String::new();
+            for side in a.pat.sides() {
+                if let TPatternKind::Variant { id, variant, .. } = side.kind {
                     let n = p.funcs[f as usize].errors.iter().position(|e| *e == id).expect("the call can fail with it");
-                    ((n as u64 + 1) << 32 | variant as u64, format!("{result}.u.e{n}"))
+                    keys.push(format!("case {}ULL", (n as u64 + 1) << 32 | variant as u64));
+                    place = format!("{result}.u.e{n}");
                 }
-                _ => (0, String::new()),
-            };
-            let case = if i + 1 == arms.len() { "default".to_string() } else { format!("case {key}ULL") };
+            }
+            let case = if i + 1 == arms.len() { "default".to_string() } else { keys.join(": ") };
             self.arm(&case, &a.pat, &place, |e| {
-                match a.pat.kind {
-                    TPatternKind::Variant { id, .. } => {
+                match a.pat.kind {                    TPatternKind::Variant { id, .. } => {
                         let ty = p.enums[id as usize].ty;
                         if p.is_owned(ty) {
                             e.free_rest(&a.pat, ty, &place);

@@ -136,7 +136,7 @@ pub enum TokenKind {
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Colon, Semi, Dot, DotDot, Arrow, FatArrow, Question, Underscore,
     Plus, Minus, Star, Slash, Percent,
-    Eq, EqEq, NotEq, Lt, Le, Gt, Ge, AndAnd, OrOr, Bang,
+    Eq, EqEq, NotEq, Lt, Le, Gt, Ge, AndAnd, OrOr, Bar, Bang,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,8 +304,8 @@ fn loop_reference_fix(rest: &str) -> String {
 const PART_REFERENCE: &str = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
 const MUT_REFERENCE: &str = "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
 
-/// What to write in place of `&` and `|`, which other languages have. `rest` is the
-/// text after the character.
+/// What to write in place of `&`, which other languages have. `rest` is the text after the
+/// character.
 fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> {
     let is_operator = before.last().is_some_and(|t| ends_value(&t.kind));
     match c {
@@ -322,7 +322,6 @@ fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> 
             }
             Some("remove the `&`: Vet has no references, and a call never copies a text or a list".to_string())
         }
-        '|' if is_operator => Some("for two conditions write `||`, and in a `match` write a case for each pattern; Vet has no operators on bits".to_string()),
         _ => None,
     }
 }
@@ -586,7 +585,7 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
             b'[' => LBracket, b']' => RBracket, b',' => Comma, b':' => Colon,
             b';' => Semi, b'.' => Dot, b'?' => Question, b'+' => Plus,
             b'-' => Minus, b'*' => Star, b'/' => Slash, b'%' => Percent,
-            b'=' => Eq, b'<' => Lt, b'>' => Gt, b'!' => Bang,
+            b'=' => Eq, b'<' => Lt, b'>' => Gt, b'!' => Bang, b'|' => Bar,
             _ => {
                 let c = text[i..].chars().next().expect("i is inside the text");
                 let mut report = c001(format!("unexpected character `{c}`"), i, i + c.len_utf8());

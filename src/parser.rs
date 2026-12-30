@@ -257,7 +257,7 @@ fn show(k: &T) -> String {
         T::Plus => "+", T::Minus => "-", T::Star => "*", T::Slash => "/",
         T::Percent => "%", T::Eq => "=", T::EqEq => "==", T::NotEq => "!=",
         T::Lt => "<", T::Le => "<=", T::Gt => ">", T::Ge => ">=",
-        T::AndAnd => "&&", T::OrOr => "||", T::Bang => "!",
+        T::AndAnd => "&&", T::OrOr => "||", T::Bar => "|", T::Bang => "!",
         // Keywords: the Debug name in lower case is the keyword.
         other => return format!("`{}`", format!("{other:?}").to_lowercase()),
     };
@@ -1831,7 +1831,96 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------------ patterns
 
+    /// What stands before the `=>` of a case: a pattern, or several with `|` between them.
     fn pattern(&mut self) -> R<Pattern> {
+        let start = self.start();
+        self.no_foreign_case()?;
+        let mut sides = vec![self.one_pattern()?];
+        while self.eat(&T::Bar) {
+            sides.push(self.one_pattern()?);
+        }
+        if self.is_foreign_bar() {
+            return Err(self.foreign_bar(start, sides));
+        }
+        let span = self.span_from(start);
+        if sides.len() == 1 {
+            return Ok(sides.remove(0));
+        }
+        let all = self.without_names(&sides);
+        if all == "_" {
+            return Err(c001("`_` covers the other patterns of this case".to_string(), span, Some("write `_`".to_string())));
+        }
+        if sides.iter().any(has_names) {
+            let fix = format!("write `{all}`, or a case for each pattern if it uses a name");
+            return Err(c001("a case with `|` gives no names".to_string(), span, Some(fix)));
+        }
+        Ok(Pattern { kind: PatternKind::Or(sides), span })
+    }
+
+    /// The right text for these patterns in one case.
+    fn without_names(&self, sides: &[Pattern]) -> String {
+        if sides.iter().any(|p| matches!(p.kind, PatternKind::Wildcard)) {
+            return "_".to_string();
+        }
+        let text = |p: &Pattern| if let PatternKind::Variant { path, .. } = &p.kind { vpath(path) } else { self.text(p.span).to_string() };
+        sides.iter().map(text).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// What stands between two patterns in other languages. Here nothing can follow a
+    /// pattern but `=>`.
+    fn is_foreign_bar(&self) -> bool {
+        matches!(self.peek(), Some(T::Comma | T::OrOr)) || self.at_word("or")
+    }
+
+    /// The report for `A, B =>`. `sides` are the patterns before this place. It has code
+    /// only if the case ends where it should and uses no names.
+    fn foreign_bar(&mut self, start: u32, mut sides: Vec<Pattern>) -> Box<Report> {
+        let at = self.here();
+        let message = "the patterns of one case have a `|` between them".to_string();
+        while self.is_foreign_bar() || self.at(&T::Bar) {
+            self.pos += 1;
+            let Ok(side) = self.one_pattern() else { return c001(message, at, Some("write `|` between the patterns".to_string())) };
+            sides.push(side);
+        }
+        if sides.iter().any(has_names) {
+            return c001(message, at, Some("write a case for each pattern".to_string()));
+        }
+        c001(message, self.span_from(start), Some(format!("write `{}`", self.without_names(&sides))))
+    }
+
+    /// The report for `case 1, 2:` and `default:`.
+    fn no_foreign_case(&mut self) -> R<()> {
+        let is_default = self.at_word("default") && matches!(self.peek_at(1), Some(T::Colon | T::Arrow | T::FatArrow));
+        let is_case = self.at_word("case") && !matches!(self.peek_at(1), Some(T::Dot | T::Colon | T::FatArrow) | None);
+        if !is_default && !is_case {
+            return Ok(());
+        }
+        let (start, word) = (self.start(), self.here());
+        self.pos += 1;
+        let message = format!("Vet has no `{}` in a `match`", self.text(word));
+        let mut sides = vec![];
+        while is_case {
+            let Ok(side) = self.one_pattern() else { break };
+            sides.push(side);
+            if !self.is_foreign_bar() && !self.at(&T::Bar) {
+                break;
+            }
+            self.pos += 1;
+        }
+        let is_whole = is_default || (!sides.is_empty() && !(sides.len() > 1 && sides.iter().any(has_names)));
+        if !is_whole || !matches!(self.peek(), Some(T::Colon | T::Arrow | T::FatArrow)) {
+            return Err(c001(message, word, Some("write a case as `pattern => ..`".to_string())));
+        }
+        self.pos += 1;
+        let pattern = match &sides[..] {
+            [] => "_".to_string(),
+            [one] => self.text(one.span).to_string(),
+            _ => self.without_names(&sides),
+        };
+        Err(c001(message, self.span_from(start), Some(format!("write `{pattern} =>`"))))
+    }
+
+    fn one_pattern(&mut self) -> R<Pattern> {
         let start = self.start();
         let kind = match self.peek().cloned() {
             Some(T::Underscore) => {
@@ -2030,6 +2119,10 @@ impl<'a> Parser<'a> {
         while self.eat(&T::OrOr) {
             let rhs = self.and_expr()?;
             lhs = self.binary(BinOp::Or, lhs, rhs, start)?;
+        }
+        if self.at(&T::Bar) {
+            let fix = "for two conditions write `||`; Vet has no operators on bits";
+            return Err(c001("unexpected character `|`".to_string(), self.here(), Some(fix.to_string())));
         }
         Ok(lhs)
     }
@@ -3063,8 +3156,13 @@ fn vpath(p: &VariantPath) -> String {
     format!("{}.{}", p.ty.name, p.variant.name)
 }
 
+fn has_names(p: &Pattern) -> bool {
+    matches!(&p.kind, PatternKind::Variant { fields, .. } if !fields.is_empty())
+}
+
 fn pat_str(p: &Pattern) -> String {
     match &p.kind {
+        PatternKind::Or(sides) => format!("(or {})", sides.iter().map(pat_str).collect::<Vec<_>>().join(" ")),
         PatternKind::Wildcard => "_".to_string(),
         PatternKind::Int { negative, magnitude } => format!("{}{}", if *negative { "-" } else { "" }, magnitude),
         PatternKind::Bool(b) => b.to_string(),

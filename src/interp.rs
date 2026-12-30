@@ -771,6 +771,7 @@ impl<'a> Machine<'a, '_> {
     fn fits(&self, pat: &TPattern, ty: TyId, value: &Value) -> bool {
         match (&pat.kind, value) {
             (TPatternKind::Wildcard, _) => true,
+            (TPatternKind::Or(sides), _) => sides.iter().any(|p| self.fits(p, ty, value)),
             (TPatternKind::Int(a), Value::Int(b, _)) => a == b,
             (TPatternKind::Bool(a), Value::Bool(b, _)) => a == b,
             (TPatternKind::Text(a), Value::Text(b, _)) => a == b.as_str(),
@@ -787,7 +788,7 @@ impl<'a> Machine<'a, '_> {
     fn spend_on_texts<'p>(&mut self, patterns: impl Iterator<Item = &'p TPattern>, value: &Value) -> Step {
         let Value::Text(text, _) = value else { return Ok(()) };
         let len = text.as_str().len();
-        let compared = patterns.filter(|p| matches!(&p.kind, TPatternKind::Text(t) if t.len() == len)).count();
+        let compared = patterns.flat_map(TPattern::sides).filter(|p| matches!(&p.kind, TPatternKind::Text(t) if t.len() == len)).count();
         self.spend_bytes(compared * len)
     }
 

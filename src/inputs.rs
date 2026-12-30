@@ -192,7 +192,7 @@ fn words(p: &Program) -> Vec<Words> {
             patterns.extend(arms.iter().map(|a| &a.pat));
         }
     }
-    for pat in patterns {
+    for pat in patterns.into_iter().flat_map(TPattern::sides) {
         match &pat.kind {
             TPatternKind::Text(t) => add(pat.span, Some(t), None),
             TPatternKind::Int(n) => add(pat.span, None, Some(*n)),
@@ -234,13 +234,13 @@ impl Literals {
                 // The first index that is too large is a number of the program too.
                 TExprKind::Index { base, .. } => add(e.span, array_len(*base), None),
                 TExprKind::Builtin { func: Builtin::Len, args } => add(e.span, array_len(args[0]), None),
-                TExprKind::Match { arms, .. } => arms.iter().for_each(|a| add(a.span, pattern(&a.pat), None)),
+                TExprKind::Match { arms, .. } => arms.iter().flat_map(|a| a.pat.sides()).for_each(|p| add(p.span, pattern(p), None)),
                 _ => {}
             }
         }
         for s in &p.stmts {
             if let TStmtKind::Match { arms, .. } = &s.kind {
-                arms.iter().for_each(|a| add(a.span, pattern(&a.pat), None));
+                arms.iter().flat_map(|a| a.pat.sides()).for_each(|p| add(p.span, pattern(p), None));
             }
         }
         let mut all = Pool::default();

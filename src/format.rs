@@ -167,6 +167,16 @@ fn pattern_text(p: &Pattern) -> String {
             out.push_str(" }");
             out
         }
+        PatternKind::Or(sides) => {
+            let mut out = String::new();
+            for (i, side) in sides.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                out.push_str(&pattern_text(side));
+            }
+            out
+        }
     }
 }
 

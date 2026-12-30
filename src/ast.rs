@@ -9,7 +9,7 @@
 // Constraints:
 // - Expressions and statements live in `Ast::exprs` and `Ast::stmts` and refer
 //   to each other by index, so the code can be ported to Vet later. Types live
-//   in `Ast::types` the same way. Patterns do not nest, so they stay by value.
+//   in `Ast::types` the same way. Patterns nest only one level deep (`1 | 2`), so they stay by value.
 // - Parentheses have no node. The shape of the tree is the grouping, so the
 //   formatter must add parentheses from operator precedence (see `BinOp::prec`).
 // - Integer literals hold a u64 magnitude. `-9223372036854775808` is
@@ -315,6 +315,9 @@ pub enum PatternKind {
     Text(String),
     /// `Shape.Circle`, `Shape.Circle { radius }` or `Shape.Circle { radius: r }`.
     Variant { path: VariantPath, fields: Vec<PatternField> },
+    /// `1 | 2`: two or more of the others. None is a `_` or an `Or`, and none has fields,
+    /// because the names of a case must have a value whichever pattern fits.
+    Or(Vec<Pattern>),
 }
 
 /// A field in a pattern, and the local that it binds. `{ radius }` has the same name
