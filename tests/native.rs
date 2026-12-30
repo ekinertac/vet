@@ -54,8 +54,11 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
     match (v, p.types[ty as usize]) {
         (Value::Int(n, _), _) => n.to_string(),
         (Value::Bool(b, _), _) => b.to_string(),
-        // `draw` makes no character that needs an escape.
-        (Value::Text(t, _), _) => format!("\"{}\"", t.as_str()),
+        // The backslash is first, because the other escapes have one.
+        (Value::Text(t, _), _) => {
+            let escapes = [("\\", "\\\\"), ("\"", "\\\""), ("\n", "\\n"), ("\t", "\\t"), ("\r", "\\r")];
+            format!("\"{}\"", escapes.iter().fold(t.as_str().to_string(), |t, (c, escape)| t.replace(c, escape)))
+        }
         // `{}` never writes an exponent.
         (Value::Float(f, _), _) => {
             let t = f.to_string();

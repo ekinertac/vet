@@ -9,9 +9,11 @@
 // `advice.rs` for fixes with a `let`.
 //
 // Constraints:
-// - The number of threads never changes the result. The inputs of a function depend
-//   only on the seed and its name, and the results are joined in source order. So
-//   nothing here may share a state between functions that can change.
+// - The number of threads never changes the result. The inputs of a function depend only on
+//   the seed, its name, and the literals and examples of the program, and the results are
+//   joined in source order. So nothing here may share a state between functions that can
+//   change. All examples run before the first generated input, because functions with a text
+//   or a list get variants of the arguments that calls got in them.
 // - A bug is a code and a source position. Many inputs and many callers can reach
 //   the same one, and it gets one report. See `Found::rank` for which one stays.
 // - A generated report depends only on the function and the arguments. So the
@@ -36,8 +38,8 @@
 use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::BinOp;
 use crate::format::char_lit;
-use crate::inputs::{decode, encode, function_at, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
-use crate::interp::{call_counted, example_text, run_example, source_text, Limits, Outcome, Run, MAX_DEPTH, MAX_EXIT_CODE};
+use crate::inputs::{decode, encode, function_at, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
+use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::lexer::{line_of, one_line, Span};
 use crate::own::changes;
 use crate::parallel;
@@ -124,21 +126,46 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     let funcs = only.map_or(0..p.funcs.len() as u32, |f| f..f + 1);
     let functions = funcs.len();
     let examples = funcs.clone().map(|f| p.funcs[f as usize].examples.len()).sum();
-    let results = parallel::map(opts.jobs, functions, |i| {
-        let func = funcs.start + i as u32;
-        let mut found = vec![];
-        c.examples(func, &mut found);
-        if opts.examples_only {
-            return (found, 0);
-        }
-        let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
-        let inputs = c.generated(func, Inputs::new(p, &literals, func, rng), &mut found);
-        (found, inputs)
-    });
-    let inputs = results.iter().map(|(_, inputs)| inputs).sum();
-    // In the order of the functions. `merge` keeps the first of two equal reports.
-    let found = results.into_iter().flat_map(|(found, _)| found).collect();
+    // The inputs of a function also come from the examples of others, so one function alone
+    // needs them all too. Else it would get other inputs than in a check of the whole file.
+    let needs_all = !opts.examples_only && funcs.clone().any(|f| has_owned_input(p, f));
+    let watched = if needs_all { 0..p.funcs.len() as u32 } else { funcs.clone() };
+    let mut results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32));
+    let seen: Vec<Seen> = results.iter_mut().map(|(_, seen)| std::mem::take(seen)).collect();
+    let mut found: Vec<Found> = results.into_iter().zip(watched.clone()).filter(|(_, f)| funcs.contains(f)).flat_map(|((found, _), _)| found).collect();
+    let mut inputs = 0;
+    if !opts.examples_only {
+        let calls = calls_of(p, watched.start, seen);
+        let results = parallel::map(opts.jobs, functions, |i| {
+            let func = funcs.start + i as u32;
+            let mut found = vec![];
+            let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
+            let ran = c.generated(func, Inputs::new(p, &literals, func, &calls[func as usize], rng), &mut found);
+            (found, ran)
+        });
+        inputs = results.iter().map(|(_, ran)| ran).sum();
+        found.extend(results.into_iter().flat_map(|(found, _)| found));
+    }
     Ok(Checked { reports: merge(found), functions, examples, inputs, gone: None })
+}
+
+/// The most arguments from examples that one function gets as inputs.
+const MOST_CALLS: usize = 24;
+
+/// The different arguments that each function got while the examples ran: first those from its
+/// own examples, which show the function best. `seen` has one entry for each function from
+/// `first` on.
+fn calls_of(p: &Program, first: u32, seen: Vec<Seen>) -> Vec<Vec<Vec<Value>>> {
+    let mut calls: Vec<Vec<Vec<Value>>> = vec![vec![]; p.funcs.len()];
+    let from = |by: usize| first as usize + by;
+    let (own, others): (Vec<_>, Vec<_>) = seen.into_iter().enumerate().flat_map(|(by, seen)| seen.into_iter().map(move |call| (by, call))).partition(|(by, (func, _))| from(*by) == *func as usize);
+    for (_, (func, args)) in own.into_iter().chain(others) {
+        let known = &mut calls[func as usize];
+        if known.len() < MOST_CALLS && !known.iter().any(|k| k.iter().zip(&args).all(|(a, b)| a.same(b))) {
+            known.push(args);
+        }
+    }
+    calls
 }
 
 /// A report and the run that made it.
@@ -214,10 +241,14 @@ impl Checker<'_> {
 
     // ------------------------------------------------------------ examples
 
-    fn examples(&self, func: u32, found: &mut Vec<Found>) {
+    /// Runs the examples of one function. Also returns the arguments that all functions got.
+    fn examples(&self, func: u32) -> (Vec<Found>, Seen) {
+        let (mut found, mut seen) = (vec![], vec![]);
         for (i, example) in self.func(func).examples.iter().enumerate() {
             let text = example_text(self.p, example);
-            let report = match run_example(self.p, func, i as u32, &LIMITS, &mut String::new()) {
+            let (outcome, calls) = watch_example(self.p, func, i as u32, &LIMITS, &mut String::new());
+            seen.extend(calls);
+            let report = match outcome {
                 Outcome::Bug(mut report) => {
                     report.fix = fix(self.p, &report, &[], &[]);
                     if report.code != "R014" {
@@ -235,6 +266,7 @@ impl Checker<'_> {
             };
             found.push(self.found(report, func, true));
         }
+        (found, seen)
     }
 
     // ------------------------------------------------------------ generated inputs
@@ -1119,13 +1151,16 @@ fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
         Value::Bool(b, _) => vec![Value::Bool(!b, NOWHERE)],
         Value::Text(t, _) => {
             let old = t.as_str();
-            let others = [String::new(), "a".to_string(), format!("{old}a")];
+            let shorter = old.char_indices().last().map_or("", |(last, _)| &old[..last]);
+            let mut others = vec![String::new(), "a".to_string(), format!("{old}a"), shorter.to_string()];
+            others.dedup();
             others.into_iter().filter(|x| x != old).map(|x| Value::Text(Chars::new(x), NOWHERE)).collect()
         }
-        // One element more and none. An empty list has no element to repeat.
-        Value::List(items, _) => match items.as_slice().last() {
-            Some(last) => [[items.as_slice(), std::slice::from_ref(last)].concat(), vec![]].into_iter().map(|x| Value::List(Items::new(x), NOWHERE)).collect(),
-            None => vec![],
+        // One element more, none, and one less: the length can matter in both directions. An
+        // empty list has no element to repeat.
+        Value::List(items, _) => match items.as_slice() {
+            [] => vec![],
+            all @ [rest @ .., last] => [[all, std::slice::from_ref(last)].concat(), vec![], rest.to_vec()].into_iter().map(|x| Value::List(Items::new(x), NOWHERE)).collect(),
         },
         _ => vec![],
     }

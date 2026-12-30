@@ -216,6 +216,22 @@ impl Value {
         }
     }
 
+    /// `copied` without the places that made it, so a report calls it a generated input.
+    pub fn as_input(&self) -> Value {
+        let all = |parts: &[Value]| parts.iter().map(Value::as_input).collect();
+        match self {
+            Value::Int(n, _) => Value::Int(*n, NOWHERE),
+            Value::Float(f, _) => Value::Float(*f, NOWHERE),
+            Value::Bool(b, _) => Value::Bool(*b, NOWHERE),
+            Value::Text(t, _) => Value::Text(Chars::new(t.as_str().to_string()), NOWHERE),
+            Value::List(items, _) => Value::List(Items::new(all(items.as_slice())), NOWHERE),
+            Value::Array(v) => Value::Array(all(v)),
+            Value::Struct(v) => Value::Struct(all(v)),
+            Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields) },
+            Value::Unit => Value::Unit,
+        }
+    }
+
     /// Whether nothing has moved out of this value. Only the debug build asks. No element
     /// can move out of a list, and a look at each one would make a loop quadratic.
     pub fn is_whole(&self) -> bool {

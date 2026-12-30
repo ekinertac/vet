@@ -12,18 +12,25 @@
 // - A token is input from outside. `decode` never trusts a count: it asks for one
 //   value after the other, as many as the types need, and `LONGEST` limits texts and
 //   lists. So a few bytes cannot make it use all memory.
-// - A list has few elements, but lists of lists would still grow without end, so an
-//   input with `MOST_VALUES` values gets only empty lists after that. Copies count too.
+// - A function without a text or a list in its parameters keeps its inputs, so that its
+//   reports and tokens stay the same between versions. `Inputs::lengths` is empty for it,
+//   and only that decides (`Inputs::number`). Everything new must ask the same.
+// - A list has at most 12 elements, seldom 101, and a list inside it at most 4. Lists of
+//   lists would still grow without end, so an input with `MOST_VALUES` values gets only
+//   empty lists after that. Copies count too.
+// - Texts and lists are drawn before the numbers, because a number is often a position in
+//   one of them.
 // - A generated Float is finite and inside the 32-bit range in both ranges. A nan
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these
 //   there is none, so the reports would be false alarms.
-// - A program whose `main` has parameters is a tool (`is_tool`). Its texts have more line
-//   ends, tabs and texts of the program such as `-l`, and shrinking also removes from the
-//   front and the middle. Other programs keep their inputs, so their tokens stay valid.
+// - `verify.rs` gives the arguments that calls got while the examples ran. They are
+//   inputs with a right form, and a part of the inputs are variants of them (`varied`).
 // - `verify.rs` asks for related numbers in half of the rounds (`Inputs::args`).
 //   `draw` never relates them.
 // - The functions here recurse over types, which have at most 200 levels.
+
+use std::cmp::Ordering;
 
 use crate::lexer::Span;
 use crate::typed::*;
@@ -125,48 +132,88 @@ impl Pool {
     }
 }
 
-/// The number literals of a program. A rare case usually has its number in the
+/// The texts and characters that a source names. Generated texts are made of them.
+#[derive(Clone, Default)]
+struct Words {
+    texts: Vec<String>,
+    chars: Vec<char>,
+}
+
+impl Words {
+    fn sort(&mut self) {
+        self.texts.sort_unstable();
+        self.texts.dedup();
+        self.chars.sort_unstable();
+        self.chars.dedup();
+    }
+}
+
+/// The literals of a program. A rare case usually has its number or its text in the
 /// source, and most of all in the function under test.
 pub struct Literals {
     all: Pool,
     own: Vec<Pool>,
-    /// The short texts of a program whose `main` has parameters, such as `-l`. `None` for all
-    /// other programs.
-    tool: Option<Vec<String>>,
+    all_words: Words,
+    own_words: Vec<Words>,
+    /// The program names a digit such as '0', so it probably reads numbers from texts.
+    reads_digits: bool,
 }
 
 /// The most bytes of a text literal that is used as an input. A longer one is a message.
 const LONGEST_LITERAL: usize = 20;
 
-/// Whether the program reads arguments or input. Only then the inputs and their shrinking
-/// know about lines and options, so other programs keep their inputs and tokens.
-fn is_tool(p: &Program) -> bool {
-    p.funcs.iter().any(|f| f.name == "main" && !f.params.is_empty())
+/// Whether a parameter is or holds a text or a list.
+pub fn has_owned_input(p: &Program, func: u32) -> bool {
+    p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty))
 }
 
-/// See `Literals::tool`.
-fn tool_texts(p: &Program) -> Option<Vec<String>> {
-    if !is_tool(p) {
-        return None;
-    }
-    let pattern = |pat: &TPattern| if let TPatternKind::Text(t) = &pat.kind { Some(t.clone()) } else { None };
-    let mut texts: Vec<String> = vec![];
+/// The texts and characters of each function. A character literal is an Int in the typed
+/// tree, so the source tells them apart.
+fn words(p: &Program) -> Vec<Words> {
+    let mut own = vec![Words::default(); p.funcs.len()];
+    let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'');
+    let mut add = |span: Span, t: Option<&String>, n: Option<i64>| {
+        let Some(func) = function_at(p, span) else { return };
+        let words = &mut own[func as usize];
+        words.texts.extend(t.filter(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL).cloned());
+        words.chars.extend(n.filter(|_| is_char(span)).and_then(|n| char::from_u32(n as u32)));
+    };
+    let mut patterns: Vec<&TPattern> = vec![];
     for e in &p.exprs {
         match &e.kind {
-            TExprKind::Text(t) => texts.push(t.clone()),
-            TExprKind::Match { arms, .. } => texts.extend(arms.iter().filter_map(|a| pattern(&a.pat))),
+            TExprKind::Text(t) => add(e.span, Some(t), None),
+            TExprKind::Int(n) => add(e.span, None, Some(*n)),
+            TExprKind::Match { arms, .. } => patterns.extend(arms.iter().map(|a| &a.pat)),
             _ => {}
         }
     }
     for s in &p.stmts {
         if let TStmtKind::Match { arms, .. } = &s.kind {
-            texts.extend(arms.iter().filter_map(|a| pattern(&a.pat)));
+            patterns.extend(arms.iter().map(|a| &a.pat));
         }
     }
-    texts.retain(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL);
-    texts.sort_unstable();
-    texts.dedup();
-    Some(texts)
+    for pat in patterns {
+        match &pat.kind {
+            TPatternKind::Text(t) => add(pat.span, Some(t), None),
+            TPatternKind::Int(n) => add(pat.span, None, Some(*n)),
+            _ => {}
+        }
+    }
+    own
+}
+
+/// The numbers in the `requires` and `ensures` of each function. They are the limits that a
+/// caller must reach to break the rule, and the caller often does not name them.
+fn limits(p: &Program) -> Vec<Vec<i64>> {
+    let mut found = vec![vec![]; p.funcs.len()];
+    for e in &p.exprs {
+        let (TExprKind::Int(n), Some(func)) = (&e.kind, function_at(p, e.span)) else { continue };
+        let f = &p.funcs[func as usize];
+        if f.requires.iter().chain(&f.ensures).any(|c| c.span.start <= e.span.start && e.span.end <= c.span.end) {
+            found[func as usize].push(*n);
+        }
+    }
+    found
 }
 
 impl Literals {
@@ -203,7 +250,25 @@ impl Literals {
             all.floats.extend(&pool.floats);
         }
         all.sort();
-        Literals { all, own, tool: tool_texts(p) }
+        let limits = limits(p);
+        for e in &p.exprs {
+            let (TExprKind::Call { func: called, .. }, Some(func)) = (&e.kind, function_at(p, e.span)) else { continue };
+            if has_owned_input(p, func) {
+                own[func as usize].ints.extend(&limits[*called as usize]);
+            }
+        }
+        own.iter_mut().for_each(Pool::sort);
+
+        let mut own_words = words(p);
+        let mut all_words = Words::default();
+        for words in &mut own_words {
+            words.sort();
+            all_words.texts.extend_from_slice(&words.texts);
+            all_words.chars.extend(&words.chars);
+        }
+        all_words.sort();
+        let reads_digits = all_words.chars.iter().any(char::is_ascii_digit);
+        Literals { all, own, all_words, own_words, reads_digits }
     }
 }
 
@@ -219,7 +284,8 @@ pub fn function_at(p: &Program, span: Span) -> Option<u32> {
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
     let turns = [rng.below(1 << 32) as usize; 3];
-    let mut inputs = Inputs { p, own: &literals.all, all: &literals.all, tool: literals.tool.as_deref(), turns, is_related: false, earlier: vec![], made: 0, rng: Rng::new(rng.next()) };
+    let mut inputs = Inputs::with(p, &literals, &literals.all, &literals.all_words, &[], Rng::new(rng.next()));
+    inputs.turns = turns;
     inputs.value(ty, range)
 }
 
@@ -228,8 +294,14 @@ pub struct Inputs<'a> {
     p: &'a Program,
     own: &'a Pool,
     all: &'a Pool,
-    /// `Literals::tool`.
-    tool: Option<&'a [String]>,
+    own_words: &'a Words,
+    all_words: &'a Words,
+    /// `Literals::reads_digits`.
+    reads_digits: bool,
+    /// Arguments that calls of the function got while the examples ran, and the number of the
+    /// next one to use.
+    examples: &'a [Vec<Value>],
+    turn: usize,
     /// The next literal of `own` to use, for each range. Taking turns uses every
     /// literal, and random choice can miss one.
     turns: [usize; 3],
@@ -239,15 +311,76 @@ pub struct Inputs<'a> {
     earlier: Vec<i64>,
     /// The number of values in this input so far.
     made: u32,
+    /// The lengths of the texts and lists of this input so far, and some of its texts.
+    lengths: Vec<i64>,
+    texts: Vec<String>,
+    /// The length of the last list that is not inside a list.
+    last_list: Option<usize>,
+    /// How many lists are around the value.
+    depth: u32,
     rng: Rng,
 }
 
 /// The values in one input after which every list is empty.
 const MOST_VALUES: u32 = 5_000;
 
+/// The most texts of one input that later ones can repeat.
+const MOST_TEXTS: usize = 8;
+
+/// The longest list whose length comes from a literal of the program.
+const LONGEST_FROM_LITERAL: i64 = 100;
+
+/// Ordinary characters of names, numbers, lines and options. `é` has two bytes, which shows
+/// a program that takes bytes for characters.
+const COMMON: [char; 16] = ['a', 'a', 'b', 'z', 'A', 'Z', '0', '1', '9', ' ', ' ', '\n', '\t', '-', ',', 'é'];
+
+/// The first number, text or variant that differs decides.
+fn order(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Int(a, _), Value::Int(b, _)) => a.cmp(b),
+        (Value::Float(a, _), Value::Float(b, _)) => a.total_cmp(b),
+        (Value::Bool(a, _), Value::Bool(b, _)) => a.cmp(b),
+        (Value::Text(a, _), Value::Text(b, _)) => a.as_str().cmp(b.as_str()),
+        (Value::Enum { variant: v, .. }, Value::Enum { variant: w, .. }) if v != w => v.cmp(w),
+        _ => a.parts().iter().zip(b.parts()).map(|(a, b)| order(a, b)).find(|o| o.is_ne()).unwrap_or_else(|| a.parts().len().cmp(&b.parts().len())),
+    }
+}
+
+/// Every Int of a value in order, without those in lists.
+fn ints_of<'v>(v: &'v mut Value, out: &mut Vec<&'v mut i64>) {
+    match v {
+        Value::Int(n, _) => out.push(n),
+        Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => parts.iter_mut().for_each(|v| ints_of(v, out)),
+        _ => {}
+    }
+}
+
 impl<'a> Inputs<'a> {
-    pub fn new(p: &'a Program, literals: &'a Literals, func: u32, rng: Rng) -> Inputs<'a> {
-        Inputs { p, own: &literals.own[func as usize], all: &literals.all, tool: literals.tool.as_deref(), turns: [0; 3], is_related: false, earlier: vec![], made: 0, rng }
+    /// `examples` holds arguments of the function that came from examples of the program.
+    pub fn new(p: &'a Program, literals: &'a Literals, func: u32, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
+        Inputs::with(p, literals, &literals.own[func as usize], &literals.own_words[func as usize], examples, rng)
+    }
+
+    fn with(p: &'a Program, literals: &'a Literals, own: &'a Pool, own_words: &'a Words, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
+        Inputs {
+            p,
+            own,
+            all: &literals.all,
+            own_words,
+            all_words: &literals.all_words,
+            reads_digits: literals.reads_digits,
+            examples,
+            turn: 0,
+            turns: [0; 3],
+            is_related: false,
+            earlier: vec![],
+            made: 0,
+            lengths: vec![],
+            texts: vec![],
+            last_list: None,
+            depth: 0,
+            rng,
+        }
     }
 
     /// Arguments for the function.
@@ -264,15 +397,125 @@ impl<'a> Inputs<'a> {
         self.is_related = is_related;
         self.earlier.clear();
         self.made = 0;
-        let shared = if is_related && self.rng.below(3) < 2 { Some(self.int(range)) } else { None };
-        let mut args = vec![];
-        for l in &self.p.funcs[func as usize].params {
-            args.push(match shared {
+        self.lengths.clear();
+        self.texts.clear();
+        self.last_list = None;
+        let params = &self.p.funcs[func as usize].params;
+        if !self.examples.is_empty() && self.rng.below(5) == 0 {
+            return self.variant(params, range);
+        }
+        let mut args = vec![Value::Unit; params.len()];
+        for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| self.p.is_owned(l.ty)) {
+            *arg = self.value(l.ty, range);
+        }
+        let shared = if is_related && self.rng.below(3) < 2 {
+            // An element of a list, so that a search for the number finds it.
+            let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
+            Some(if repeats { self.rng.pick(&self.earlier) } else { self.number(range, true) })
+        } else {
+            None
+        };
+        for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| !self.p.is_owned(l.ty)) {
+            *arg = match shared {
                 Some(n) if l.ty == INT => int(n),
+                None if l.ty == INT && !is_related => int(self.number(range, true)),
                 _ => self.value(l.ty, range),
-            });
+            };
         }
         args
+    }
+
+    /// An Int that can depend on the texts and lists of this input: a position in one of
+    /// them, or a character of a text. A parameter is also often -1, which stands for "not
+    /// found" in many programs. Without a text or a list it is `int`.
+    fn number(&mut self, range: Range, is_param: bool) -> i64 {
+        if self.lengths.is_empty() {
+            return self.int(range);
+        }
+        match self.rng.below(24) {
+            0..=7 => {
+                let len = self.rng.pick(&self.lengths);
+                // Both ends, because a wrong comparison shows there and most callers start at 0.
+                match self.rng.below(5) {
+                    0 => len,
+                    1 => len - 1,
+                    2 => 0,
+                    _ => self.rng.between(0, len),
+                }
+            }
+            8..=10 if is_param => -1,
+            11 if !self.texts.is_empty() => {
+                let chars: Vec<char> = self.earlier_text().chars().collect();
+                if chars.is_empty() { 0 } else { self.rng.pick(&chars) as i64 }
+            }
+            _ => self.int(range),
+        }
+    }
+
+    // ------------------------------------------------------------ variants of examples
+
+    /// The next arguments of an example with one or two changes.
+    fn variant(&mut self, params: &[Local], range: Range) -> Vec<Value> {
+        let mut args = self.examples[self.turn % self.examples.len()].clone();
+        self.turn += 1;
+        for arg in &args {
+            match arg {
+                Value::Text(t, _) => {
+                    self.lengths.push(t.as_str().len() as i64);
+                    self.texts.push(t.as_str().to_string());
+                }
+                Value::List(items, _) => self.lengths.push(items.as_slice().len() as i64),
+                _ => {}
+            }
+        }
+        for _ in 0..1 + self.rng.below(2) {
+            let i = self.rng.below(params.len() as u64) as usize;
+            args[i] = self.varied(&args[i], params[i].ty, range);
+        }
+        args
+    }
+
+    /// The value with one change at a random place inside it.
+    fn varied(&mut self, v: &Value, ty: TyId, range: Range) -> Value {
+        let mut parts = v.parts().to_vec();
+        let at = self.rng.below(parts.len().max(1) as u64) as usize;
+        match (v, self.p.types[ty as usize]) {
+            (Value::Int(n, _), _) => match self.rng.below(4) {
+                0 => int(n.saturating_add(1)),
+                1 => int(n.saturating_sub(1)),
+                _ => int(self.number(range, true)),
+            },
+            (Value::Text(t, _), _) => {
+                let new = self.changed_text(t.as_str());
+                text(new)
+            }
+            (Value::List(..), Ty::List { elem }) => {
+                match self.rng.below(8) {
+                    0 | 1 => parts.insert(self.rng.below(parts.len() as u64 + 1) as usize, self.value(elem, range)),
+                    _ if parts.is_empty() => {}
+                    2 => parts.truncate(at),
+                    3 => parts.insert(at, parts[at].clone()),
+                    4 => {
+                        parts.remove(at);
+                    }
+                    _ => parts[at] = self.varied(&parts[at], elem, range),
+                }
+                list(parts)
+            }
+            (Value::Array(_), Ty::Array { elem, .. }) => {
+                parts[at] = self.varied(&parts[at], elem, range);
+                Value::Array(parts)
+            }
+            (Value::Struct(_), Ty::Struct(s)) => {
+                parts[at] = self.varied(&parts[at], self.p.structs[s as usize].fields[at].ty, range);
+                Value::Struct(parts)
+            }
+            (Value::Enum { variant, .. }, Ty::Enum(e) | Ty::Error(e)) if !parts.is_empty() && self.rng.below(2) == 0 => {
+                parts[at] = self.varied(&parts[at], self.p.enums[e as usize].variants[*variant as usize].fields[at].ty, range);
+                Value::Enum { variant: *variant, fields: parts }
+            }
+            _ => self.value(ty, range),
+        }
     }
 
     fn value(&mut self, ty: TyId, range: Range) -> Value {
@@ -280,11 +523,11 @@ impl<'a> Inputs<'a> {
         match self.p.types[ty as usize] {
             Ty::Int if self.is_related => {
                 let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
-                let n = if repeats { self.earlier[self.rng.below(self.earlier.len() as u64) as usize] } else { self.int(range) };
+                let n = if repeats { self.earlier[self.rng.below(self.earlier.len() as u64) as usize] } else { self.number(range, false) };
                 self.earlier.push(n);
                 int(n)
             }
-            Ty::Int => int(self.int(range)),
+            Ty::Int => int(self.number(range, false)),
             Ty::Float => float(self.float(range)),
             Ty::Bool => bool_value(self.rng.below(2) == 1),
             Ty::Array { elem, len } => Value::Array(self.array(elem, len, range)),
@@ -295,46 +538,221 @@ impl<'a> Inputs<'a> {
                 let variant = self.rng.below(variants.len() as u64) as u32;
                 Value::Enum { variant, fields: self.fields(&variants[variant as usize].fields, range) }
             }
-            Ty::Text => text(self.text()),
+            Ty::Text => {
+                let t = self.text(range);
+                self.lengths.push(t.len() as i64);
+                if self.texts.len() < MOST_TEXTS {
+                    self.texts.push(t.clone());
+                }
+                text(t)
+            }
             Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         }
     }
 
-    /// Few characters, so that equal texts and equal neighbours are common. `é` has two
-    /// bytes, which shows a program that takes bytes for characters.
-    ///
-    /// A program that reads arguments or input works on options, lines, words and columns, in
-    /// each of its functions. So it also gets its own texts, line ends, tabs and digits. A
-    /// third of its texts have so few characters that equal lines are common.
-    fn text(&mut self) -> String {
-        let characters: &[char] = match self.tool {
-            None => &['a', 'b', ' ', 'é'],
-            Some(texts) => match self.rng.below(6) {
-                0 | 1 if !texts.is_empty() => return texts[self.rng.below(texts.len() as u64) as usize].clone(),
-                2 | 3 => &['a', ' ', '\n'],
-                _ => &['a', 'b', ' ', 'é', '1', '\t', '\n', '\n'],
-            },
+    // ------------------------------------------------------------ texts
+
+    /// A third comes from the source: a bug behind `name == "admin"` needs that text. Others
+    /// belong to an earlier text of the same input, such as a word that is in the line. The
+    /// rest has the shapes that break programs: numbers, empty and equal lines, only spaces,
+    /// one character again and again, and characters of 2, 3 and 4 bytes.
+    fn text(&mut self, range: Range) -> String {
+        let most = if range == Range::Tiny { 4 } else { 13 };
+        let characters: &[char] = match self.rng.below(24) {
+            0..=7 if !self.all_words.texts.is_empty() => return self.literal_text(),
+            8..=11 if !self.texts.is_empty() => return self.related_text(),
+            12 | 13 if self.reads_digits => return self.digits(range),
+            // The function itself reads the number.
+            20 | 21 if self.own_words.chars.iter().any(char::is_ascii_digit) => return self.digits(range),
+            14 => {
+                let one = self.character();
+                return (0..self.rng.below(most)).map(|_| one).collect();
+            }
+            15 => &[' '],
+            16..=18 => &['a', ' ', '\n'],
+            19..=21 => &['a', ' ', 'é', '€', '😀'],
+            _ => return self.characters(most),
         };
-        (0..self.rng.below(9)).map(|_| self.rng.pick(characters)).collect()
+        (0..self.rng.below(most)).map(|_| self.rng.pick(characters)).collect()
     }
 
+    fn characters(&mut self, most: u64) -> String {
+        (0..self.rng.below(most)).map(|_| self.character()).collect()
+    }
+
+    /// Half of them stand in the source of the function, or else of the program.
+    fn character(&mut self) -> char {
+        let named = [self.own_words, self.all_words].into_iter().map(|w| &w.chars).filter(|c| !c.is_empty());
+        let named: Vec<&Vec<char>> = named.collect();
+        if named.is_empty() || self.rng.below(2) == 0 {
+            return self.rng.pick(&COMMON);
+        }
+        let from = self.rng.pick(&named);
+        self.rng.pick(from)
+    }
+
+    fn literal(&mut self) -> &'a str {
+        let own = &self.own_words.texts;
+        let from = if own.is_empty() || self.rng.below(3) == 0 { &self.all_words.texts } else { own };
+        &from[self.rng.below(from.len() as u64) as usize]
+    }
+
+    /// A text of the source, or a similar one that a wrong comparison would take for it. With
+    /// a character behind it, `-` becomes an option and `x=` a setting.
+    fn literal_text(&mut self) -> String {
+        let t = self.literal();
+        let inner = |skip_first: bool| if skip_first { t.chars().skip(1).collect() } else { t[..t.len() - t.chars().last().map_or(0, char::len_utf8)].to_string() };
+        match self.rng.below(10) {
+            0..=4 => t.to_string(),
+            5 => inner(true),
+            6 => inner(false),
+            7 => t.repeat(2),
+            8 => t.to_string() + self.literal(),
+            _ => t.to_string() + &self.characters(4),
+        }
+    }
+
+    fn earlier_text(&mut self) -> String {
+        self.texts[self.rng.below(self.texts.len() as u64) as usize].clone()
+    }
+
+    /// The same text as an earlier one of this input, a part of it, more than it, or nearly
+    /// the same. Independent texts are almost never equal or inside each other.
+    fn related_text(&mut self) -> String {
+        let old = self.earlier_text();
+        match self.rng.below(6) {
+            0 => old,
+            1 | 2 => {
+                let len = old.chars().count() as u64;
+                let from = self.rng.below(len + 1);
+                let count = self.rng.below(len - from + 1);
+                old.chars().skip(from as usize).take(count as usize).collect()
+            }
+            3 => format!("{}{old}{}", self.characters(3), self.characters(3)),
+            4 => old.chars().map(|c| if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect(),
+            _ => self.changed_text(&old),
+        }
+    }
+
+    /// The text with one character more, less or another one, or without its end.
+    fn changed_text(&mut self, old: &str) -> String {
+        let mut chars: Vec<char> = old.chars().collect();
+        let at = self.rng.below(chars.len() as u64 + 1) as usize;
+        match self.rng.below(6) {
+            0 | 1 if at < chars.len() => chars[at] = self.character(),
+            2 if at < chars.len() => {
+                chars.remove(at);
+            }
+            3 if at < chars.len() => chars.insert(at, chars[at]),
+            4 => chars.truncate(at),
+            _ => chars.insert(at, self.character()),
+        }
+        chars.into_iter().collect()
+    }
+
+    /// A whole number as text: short, longer than any Int, or near a number of the source. A
+    /// program that reads numbers compares them with its limits, and only a text gets there.
+    fn digits(&mut self, range: Range) -> String {
+        match self.rng.below(4) {
+            0 => self.rng.below(1000).to_string(),
+            1 => (0..self.rng.between(9, 20)).map(|_| char::from(b'0' + self.rng.below(10) as u8)).collect(),
+            _ if range == Range::Tiny => self.int(range).to_string(),
+            2 => self.near_int(Range::Small).to_string(),
+            _ => self.near_int(Range::Full).to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------ lists
+
+    /// Texts and lists first: a number beside them is often a position in them.
     fn fields(&mut self, fields: &[FieldDef], range: Range) -> Vec<Value> {
-        fields.iter().map(|f| self.value(f.ty, range)).collect()
+        let mut values = vec![Value::Unit; fields.len()];
+        for is_owned in [true, false] {
+            for (v, f) in values.iter_mut().zip(fields).filter(|(_, f)| self.p.is_owned(f.ty) == is_owned) {
+                *v = self.value(f.ty, range);
+            }
+        }
+        values
     }
 
-    /// 0 to 4 elements.
     fn list(&mut self, elem: TyId, range: Range) -> Vec<Value> {
-        let len = self.rng.below(5) as u32;
-        if len == 0 || self.made > MOST_VALUES {
+        if self.made > MOST_VALUES {
             return vec![];
         }
-        if !self.p.is_owned(elem) {
-            return self.array(elem, len, range);
+        let len = self.list_len(range);
+        self.depth += 1;
+        let items = self.elements(elem, len, range);
+        self.depth -= 1;
+        if self.depth == 0 {
+            self.last_list = Some(items.len());
         }
-        // Without the copies that `array` makes, because copies of copies have no limit.
+        self.lengths.push(items.len() as i64);
+        items
+    }
+
+    /// The empty list and one element break most programs, and some bugs need more elements
+    /// than a person writes in an example. Two lists often have the same length, because a
+    /// function that reads both at one index asks for that.
+    fn list_len(&mut self, range: Range) -> usize {
+        if range == Range::Tiny {
+            return self.rng.below(4) as usize;
+        }
+        if self.depth > 0 {
+            return self.rng.below(5) as usize;
+        }
+        if let (Some(len), 0) = (self.last_list, self.rng.below(4)) {
+            return len;
+        }
+        match self.rng.below(16) {
+            0 | 1 => 0,
+            2 | 3 => 1,
+            12..=14 => self.rng.between(6, 12) as usize,
+            15 => {
+                let named: Vec<i64> = self.own.ints.iter().copied().filter(|n| (2..=LONGEST_FROM_LITERAL).contains(n)).collect();
+                if named.is_empty() { 5 } else { self.rng.pick(&named) as usize + self.rng.below(2) as usize }
+            }
+            _ => self.rng.between(2, 5) as usize,
+        }
+    }
+
+    /// All equal, sorted, or independent. Sorted structs are either in the order of their
+    /// first fields, or all their numbers ascend, as in a list of ranges without overlap.
+    fn elements(&mut self, elem: TyId, len: usize, range: Range) -> Vec<Value> {
+        let shape = self.rng.below(8);
         let mut items = vec![];
-        while items.len() < len as usize && self.made <= MOST_VALUES {
+        if shape == 0 && len > 0 {
+            let start = self.made;
+            let one = self.value(elem, range);
+            // Copies of copies have no limit, so they count like new values.
+            let all = u64::from(self.made - start) * len as u64 + u64::from(start);
+            if all <= u64::from(MOST_VALUES) {
+                self.made = all as u32;
+                return vec![one; len];
+            }
+            items.push(one);
+        }
+        while items.len() < len && self.made <= MOST_VALUES {
             items.push(self.value(elem, range));
+        }
+        if shape == 1 || shape == 2 {
+            if shape == 1 || matches!(elem, INT | FLOAT | TEXT) {
+                items.sort_by(order);
+            } else {
+                let mut places = vec![];
+                items.iter_mut().for_each(|v| ints_of(v, &mut places));
+                // Such numbers are mostly positions, so often none is negative, and often
+                // none is there twice.
+                let (is_positive, is_strict) = (self.rng.below(2) == 0, self.rng.below(2) == 0);
+                let mut sorted: Vec<i64> = places.iter().map(|n| if is_positive { n.saturating_abs() } else { **n }).collect();
+                sorted.sort_unstable();
+                for (i, (place, n)) in places.into_iter().zip(sorted).enumerate() {
+                    *place = if is_strict { n.saturating_add(i as i64) } else { n };
+                }
+            }
+            // `a < b` between neighbours is as common a rule as `a <= b`.
+            if self.rng.below(2) == 0 {
+                items.dedup_by(|a, b| a.same(b));
+            }
         }
         items
     }
@@ -540,6 +958,51 @@ fn int_paths(v: &Value, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     }
 }
 
+/// The value with another character in place of `old` in each text.
+fn with_character(v: &Value, old: char, new: char) -> Value {
+    let all = |parts: &[Value]| parts.iter().map(|v| with_character(v, old, new)).collect();
+    match v {
+        Value::Text(t, _) => text(t.as_str().chars().map(|c| if c == old { new } else { c }).collect()),
+        Value::List(items, _) => list(all(items.as_slice())),
+        Value::Array(parts) => Value::Array(all(parts)),
+        Value::Struct(parts) => Value::Struct(all(parts)),
+        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields) },
+        _ => v.clone(),
+    }
+}
+
+/// The elements of a list or the characters of a text.
+fn units(v: &Value) -> usize {
+    match v {
+        Value::Text(t, _) => t.as_str().chars().count(),
+        _ => v.parts().len(),
+    }
+}
+
+/// `len` of Vet.
+fn length(v: &Value) -> usize {
+    match v {
+        Value::Text(t, _) => t.as_str().len(),
+        _ => v.parts().len(),
+    }
+}
+
+/// A list or a text without `count` elements or characters from `at` on, and the first and
+/// last position of the cut as an index of Vet. `None` if nothing or everything would go.
+fn cut(v: &Value, at: usize, count: usize) -> Option<(Value, i64, i64)> {
+    let end = units(v).min(at + count);
+    if at >= end || end - at == units(v) {
+        return None;
+    }
+    if let Value::Text(t, _) = v {
+        let t = t.as_str();
+        let byte = |n: usize| t.char_indices().nth(n).map_or(t.len(), |(i, _)| i);
+        let (from, to) = (byte(at), byte(end));
+        return Some((text(format!("{}{}", &t[..from], &t[to..])), from as i64, to as i64));
+    }
+    Some((list([&v.parts()[..at], &v.parts()[end..]].concat()), at as i64, end as i64))
+}
+
 struct Shrinker<'a, 'f> {
     p: &'a Program,
     args: Vec<Value>,
@@ -596,25 +1059,14 @@ impl Shrinker<'_, '_> {
         if self.attempt(path, zero(self.p, ty)) {
             return;
         }
-        if let Value::Text(t, _) = self.at(path) {
-            let mut shorter = t.as_str().to_string();
-            while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, text(shorter.clone())) {}
-            if is_tool(self.p) {
-                self.characters(path);
-            }
-            return;
-        }
         match self.p.types[ty as usize] {
+            Ty::Text => {
+                self.shorten(path);
+                self.plain_characters(path);
+            }
             Ty::Array { elem, len } => self.elements(path, elem, 0, len as usize),
             Ty::List { elem } => {
-                let mut shorter = self.items(path).clone();
-                while shorter.pop().is_some() && !shorter.is_empty() && self.attempt(path, list(shorter.clone())) {}
-                let mut at = 0;
-                while is_tool(self.p) && at < self.items(path).len() {
-                    let mut shorter = self.items(path).clone();
-                    shorter.remove(at);
-                    at += usize::from(!self.attempt(path, list(shorter)));
-                }
+                self.shorten(path);
                 let len = self.items(path).len();
                 self.elements(path, elem, 0, len);
             }
@@ -634,18 +1086,100 @@ impl Shrinker<'_, '_> {
         }
     }
 
-    /// Leaves out each character that the bug does not need, from the start. The end alone is
-    /// not enough here: a bug at the second line needs what stands before it.
-    fn characters(&mut self, path: &[usize]) {
-        let mut at = 0;
-        while let Value::Text(t, _) = self.at(path) {
-            let old = t.as_str();
-            let Some(c) = old[at..].chars().next() else { return };
-            let shorter = format!("{}{}", &old[..at], &old[at + c.len_utf8()..]);
-            if !self.attempt(path, text(shorter)) {
-                at += c.len_utf8();
+    /// Leaves out what the bug does not need: half of the text or list, then quarters, down
+    /// to single characters or elements, at each place.
+    fn shorten(&mut self, path: &[usize]) {
+        let mut size = units(self.at(path)) / 2;
+        while size > 0 {
+            let mut at = 0;
+            while at < units(self.at(path)) && self.left > 0 {
+                if !self.without(path, at, size) {
+                    at += size;
+                }
+            }
+            size /= 2;
+        }
+    }
+
+    /// Tries the arguments without `count` elements or characters from `at` on.
+    ///
+    /// If that loses the bug, it can be because something else belongs to the length. So it
+    /// also tries with each Int that points behind the cut reduced by its length, and with
+    /// the same cut in each other argument of the same length.
+    fn without(&mut self, path: &[usize], at: usize, count: usize) -> bool {
+        let old = self.args.clone();
+        let whole = self.at(path).clone();
+        let Some((new, from, to)) = cut(&whole, at, count) else { return false };
+        *self.at(path) = new;
+        if self.still_fails() {
+            return true;
+        }
+        let mut ints = vec![];
+        for (i, v) in old.iter().enumerate() {
+            int_paths(v, &mut vec![i], &mut ints);
+        }
+        ints.retain(|p| !p.starts_with(path));
+        let mut is_moved = false;
+        for p in ints {
+            let n = self.int_at(&p);
+            if n >= to {
+                *self.at(&p) = int(n - (to - from));
+                is_moved = true;
             }
         }
+        if is_moved && self.still_fails() {
+            return true;
+        }
+        let mut has_twin = false;
+        for (i, v) in old.iter().enumerate().filter(|(i, _)| *i != path[0]) {
+            let is_twin = std::mem::discriminant(v) == std::mem::discriminant(&whole) && length(v) == length(&whole);
+            if let (true, Some((new, ..))) = (is_twin, cut(v, at, count)) {
+                self.args[i] = new;
+                has_twin = true;
+            }
+        }
+        if has_twin && self.still_fails() {
+            return true;
+        }
+        self.args = old;
+        false
+    }
+
+    /// Puts `a` in place of each character that the bug does not need, so that the others
+    /// stand out in a report. If the bug needs the length, a character of several bytes
+    /// becomes as many `a`. If two texts must be equal, the character goes from all of them.
+    fn plain_characters(&mut self, path: &[usize]) {
+        let count = units(self.at(path));
+        if self.characters(path).iter().all(|c| *c == 'a') || self.attempt(path, text("a".repeat(count))) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.characters(path).len() && self.left > 0 {
+            let old = self.characters(path);
+            let c = old[i];
+            i += 1;
+            if c == 'a' {
+                continue;
+            }
+            let bytes = c.len_utf8();
+            let with = |new: &str| text(old[..i - 1].iter().copied().chain(new.chars()).chain(old[i..].iter().copied()).collect());
+            if self.attempt(path, with("a")) || bytes > 1 && self.attempt(path, with(&"a".repeat(bytes))) {
+                continue;
+            }
+            let all = self.args.clone();
+            self.args.iter_mut().for_each(|v| *v = with_character(v, c, 'a'));
+            if !self.still_fails() {
+                self.args = all;
+                if bytes > 2 {
+                    self.attempt(path, with("é"));
+                }
+            }
+        }
+    }
+
+    fn characters(&mut self, path: &[usize]) -> Vec<char> {
+        let Value::Text(t, _) = self.at(path) else { unreachable!("a text") };
+        t.as_str().chars().collect()
     }
 
     fn fields(&mut self, path: &mut Vec<usize>, fields: &[FieldDef]) {
@@ -1171,21 +1705,24 @@ mod tests {
     fn lists_as_inputs() {
         let p = program("read a: List<Int>, take b: List<List<Text>>, n: Int");
         let literals = Literals::new(&p);
-        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
-        let mut lengths = [false; 5];
-        for _ in 0..200 {
-            let args = inputs.args(0, Range::Small, false);
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
+        let mut lengths = [false; 13];
+        for i in 0..400 {
+            let range = if i % 2 == 0 { Range::Small } else { Range::Tiny };
+            let args = inputs.args(0, range, false);
             let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
             assert!(args.iter().zip(&back).all(|(a, b)| a.same(b)), "{args:?} {back:?}");
-            lengths[args[0].parts().len()] = true;
+            let len = args[0].parts().len();
+            assert!(range == Range::Small || len < 4, "a function that is slow with long lists still ends: {args:?}");
+            lengths[len] = true;
         }
-        assert_eq!(lengths, [true; 5]);
+        assert_eq!(lengths, [true; 13]);
 
         let numbers = |n: &[i64]| list(n.iter().map(|n| int(*n)).collect());
         let words = list(vec![list(vec![]), list(vec![text("ab".to_string()), text("b".to_string())])]);
         let needs = &mut |args: &[Value]| args[0].parts().len() > 1 && args[1].parts().iter().any(|l| !l.parts().is_empty());
         let small = shrink(&p, 0, vec![numbers(&[7, 8, 9, 10]), words, int(3)], needs);
-        assert!(small[0].same(&numbers(&[0, 0])) && small[1].same(&list(vec![list(vec![]), list(vec![text(String::new())])])) && is_zero(&small[2]), "{small:?}");
+        assert!(small[0].same(&numbers(&[0, 0])) && small[1].same(&list(vec![list(vec![text(String::new())])])) && is_zero(&small[2]), "{small:?}");
     }
 
     /// Each level would double the input without `MOST_VALUES`.
@@ -1193,7 +1730,7 @@ mod tests {
     fn deep_lists_stay_small() {
         let p = program(&format!("read a: {}Int{}", "List<".repeat(60), ">".repeat(60)));
         let literals = Literals::new(&p);
-        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
         for _ in 0..50 {
             let args = inputs.args(0, Range::Small, false);
             assert!(args[0].full_size() < 100_000);
@@ -1207,7 +1744,7 @@ mod tests {
     fn repeated_lists_stay_small() {
         let p = program(&format!("read a: {}Int{}", "[List<".repeat(5), ">; 100]".repeat(5)));
         let literals = Literals::new(&p);
-        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(5));
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(5));
         for _ in 0..200 {
             let args = inputs.args(0, Range::Small, false);
             assert!(args[0].full_size() < 100_000, "{}", args[0].full_size());
@@ -1228,7 +1765,28 @@ mod tests {
         let p = program("read a: Text");
         let has_b = &mut |args: &[Value]| matches!(&args[0], Value::Text(t, _) if t.as_str().contains('b'));
         let small = shrink(&p, 0, vec![text("a béa".to_string())], has_b);
-        assert!(small[0].same(&text("a b".to_string())), "{small:?}");
+        assert!(small[0].same(&text("b".to_string())), "{small:?}");
+    }
+
+    /// The bug needs the element and the numbers that point at it and behind it. All of them
+    /// move when an element before them goes, also inside a struct, and each run counts.
+    #[test]
+    fn what_belongs_to_a_length_shrinks_with_it() {
+        let source = "struct Span {\n  from: Int,\n  to: Int,\n}\nfn f(read a: List<Int>, span: Span, take b: List<Text>) {\n}\n";
+        let p = crate::types::check_types(&crate::parser::parse(&Source::new("t.vet", source)).unwrap()).unwrap();
+        let mut runs = 0;
+        let needs = &mut |args: &[Value]| {
+            runs += 1;
+            let [Value::Int(from, _), Value::Int(to, _)] = args[1].parts() else { panic!() };
+            let at = |i: i64| usize::try_from(i).ok().and_then(|i| args[0].parts().get(i));
+            matches!(at(*from), Some(Value::Int(7, _))) && matches!(at(*to), Some(Value::Int(9, _))) && args[2].parts().len() == args[0].parts().len()
+        };
+        let numbers = list([1, 2, 7, 3, 4, 9, 5].into_iter().map(int).collect());
+        let words = list(vec![text("a".to_string()); 7]);
+        let small = shrink(&p, 0, vec![numbers, Value::Struct(vec![int(2), int(5)]), words], needs);
+        assert!(small[0].same(&list(vec![int(7), int(9)])) && small[1].same(&Value::Struct(vec![int(0), int(1)])), "{small:?}");
+        assert!(small[2].same(&list(vec![text(String::new()); 2])), "{small:?}");
+        assert!(runs <= 1 + ATTEMPTS, "{runs}");
     }
 
     /// A text at each place inside a value: a field, a payload and an element.
@@ -1237,7 +1795,7 @@ mod tests {
         let source = "struct User {\n  name: Text,\n  age: Int,\n}\nenum State {\n  Empty,\n  Named { name: Text, on: Bool },\n}\nstruct All {\n  users: [User; 2],\n  state: State,\n  words: [Text; 3],\n}\nfn f(read a: All) {\n}\n";
         let p = crate::types::check_types(&crate::parser::parse(&Source::new("t.vet", source)).unwrap()).unwrap();
         let literals = Literals::new(&p);
-        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
         let texts = |v: &Value| v.parts().iter().map(Value::text_bytes).collect::<Vec<_>>();
         let mut most = vec![0; 3];
         for _ in 0..200 {
@@ -1270,13 +1828,18 @@ mod tests {
     fn drawn_texts_have_all_lengths_and_characters() {
         let p = program("read a: Text");
         let literals = Literals::new(&p);
-        let mut inputs = Inputs::new(&p, &literals, 0, Rng::new(1));
-        let (mut lengths, mut characters) = ([false; 9], std::collections::BTreeSet::new());
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
+        let (mut lengths, mut characters) = ([false; 13], std::collections::BTreeSet::new());
+        let (mut spaces, mut equal) = (0, 0);
         for _ in 0..500 {
             let Value::Text(t, _) = inputs.args(0, Range::Small, false).remove(0) else { panic!() };
-            lengths[t.as_str().chars().count()] = true;
-            characters.extend(t.as_str().chars());
+            let t = t.as_str();
+            lengths[t.chars().count()] = true;
+            characters.extend(t.chars());
+            spaces += usize::from(t.len() > 2 && t.chars().all(|c| c == ' '));
+            equal += usize::from(t.len() > 2 && t.chars().all(|c| c != ' ' && t.starts_with(c)));
         }
-        assert_eq!((lengths, characters.into_iter().collect::<String>()), ([true; 9], " abé".to_string()));
+        assert_eq!((lengths, characters.into_iter().collect::<String>()), ([true; 13], "\t\n ,-019AZabzé€😀".to_string()));
+        assert!(spaces > 5 && equal > 5, "{spaces} {equal}");
     }
 }

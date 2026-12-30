@@ -120,6 +120,7 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
         slots: vec![],
         frames: vec![],
         loans: vec![],
+        seen: None,
     };
     let start = m.enter(func, None);
     let outcome = m.go(start);
@@ -129,6 +130,24 @@ pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, o
 /// Runs one `example` of a function. `Done` means that it holds. A broken example
 /// is the bug R014. A bug in a function that the example calls is that bug.
 pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String) -> Outcome {
+    judged(p, func, index, limits, out, None).0
+}
+
+/// The arguments of calls that a run made: the function and one value for each parameter.
+pub type Seen = Vec<(u32, Vec<Value>)>;
+
+/// The most calls of one function that `watch_example` keeps, and the largest arguments, as
+/// `Value::full_size` with the bytes of the texts. An example can make 100,000 calls.
+const MOST_SEEN: usize = 4;
+const LARGEST_SEEN: u64 = 500;
+
+/// `run_example` that also tells which arguments the functions got, for the functions with a
+/// text or a list as a parameter. The outcome and the steps are the same.
+pub fn watch_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String) -> (Outcome, Seen) {
+    judged(p, func, index, limits, out, Some(vec![]))
+}
+
+fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String, seen: Option<Seen>) -> (Outcome, Seen) {
     let f = &p.funcs[func as usize];
     let example = &f.examples[index as usize];
     // The example runs in a frame of its own function, because its patterns have
@@ -145,6 +164,7 @@ pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mu
         slots: vec![Value::Unit; f.locals.len() + 1],
         frames: vec![Frame { func, call: None, slots: 0, tasks: 0, values: 0, loans: 0 }],
         loans: vec![],
+        seen,
     };
     m.tasks.push(Task::Judge(index));
     match m.comparison(example) {
@@ -152,14 +172,17 @@ pub fn run_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &mu
         Some((_, lhs, rhs)) => m.eval_all([lhs, rhs].into_iter()),
         None => m.tasks.push(Task::Eval(example.expr)),
     }
-    match (m.go(Ok(())), example.fails) {
+    let outcome = match (m.go(Ok(())), example.fails) {
         (Outcome::Failed(ty, Value::Enum { variant, .. }), Some(expected)) if expected == (ty, variant) => Outcome::Done(Value::Unit),
         (Outcome::Failed(ty, value), _) => {
             let error = ("error".to_string(), value_text(p, ty, &value));
             *m.broken_example(example, vec![error], m.common_origin(&value))
         }
         (other, _) => other,
-    }
+    };
+    let mut seen = m.seen.unwrap_or_default();
+    seen.retain(|(_, args)| !args.is_empty());
+    (outcome, seen)
 }
 
 /// Work that remains. `Expr` numbers point into `Program::exprs`, `Stmt` numbers
@@ -274,6 +297,8 @@ struct Machine<'a, 'o> {
     frames: Vec<Frame>,
     /// Those of all frames.
     loans: Vec<Loan<'a>>,
+    /// For `watch_example` only.
+    seen: Option<Seen>,
 }
 
 impl<'a> Machine<'a, '_> {
@@ -817,6 +842,20 @@ impl<'a> Machine<'a, '_> {
         }
     }
 
+    /// Keeps the arguments of a call, which are the values from `first` on. Copies them: a
+    /// clone would share its bytes, and then a later `append` of the program costs more steps.
+    fn see(&mut self, func: u32, first: usize) {
+        let (p, args) = (self.p, &self.values[first..]);
+        let Some(seen) = &mut self.seen else { return };
+        let has_room = seen.iter().filter(|(f, _)| *f == func).count() < MOST_SEEN;
+        if has_room && p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty)) {
+            // A large one counts too, without its values. To measure it can take long, and it
+            // comes again in each round of a loop.
+            let is_small = args.iter().map(|v| v.full_size() + v.text_bytes() as u64).sum::<u64>() <= LARGEST_SEEN;
+            seen.push((func, if is_small { args.iter().map(Value::as_input).collect() } else { vec![] }));
+        }
+    }
+
     /// Starts a call whose arguments are the last values.
     fn enter(&mut self, func: u32, call: Option<ExprId>) -> Step {
         let f = &self.p.funcs[func as usize];
@@ -826,6 +865,9 @@ impl<'a> Machine<'a, '_> {
             self.lend(args);
         }
         let first = self.values.len() - f.params.len();
+        if self.seen.is_some() {
+            self.see(func, first);
+        }
         let slots = self.slots.len();
         self.slots.extend(self.values.drain(first..));
         self.slots.resize(slots + f.locals.len() + 1, Value::Unit);
@@ -1712,7 +1754,7 @@ mod tests {
         let text = format!("fn f() -> Int {{\n{body}\n}}\n");
         let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
         let mut out = String::new();
-        let mut m = Machine { p: &p, out: &mut out, errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![] };
+        let mut m = Machine { p: &p, out: &mut out, errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![], seen: None };
         let start = m.enter(0, None);
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");

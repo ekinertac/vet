@@ -845,9 +845,10 @@ fn a_fix_for_a_cut_says_where_it_goes() {
             "write `byte_at(t, len(t) - 1) != ' '`: a character of one byte needs no part".to_string(),
             "fn f(read t: Text) -> Bool\n  requires len(t) == 0 || byte_at(t, len(t) - 1) != ' '\n  example f(\"é\")\n{\n  return true;\n}\n".to_string(),
         ),
-        // Twice the same change is no part of one byte.
+        // Twice the same change is no part of one byte. The start at byte 1 is always right
+        // behind a character of one byte, so the report is about the end.
         (
-            "fn f(read t: Text) -> Bool\n  requires len(t) > 4\n{\n  var k = 0;\n  return t[bump(edit k)..bump(edit k) + 1] == \"a\";\n}\n",
+            "fn f(read t: Text) -> Bool\n  requires len(t) > 4 && byte_at(t, 0) < 128\n{\n  var k = 0;\n  return t[bump(edit k)..bump(edit k) + 1] == \"a\";\n}\n",
             "store `bump(edit k)` and `bump(edit k) + 1` in a `let` each, in this order, then write `var at = ` and its name, and `while at < len(t) && byte_at(t, at) / 64 == 2 { at = at + 1; }`, and cut at `at`".to_string(),
             String::new(),
         ),
@@ -2186,6 +2187,220 @@ fn lists_are_generated_and_shrink() {
     }
     assert_eq!(again, head(&r.out));
     std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+// ---------------------------------------------------------------- better lists and texts
+
+/// A function that divides by zero exactly when the statements in `body` reach `return 1 / 0;`.
+fn bug_in(head: &str, body: &str) -> String {
+    format!("fn f({head}\n{{\n{body}\n  return 0;\n}}\n")
+}
+
+#[test]
+fn finds_the_empty_list() {
+    let r = check("empty-list", "fn f(read xs: List<Text>, n: Int) -> Int {\n  return len(xs[0]);\n}\n");
+    assert_has(&r, 1, &["error R003", "  value     xs = list []\n", "  value     n = 0\n"]);
+}
+
+/// The list must also be longer than a few elements.
+#[test]
+fn finds_an_index_equal_to_the_length() {
+    let head = "read xs: List<Int>, i: Int) -> Int\n  requires len(xs) > 5\n  requires i >= 0 && i <= len(xs)";
+    let r = check("index-length", &format!("fn f({head}\n{{\n  return xs[i];\n}}\n"));
+    assert_has(&r, 1, &["error R003", "  value     i = 6\n", "  value     xs = list [0, 0, 0, 0, 0, 0]\n"]);
+    let r = check("index-length-text", "fn f(read t: Text, i: Int) -> Int\n  requires len(t) > 9\n  requires i >= 0 && i <= len(t)\n{\n  return byte_at(t, i);\n}\n");
+    assert_has(&r, 1, &["error R003", "  value     i = 10\n", "  value     t = \"aaaaaaaaaa\"\n"]);
+}
+
+/// Texts of a comparison, of a `match`, of another function, and parts of such texts.
+#[test]
+fn uses_text_literals() {
+    let r = check("literal-equal", &bug_in("read name: Text) -> Int", "  if name == \"admin\" {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     name = \"admin\"\n"]);
+    let r = check("literal-match", &bug_in("read name: Text) -> Int", "  match name {\n    \"add\" => {\n      return 1 / 0;\n    }\n    _ => {}\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     name = \"add\"\n"]);
+    let r = check("literal-character", &bug_in("read line: Text) -> Int", "  for c in line {\n    if c == '#' {\n      return 1 / 0;\n    }\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     line = \"#\"\n"]);
+    let other = "fn is_admin(read name: Text) -> Bool {\n  return name == \"admin\";\n}\n";
+    let r = check_with("literal-other", &format!("{other}{}", bug_in("read names: List<Text>) -> Int", "  for name in names {\n    if is_admin(name) {\n      return 1 / 0;\n    }\n  }")), &["t.f"]);
+    assert_has(&r, 1, &["error R002", "  value     names = list [\"admin\"]\n"]);
+    // An option with its value in one argument.
+    let r = check("literal-longer", &bug_in("read arg: Text) -> Int", "  if len(arg) > 3 && arg[0..3] == \"-n=\" {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     arg = \"-n=a\"\n"]);
+}
+
+/// Characters of 2, 3 and 4 bytes.
+#[test]
+fn finds_text_that_is_not_ascii() {
+    for (i, (least, shown)) in [(200, "é"), (3000, "€"), (100000, "😀")].into_iter().enumerate() {
+        let r = check(&format!("characters-{i}"), &bug_in("read t: Text) -> Int", &format!("  for c in t {{\n    if c > {least} {{\n      return 1 / 0;\n    }}\n  }}")));
+        assert_has(&r, 1, &["error R002"]);
+        let t = r.out.lines().find_map(|l| l.strip_prefix("  value     t = ")).expect("the value");
+        // The first input that shows the bug can also have a longer character.
+        assert!(t.chars().count() == 3 && t.len() >= shown.len() + 2, "{t}");
+    }
+}
+
+/// A report shows only the elements that the bug needs, wherever they stand.
+#[test]
+fn shrinks_a_list_to_the_needed_elements() {
+    let r = check("list-needed", &bug_in("read xs: List<Int>) -> Int", "  for x in xs {\n    if x == 7 {\n      return 1 / 0;\n    }\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     xs = list [7]\n"]);
+    let r = check("list-needed-two", &bug_in("read xs: List<Int>) -> Int", "  var n = 0;\n  for x in xs {\n    if x == 7 || x == 9 && n == 1 {\n      n = n + 1;\n    }\n  }\n  if n == 2 {\n    return 1 / 0;\n  }"));
+    assert_eq!(r.code, 1, "{}", r.out);
+    let xs = r.out.lines().find_map(|l| l.strip_prefix("  value     xs = ")).expect("the value");
+    assert!(xs == "list [7, 7]" || xs == "list [7, 9]", "{xs}");
+}
+
+/// Without the smaller index, no element before it could go. Two lists of the same length
+/// get shorter together, for the same reason.
+#[test]
+fn shrinks_a_list_and_its_index_together() {
+    let r = check("list-index", &bug_in("read xs: List<Int>, i: Int) -> Int\n  requires i >= 0 && i < len(xs)", "  if xs[i] == 7 {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     xs = list [7]\n", "  value     i = 0\n"]);
+    let r = check("text-index", &bug_in("read t: Text, i: Int) -> Int\n  requires i >= 0 && i < len(t)", "  if byte_at(t, i) == '#' {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     t = \"#\"\n", "  value     i = 0\n"]);
+    let r = check("list-pair", &bug_in("read xs: List<Int>, read names: List<Text>) -> Int\n  requires len(xs) == len(names)", "  for i in 0..len(xs) {\n    if xs[i] == 7 {\n      return 1 / 0;\n    }\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     xs = list [7]\n", "  value     names = list [\"\"]\n"]);
+    // The text and the position are fields of one value.
+    let cursor = "struct Cursor {\n  at: Int,\n  text: Text,\n}\n";
+    let r = check("field-index", &format!("{cursor}{}", bug_in("read c: Cursor) -> Int\n  requires c.at >= 0 && c.at < len(c.text)", "  if byte_at(c.text, c.at) == '#' {\n    return 1 / 0;\n  }")));
+    assert_has(&r, 1, &["error R002", "  value     c = Cursor { at: 0, text: \"#\" }\n"]);
+}
+
+#[test]
+fn shrinks_a_text() {
+    let r = check("text-spaces", &bug_in("read t: Text) -> Int", "  var n = 0;\n  for c in t {\n    if c == ' ' {\n      n = n + 1;\n    }\n  }\n  if n > 1 {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     t = \"  \"\n"]);
+    let r = check("text-any", &bug_in("read t: Text) -> Int", "  if len(t) == 5 {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     t = \"aaaaa\"\n"]);
+}
+
+/// Texts, lists and `Option` at every place, also the values that `vet check` draws.
+#[test]
+fn token_round_trip_of_owned_types() {
+    let p = program("struct Row {\n  name: Text,\n  tags: List<Text>,\n  next: Option<List<Int>>,\n}\nfn f(read a: Text, read b: List<Row>, take c: [Text; 2], n: Int, edit d: List<List<Float>>) {\n}\n");
+    let mut rng = Rng::new(1);
+    for i in 0..300 {
+        let range = [Range::Small, Range::Full, Range::Tiny][i % 3];
+        let args: Vec<Value> = p.funcs[0].params.iter().map(|l| draw(&p, l.ty, range, &mut rng)).collect();
+        let token = encode(&p, 0, &args);
+        assert!(token.starts_with("r1_"), "{token}");
+        assert_eq!(shown(&decode(&p, 0, &token).unwrap_or_else(|e| panic!("{e}: {token}"))), shown(&args));
+    }
+}
+
+/// A token is input from outside, so its counts are limited.
+#[test]
+fn token_with_a_huge_length_is_refused() {
+    let p = program("fn f(read xs: List<Int>) {\n}\nfn g(read t: Text) {\n}\n");
+    let list = |n: usize| [Value::List(vet::value::Items::new(vec![int(1); n]), NOWHERE)];
+    let text = |n: usize| [Value::Text(vet::value::Chars::new("a".repeat(n)), NOWHERE)];
+    assert!(decode(&p, 0, &encode(&p, 0, &list(10_000))).is_ok() && decode(&p, 1, &encode(&p, 1, &text(10_000))).is_ok());
+    for (func, args) in [(0, list(10_001)), (1, text(10_001))] {
+        let e = decode(&p, func, &encode(&p, func, &args)).expect_err("too long");
+        assert!(e.contains("the limit is 10000"), "{e}");
+    }
+}
+
+/// The fix is code, so it is applied as it stands.
+#[test]
+fn fix_for_a_list_index() {
+    let program = |clause: &str| format!("fn f(read items: List<Int>, i: Int) -> Int\n{clause}{{\n  return items[i];\n}}\n");
+    let r = check("list-index-fix", &program(""));
+    assert_has(&r, 1, &["error R003", "  fix       add `requires i >= 0 && i < len(items)` to `f`, or check it before this access\n"]);
+    let clause = r.out.split_once("add `").and_then(|(_, rest)| rest.split_once('`')).expect("a clause").0;
+    assert_has(&check("list-index-fixed", &program(&format!("  {clause}\n"))), 0, &["no problems"]);
+}
+
+/// The line of `created` is the one that put the bad value into the list.
+#[test]
+fn created_inside_a_list() {
+    let r = check("list-created", "fn f(n: Int) -> Int {\n  var xs = list [1, 2];\n  xs[1] = 0;\n  push(edit xs, 5);\n  return n / xs[1];\n}\n");
+    assert_has(&r, 1, &["error R002", "  value     xs[1] = 0\n", "  created   t.f, line 3: "]);
+}
+
+/// Issue 13: `close` refuses one number, which `read_number` can give only for a text of ten
+/// or more digits. The number stands only in the contracts of the two called functions.
+#[test]
+fn a_limit_in_a_called_contract_is_an_input() {
+    let tools = "fn read_number(read text: Text) -> Int\n  ensures result >= 0 && result <= 1000000000\n{\n  var number = 0;\n  for c in text {\n    if c < '0' || c > '9' {\n      return 0;\n    }\n    number = number * 10 + c - '0';\n    if number > 1000000000 {\n      number = 1000000000;\n    }\n  }\n  return number;\n}\n\
+        fn close(open: Int) -> Int\n  requires open >= 0 && open < 1000000000\n{\n  return open + 1;\n}\n";
+    let r = check("called-contract", &format!("{tools}fn f(read args: List<Text>) -> Int {{\n  var last = 0;\n  for arg in args {{\n    last = close(read_number(arg));\n  }}\n  return last;\n}}\n"));
+    assert_has(&r, 1, &["error R012", "open < 1000000000"]);
+    // The limit as a number, not as a text.
+    let r = check("called-number", &format!("{tools}fn f(read unused: Text, n: Int) -> Int {{\n  if n < 0 {{\n    return 0;\n  }}\n  return close(n % 1000000001);\n}}\n"));
+    assert_has(&r, 1, &["error R012", "  value     n = 1000000000\n"]);
+    // One refused number, and many other numbers in the program.
+    let other: String = (1..60).map(|n| format!("    {} => {},\n", n * 101, n * 3001)).collect();
+    let other = format!("fn tax(kind: Int) -> Int {{\n  return match kind {{\n{other}    _ => 0,\n  }};\n}}\n");
+    let r = check("called-exact", &format!("{other}fn grade(points: Int) -> Int\n  requires points != 48611\n{{\n  return points;\n}}\nfn f(read unused: Text, n: Int) -> Int {{\n  return grade(n);\n}}\n"));
+    assert_has(&r, 1, &["error R012", "  value     n = 48611\n"]);
+}
+
+/// A text of single characters is almost never a long number. Without the rule for numbers,
+/// 1 seed of 0 to 39 found this, and it was 0.
+#[test]
+fn texts_hold_numbers() {
+    let r = check_with("text-number","fn f(read t: Text) -> Int {\n  var number = 0;\n  for c in t {\n    if c < '0' || c > '9' || number > 1000000000000 {\n      return 0;\n    }\n    number = number * 10 + c - '0';\n  }\n  if number > 200000000000 && number % 10 != number / 10 % 10 {\n    return 1 / 0;\n  }\n  return number;\n}\n", &["t.vet", "--seed", "1"]);
+    assert_has(&r, 1, &["error R002", "  value     t = \""]);
+}
+
+/// The parameters of one call belong together: a word that is in the line, a character that
+/// is in the text, a number that is in the list, and texts that differ in one place.
+#[test]
+fn parameters_share_content() {
+    let find = "fn starts_at(read line: Text, read word: Text, at: Int) -> Bool\n  requires at >= 0\n{\n  if at + len(word) > len(line) {\n    return false;\n  }\n  return line[at..at + len(word)] == word;\n}\n";
+    // Bytes that are equal cut no character, so the part above is right only for these.
+    let find = find.replace("  return line[at..at + len(word)] == word;\n", "  for i in 0..len(word) {\n    if byte_at(line, at + i) != byte_at(word, i) {\n      return false;\n    }\n  }\n  return true;\n");
+    let r = check_with("share-word", &format!("{find}{}", bug_in("read line: Text, read word: Text) -> Int", "  if len(word) > 2 && starts_at(line, word, 1) {\n    return 1 / 0;\n  }")), &["t.f"]);
+    assert_has(&r, 1, &["error R002", "  value     line = \"aaaa\"\n", "  value     word = \"aaa\"\n"]);
+    let r = check("share-element", &bug_in("read xs: List<Int>, x: Int) -> Int\n  requires x > 50", "  if len(xs) > 2 && xs[2] == x {\n    return 1 / 0;\n  }"));
+    assert_has(&r, 1, &["error R002", "  value     xs = list [0, 0, 51]\n", "  value     x = 51\n"]);
+    let r = check("share-near", &bug_in("read a: Text, read b: Text) -> Int\n  requires len(a) == len(b) && a != b", "  if len(a) > 3 && a[0..1] == b[0..1] && a[3..len(a)] == b[3..len(b)] {\n    return 1 / 0;\n  }").replace("fn f(", "fn is_plain(read t: Text) -> Bool {\n  for c in t {\n    if c > 127 {\n      return false;\n    }\n  }\n  return true;\n}\nfn f(").replace("a != b\n", "a != b && is_plain(a) && is_plain(b)\n"));
+    assert_has(&r, 1, &["error R002"]);
+}
+
+/// A `requires` that wants order: random elements almost never have it.
+#[test]
+fn ordered_lists_are_not_skipped() {
+    let text = "struct Range {\n  from: Int,\n  to: Int,\n}\nfn is_sorted(read ranges: List<Range>) -> Bool {\n  var before = -1;\n  for range in ranges {\n    if range.from <= before || range.to < range.from {\n      return false;\n    }\n    before = range.to;\n  }\n  return true;\n}\nfn f(read ranges: List<Range>) -> Int\n  requires len(ranges) > 3 && is_sorted(ranges)\n{\n  return 1 / (ranges[3].to - ranges[3].to);\n}\n";
+    let r = check("ordered", text);
+    assert_has(&r, 1, &["error R002"]);
+    assert!(!r.out.contains("N002"), "{}", r.out);
+}
+
+/// An `example` shows what a right input looks like, also for a function that it only
+/// reaches through a call. `vet check` runs variants of it.
+#[test]
+fn variants_of_example_inputs() {
+    let date = "fn is_date(read t: Text) -> Bool {\n  return len(t) == 10 && byte_at(t, 4) == '-' && byte_at(t, 7) == '-' && byte_at(t, 0) == '2' && byte_at(t, 1) == '0';\n}\n";
+    let inner = "fn day(read t: Text) -> Int\n  requires is_date(t)\n{\n  if byte_at(t, 9) == '7' {\n    return 1 / 0;\n  }\n  return byte_at(t, 9);\n}\n";
+    let outer = "pub fn first(read rows: List<Text>) -> Int\n  example first(list [\"2026-12-30\"]) == '0'\n{\n  for row in rows {\n    if is_date(row) {\n      return day(row);\n    }\n  }\n  return 0;\n}\n";
+    let text = format!("{date}{inner}{outer}");
+    let r = check_with("example-variants", &text, &["t.day"]);
+    assert_has(&r, 1, &["error R002"]);
+    assert!(!r.out.contains("N002"), "{}", r.out);
+    // One function alone gets the same inputs as with all the others.
+    let all = check("example-variants-all", &text);
+    let start = r.out.split("  replay").next().expect("a report");
+    assert!(all.out.contains(start), "{}\n{}", r.out, all.out);
+    // The value was made for the check, so no line of the program is named for it.
+    assert!(!r.out.contains("line 13"), "{}", r.out);
+}
+
+/// Only a shorter list removes this bug: one more element keeps it, and `requires` refuses
+/// the empty one. So the length matters, and the fix names the `requires` that allows it.
+#[test]
+fn the_experiment_tries_a_shorter_list() {
+    let program = |limit: &str| format!("fn f(read xs: List<Int>) -> Int\n  requires len(xs) > 0{limit}\n{{\n  return list [7][len(xs) - 1];\n}}\n");
+    let r = check("shorter-list", &program(""));
+    assert_has(&r, 1, &["error R003", "  fix       `requires` on line 2 allows `len(xs) - 1 = 1`, but `len(xs) - 1 >= 0 && len(xs) - 1 < len(list [7])` must hold here: correct the calculation, or correct that `requires`\n"]);
+    assert_has(&check("shorter-list-fixed", &program(" && len(xs) - 1 < len(list [7])")), 0, &["no problems"]);
+    let program = |limit: &str| format!("fn f(read t: Text) -> Int\n  requires len(t) > 0{limit}\n{{\n  return [7][len(t) - 1];\n}}\n");
+    let r = check("shorter-text", &program(""));
+    assert_has(&r, 1, &["error R003", "  fix       `requires` on line 2 allows `len(t) - 1 = 1`, but the last index is 0: correct the index, or correct that `requires`\n"]);
+    assert_has(&check("shorter-text-fixed", &program(" && len(t) < 2")), 0, &["no problems"]);
 }
 
 #[test]
