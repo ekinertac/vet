@@ -95,6 +95,7 @@ fn chain() -> String {
         let _ = match i % 10 {
             3 => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let p = Point {{ x: n, y: {i} }};\n  return p.y + {next};\n}}\n"),
             5 => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let all = twice(n);\n  return len(all) + {next};\n}}\n"),
+            8 => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let texts = list [to_text(n)];\n  let rows = list [list [n]];\n  return {i} * len(texts) * len(rows) + {next};\n}}\n"),
             _ => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let step = {i};\n  return step + {next};\n}}\n"),
         };
     }
@@ -137,6 +138,9 @@ fn a_change_builds_only_its_parts() {
         ("a type that is new", change("let step = 7;", "let step = 7 + len(list [2.5, 3.5]);"), 2, 3),
         // `[Int; 9]` and `List<Point>` come before all other uses of types.
         ("a type at the start", change("let step = 0;", "let all = [n; 9];\n  let points = list [Point { x: 1, y: 2 }];\n  let step = len(all) + len(points);"), 10, 4),
+        // The second type of `f8` now comes before the first one. Both have a function that frees
+        // them, but these are the same two functions as before.
+        ("a later type first", change("let step = 0;", "let step = len(list [list [n]]);"), 1, 1),
         ("a new function", change("fn f7(", "fn new_one(n: Int) -> Int {\n  return n * 3;\n}\n\nfn f7("), 0, 3),
         ("a new use of a copy", change("let step = 7;", "let step = 7 + len(twice(2.5));"), 2, 5),
         // `f6` calls it.
@@ -493,8 +497,9 @@ fn what_cannot_start_in_memory_is_linked() {
         c.env("VET_CACHE", "");
         end(&c.output().expect("vet runs"))
     };
-    let (out, err, code) = start("static __attribute__((constructor)) void early(void) {}\n");
-    assert_eq!((out.as_str(), code), ("1\n", 101));
+    let (out, err, code) = start("int dprintf(int, const char *, ...);\nstatic __attribute__((constructor)) void early(void) { dprintf(1, \"early\\n\"); }\n");
+    // Each part has the function.
+    assert!(out.starts_with("early\n") && out.ends_with("early\n1\n") && code == 101, "{out}{err}");
     assert!(err.starts_with("error R002") && err.contains("line 6: 1 / zero"), "{err}");
     let (out, err, code) = start("void nobody_has_this(void);\nstatic __attribute__((used)) void call(void) { nobody_has_this(); }\n");
     assert!(out.is_empty() && code == 2 && err.contains("nobody_has_this"), "{err}");
@@ -539,12 +544,18 @@ fn ten_thousand_calls_fit_without_optimization() {
         // Together with `main`, `down(0)` and `changed`, these are 10,000 calls.
         ("sums", down("", &sums, "n - 1"), "9997"),
         ("texts", down("", &texts, "n - 1"), "9997"),
-        // 60 arrays of 480 bytes and of 1,200 bytes in each call.
         ("arrays", changed(60) + &down(", a: [Int; 60]", &arrays, "n - 1, a"), "9997, [1; 60]"),
-        ("large", changed(150) + &down(", a: [Int; 150]", &arrays, "n - 1, a"), "9997, [1; 150]"),
     ] {
         assert_same(&format!("deep-{name}"), &format!("{code}{}", main_with(&format!("  print(down({first}));"))));
     }
+    // 60 arrays of 4,000 bytes in each call. Without any optimization they do not fit. The
+    // interpreter copies each one, which takes too long.
+    let dir = folder("deep-large");
+    let code = changed(500) + &down(", a: [Int; 500]", &arrays, "n - 1, a") + &main_with("  print(down(9997, [1; 500]));");
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let [quick, release] = RUNS.map(|args| end(&vet(&dir, args)));
+    assert_eq!(quick, release);
+    assert_eq!((quick.1.as_str(), quick.2), ("", 0));
 }
 
 /// A frame that is larger than the guard below the stack: the report comes, and no crash.
