@@ -1,5 +1,6 @@
-// Kernel binary-trees in C with indexes: the same steps and the same layout as main.vet, line for
+// Kernel binary-trees in C with indexes: the same steps and the same nodes as main.vet, line for
 // line, so this is the fair comparison. The list grows as the one of Vet: 4 elements, then double.
+// Vet has `cap` before `a` and grows in a separate function. In C, that gave no gain (README.md).
 // malloc.c is the usual form with one block of memory for each node. run.rs builds and compares them.
 #include <stdint.h>
 #include <stdio.h>
