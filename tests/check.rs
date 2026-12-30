@@ -259,6 +259,35 @@ fn a_bug_in_a_generic_function_is_reported_once() {
     assert_has(&r, 1, &["\"types\":\"checked with `K = Int`, `V = Int`\"", "\"blame\":\"f\""]);
 }
 
+/// The arguments of a call belong to one copy. `vet check` runs the function with `Int`, so
+/// it gets variants of a call with `Int` and none of a call with `Text`.
+#[test]
+fn a_generic_function_gets_the_arguments_of_its_own_type() {
+    // No literal is 7387, so only a call can bring it. The call itself is right.
+    let program = |list: &str| {
+        format!(
+            "fn size<T>(read items: List<T>, key: Int) -> Int {{\n  if key % 83 == 0 && key / 83 == 89 && len(items) != 3 {{\n    return 1 / 0;\n  }}\n  return len(items);\n}}\n\
+             fn calls() -> Int\n  example calls() == 3\n{{\n  return size({list}, 83 * 89);\n}}\n"
+        )
+    };
+    let r = check("generic-inputs-int", &program("list [1, 2, 3]"));
+    assert_has(&r, 1, &["error R002", "  value     key = 7387\n", "  types     checked with `T = Int`\n"]);
+    for (i, list) in ["list [\"a\", \"b\", \"c\"]", "list [list [1], list [2], list [3]]"].into_iter().enumerate() {
+        assert_has(&check(&format!("generic-inputs-{i}"), &program(list)), 0, &["no problems"]);
+    }
+    // The limit in the contract of the called function is a number for the caller, also when
+    // the call is one of a copy.
+    let program = |value: &str| {
+        format!(
+            "fn few<T>(read x: T, n: Int) -> Int\n  requires n != 4711\n{{\n  return 1;\n}}\nfn caller(read name: Text, n: Int) -> Int {{\n  return few({value}, n);\n}}\n"
+        )
+    };
+    for (i, value) in ["1", "name"].into_iter().enumerate() {
+        let r = check(&format!("generic-limits-{i}"), &program(value));
+        assert_has(&r, 1, &["error R012: contract broken: n != 4711", "  value     n = 4711\n"]);
+    }
+}
+
 /// A contract that a caller breaks is the bug of the caller.
 #[test]
 fn a_contract_of_a_generic_function_blames_the_caller() {
