@@ -2,17 +2,15 @@
 # Time from a change in the source until the new program has printed its first line, for
 # Vet (`vet run`) and for Rust (`cargo run` with its incremental debug build).
 #
-# Called by: a person, with `python3 bench/edit.py [LINES...]`, default 1000 10000 100000.
-# `--keep FOLDER` writes the programs of the first size into FOLDER and measures nothing.
+# Called by: a person, with `python3 bench/edit.py [LINES...]`, default 300 1000 10000 100000.
 # Depends on: `cargo` and `clang` in PATH, target/release/vet, and only the standard
 # library. RESULTS.md holds the numbers of the runs that count.
 #
-# The programs: modules of about 270 lines, each with a struct, an enum, an error and
-# about 17 functions, which work on lists, texts and structs and call each other and the
-# functions of earlier modules. The random numbers choose the templates, the extra
-# statements and the constants, so two modules are never equal. The same choice gives
-# the Vet and the Rust text. In Vet all modules are in one file, because Vet has no others.
-# In Rust each one has its own file.
+# The programs: modules of about 180 lines, each with a struct, an enum, an error and 10 to 14
+# functions, which work on lists, texts and structs and call each other and the functions of
+# earlier modules. The random numbers choose the templates, the extra statements and the
+# constants, so two modules are never equal. The same choice gives the Vet and the Rust text.
+# In Vet all modules are in one file, because Vet has no others. In Rust each one has its own.
 #
 # How it measures:
 # - Both programs print the same, and this is checked first, for the whole output.
@@ -214,67 +212,9 @@ pub fn step_@n(x: i64) -> i64 {
 }
 """)]
 
-# Each module gets some of these. The last part of each is a line for `run_@n`, which has
-# `items`, a list of records, and adds the result to `sum`.
+# Each module gets three to five of these. The last part of each is a line for `run_@n`, which
+# has `items`, a list of records, and adds the result to `sum`.
 MORE = [("""\
-fn total_@n(read items: List<@N>) -> Int {
-  var sum = 0;
-  for item in items {
-    if item.price > @A {
-      sum = sum + item.count * item.price;
-    } else {
-      sum = sum + item.count + @B;
-    }
-  }
-  return sum;
-}
-""", """\
-pub fn total_@n(items: &[@N]) -> i64 {
-    let mut sum = 0;
-    for item in items {
-        if item.price > @A {
-            sum = sum + item.count * item.price;
-        } else {
-            sum = sum + item.count + @B;
-        }
-    }
-    return sum;
-}
-""", "total_@n(items)", "total_@n(&items)"), ("""\
-fn find_@n(read items: List<@N>, id: Int) -> Option<Int> {
-  for i in 0..len(items) {
-    if items[i].id == id {
-      return Option.Some { value: i };
-    }
-  }
-  return Option.None;
-}
-
-fn place_@n(read items: List<@N>, id: Int) -> Int {
-  let found = find_@n(items, id);
-  return match found {
-    Option.Some { value } => value + @A,
-    Option.None => -1,
-  };
-}
-""", """\
-pub fn find_@n(items: &[@N], id: i64) -> Option<i64> {
-    for i in 0..items.len() {
-        if items[i].id == id {
-            return Some(i as i64);
-        }
-    }
-    return None;
-}
-
-pub fn place_@n(items: &[@N], id: i64) -> i64 {
-    let found = find_@n(items, id);
-    return match found {
-        Some(value) => value + @A,
-        None => -1,
-    };
-}
-""", "place_@n(items, @B)", "place_@n(&items, @B)"), ("""\
 fn describe_@n(read item: @N) -> Text {
   var out = copy(item.name);
   append(edit out, " #");
@@ -340,54 +280,6 @@ pub fn safe_@n(items: &[@N]) -> i64 {
     };
 }
 """, "safe_@n(items)", "safe_@n(&items)"), ("""\
-fn state_@n(read item: @N) -> @NState {
-  if item.count < @B {
-    return @NState.Open;
-  }
-  if item.count < @C {
-    return @NState.Waiting { days: item.count - @B };
-  }
-  return @NState.Closed { reason: copy(item.name), code: @D };
-}
-
-fn days_@n(read state: @NState) -> Int {
-  match state {
-    @NState.Open => {
-      return 0;
-    }
-    @NState.Waiting { days } => {
-      return days;
-    }
-    @NState.Closed { reason, code } => {
-      return len(reason) + code;
-    }
-  }
-}
-""", """\
-pub fn state_@n(item: &@N) -> @NState {
-    if item.count < @B {
-        return @NState::Open;
-    }
-    if item.count < @C {
-        return @NState::Waiting { days: item.count - @B };
-    }
-    return @NState::Closed { reason: item.name.clone(), code: @D };
-}
-
-pub fn days_@n(state: &@NState) -> i64 {
-    match state {
-        @NState::Open => {
-            return 0;
-        }
-        @NState::Waiting { days } => {
-            return *days;
-        }
-        @NState::Closed { reason, code } => {
-            return reason.len() as i64 + code;
-        }
-    }
-}
-""", "days_@n(state_@n(items[0]))", "days_@n(&state_@n(&items[0]))"), ("""\
 fn sorted_@n(read values: List<Int>) -> List<Int> {
   var out = list<Int> [];
   for value in values {
@@ -428,86 +320,6 @@ pub fn middle_@n(values: &[i64]) -> i64 {
     return all[all.len() / 2];
 }
 """, "middle_@n(items[1].tags)", "middle_@n(&items[1].tags)"), ("""\
-fn parse_@n(read text: Text) -> Int {
-  var x = 0;
-  for i in 0..len(text) {
-    let c = byte_at(text, i);
-    if c >= '0' && c <= '9' {
-      x = (x * 10 + c - '0') % 1000;
-    } else if c == '-' {
-      x = (x + @A) % 1000;
-    }
-  }
-  return x;
-}
-""", """\
-pub fn parse_@n(text: &str) -> i64 {
-    let mut x = 0;
-    for i in 0..text.len() {
-        let c = text.as_bytes()[i];
-        if c >= b'0' && c <= b'9' {
-            x = (x * 10 + (c - b'0') as i64) % 1000;
-        } else if c == b'-' {
-            x = (x + @A) % 1000;
-        }
-    }
-    return x;
-}
-""", "parse_@n(\"@A-@B\")", "parse_@n(\"@A-@B\")"), ("""\
-fn words_@n(read text: Text) -> List<Text> {
-  var out = list<Text> [];
-  var start = 0;
-  for i in 0..len(text) {
-    if byte_at(text, i) == ' ' {
-      if i > start {
-        push(edit out, copy(text[start..i]));
-      }
-      start = i + 1;
-    }
-  }
-  if start < len(text) {
-    push(edit out, copy(text[start..len(text)]));
-  }
-  return out;
-}
-
-fn longest_@n(read text: Text) -> Int {
-  var best = @A;
-  for word in words_@n(text) {
-    if len(word) > best {
-      best = len(word);
-    }
-  }
-  return best;
-}
-""", """\
-pub fn words_@n(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for i in 0..text.len() {
-        if text.as_bytes()[i] == b' ' {
-            if i > start {
-                out.push(text[start..i].to_string());
-            }
-            start = i + 1;
-        }
-    }
-    if start < text.len() {
-        out.push(text[start..text.len()].to_string());
-    }
-    return out;
-}
-
-pub fn longest_@n(text: &str) -> i64 {
-    let mut best = @A;
-    for word in words_@n(text) {
-        if word.len() as i64 > best {
-            best = word.len() as i64;
-        }
-    }
-    return best;
-}
-""", "longest_@n(items[0].name)", "longest_@n(&items[0].name)"), ("""\
 fn update_@n(edit item: @N, amount: Int) {
   var x = item.count;
   @mix
@@ -544,128 +356,6 @@ pub fn updated_@n(item: &@N) -> i64 {
     return next.count + next.price + next.tags.len() as i64;
 }
 """, "updated_@n(items[0])", "updated_@n(&items[0])"), ("""\
-fn table_@n(start: Int) -> [Int; 8] {
-  var out = [@A; 8];
-  var x = start % 1000;
-  for i in 0..len(out) {
-    @mix
-    out[i] = x * @B;
-  }
-  return out;
-}
-
-fn peak_@n(start: Int) -> Int {
-  let table = table_@n(start);
-  var best = table[0];
-  for value in table[0..len(table)] {
-    if value > best {
-      best = value;
-    }
-  }
-  return best;
-}
-""", """\
-pub fn table_@n(start: i64) -> [i64; 8] {
-    let mut out = [@A; 8];
-    let mut x = start % 1000;
-    for i in 0..out.len() {
-        @mix
-        out[i] = x * @B;
-    }
-    return out;
-}
-
-pub fn peak_@n(start: i64) -> i64 {
-    let table = table_@n(start);
-    let mut best = table[0];
-    for value in table {
-        if value > best {
-            best = value;
-        }
-    }
-    return best;
-}
-""", "peak_@n(@C)", "peak_@n(@C)"), ("""\
-fn mean_@n(read values: List<Int>) -> Float {
-  var sum = 0.0;
-  for value in values {
-    sum = sum + to_float(value) * 0.5;
-  }
-  if len(values) == 0 {
-    return 0.0;
-  }
-  return sum / to_float(len(values));
-}
-""", """\
-pub fn mean_@n(values: &[i64]) -> f64 {
-    let mut sum = 0.0;
-    for value in values {
-        sum = sum + *value as f64 * 0.5;
-    }
-    if values.len() == 0 {
-        return 0.0;
-    }
-    return sum / values.len() as f64;
-}
-""", "to_int(mean_@n(items[1].tags))", "mean_@n(&items[1].tags) as i64"), ("""\
-fn is_known_@n(read name: Text) -> Bool {
-  return match name {
-    "alpha" => true,
-    "beta @A" => true,
-    "gamma" => len(name) == @B,
-    _ => false,
-  };
-}
-
-fn rank_@n(read item: @N) -> Int {
-  if is_known_@n(item.name) || item.price == @C {
-    return 1;
-  }
-  return match item.id % 4 {
-    0 => @A,
-    1 => @B,
-    2 => item.count,
-    _ => item.price,
-  };
-}
-""", """\
-pub fn is_known_@n(name: &str) -> bool {
-    return match name {
-        "alpha" => true,
-        "beta @A" => true,
-        "gamma" => name.len() == @B,
-        _ => false,
-    };
-}
-
-pub fn rank_@n(item: &@N) -> i64 {
-    if is_known_@n(&item.name) || item.price == @C {
-        return 1;
-    }
-    return match item.id % 4 {
-        0 => @A,
-        1 => @B,
-        2 => item.count,
-        _ => item.price,
-    };
-}
-""", "rank_@n(items[1])", "rank_@n(&items[1])"), ("""\
-fn weight_@n(depth: Int, x: Int) -> Int {
-  if depth <= 0 {
-    return x;
-  }
-  let half = weight_@n(depth - 1, (x + @A) % 1000);
-  return (half + weight_@n(depth - 2, x)) % 1000;
-}
-""", """\
-pub fn weight_@n(depth: i64, x: i64) -> i64 {
-    if depth <= 0 {
-        return x;
-    }
-    let half = weight_@n(depth - 1, (x + @A) % 1000);
-    return (half + weight_@n(depth - 2, x)) % 1000;
-}
-""", "weight_@n(4, @B)", "weight_@n(4, @B)"), ("""\
 fn moved_@n(point: Point, steps: Int) -> Point {
   var out = point;
   for i in 0..steps {
@@ -798,12 +488,11 @@ def mixed(rng, template):
     out = list(template)
     while "@mix" in out[0]:
         chosen = [fill(m, {"E": rng.randint(2, 97), "S": i + 2}) for i, m in enumerate(rng.sample(MIX, rng.randint(1, 3)))]
-        for side, width in ((0, 2), (1, 4)):
+        for side in (0, 1):
             before = out[side].split("@mix")[0]
             space = before[before.rfind("\n") + 1:]
             lines = "\n".join(chosen).split("\n")
             if side == 1:
-                # A local that changes in a loop of its own needs no `mut` here: only `x` changes.
                 lines = [line.replace("  ", "    ") for line in lines]
             out[side] = out[side].replace("@mix", ("\n" + space).join(lines), 1)
     return out
@@ -815,6 +504,7 @@ class Program:
     def __init__(self, lines, folder):
         self.vet_file = folder / "vet" / "main.vet"
         self.rust = folder / "rust"
+        self.change = Change()
         rng = random.Random(lines)
         self.vet, self.files, self.names = [], [], []
         count = 0
@@ -832,17 +522,15 @@ class Program:
         self.vet_file.parent.mkdir(parents=True)
         (self.rust / "src").mkdir(parents=True)
         (self.rust / "Cargo.toml").write_text('[package]\nname = "edit"\nversion = "0.1.0"\nedition = "2021"\n')
-        for i, text in enumerate(self.files):
-            (self.rust / f"src/m{i}.rs").write_text(text)
-        self.write(Change(), "vet")
-        self.write(Change(), "rust")
+        self.write("vet")
+        self.write("rust")
 
     def module(self, rng, k):
         noun = rng.choice(NOUNS)
         names = {"N": f"{noun}{k}", "n": f"{noun.lower()}{k}", "k": k}
         texts = [[fill(t, names)] for t in TYPES]
         calls = ["", ""]
-        for template in BASE + rng.sample(MORE, rng.randint(7, 10)):
+        for template in BASE + rng.sample(MORE, rng.randint(3, 5)):
             numbers = {name: rng.randint(low, high) for name, low, high in (("A", 11, 99), ("B", 2, 9), ("C", 10, 200), ("D", 100, 999))}
             both = mixed(rng, template[:2])
             for side in (0, 1):
@@ -861,8 +549,9 @@ class Program:
         self.files.append("\n".join(texts[1]))
         return self.vet[-1].count("\n") + 1
 
-    def write(self, change, side):
-        """Writes the source of one language with this change. Only what differs is written."""
+    def write(self, side):
+        """Writes the source of one language with the present change."""
+        change = self.change
         every = lambda count, vet, rust=None: "".join((vet if side == "vet" else rust or vet).replace("#", str(i)) for i in range(count))
         shared = {
             "field": every(change.fields, "\n  z#: Int,", "\n    pub z#: i64,"),
@@ -879,18 +568,17 @@ class Program:
             more = "".join("// one more line\n" for _ in range(change.lines))
             return f"{head}fn step_{name}({before}{more}let step = {change.step};{rest.split(';', 1)[1]}"
 
+        parts = list(self.vet if side == "vet" else self.files)
+        parts[self.changed] = changed(parts[self.changed], self.names[self.changed])
+        parts = [part.replace("@extra", extra) for part in parts]
         if side == "vet":
-            parts = list(self.vet)
-            parts[self.changed] = changed(parts[self.changed], self.names[self.changed])
-            text = "\n".join([fill(SHARED[0], shared), *parts, self.main[0]])
-            self.vet_file.write_text(text.replace("@extra", extra))
+            self.vet_file.write_text("\n".join([fill(SHARED[0], shared), *parts, self.main[0]]))
             return
-        mods = "".join(f"mod m{i};\n" for i in range(len(self.files)))
-        put(self.rust / "src/main.rs", f"#![allow(dead_code)]\nmod shared;\n{mods}\n{self.main[1]}")
+        mods = "".join(f"mod m{i};\n" for i in range(len(parts)))
+        put(self.rust / "src/main.rs", f"#![allow(dead_code, unused_imports)]\nmod shared;\n{mods}\n{self.main[1]}")
         put(self.rust / "src/shared.rs", fill(SHARED[1], shared))
-        for i, text in enumerate(self.files):
-            text = changed(text, self.names[i]) if i == self.changed else text
-            put(self.rust / f"src/m{i}.rs", text.replace("@extra", extra))
+        for i, text in enumerate(parts):
+            put(self.rust / f"src/m{i}.rs", text)
 
 
 def put(path, text):
@@ -930,7 +618,7 @@ def measure(program, kind, commands, env):
         lines = {}
         for side in sorted(commands, reverse=run % 2 == 0):
             command, folder = commands[side]
-            program.write(change, side)
+            program.write(side)
             seconds, lines[side], _ = first_line(command, folder, env)
             # The first round only warms up.
             if run > 0:
@@ -941,12 +629,7 @@ def measure(program, kind, commands, env):
 
 
 def main():
-    args = sys.argv[1:]
-    if args[:1] == ["--keep"]:
-        folder = Path(args[1])
-        Program(int(args[2]), folder)
-        return
-    sizes = [int(a) for a in args] or [1000, 10000, 100000]
+    sizes = [int(a) for a in sys.argv[1:]] or [300, 1000, 10000, 100000]
     print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}, {RUNS} runs of each kind")
     print(f"{'lines':>7} {'change':10}{'Vet best':>10}{'median':>9}{'Rust best':>12}{'median':>9}{'ratio':>8}")
     base = Path(tempfile.mkdtemp(prefix="vet-edit-"))
@@ -955,19 +638,15 @@ def main():
             folder = base / str(size)
             env = {**os.environ, "VET_CACHE": str(folder / "cache"), "CARGO_TARGET_DIR": str(folder / "target"), "CARGO_INCREMENTAL": "1"}
             program = Program(size, folder)
-            program.change = Change()
             commands = {
                 "rust": (["cargo", "run", "--quiet", "--offline"], program.rust),
                 "vet": ([VET, "run", "main.vet"], program.vet_file.parent),
             }
-            whole = {}
-            cold = {}
-            for side, (command, where) in commands.items():
-                cold[side], _, whole[side] = first_line(command, where, env)
-            if whole["vet"] != whole["rust"]:
+            first = {side: first_line(command, where, env) for side, (command, where) in commands.items()}
+            if first["vet"][2] != first["rust"][2]:
                 sys.exit("the outputs differ")
             count = program.vet_file.read_text().count("\n")
-            print(f"{count:7} {'first':10}{cold['vet'] * 1000:8.0f}ms{'':9}{cold['rust'] * 1000:10.0f}ms", flush=True)
+            print(f"{count:7} {'first':10}{first['vet'][0] * 1000:8.0f}ms{'':9}{first['rust'][0] * 1000:10.0f}ms", flush=True)
             for kind in KINDS:
                 times = measure(program, kind, commands, env)
                 v, r = times["vet"], times["rust"]

@@ -95,39 +95,49 @@ Measured on 2026-12-30 with `python3 bench/edit.py 300 1000 10000 100000`. It wr
 
 | Lines of Vet | Change | Vet best | Vet median | Rust best | Rust median |
 | --- | --- | --- | --- | --- | --- |
-| 283 | body of one function | 28 ms | 44 ms | 281 ms | 289 ms |
-| 283 | a new line | 28 ms | 42 ms | 285 ms | 292 ms |
-| 283 | signature | 28 ms | 44 ms | 286 ms | 306 ms |
-| 283 | struct | 28 ms | 42 ms | 286 ms | 295 ms |
-| 283 | nothing | 9 ms | 11 ms | 131 ms | 135 ms |
-| 1,064 | body of one function | 30 ms | 45 ms | 293 ms | 307 ms |
-| 1,064 | a new line | 28 ms | 45 ms | 295 ms | 312 ms |
-| 1,064 | signature | 28 ms | 44 ms | 294 ms | 315 ms |
-| 1,064 | struct | 30 ms | 43 ms | 295 ms | 317 ms |
-| 1,064 | nothing | 9 ms | 14 ms | 129 ms | 137 ms |
-| 10,013 | body of one function | 41 ms | 59 ms | 376 ms | 400 ms |
-| 10,013 | a new line | 43 ms | 53 ms | 384 ms | 391 ms |
-| 10,013 | signature | 107 ms | 119 ms | 416 ms | 499 ms |
-| 10,013 | struct | 120 ms | 135 ms | 411 ms | 430 ms |
-| 10,013 | nothing | 21 ms | 29 ms | 132 ms | 133 ms |
-| 100,494 | body of one function | 154 ms | 176 ms | 1,075 ms | 1,092 ms |
-| 100,494 | a new line | 151 ms | 177 ms | 1,090 ms | 1,110 ms |
-| 100,494 | signature | 848 ms | 861 ms | 1,506 ms | 1,523 ms |
-| 100,494 | struct | 897 ms | 938 ms | 1,550 ms | 1,575 ms |
-| 100,494 | nothing | 138 ms | 156 ms | 187 ms | 189 ms |
+| 357 | body of one function | 31 ms | 46 ms | 280 ms | 295 ms |
+| 357 | a new line | 31 ms | 47 ms | 284 ms | 304 ms |
+| 357 | signature | 31 ms | 41 ms | 278 ms | 297 ms |
+| 357 | struct | 30 ms | 46 ms | 282 ms | 306 ms |
+| 357 | nothing | 7 ms | 11 ms | 127 ms | 132 ms |
+| 1,141 | body of one function | 36 ms | 49 ms | 247 ms | 294 ms |
+| 1,141 | a new line | 37 ms | 54 ms | 287 ms | 307 ms |
+| 1,141 | signature | 39 ms | 55 ms | 288 ms | 310 ms |
+| 1,141 | struct | 39 ms | 51 ms | 291 ms | 310 ms |
+| 1,141 | nothing | 10 ms | 14 ms | 125 ms | 131 ms |
+| 10,164 | body of one function | 45 ms | 63 ms | 386 ms | 407 ms |
+| 10,164 | a new line | 46 ms | 68 ms | 396 ms | 462 ms |
+| 10,164 | signature | 140 ms | 155 ms | 429 ms | 441 ms |
+| 10,164 | struct | 152 ms | 169 ms | 440 ms | 461 ms |
+| 10,164 | nothing | 22 ms | 30 ms | 128 ms | 131 ms |
+| 100,694 | body of one function | 177 ms | 199 ms | 1,205 ms | 1,227 ms |
+| 100,694 | a new line | 173 ms | 183 ms | 1,216 ms | 1,244 ms |
+| 100,694 | signature | 1,276 ms | 1,314 ms | 1,731 ms | 1,754 ms |
+| 100,694 | struct | 1,386 ms | 1,451 ms | 1,826 ms | 1,878 ms |
+| 100,694 | nothing | 164 ms | 168 ms | 174 ms | 179 ms |
 
-Rust wins in no row. It is close when nothing changed in the large program: Vet reads and checks the whole program each time, and Cargo only looks at the times of the files.
+**About 170 ms of each Rust row with a change are not the work of Rust.** They are the first start of the new program file, where macOS looks for malware in it. `vet run` writes no program file on Apple Silicon, so it does not pay this. A user of Rust on a Mac does wait for it. Measured alone, after a change of one body, best and median of 9:
 
-This is the second of two runs. The first one was made directly before it, and there the median of Rust was more than twice as high in 8 of the 15 rows of the three smaller sizes (for example 1,651 ms for a body in 283 lines), which says something about the computer and not about Rust. Vet had medians of 26 to 47 ms for the two small sizes there, and 213 ms for a body in the largest program. So the target of 200 ms for a change in one function of 100,000 lines is reached when the computer is not too busy, and not in every run. The target of 50 ms for a small tool is reached in both runs.
+| Lines of Vet | `cargo build` | First start of the new file | Second start |
+| --- | --- | --- | --- |
+| 357 | 112 and 116 ms | 162 and 164 ms | 2 and 3 ms |
+| 1,141 | 121 and 124 ms | 162 and 164 ms | 2 and 4 ms |
+| 10,164 | 234 and 242 ms | 163 and 166 ms | 3 and 3 ms |
+| 100,694 | 1,049 and 1,094 ms | 187 and 194 ms | 6 and 7 ms |
 
-The first build with an empty cache: 136, 160, 382 and 2,285 ms for Vet, and 350, 384, 720 and 4,225 ms for Rust.
+Another measurement of `cargo build` alone gave 122 to 232 ms for the three smaller sizes. So without the search for malware, Rust would need about 3 to 4 times as long as Vet for a body in the three smaller programs, and not 6 times.
+
+Rust wins in no row. It is close when nothing changed in the large program: Vet reads and checks the whole program each time, and Cargo only looks at the times of the files. Without the search for malware, Rust would also be close for a changed struct in the large program (1.7 s and 1.5 s).
+
+The target of 50 ms for a small tool is reached. The target of 200 ms for a change in one function of 100,000 lines is reached only when the computer is quiet, and then with nothing left over: the medians of the two last runs were 199 and 201 ms. Two runs before them, while another task built programs, had medians of 238 and 241 ms.
+
+The first build with an empty cache: 163, 172, 405 and 2,674 ms for Vet, and 490, 374, 759 and 4,601 ms for Rust.
 
 How to read this:
 
-- The state of the computer: the Mac mini with Apple M4 from above, macOS 15.6.1, Apple Clang 17.0.0, rustc and cargo 1.101.0. Other work ran at the same time, with a load average between 4 and 8.
-- A part of the time of Rust is macOS: it looks for malware in each new program file. For small C programs this took 90 ms on a quiet computer and up to 1.8 s on a busy one, which is probably also the reason for the slow rows of the first run. `vet run` writes no program file on Apple Silicon, so it does not pay this. It is a real wait for a user of Rust on a Mac, but it is not the work of the Rust compiler.
-- With the best times, Vet needs 14% of the time of Rust for a body in the largest program, and 58% for a changed struct.
-- `signature` and `struct` change something that a quarter of all parts use, so Clang builds about 180 to 200 of 713 parts again (714 entries in the cache with the version of Clang).
+- The state of the computer: the Mac mini with Apple M4 from above, macOS 15.6.1, Apple Clang 17.0.0, rustc and cargo 1.101.0, with a load average between 3 and 7.
+- With the best times, Vet needs 15% of the time of Rust for a body in the largest program, and 76% for a changed struct.
+- `signature` and `struct` change something that nearly half of all parts use, so Clang builds 327 and 362 of 787 parts again. An earlier form of the program, where a quarter of the parts used it, needed 0.9 s.
 - The Rust program is one crate with one file for each module. Several crates could make Rust faster or slower. This is not measured.
-- The programs are generated: 18 templates for functions, with random choices, extra statements and numbers. A real program has fewer equal shapes.
+- The programs are generated: nine templates for functions, with random choices, extra statements and numbers. A real program has fewer equal shapes.
 - A quick program calculates more slowly. `vet run` needs 1.3 s for `fib` and 1.8 s for Mandelbrot from the first table with the sizes in the files, and `vet run --release` 0.6 s for each, with its build. For a long calculation, `--release` is faster in total.
