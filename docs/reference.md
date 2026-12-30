@@ -146,7 +146,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 ```
 
 - Only a `struct` or an `enum` has type parameters, never a function or an `error`. Each is only a name, and a field uses it.
-- A value gets its types from its position or its fields: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`. A pattern has none: `Reply.Found { value }`.
+- A value gets its types from its position, or else from its fields, from the first field to the last: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`, `Pair<Int, Bool> { first: 1, second: true }`. A pattern has none: `Reply.Found { value }`.
 - `Pair<Int, Text>` is owned (next section), `Pair<Int, Int>` is not.
 
 ## Text

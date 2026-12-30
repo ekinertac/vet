@@ -580,7 +580,7 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 
 ### Task B4: Generic functions
 
-**What B3 left for this task:** `Checker::type_params` holds the names of the parameters of the declaration that is read now, and `resolve` looks there first, so a signature needs only `read_type_params` without its C019 rule. `param_type(name, place)` gives the same type to equal names at equal places. Types with a parameter (`Checker::open`) stay in `Program::types` with the size 0, and `emit_c.rs` skips them. They are not owned, because in a declaration the types of the use decide. T counts as owned in the body of a function, so B4 must say so for the open types there.
+**What B3 left for this task:** `Checker::type_params` holds the names of the parameters of the declaration that is read now, and `resolve` looks there first, so a signature can use `read_type_params`. T1 asks for C019 in a function too: give it the types of the parameters in place of the fields, and change the words "field" in its message and its fix. `param_type(name, place)` gives the same type to equal names at equal places. Types with a parameter (`Checker::open`) stay in `Program::types` with the size 0, and `emit_c.rs` skips them. They are not owned, because in a declaration the types of the use decide. T counts as owned in the body of a function, so B4 must say so for the open types there.
 
 **Rules:** T1, T2, T4 to T8, O1 for `T`. **Files:** Create `programs/ok/generics.vet`. Modify `src/parser.rs`, `src/format.rs`, `src/typed.rs`, `src/types.rs`, `src/own.rs`, `src/verify.rs`, `src/cli.rs`, `src/emit_c.rs`. Test: `tests/lists.rs`, `tests/compile_errors.rs`, `tests/check.rs`.
 
