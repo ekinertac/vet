@@ -38,7 +38,7 @@ use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
 use vet::stack::on_big_stack;
-use vet::typed::{Func, Hold, Program, TyId, BOOL, INT, TEXT, UNIT};
+use vet::typed::{Func, Hold, Program, TyId, BOOL, FLOAT, INT, TEXT, UNIT};
 use vet::types::check_types;
 
 const HELPERS: &str = "\
@@ -2315,7 +2315,7 @@ const TEXTS: Group = Group {
         (INT, 1, 1, |w, depth| Some(w.match_value(INT, depth))),
         (INT, 2, 1, |w, depth| Some(w.operator(INT, &["+", "-"], depth))),
         (BOOL, 3, 0, |w, depth| Some(w.operator(INT, &["<", ">", "==", "!="], depth))),
-        (BOOL, 3, 0, |w, depth| Some(w.operator(TEXT, &["==", "!="], depth))),
+        (BOOL, 3, 0, |w, depth| Some(w.operator(TEXT, &["==", "!=", "<", ">="], depth))),
         (BOOL, 1, 1, |w, depth| Some(format!("!({})", w.give(BOOL, depth - 1)))),
         (BOOL, 3, 1, |w, depth| Some(w.and_or(depth))),
     ],
@@ -3447,7 +3447,9 @@ fn show_packs_and(read some: List<Pack>, n: Int) -> Int
 
 /// Functions for types with type parameters, after `LOOP_TOOLS`. A tray has at least two
 /// items. `trade_all` makes the copies of `traded` that the programs call. `traded` reads
-/// `next` after it changed `x`, and takes `other` on one way only.
+/// `next` after it changed `x`, and takes `other` on one way only. `raise_all` does the same
+/// for `raised`, which compares. Its copy for `Float` runs only there, because the programs
+/// have no variable with this type.
 const GENERIC_TOOLS: &str = "\
 struct Pair<A, B> {
   first: A,
@@ -3583,6 +3585,28 @@ fn trade_all(n: Int) -> Int {
   traded(edit duo, make_duo(1), make_duo(2), n);
   return number;
 }
+fn raised<T>(edit best: T, read next: T, take other: T) -> T
+  where T: Order
+{
+  if best < next {
+    best = copy(next);
+  }
+  if other >= best && other != next {
+    let was = take best;
+    best = take other;
+    return was;
+  }
+  return other;
+}
+fn raise_all(n: Int) -> Int {
+  var number = n % 100;
+  let least = raised(edit number, 7, 50 - number);
+  var word = to_text(n);
+  let first = raised(edit word, \"3\", to_text(least));
+  var half = to_float(number) * 0.5;
+  let low = raised(edit half, 2.5, to_float(len(first)));
+  return number + len(word) + to_int(half + low);
+}
 ";
 
 /// The start of each random program.
@@ -3675,7 +3699,8 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 60] = [
+const SHAPES: [&str; 61] = [
+    "a function with `where`",
     "a function with type parameters that gets an Int",
     "a function with type parameters that gets a plain struct",
     "a function with type parameters that gets an owned type",
@@ -3911,8 +3936,10 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         // `call_inside` prefers early functions. At the end, where the program has them, the
         // copies would be rare, and at the start they would be in most programs.
         let (copies, declared): (Vec<&Func>, Vec<&Func>) = tools.funcs.iter().partition(|f| !f.type_args.is_empty());
-        let types: BTreeSet<&[TyId]> = copies.iter().map(|f| f.type_args.as_slice()).collect();
-        assert_eq!(types, [&[INT][..], &[TEXT], &[BIG], &[DUO]].into());
+        let copies: Vec<&Func> = copies.into_iter().filter(|f| f.type_args != [FLOAT]).collect();
+        let types = |name: &str| copies.iter().filter(|f| f.name == name).map(|f| f.type_args.as_slice()).collect::<BTreeSet<&[TyId]>>();
+        assert_eq!(types("traded"), [&[INT][..], &[TEXT], &[BIG], &[DUO]].into());
+        assert_eq!(types("raised"), [&[INT][..], &[TEXT]].into());
         let (early, late) = declared.split_at(declared.len() / 2);
         early.iter().chain(&copies).chain(late).map(|f| sig(f)).collect()
     });
@@ -4214,6 +4241,9 @@ impl Writer {
                 BIG => "a function with type parameters that gets a plain struct",
                 _ => "a function with type parameters that gets an owned type",
             });
+        }
+        if sig.name == "raised" {
+            self.shapes.insert("a function with `where`");
         }
         let call = format!("{}({})", sig.name, args.join(", "));
         Some(if sig.fails { self.handled(call, ty, depth) } else { call })
