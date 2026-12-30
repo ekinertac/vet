@@ -126,6 +126,7 @@ fn read_number(read text: Text, edit at: Int) -> Int
   requires at >= 0 && at <= len(text)
   ensures at >= 0 && at <= len(text)
   ensures result >= 0 && result <= 1000000000
+  ensures at > old(at) || result == 0
   example read_number("a42-", edit 1) == 42
   example read_number("99999999999999999999", edit 0) == 1000000000
 {
@@ -152,6 +153,7 @@ fn add_item(edit selection: Selection, read item: Text)
   errors UsageError
   requires is_sorted(selection.ranges)
   ensures is_sorted(selection.ranges)
+  ensures selection.last >= old(selection.last)
 {
   var at = 0;
   let from_first = has_byte(item, 0, '-');

@@ -198,6 +198,7 @@ fn add_line(edit out: Text, read line: Text) {
 
 fn next(edit n: Int) -> Int
   requires n < 1000
+  ensures n == old(n) + 1
   example next(edit 4) == 5
 {
   n = n + 1;
@@ -219,7 +220,7 @@ pub fn main()
 - The caller keeps the changes also after an error.
 - After `let kept = take name;`, an `edit` parameter needs a new value before each `return`, `fail` and `?` (C017).
 - While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
-- A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
+- A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value, and `old(..)` gives a value from before the body, also of a `take` parameter: `len(items) == old(len(items)) + 1`, `old(copy(name))`. It is always calculated, so `&&` does not protect `old(items[0])`.
 
 ## Functions with type parameters
 
@@ -405,7 +406,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | Code | Meaning |
 | --- | --- |
 | C001 | Syntax |
-| C002 | Unknown name |
+| C002 | Unknown name, or `old` outside `ensures` |
 | C003 | Wrong type |
 | C004 | `match` or `catch` misses a case |
 | C005 | Error not declared |

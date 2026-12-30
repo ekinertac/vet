@@ -162,11 +162,11 @@ Plain values are calculated when their turn comes, so these are fine: `push(edit
 
 `len(x)` of a list or text is a path in C (`x.len`), so it always goes into a temporary. The headers of `interp.rs` and `emit_c.rs` must say this rule.
 
-**O11. Contracts.** `requires` and `ensures` cannot contain `edit` or `take` (C012, "a contract cannot change a value"). `copy(..)` is allowed. In `ensures`, an `edit` parameter has its new value. A `take` parameter is gone: C017. In stage A the fix is "write this check into `requires`". A clause with `result` cannot move there, so its fix is "declare `t` with `read`, or remove `t` from this `ensures`: a taken value cannot be compared with `result`". In stage B the fix is "use `old(..)`".
+**O11. Contracts.** `requires` and `ensures` cannot contain `edit` or `take` (C012, "a contract cannot change a value"). `copy(..)` is allowed. In `ensures`, an `edit` parameter has its new value. A `take` parameter is gone: C017. The fix is the text to write instead of what the report points at: "write `old(len(t))`", "write `old(copy(t))`", or "write `old(u.age)`" for a plain field.
 
 (B) `old(e)`:
 
-- It is allowed only in `ensures`, else C002 "`old` is only known in `ensures`". `e` is calculated once, after all `requires` and before the body, also if a `&&` skips the place where it stands. It cannot use `result`, a name from a pattern of the clause, or another `old`. A bug inside it, such as R003, has the extra line "`old(..)` is always calculated, also when `&&` skips it", and the fix "make `e` safe for each input, or add a `requires`".
+- It is allowed only in `ensures`, else C002 "`old` is only known in `ensures`". `e` is calculated once, after all `requires` and before the body, also if a `&&` skips the place where it stands. It cannot use `result`, a name from a pattern of the clause, or another `old`. A bug inside it, such as R003, belongs to the function of the clause. Its fix is "make `e` safe for each input, or add a `requires`: `old(..)` is always calculated, also when `&&` or `||` skips it". This is one line of `vet check`, because a native report has no line that explains. Several values are calculated in the order of the text. `old(n)` for a value that cannot change is allowed.
 - `old` gives its value, so an owned path needs a visible copy: `old(copy(items))`. Usually a number is enough: `ensures len(items) == old(len(items)) + 1`. The reason: contracts of `pub` functions stay in native programs, and a hidden copy of a long list on each call would be slow.
 - The values are freed after the last `ensures`, and also at each `fail` and `?`, where no `ensures` runs. Native code of a private function has no `ensures`, so it has no olds. The emitter leaves out the frees of these locals too.
 
@@ -340,7 +340,7 @@ Each program of the review and each program that I found was tested against the 
 | F4 | `return take x;` | C021, "remove `take`" | O2 | A2 |
 | F5 | `s.out = add(take s.out)?;` with `edit s` | C017, "pass `edit s.out`". With a local `s` it is Same | O4 | A5 |
 | F6 | `count(board)` for `read items: List<Int>` | C003, "write `board[0..len(board)]`" | O9 | A9 |
-| F7 | `ensures len(xs) == 0 \|\| result == old(xs[0])` with an empty `xs` | R003 with the extra line | O11 | B7 |
+| F7 | `ensures len(xs) == 0 \|\| result == old(xs[0])` with an empty `xs` | R003, and the fix says that `old(..)` is always calculated | O11 | B7 |
 | F8 | `for w in take words` | C021, "remove `take`" | O7 | A9 |
 | N1 | `fn f(edit board: [Int; 3]) errors E { board = [1, next()?, 3]; }` that fails, then `print(board[0])` in the `catch` of the caller | Same: `board` did not change | O5 | A5 |
 | N2 | `for p in players { return p.score; }` with a local `players` | Same: the score is read before `players` is freed | S3 | A9 |
@@ -617,9 +617,9 @@ The order of a part: `from`, then `to`, then the range check (R003), then both c
 
 **Interfaces, produces:** `TExprKind::Old(LocalId)` and `Func::olds: Vec<Old>` with `Old { expr: ExprId, local: LocalId, ensures: u32 }`. The name of the local is its source text, so a report shows `old(len(items)) = 3`.
 
-- [ ] **Step 1:** Write failing tests: `old_outside_ensures` (C002), `old_of_an_owned_path_needs_copy` (C016), `old_cannot_use_result_or_a_pattern_name` (C002), `take_parameter_in_ensures_names_old` (C017), `old_values_in_ensures` (both engines, plain and owned), `old_is_shown_in_the_report`, and the rows H9a, H9b and F7.
-- [ ] **Step 2:** Run them. Expected: fail. Implement. The own pass adds the locals of `olds` to the frees at `fail`, at `?` and after the last `ensures`. The emitter knows if a function has its `ensures` in native code, and leaves out both the calculation and the frees if not.
-- [ ] **Step 3:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
+- [x] **Step 1:** Write failing tests: `old_outside_ensures` (C002), `old_of_an_owned_path_needs_copy` (C016), `old_cannot_use_result_or_a_pattern_name` (C002), `take_parameter_in_ensures_names_old` (C017), `old_values_in_ensures` (both engines, plain and owned), `old_is_shown_in_the_report`, and the rows H9a, H9b and F7.
+- [x] **Step 2:** Run them. Expected: fail. Implement. The own pass adds the locals of `olds` to the frees at `fail` and at `?`. The emitter frees them after the last `ensures`, where the tree has no statement. It knows if a clause is in native code, and leaves out both the calculation and the frees if not.
+- [x] **Step 3:** Run `cargo test`, and the tests with the sanitizers. Expected: pass. Commit.
 
 ### Task B8: Speed
 

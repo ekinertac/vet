@@ -32,6 +32,7 @@ fn note(edit log: Text, read word: Text, n: Int)
 // The log keeps the word of a call that fails.
 fn add(edit q: Queue, n: Int)
   errors QueueError
+  ensures q.size == old(q.size) + 1 && q.items[old(q.size)] == n
 {
   note(edit q.log, "add", n);
   if q.size < 0 || q.size >= len(q.items) {
@@ -43,6 +44,7 @@ fn add(edit q: Queue, n: Int)
 
 fn next(edit q: Queue) -> Int
   errors QueueError
+  ensures result == old(q.items[0]) && q.size == old(q.size) - 1
 {
   if q.size <= 0 || q.size > len(q.items) {
     fail QueueError.Empty;
@@ -61,7 +63,9 @@ fn join_two(edit q: Queue)
   add(edit q, next(edit q)? + next(edit q)?)?;
 }
 
-fn trade(edit a: Int, edit b: Int) {
+fn trade(edit a: Int, edit b: Int)
+  ensures a == old(b) && b == old(a)
+{
   let kept = a;
   a = b;
   b = kept;
@@ -116,7 +120,9 @@ fn brighter(edit light: Light) -> Bool {
   return true;
 }
 
-fn renamed(edit name: Text, flag: Bool) -> Text {
+fn renamed(edit name: Text, flag: Bool) -> Text
+  ensures result == old(copy(name))
+{
   let before = copy(name);
   if flag {
     name = "new";

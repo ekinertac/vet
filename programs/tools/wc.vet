@@ -85,7 +85,9 @@ fn choose(read args: List<Text>) -> Choice
 }
 
 // Adds the number in a column of 8 characters, with at least one space in front.
-fn add_column(edit line: Text, number: Int) {
+fn add_column(edit line: Text, number: Int)
+  ensures len(line) >= old(len(line)) + 8
+{
   let digits = to_text(number);
   for i in len(digits)..8 {
     append(edit line, " ");

@@ -42,6 +42,12 @@ fn pop_one(edit stack: List<Int>) -> Int
 // The two calls of `pop_one` are over before `push` gets the stack.
 fn run_step(edit stack: List<Int>, step: Step)
   errors MachineError
+  ensures len(stack) - old(len(stack))
+    == match step {
+      Step.Number => 1,
+      Step.Add => -1,
+      Step.Swap => 0,
+    }
 {
   match step {
     Step.Number { value } => {
@@ -77,6 +83,7 @@ fn is_tree(read tree: Tree) -> Bool {
 pub fn add_node(edit tree: Tree, parent: Int, take label: Text) -> Int
   requires parent >= 0 && parent < len(tree.nodes)
   ensures result == len(tree.nodes) - 1 && is_tree(tree)
+  ensures result == old(len(tree.nodes))
 {
   push(edit tree.nodes, Node { label: take label, children: list [] });
   let new = len(tree.nodes) - 1;

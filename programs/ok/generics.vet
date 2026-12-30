@@ -43,7 +43,9 @@ fn turned<A, B>(take p: Pair<A, B>) -> Pair<B, A> {
   return Pair { first: take p.second, second: take p.first };
 }
 
-fn join<T>(edit queue: Queue<T>, take item: T) {
+fn join<T>(edit queue: Queue<T>, take item: T)
+  ensures len(queue.waiting) == old(len(queue.waiting)) + 1
+{
   push(edit queue.waiting, take item);
 }
 
