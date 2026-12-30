@@ -40,14 +40,14 @@ Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`
 | Program | Ratio | |
 | --- | --- | --- |
 | fib | 0.97 | equal within the noise |
-| sieve | 1.05 | |
+| sieve | 1.03 | 1.32 before the program changed to a list part, as in Rust |
 | nbody | 0.95 | |
 | mandelbrot | 0.99 | |
 | sort | 0.97 | the same instructions in the inner loop |
-| words | 0.90 | 1.02 with another form of the search in Rust |
-| lexer | 1.13 | |
+| words | 0.99 | equal |
+| lexer | 1.18 | 1.24 without the work of the system, close to the target |
 
-Rust is faster in the sieve and in the lexer, where Vet has more checks. The method, the reasons and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
+Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve, it has one more instruction for each element. The method, the reasons and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
 
 **Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A second benchmark tests functions with hidden inputs. Its first step, only in Rust and Python, found no bug in 30 sessions, so it could not show a difference either. See [docs/benchmark.md](docs/benchmark.md). A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
 
