@@ -649,7 +649,7 @@ fn contract_reports_match() {
 fn contract_on_main() {
     let dir = folder("main-contract");
     std::fs::write(dir.join("t.vet"), "pub fn main()\n  requires 1 > 2\n{\n}\n").expect("writable");
-    for args in RUNS {
+    for args in BUILDS {
         let got = vet(&dir, args);
         assert_eq!(text(&got.stderr), "error R012: contract broken: 1 > 2\n  at        t.main, line 1: main\n  blame     caller\n");
         assert_eq!(got.status.code(), Some(101));
@@ -774,7 +774,7 @@ fn stack_report(name: &str, code: &str) -> Option<String> {
     }
     let dir = folder(name);
     std::fs::write(dir.join("t.vet"), code).expect("writable");
-    let [quick, release] = RUNS.map(|args| {
+    let [quick, release] = BUILDS.map(|args| {
         let got = vet(&dir, args);
         assert_eq!((text(&got.stdout).as_str(), got.status.code()), ("before\n", Some(101)), "{args:?} {}", text(&got.stderr));
         text(&got.stderr)

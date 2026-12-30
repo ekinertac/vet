@@ -2251,7 +2251,7 @@ fn a_bug_in_a_copy_has_the_plain_name() {
     let dir = folder("generic-deep");
     std::fs::write(dir.join("t.vet"), format!("fn deep<T>(read x: T, n: Int) -> Int {{\n  return deep(x, n + 1) + 1;\n}}\n{}", main_with("  print(deep(\"a\", 1));"))).expect("writable");
     if !sanitized() {
-        for args in RUNS {
+        for args in BUILDS {
             let (_, err, code) = end(&vet(&dir, args));
             assert!(code == 101 && err.starts_with("error R006") && err.contains("  at        t.deep, line 2"), "{err}");
         }

@@ -16,7 +16,9 @@
 //   stack is larger, because code without optimization needs more of it.
 // - The key of a part has everything that Clang sees or that changes what it does: the
 //   version of Vet, Clang with its path, its version and the time of its file, the flags, the
-//   variables in `VARIABLES`, and the text. The text of the runtime is a part too.
+//   variables in `VARIABLES`, and the text. The text of the runtime is a part too. If `clang` is
+//   a script, the Clang that it names in `--version` is in the key too. A script that chooses
+//   another one in some other way is not noticed.
 // - `VET_CFLAGS` works as for `native.rs`.
 
 use crate::cache::{key, Cache};

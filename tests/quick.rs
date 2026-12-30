@@ -21,7 +21,8 @@ use vet::cache::{key, Cache};
 use vet::emit_c::emit_c;
 use vet::inputs::Rng;
 use vet::lexer::Source;
-use vet::quick::object_key;
+use vet::parts::runtime_part;
+use vet::quick::{clang_state, object_key};
 
 // ---------------------------------------------------------------- helpers
 
@@ -47,7 +48,7 @@ impl Folder {
     }
 
     fn cache(&self) -> PathBuf {
-        self.dir.join("cache")
+        self.dir.join("cache/vet-cache")
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -80,9 +81,20 @@ impl Folder {
     /// The finished parts and the version of Clang.
     fn entries(&self) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = std::fs::read_dir(self.cache()).into_iter().flatten().map(|e| e.expect("readable").path()).collect();
-        all.retain(|p| p.file_name().is_some_and(|n| n.len() == 32));
+        all.retain(|p| p.extension().is_some_and(|e| e == "vet-part"));
         all.sort();
         all
+    }
+
+    fn set_mode(&self, mode: u32) {
+        std::fs::set_permissions(self.cache(), std::fs::Permissions::from_mode(mode)).expect("it is ours");
+    }
+}
+
+/// A test that fails must not leave a folder that nobody can delete.
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.cache(), std::fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -265,10 +277,58 @@ fn another_clang_or_flag_builds_everything() {
     let clang = std::fs::File::options().append(true).open(f.dir.join("bin/clang")).expect("a file");
     clang.set_modified(SystemTime::now() - Duration::from_secs(1000)).expect("it is ours");
     assert_eq!(f.run(&chain()), (want.clone(), all));
+    // The script stays, and the Clang that it says it starts is another one.
+    let real = f.dir.join("real");
+    std::fs::create_dir(&real).expect("a folder");
+    std::fs::write(real.join("clang"), "one").expect("writable");
+    f.write_clang(&format!("if [ \"$1\" = --version ]; then echo 'InstalledDir: {}'; exit; fi", real.display()));
+    assert_eq!(f.run(&chain()), (want.clone(), all));
+    assert_eq!(f.run(&chain()), (want.clone(), 0));
+    std::fs::write(real.join("clang"), "another").expect("writable");
+    assert_eq!(f.run(&chain()), (want.clone(), parts));
+    make_older(&real.join("clang"), 1000);
+    assert_eq!(f.run(&chain()), (want.clone(), parts));
     // At another path, with the same size and time.
     std::fs::rename(f.dir.join("bin"), f.dir.join("bin2")).expect("it is ours");
     let path = format!("{}:/usr/bin:/bin", f.dir.join("bin2").display());
     assert_eq!(f.run_with(&chain(), |c| { c.env("PATH", path); }), (want, all));
+}
+
+/// `xcode-select` changes only a link, and `/usr/bin/clang` stays the same file.
+#[test]
+fn the_choice_of_xcode_select_is_in_the_key() {
+    let dir = folder("choice");
+    let link = dir.join("link");
+    let state = || clang_state(Path::new("/usr/bin/clang"), &link);
+    let mut seen = vec![state()];
+    for to in ["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"] {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(to, &link).expect("a link");
+        seen.push(state());
+        assert_eq!(state(), seen[seen.len() - 1]);
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 3);
+}
+
+/// With one of these, Clang would write code for a phone. They change nothing in any build.
+#[test]
+fn a_variable_for_another_system_changes_nothing() {
+    let f = Folder::new("systems");
+    let (want, _) = f.run(&chain());
+    for name in ["IPHONEOS", "TVOS", "WATCHOS", "XROS", "DRIVERKIT", "BRIDGEOS"] {
+        let set = |c: &mut Command| { c.env(format!("{name}_DEPLOYMENT_TARGET"), "12.0"); };
+        assert_eq!(f.run_with(&chain(), set), (want.clone(), 0), "{name}");
+    }
+    let set = |c: &mut Command| { c.env("IPHONEOS_DEPLOYMENT_TARGET", "12.0").env("XROS_DEPLOYMENT_TARGET", "1.0"); };
+    assert_eq!(f.run_with(&chain(), |c| { set(c); c.env("VET_CACHE", ""); }).0, want);
+    for args in [&["build", "t.vet"][..], &["build", "--quick", "t.vet"]] {
+        let _core = Core::take();
+        let mut c = f.command(args);
+        set(&mut c);
+        assert_eq!(end(&c.output().expect("vet runs")), printed(""), "{args:?}");
+        assert_eq!(end(&Command::new(f.dir.join("t")).output().expect("it starts")), want, "{args:?}");
+    }
 }
 
 // ---------------------------------------------------------------- a cache that does not work
@@ -310,9 +370,8 @@ fn damaged_entries_are_built_again() {
 fn a_folder_that_cannot_be_used() {
     let f = Folder::new("folder");
     let (want, all) = f.run(&chain());
-    let mode = |mode: u32| std::fs::set_permissions(f.cache(), std::fs::Permissions::from_mode(mode)).expect("it is ours");
     // Nobody can write: what is there still helps.
-    mode(0o500);
+    f.set_mode(0o500);
     assert_eq!(f.run(&chain()), (want.clone(), 0));
     let changed = chain().replace("let step = 7;", "let step = 107;");
     for _ in 0..2 {
@@ -320,15 +379,37 @@ fn a_folder_that_cannot_be_used() {
     }
     // Others can write, so somebody could have put code there. It is not even read.
     for open in [0o777, 0o770, 0o702] {
-        mode(open);
+        f.set_mode(open);
         assert_eq!(f.run(&chain()), (want.clone(), all), "{open:o}");
     }
-    mode(0o700);
+    f.set_mode(0o700);
     assert_eq!(f.run(&chain()), (want.clone(), 0));
+    // The same for the folder above it: there, others could put another one in its place.
+    let above = |mode: u32| std::fs::set_permissions(f.dir.join("cache"), std::fs::Permissions::from_mode(mode)).expect("it is ours");
+    above(0o777);
+    assert_eq!(f.run(&chain()), (want.clone(), all));
+    // As `/tmp`: only the owner can replace a folder in it.
+    above(0o1777);
+    assert_eq!(f.run(&chain()), (want.clone(), 0));
+    above(0o755);
+    // Access lists do not show in the mode. The one that forbids is on each home folder.
+    if cfg!(target_os = "macos") {
+        let list = |change: &str, folder: &Path| assert!(Command::new("/bin/chmod").arg(change).args(if change == "-N" { &[][..] } else { &["everyone deny delete"] }).arg(folder).status().expect("chmod runs").success());
+        list("+a", &f.cache());
+        assert_eq!(f.run(&chain()), (want.clone(), 0));
+        list("-N", &f.cache());
+        for folder in [f.cache(), f.dir.join("cache")] {
+            assert!(Command::new("/bin/chmod").args(["+a", "everyone allow add_file,delete_child"]).arg(&folder).status().expect("chmod runs").success());
+            assert_eq!(f.run(&chain()), (want.clone(), all), "{folder:?}");
+            list("-N", &folder);
+        }
+        assert_eq!(f.run(&chain()), (want.clone(), 0));
+    }
     // Through a link, a file in its place, no permission above it, and no cache at all.
-    std::os::unix::fs::symlink(f.cache(), f.dir.join("link")).expect("a link");
+    std::fs::create_dir(f.dir.join("linked")).expect("a folder");
+    std::os::unix::fs::symlink(f.cache(), f.dir.join("linked/vet-cache")).expect("a link");
     std::fs::write(f.dir.join("file"), "x").expect("writable");
-    for other in ["link", "file", "file/below", ""] {
+    for other in ["linked", "file", "file/below", ""] {
         let other = if other.is_empty() { PathBuf::new() } else { f.dir.join(other) };
         for _ in 0..2 {
             assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE", &other); }), (want.clone(), all), "{other:?}");
@@ -337,7 +418,11 @@ fn a_folder_that_cannot_be_used() {
     // A folder that is not there yet is made for the user alone.
     let new = f.dir.join("a/b/c");
     assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE", &new); }), (want.clone(), all));
-    assert_eq!(new.metadata().expect("it is there").permissions().mode() & 0o777, 0o700);
+    let mode = |path: &Path| path.metadata().expect("it is there").permissions().mode() & 0o777;
+    assert_eq!(mode(&new.join("vet-cache")), 0o700);
+    for file in std::fs::read_dir(new.join("vet-cache")).expect("readable") {
+        assert_eq!(mode(&file.expect("readable").path()), 0o600);
+    }
     // Without HOME there is no place, and nothing breaks.
     assert_eq!(f.run_with(&chain(), |c| { c.env_remove("VET_CACHE").env_remove("HOME"); }), (want, all));
 }
@@ -348,8 +433,9 @@ fn the_default_folder() {
     let f = Folder::new("home");
     let home = f.dir.join("home");
     let (_, all) = f.run_with(&chain(), |c| { c.env_remove("VET_CACHE").env_remove("XDG_CACHE_HOME").env("HOME", &home); });
-    let place = home.join(if cfg!(target_os = "macos") { "Library/Caches/vet" } else { ".cache/vet" });
-    assert_eq!(std::fs::read_dir(place).expect("it is there").filter(|e| e.as_ref().is_ok_and(|e| e.file_name().len() == 32)).count(), all);
+    let place = home.join(if cfg!(target_os = "macos") { "Library/Caches/vet-cache" } else { ".cache/vet-cache" });
+    // Also the file with the total.
+    assert_eq!(std::fs::read_dir(place).expect("it is there").count(), all + 1);
 }
 
 #[test]
@@ -365,8 +451,9 @@ fn many_at_the_same_time() {
         assert_eq!(got, printed(&format!("{}\n", CHAIN + if i % 2 == 0 { 0 } else { 100 })), "{i}");
     }
     assert_eq!(f.run(&chain()).1, 0);
-    let left: Vec<_> = std::fs::read_dir(f.cache()).expect("readable").map(|e| e.expect("readable").file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
-    assert!(left.is_empty(), "{left:?}");
+    // Only the entries and the total, which is right although all of them wrote it.
+    assert_eq!(std::fs::read_dir(f.cache()).expect("readable").count(), f.entries().len() + 1);
+    assert!(total(&f.cache()) >= size(&f.cache()));
 }
 
 /// A kill during the build. Nothing half done is used, and the program is right after it.
@@ -400,19 +487,100 @@ fn a_clang_that_fails() {
 
 // ---------------------------------------------------------------- the size of the cache
 
+/// The blocks of the disk that all entries use.
 fn size(folder: &Path) -> u64 {
-    std::fs::read_dir(folder).expect("readable").map(|e| e.expect("readable").metadata().expect("readable").len()).sum()
+    let files = std::fs::read_dir(folder).expect("readable").map(|e| e.expect("readable"));
+    files.filter(|e| e.file_name().to_string_lossy().ends_with(".vet-part")).map(|e| e.metadata().expect("readable").len().next_multiple_of(4096)).sum()
+}
+
+/// What the cache believes.
+fn total(folder: &Path) -> u64 {
+    let text = std::fs::read_to_string(folder.join("total.vet-cache")).expect("readable");
+    text.split_once(' ').expect("two numbers").0.parse().expect("a number")
+}
+
+fn make_older(file: &Path, seconds: u64) {
+    std::fs::File::open(file).expect("it is there").set_modified(SystemTime::now() - Duration::from_secs(seconds)).expect("it is ours");
+}
+
+/// `VET_CACHE` can name a folder with files of the user, with names that look like ours. They
+/// stay as they are, also when everything must be cleaned.
+#[test]
+fn files_of_the_user_stay() {
+    let f = Folder::new("user-files");
+    let hash = "0123456789abcdef0123456789abcdef";
+    let names = ["draft.tmp", "cleaned", hash, "1-1.tmp", "a-1.vet-tmp", "1-.vet-tmp", "x.vet-part", "0123456789ABCDEF0123456789abcdef.vet-part", "total"];
+    std::fs::create_dir_all(f.cache()).expect("a folder");
+    f.set_mode(0o700);
+    let above = f.dir.join("cache");
+    // In the folder above, not even our exact names are ours.
+    let ours = [format!("{hash}.vet-part"), "1-1.vet-tmp".to_string(), "total.vet-cache".to_string()];
+    let inside = names.iter().map(|n| f.cache().join(n));
+    let files: Vec<PathBuf> = inside.chain(names.iter().map(|n| above.join(n))).chain(ours.iter().map(|n| above.join(n))).collect();
+    for file in &files {
+        std::fs::write(file, "of the user").expect("writable");
+        make_older(file, 1_000_000);
+    }
+    // A folder and a link with our names are not ours either.
+    std::fs::create_dir(f.cache().join(format!("{}.vet-part", hash.replace('0', "f")))).expect("a folder");
+    std::os::unix::fs::symlink(&files[0], f.cache().join("7-7.vet-tmp")).expect("a link");
+    for megabytes in ["0", "200"] {
+        let (got, _) = f.run_with(&chain(), |c| { c.env("VET_CACHE_MB", megabytes); });
+        assert_eq!(got, printed(&format!("{CHAIN}\n")));
+        for file in &files {
+            assert_eq!(std::fs::read_to_string(file).expect("it is there"), "of the user", "{file:?}");
+        }
+        assert!(f.cache().join("7-7.vet-tmp").is_symlink());
+    }
+}
+
+/// Also when each run adds only a little.
+#[test]
+fn the_limit_holds_after_each_run() {
+    let dir = folder("limit-each").join("cache");
+    let inside = dir.join("vet-cache");
+    let limit = 1_000_000;
+    let mut most = 0;
+    for i in 0..400usize {
+        let cache = Cache::at(Some(dir.clone()), limit);
+        cache.put(&key(&[&i.to_le_bytes()]), &vec![1; 500 + i % 7 * 3000]);
+        cache.clean();
+        let now = size(&inside);
+        assert!(now <= limit, "{now} after run {i}");
+        assert_eq!(total(&inside), now);
+        most = most.max(now);
+    }
+    assert!(most > limit / 10 * 9, "it removed too much: {most}");
+    // A number that is wrong, damaged or old, and files that nobody counted.
+    let more = |i: usize| {
+        for j in 0..100usize {
+            std::fs::write(inside.join(format!("{}.vet-part", key(&[&i.to_le_bytes(), &j.to_le_bytes()]))), vec![0; 20_000]).expect("writable");
+        }
+    };
+    for (i, text) in ["", "x y", "5", "99999999999 99999999999", "18446744073709551615 0", "0 5"].into_iter().enumerate() {
+        more(i);
+        std::fs::write(inside.join("total.vet-cache"), text).expect("writable");
+        let cache = Cache::at(Some(dir.clone()), limit);
+        cache.put(&key(&[b"new", text.as_bytes()]), &[1; 500]);
+        cache.clean();
+        assert!(size(&inside) <= limit && total(&inside) == size(&inside), "{text:?}");
+    }
+    // One run that adds much and is killed before its end has counted nearly all of it.
+    let cache = Cache::at(Some(dir.clone()), limit);
+    for i in 0..200usize {
+        cache.put(&key(&[b"kill", &i.to_le_bytes()]), &[1; 20_000]);
+    }
+    assert!(size(&inside) <= limit / 10 * 11, "{}", size(&inside));
 }
 
 #[test]
 fn old_entries_go_away() {
-    let dir = folder("limit").join("cache");
-    let open = || Cache::at(Some(dir.clone()), 100_000);
+    let above = folder("limit").join("cache");
+    let dir = above.join("vet-cache");
+    // Each entry has 10,016 bytes and needs 12,288.
+    let open = || Cache::at(Some(above.clone()), 120_000);
     let name = |i: usize| key(&[&i.to_le_bytes()]);
-    let old = |i: usize, seconds: u64| {
-        let file = std::fs::File::open(dir.join(name(i))).expect("an entry");
-        file.set_modified(SystemTime::now() - Duration::from_secs(seconds)).expect("it is ours");
-    };
+    let old = |i: usize, seconds: u64| make_older(&dir.join(format!("{}.vet-part", name(i))), seconds);
     for i in 0..9 {
         open().put(&name(i), &[i as u8; 10_000]);
         old(i, 1_000_000 - i as u64 * 1000);
@@ -424,19 +592,15 @@ fn old_entries_go_away() {
         old(i, 1_000_000 - i as u64 * 1000);
     }
     assert_eq!(open().get(&name(0)), Some(vec![0; 10_000]));
-    let cache = open();
-    for i in 9..12 {
-        cache.put(&name(i), &[i as u8; 10_000]);
-    }
-    std::fs::write(dir.join("1-1.tmp"), "young").expect("writable");
-    std::fs::write(dir.join("1-2.tmp"), "old").expect("writable");
-    std::fs::File::open(dir.join("1-2.tmp")).expect("it is there").set_modified(SystemTime::now() - Duration::from_secs(7200)).expect("it is ours");
-    std::fs::write(dir.join("notes.txt"), "of the user").expect("writable");
-    cache.clean();
-    let left: Vec<usize> = (0..12).filter(|i| dir.join(name(*i)).exists()).collect();
-    assert_eq!(left, [0, 6, 7, 8, 9, 10, 11]);
-    assert!(size(&dir) <= 75_000, "{}", size(&dir));
-    assert!(dir.join("1-1.tmp").exists() && !dir.join("1-2.tmp").exists() && dir.join("notes.txt").exists());
+    std::fs::write(dir.join("1-1.vet-tmp"), "young").expect("writable");
+    std::fs::write(dir.join("1-2.vet-tmp"), "old").expect("writable");
+    make_older(&dir.join("1-2.vet-tmp"), 7200);
+    open().put(&name(9), &[9; 10_000]);
+    open().clean();
+    let left: Vec<usize> = (0..10).filter(|i| dir.join(format!("{}.vet-part", name(*i))).exists()).collect();
+    // Three quarters of the limit.
+    assert_eq!(left, [0, 4, 5, 6, 7, 8, 9]);
+    assert!(dir.join("1-1.vet-tmp").exists() && !dir.join("1-2.vet-tmp").exists());
 }
 
 /// The same through `vet run`, with a limit that one program goes over.
@@ -557,9 +721,20 @@ fn ten_thousand_calls_fit_without_optimization() {
     let dir = folder("deep-large");
     let code = changed(500) + &down(", a: [Int; 500]", &arrays, "n - 1, a") + &main_with("  print(down(9997, [1; 500]));");
     std::fs::write(dir.join("t.vet"), code).expect("writable");
-    let [quick, release] = RUNS.map(|args| end(&vet(&dir, args)));
+    let [quick, release] = BUILDS.map(|args| end(&vet(&dir, args)));
     assert_eq!(quick, release);
     assert_eq!((quick.1.as_str(), quick.2), ("", 0));
+}
+
+/// The tests here reach these sizes only in some functions. With a smaller stack, others would get
+/// R006 too early. With a smaller guard, a call could jump over it and write somewhere else.
+#[test]
+fn the_sizes_of_the_stack_and_the_guard() {
+    let runtime = runtime_part();
+    for line in ["#define VET_STACK ((size_t)2 << 30)", "#define VET_GUARD ((size_t)1 << 28)"] {
+        assert_eq!(runtime.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+    assert_eq!(runtime.matches("#define VET_STACK ").count(), 1);
 }
 
 /// A frame that is larger than the guard below the stack: the report comes, and no crash.
@@ -579,7 +754,7 @@ fn a_frame_larger_than_the_guard() {
     let code = format!("fn down(n: Int) -> Int {{\n{body}  return r;\n}}\n{}", main_with("  print(\"before\");\n  print(down(0));"));
     let dir = folder("huge-frame");
     std::fs::write(dir.join("t.vet"), code).expect("writable");
-    for args in RUNS {
+    for args in BUILDS {
         let (out, err, code) = end(&vet(&dir, args));
         assert_eq!((out.as_str(), code), ("before\n", 101), "{args:?} {err}");
         assert!(err.starts_with("error R006: calls are nested too deeply: the stack is full\n  at        t.down, line 602"), "{err}");

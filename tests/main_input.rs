@@ -80,7 +80,7 @@ fn run_passes_all_arguments_on() {
     let dir = folder("run");
     std::fs::write(dir.join("t.vet"), SHOW).expect("writable");
     let args = ["-l", "--help", "-h", "--", "--json", "--release", "t.vet"];
-    for run in RUNS {
+    for run in BUILDS {
         let got = feed(&mut vet_command(&dir, &[run, &args[..]].concat()), b"in");
         assert_eq!(end(&got), (format!("{}\n2\nin\n", args.join("\n")), String::new(), 7));
         // The program reports a wrong argument, and not `vet`.

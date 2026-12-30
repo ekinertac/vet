@@ -69,9 +69,10 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
   --emit-c        write C text and no program (default OUT ends in .c)
   fmt             rewrite each FILE in the one canonical layout
   --check         change nothing; exit 1 if a file would change
-finished parts are in ~/Library/Caches/vet (on Linux ~/.cache/vet), which you
-can delete at any time; VET_CACHE names another folder, or none if it is empty;
-VET_CACHE_MB is the limit in megabytes (default 200)";
+finished parts are in ~/Library/Caches/vet-cache (on Linux ~/.cache/vet-cache),
+which you can delete at any time; VET_CACHE names another folder in the place of
+~/Library/Caches, or no cache if it is empty; VET_CACHE_MB is the limit in
+megabytes (default 200)";
 
 /// Formatted text of `src`, or the text of the errors that stopped it. An error
 /// is either a syntax error in `src` or a formatter result that failed its own
