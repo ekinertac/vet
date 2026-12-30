@@ -1,5 +1,5 @@
-// Functions that work for each type: values that move, lists, a table of keys, and one
-// function that calls another.
+// Functions that work for each type: values that move, lists, one function that calls
+// another, and `where` for a search, the largest value and a sort.
 
 struct Pair<A, B> {
   first: A,
@@ -68,6 +68,66 @@ fn serve_all<T>(edit queue: Queue<T>) -> List<T> {
   return out;
 }
 
+fn largest<T>(read items: List<T>) -> Option<T>
+  where T: Order
+  example largest(list [3, 9, 4]) == (Option.Some { value: 9 })
+  example largest(list<Text> []) == Option.None
+{
+  if len(items) == 0 {
+    return Option.None;
+  }
+  var best = 0;
+  for i in 1..len(items) {
+    if items[i] > items[best] {
+      best = i;
+    }
+  }
+  return Option.Some { value: copy(items[best]) };
+}
+
+// The first place of a value, or -1.
+fn index_of<T>(read items: List<T>, read wanted: T) -> Int
+  where T: Equal
+  example index_of(list ["a", "b", "b"], "b") == 1
+  example index_of(list [true], false) == -1
+{
+  for i in 0..len(items) {
+    if items[i] == wanted {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn is_sorted<T>(read items: List<T>) -> Bool
+  where T: Order
+{
+  for i in 1..len(items) {
+    if items[i] < items[i - 1] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// By insertion: each value goes behind the ones that are not larger.
+pub fn sorted<T>(read items: List<T>) -> List<T>
+  where T: Order
+  ensures is_sorted(result) && len(result) == len(items)
+  example sorted(list [3, 1, 2]) == list [1, 2, 3]
+  example sorted(list ["b", "", "ab", "a"]) == list ["", "a", "ab", "b"]
+{
+  var out = list<T> [];
+  for item in items {
+    var place = len(out);
+    while place > 0 && item < out[place - 1] {
+      place = place - 1;
+    }
+    insert(edit out, place, copy(item));
+  }
+  return out;
+}
+
 fn show_all(read items: List<Text>)
   effects Console
 {
@@ -110,4 +170,11 @@ pub fn main()
     Option.None => {}
   }
   print(len(numbers.waiting));
+
+  let words = list ["pear", "fig", "élan", "apple"];
+  show_all(sorted(words));
+  print(sorted(list [2.5, -1.0])[0]);
+  print(index_of(words, "fig"));
+  print(index_of(list [[1, 2], [3, 4]], [3, 4]));
+  print(largest(words) == Option.Some { value: "élan" });
 }
