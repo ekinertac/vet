@@ -81,6 +81,8 @@ fn counts(read sales: List<Int>, most: Int) -> List<Int>
 
 pub fn main()
   effects Console
+  example main()
+    prints "66\n49\nSouth\nNorth\none.two.three.four.\ntwo.three.\nthree\n4,8,7,15,16,23,42,\nfour.one.three.two.\n2\n"
 {
   let week = [4, 8, 15, 16, 23, 42, 7];
   print(total(week[0..5]));

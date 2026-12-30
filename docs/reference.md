@@ -178,13 +178,11 @@ pub fn main()
 - An owned parameter needs `read`, `take` or `edit` (next section). `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
 - `let` and `=` also need `take name`, or `copy(name)` to keep the variable. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value, also in the next round of a loop.
-- A `read` parameter cannot be given away. Return `copy(name)`.
-- `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop.
 - `t[from..to]` is a **part**: its bytes or elements `from` to `to - 1`, not copied. A part of an array is a list: `board[0..len(board)]`. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for x in items { .. }` goes over a list, an array, a part, or the characters of a text. `items` cannot change in the loop (C018), and an owned `x` only looks. To change elements, use `for i in 0..len(items)`. A character has 1 to 4 bytes: for byte positions, use `byte_at(t, i)`.
 - After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
-- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`, `list [""; n]`): use `push` in a loop. Instead of `t[i]` and `+`, use `byte_at` and `append`.
+- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`, `list [""; n]`): write each element, or `push` to a list in a loop. Instead of `t[i]` and `+`, use `byte_at` and `append`.
 
 ## Changing a value of the caller
 
@@ -287,13 +285,11 @@ fn sorted<T>(read items: List<T>) -> List<T>
 
 ## Expressions
 
-From weak to strong: `||`, `&&`, comparisons, `+ -`, `* / %`, unary `- !`, then calls, `[i]`, `.field`, `?` and `catch`.
-
 - Both sides of an operator have the same type: write `to_float(count) * 1.5`.
 - `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true, so no sort can place it. Comparisons do not chain: `0 <= i && i < n`.
 - `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right, and each value is read when its turn comes. An assignment checks the index of its target before it calculates the value.
-- `Int` overflow, `Int` division by zero and a bad index stop the program. `1.0 / 0.0` is `inf`.
+- `1.0 / 0.0` is `inf`.
 
 All built-in functions (no `abs`, `min`, `max` or `pow`):
 
@@ -321,13 +317,11 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 - `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down. An `edit` in a `while` condition runs in each round.
 - `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields.
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression with a comma.
-- A `match` covers all cases, on `Int` and texts with `_`. Put `_` last.
-
-Items are `struct`, `enum`, `error` and `fn`, in any order. Comments are `//` only.
+- A `match` covers all cases, on `Int` and texts with `_`.
 
 ## Arguments, input and exit code
 
-The full form of `main`. Leave out what you do not need:
+The full form of `main`:
 
 ```vet
 pub fn main(read args: List<Text>, read input: Text) -> Int
@@ -402,7 +396,6 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 - Limit numbers that you multiply or add often: `requires n >= 0 && n <= 20`.
 - Limit the parameter of a recursion or a long loop, but not a sum that it passes on (R012).
 - Each caller must satisfy the `requires`, or it gets R012: repeat it there, or check first.
-- For a struct, write a function such as `is_valid` above.
 
 ## Reading a report
 
@@ -410,7 +403,6 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 - Correct each **error**.
 - A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
-- A **note** (N codes): something was not tested well.
 
 ## Commands
 
@@ -422,7 +414,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 
-`vet check` also has `--json`, `--seed N` for other inputs and `--jobs N` for fewer cores. Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program. A native bug report goes to stderr, without `created`, `fix` and `replay`.
+Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program.
 
 ## Limits
 
