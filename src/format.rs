@@ -1,7 +1,7 @@
 // Formatter: prints a syntax tree back as the one canonical text of a program,
 // and puts every comment back.
 //
-// Called by: `cli.rs` (`vet fmt`), `types.rs` (`float_text`) and tests. Depends on: `ast.rs` only. It works
+// Called by: `cli.rs` (`vet fmt`), `types.rs` and `parser.rs` (literals and `output_texts` in a `fix`) and tests. Depends on: `ast.rs` only. It works
 // from the tree and `Ast::line_starts`, and never copies from `Ast::text`.
 // Related: `parser.rs` (`dump` is the test of meaning: format, parse again,
 // compare the dumps) and `design.md` "Language" (the reference layout).
@@ -12,6 +12,8 @@
 // - A list that does not fit on a line gets one item per line and a trailing
 //   comma. A `match` or `catch` with arms always has one arm per line.
 //   Arms of a `match` statement are blocks and have no comma.
+// - `prints` and `prints_error` of an `example` each get a line when the clause does not
+//   fit on one line.
 // - Blank lines, one rule: exactly one blank line between top-level items. In
 //   every other place the source keeps at most one blank line between two
 //   lines of output, and a blank line directly after `{` or before `}` is
@@ -34,7 +36,7 @@
 // Constraints:
 // - Layout depends on the tree and the comments only, so formatting twice
 //   gives the same text as once.
-// - Shortcut: a line that cannot be broken (a long name, a long `a.b.c` chain)
+// - Shortcut: a line that cannot be broken (a long name or text, a long `a.b.c` chain)
 //   stays too wide. Break points are call arguments, elements of arrays and lists,
 //   struct literal fields, signature parameters and binary operators.
 // - This file is ported to Vet next, so new code here has no closures and no macros.
@@ -120,6 +122,22 @@ fn with_type_params(name: &Ident, params: &[Ident]) -> String {
         text.push('>');
     }
     text
+}
+
+/// `prints "b\n"` and `prints_error ""`, those that are there. Also for a `fix`.
+pub fn output_texts(output: &Output) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let Some(prints) = &output.prints {
+        let mut text = String::from("prints ");
+        text.push_str(&text_lit(prints));
+        texts.push(text);
+    }
+    if let Some(prints_error) = &output.prints_error {
+        let mut text = String::from("prints_error ");
+        text.push_str(&text_lit(prints_error));
+        texts.push(text);
+    }
+    texts
 }
 
 fn path_text(p: &VariantPath) -> String {
@@ -494,6 +512,10 @@ impl<'a> Fmt<'a> {
             }
             Clause::Requires { debug, expr, .. } => (format!("{}requires ", if *debug { "debug " } else { "" }), *expr, String::new()),
             Clause::Ensures { debug, expr, .. } => (format!("{}ensures ", if *debug { "debug " } else { "" }), *expr, String::new()),
+            Clause::Example { expr, output: Some(output), .. } => {
+                self.output_example(*expr, output, span, limit);
+                return;
+            }
             Clause::Example { expr, fails, .. } => {
                 ("example ".to_string(), *expr, fails.as_ref().map_or(String::new(), |p| format!(" fails {}", path_text(p))))
             }
@@ -504,6 +526,38 @@ impl<'a> Fmt<'a> {
         let col = 2 + width(&prefix);
         let e = self.render(expr, 2, col, width(&suffix), true);
         self.put(format!("{}{prefix}{e}{suffix}", pad(2)), span.start, span.end);
+        self.trailing(span.end, limit);
+    }
+
+    /// An example with expected output: all on one line if it fits, else each text on a line
+    /// of its own. A long text stays whole, because its literal has only one form.
+    fn output_example(&mut self, expr: ExprId, output: &Output, span: Span, limit: u32) {
+        let mut exempt = Vec::new();
+        self.arm_gaps(expr, &mut exempt);
+        self.lead(2, span.start, &[(span.start, span.end)], &exempt);
+        let mut line = pad(2);
+        line.push_str("example ");
+        let col = width(&line);
+        let texts = output_texts(output);
+        let mut fits = false;
+        if let Some(flat) = self.flat(expr, true) {
+            let mut all = col + width(&flat);
+            for text in &texts {
+                all += 1 + width(text);
+            }
+            fits = all <= WIDTH;
+        }
+        line.push_str(&self.render(expr, 2, col, 0, true));
+        for text in &texts {
+            if fits {
+                line.push(' ');
+            } else {
+                line.push('\n');
+                line.push_str(&pad(4));
+            }
+            line.push_str(text);
+        }
+        self.put(line, span.start, span.end);
         self.trailing(span.end, limit);
     }
 

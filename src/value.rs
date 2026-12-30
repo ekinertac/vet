@@ -330,7 +330,7 @@ const SHOWN_CHARACTERS: usize = 60;
 
 /// A text as in the source, with its escapes. A long one is cut: `"abc" ... 40 more
 /// bytes`. `vet_err_quoted` in the C runtime does the same.
-fn quoted_text(text: &str) -> String {
+pub(crate) fn quoted_text(text: &str) -> String {
     let end = text.char_indices().nth(SHOWN_CHARACTERS).map_or(text.len(), |(i, _)| i);
     let mut out = String::from('"');
     for c in text[..end].chars() {

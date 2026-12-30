@@ -38,6 +38,26 @@ pub enum Created {
     Input { func: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Out,
+    Error,
+}
+
+/// One line that the program wrote, next to the line that its `example` expects. Both are
+/// literals or `(no more output)`, and `output.rs` has cut them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputLine {
+    pub stream: Stream,
+    /// From 1.
+    pub line: usize,
+    pub found: String,
+    /// `None` if the example does not state this output.
+    pub expected: Option<String>,
+    /// The two outputs are equal except for one `\n` at the end. Only the `fix` uses it.
+    pub is_only_end: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub code: &'static str,
@@ -49,6 +69,8 @@ pub struct Report {
     /// The types that a checked function with type parameters had.
     pub types: Option<String>,
     pub created: Option<Created>,
+    /// Only for an `example` with `prints` or `prints_error`.
+    pub output: Vec<OutputLine>,
     pub blame: Option<String>,
     pub fix: Option<String>,
     pub replay: Option<String>,
@@ -66,6 +88,7 @@ impl Report {
             values: vec![],
             types: None,
             created: None,
+            output: vec![],
             blame: None,
             fix,
             replay: None,
@@ -156,6 +179,16 @@ pub fn to_text(report: &Report, src: &Source) -> String {
         }
         None => {}
     }
+    for line in &report.output {
+        let label = match line.stream {
+            Stream::Out => format!("line {}", line.line),
+            Stream::Error => format!("stderr {}", line.line),
+        };
+        out.push_str(&format!("  {label:<9} {}\n", line.found));
+        if let Some(expected) = &line.expected {
+            out.push_str(&format!("  expected  {expected}\n"));
+        }
+    }
     for (label, field) in [("blame", &report.blame), ("fix", &report.fix), ("replay", &report.replay)] {
         if let Some(v) = field {
             out.push_str(&format!("  {label:<10}{v}\n"));
@@ -204,8 +237,12 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         }
         Some(Created::Input { func }) => format!("{{\"kind\":\"input\",\"func\":{}}}", json_str(func)),
     };
+    let output: Vec<String> = report.output.iter().map(|l| {
+        let stream = if l.stream == Stream::Out { "stdout" } else { "stderr" };
+        format!("{{\"stream\":\"{stream}\",\"line\":{},\"found\":{},\"expected\":{}}}", l.line, json_str(&l.found), json_opt(&l.expected))
+    }).collect();
     format!(
-        "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"types\":{},\"created\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
+        "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"types\":{},\"created\":{},\"output\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
         json_str(report.code),
         json_str(report.severity.word()),
         json_str(&report.message),
@@ -216,6 +253,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         values.join(","),
         json_opt(&report.types),
         created,
+        if output.is_empty() { "null".to_string() } else { format!("[{}]", output.join(",")) },
         json_opt(&report.blame),
         json_opt(&report.fix),
         json_opt(&report.replay),

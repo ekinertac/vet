@@ -114,6 +114,20 @@ How results are judged:
 - If most inputs are skipped, the report says that the function was not tested well.
 - Reaching the step limit is reported as "not finished", not as a bug.
 
+An `example` of `main` can state the output:
+
+```text
+example main(list ["-c", "2"], "abc\n") == 0 prints "b\n"
+example main(list ["-x"], "") == 1 prints "" prints_error "uniq: unknown option -x\n"
+```
+
+- Each text is one literal and is compared byte for byte. There are no patterns, because the output of a Vet program is always the same. A sum of texts is refused, so nobody calculates the expected text with the code under test.
+- The expected text comes from the requirement and not from the program. So a report never offers the new output, and no command writes it into the source.
+- Only `main` has these words. They are ordinary names everywhere else.
+- `prints` without an exit code wants 0, or a program that prints the right text and then fails would pass. `prints_error` needs a stated exit code: a program that complains and ends with 0 is a usual mistake, and without the rule it would pass unseen.
+- A text that is not stated is not compared. When the example breaks, the report shows the first line of a standard error that is not stated, because it often gives the reason.
+- A runtime bug comes before the comparison. An example that does not finish is N001, and its output is not compared.
+
 Inputs come from a fixed seed, so the same code gives the same result. `--seed` changes it.
 
 ## Reports
@@ -131,6 +145,7 @@ error R012: contract broken: count > 0
 - `C` codes are compile errors and `R` codes are runtime bugs. A code never changes its meaning.
 - `created` shows the operation that produced the value. Only the interpreter records it.
 - `types`, after the values, stands only in a report about a function with type parameters: "checked with `T = Int`". In JSON it is `null` for all others.
+- An example with a wrong output shows the first line that differs in each stated output, as a literal: `line 2` for the standard output or `stderr 2`, then `expected`. `(no more output)` means that one text ends early. A long line is cut around the first difference. In JSON this is the list `output`, and it is `null` for all other reports.
 - `fix` appears only when the compiler has a specific suggestion.
 - `--json` prints the same fields as JSON.
 - A release build reports the code, location, contract and values. It has no `created` or `replay` line.

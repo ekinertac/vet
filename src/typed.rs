@@ -45,7 +45,7 @@
 // - An integer literal with a minus sign is one `Int` node. So the lowest Int
 //   needs no negation, which would overflow.
 
-use crate::ast::{BinOp, UnOp};
+use crate::ast::{BinOp, Output, UnOp};
 use crate::lexer::Span;
 use std::collections::HashSet;
 
@@ -300,11 +300,14 @@ pub struct Old {
 /// Without `fails`, `expr` is a `Bool` and must be true, or it is `UNIT` and must end
 /// normally. With it, `expr` can have any type and must fail with that error type and
 /// variant number. Calls in `expr` can fail without `Try` or `Catch`. An
-/// example cannot read the parameters.
+/// example cannot read the parameters. With `output`, `expr` is one call of `main`, alone or on
+/// the left side of `==`. Alone, its exit code must be 0, and then `expr` can be an `Int`.
 #[derive(Clone, Debug)]
 pub struct Example {
     pub expr: ExprId,
     pub fails: Option<(TyId, u32)>,
+    pub output: Option<Output>,
+    /// Without `output`, because the expected texts can be very long.
     pub span: Span,
 }
 

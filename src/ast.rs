@@ -176,7 +176,27 @@ pub enum Clause {
     Errors { names: Vec<Ident>, span: Span },
     Requires { debug: bool, expr: ExprId, span: Span },
     Ensures { debug: bool, expr: ExprId, span: Span },
-    Example { expr: ExprId, fails: Option<VariantPath>, span: Span },
+    /// The parser refuses `output` together with `fails`.
+    Example { expr: ExprId, fails: Option<VariantPath>, output: Option<Output>, span: Span },
+}
+
+/// `prints "b\n" prints_error ""`: what an `example` of `main` expects on the two outputs.
+/// At least one of the texts is there. A missing one is not compared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub prints: Option<String>,
+    pub prints_error: Option<String>,
+    pub span: Span,
+}
+
+pub const PRINTS: &str = "prints";
+pub const PRINTS_ERROR: &str = "prints_error";
+
+impl Output {
+    /// The word that comes first.
+    pub fn word(&self) -> &'static str {
+        if self.prints.is_some() { PRINTS } else { PRINTS_ERROR }
+    }
 }
 
 impl Clause {

@@ -9,7 +9,8 @@
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
 //   the first two tokens of a parameter, of an argument (`edit`) or of a value (`take`).
-//   `where` is a name too, and starts a clause only where a clause can start.
+//   `where` is a name too, and starts a clause only where a clause can start. `prints` and
+//   `prints_error` are words only behind the expression of an `example`.
 // - `Name <` starts types only if the matching `>` stands before a `.` or a `{`, which can
 //   follow no comparison. Before a `(` it is C001 if the names between can only be types. Everything else is a
 //   comparison, so no program without types changes its meaning.
@@ -52,6 +53,7 @@ use std::cell::Cell;
 
 use crate::ast::*;
 use crate::foreign::form;
+use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 
@@ -298,6 +300,8 @@ fn misplaced_edit(at: Span, fix: &str) -> Box<Report> {
 
 const STORE_FOR_EDIT: &str = "store the value in a `var` first, and write `edit` before its name";
 const EDIT_IN_EXAMPLE: &str = "in an `example`, `edit` marks an argument that can change";
+
+const TEXT_IN_QUOTES: &str = "write the expected text itself in quotes, with `\\n` at the end of each line";
 
 fn is_item_start(k: &T) -> bool {
     matches!(k, T::Fn | T::Pub | T::Struct | T::Enum | T::Error)
@@ -1220,12 +1224,138 @@ impl<'a> Parser<'a> {
                     let expr = self.header_expr()?;
                     self.in_example = false;
                     let fails = if self.eat(&T::Fails) { Some(self.variant_path()?) } else { None };
-                    Clause::Example { expr, fails, span: self.span_from(cstart) }
+                    let output = self.output(expr, fails.is_some())?;
+                    Clause::Example { expr, fails, output, span: self.span_from(cstart) }
                 }
             };
             out.push(clause);
         }
         Ok(out)
+    }
+
+    // ------------------------------------------------------------ output of an example
+
+    /// The name of an output text here: `prints` or `prints_error`.
+    fn output_word(&self) -> Option<&'static str> {
+        [PRINTS, PRINTS_ERROR].into_iter().find(|word| self.at_word(word))
+    }
+
+    /// `prints "b\n" prints_error ""` behind the expression of an `example`. No expression goes
+    /// on with a name, so both words stay free as names.
+    fn output(&mut self, expr: ExprId, has_fails: bool) -> R<Option<Output>> {
+        let start = self.start();
+        let mut out = Output { prints: None, prints_error: None, span: self.here() };
+        loop {
+            self.no_other_word(expr)?;
+            let Some(word) = self.output_word() else { break };
+            let at = self.here();
+            self.pos += 1;
+            let text = self.output_text(word)?;
+            let is_late = word == PRINTS && out.prints_error.is_some();
+            let place = if word == PRINTS { &mut out.prints } else { &mut out.prints_error };
+            if place.is_some() {
+                return Err(c001(format!("`{word}` stands twice"), at, Some(TEXT_IN_QUOTES.to_string())));
+            }
+            *place = Some(text);
+            out.span = self.span_from(start);
+            if is_late {
+                let fix = format!("write `{}`", output_texts(&out).join(" "));
+                return Err(c001(format!("`{PRINTS}` stands before `{PRINTS_ERROR}`"), at, Some(fix)));
+            }
+        }
+        let texts = output_texts(&out);
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let word = out.word();
+        if has_fails || self.at(&T::Fails) {
+            let fix = format!("for `main`, state the exit code with `==` and not with `fails`; for another function, remove `{word}`");
+            return Err(c001(format!("`fails` and `{word}` cannot stand together, because `main` has no errors"), out.span, Some(fix)));
+        }
+        if let (true, Some(T::Int(code)), true) = (self.at(&T::EqEq), self.peek_at(1), matches!(self.ast.exprs[expr as usize].kind, ExprKind::Call { .. })) {
+            let fix = format!("write `== {code} {}`", texts.join(" "));
+            return Err(c001(format!("the exit code stands before `{word}`"), self.here(), Some(fix)));
+        }
+        Ok(Some(out))
+    }
+
+    /// The text after `prints`, which is behind the current place. One literal, so that nobody
+    /// can calculate the expected text with the code that it tests.
+    fn output_text(&mut self, word: &str) -> R<String> {
+        let at = self.here();
+        let words = || Some(TEXT_IN_QUOTES.to_string());
+        let direct = |text: &str| Some(format!("write `{word} {}`", text_lit(text)));
+        if !matches!(self.peek(), Some(T::Text(_))) {
+            return Err(match self.text_near(0) {
+                Some((text, is_whole)) => {
+                    let fix = if is_whole { direct(text) } else { words() };
+                    c001(format!("the text stands directly after `{word}`"), at, fix)
+                }
+                None => c001(format!("`{word}` needs a text literal, found {}", self.found()), at, words()),
+            });
+        }
+        let mut text = String::new();
+        let mut count = 0;
+        // `"a" + "b"` has one meaning. `"a" "b"` can also mean two lines.
+        while let Some(T::Text(part)) = self.peek() {
+            text.push_str(part);
+            count += 1;
+            self.pos += 1;
+            if self.at(&T::Plus) && matches!(self.peek_at(1), Some(T::Text(_))) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let is_open = matches!(self.peek(), Some(T::Plus | T::Text(_)));
+        if count > 1 || is_open {
+            let fix = if is_open { words() } else { direct(&text) };
+            return Err(c001(format!("`{word}` takes one text literal"), at, fix));
+        }
+        Ok(text)
+    }
+
+    /// The text of `"b"`, `("b")`, `: "b"` or `= "b"` at place `n`, and whether no more
+    /// belongs to it.
+    fn text_near(&self, n: usize) -> Option<(&str, bool)> {
+        match (self.peek_at(n), self.peek_at(n + 1)) {
+            (Some(T::Text(text)), _) => Some((text, true)),
+            (Some(T::LParen), Some(T::Text(text))) => Some((text, self.peek_at(n + 2) == Some(&T::RParen))),
+            (Some(T::Colon | T::Eq), Some(T::Text(text))) => Some((text, true)),
+            _ => None,
+        }
+    }
+
+    /// Refuses other words for `prints`, such as `outputs "b\n"`, and `&& prints "b\n"`.
+    fn no_other_word(&self, expr: ExprId) -> R<()> {
+        let at = self.here();
+        if let (Some(T::Comma), Some(T::Ident(word))) = (self.peek(), self.peek_at(1)) {
+            if [PRINTS, PRINTS_ERROR].contains(&word.as_str()) {
+                return Err(c001(format!("no comma stands before `{word}`"), at, Some("remove the comma".to_string())));
+            }
+        }
+        if let (Some(T::Ident(word)), Some((text, is_whole)), None) = (self.peek(), self.text_near(1), self.output_word()) {
+            let right = match word.as_str() {
+                "print" | "printed" | "output" | "outputs" | "stdout" | "write" | "writes" => Some(PRINTS),
+                "print_error" | "print_errors" | "prints_errors" | "stderr" => Some(PRINTS_ERROR),
+                _ => None,
+            };
+            let fix = match right {
+                Some(right) if is_whole => format!("write `{right} {}`", text_lit(text)),
+                _ => format!("only `{PRINTS}` and `{PRINTS_ERROR}` can stand here, each with a text"),
+            };
+            return Err(c001(format!("`{word}` is no word of an `example`"), at, Some(fix)));
+        }
+        if let (ExprKind::Binary { rhs, .. }, Some(T::Text(_))) = (&self.ast.exprs[expr as usize].kind, self.peek()) {
+            let rhs = &self.ast.exprs[*rhs as usize];
+            if let ExprKind::Name(word) = &rhs.kind {
+                if [PRINTS, PRINTS_ERROR].contains(&word.as_str()) {
+                    let fix = format!("remove the operator before `{word}`");
+                    return Err(c001(format!("`{word}` is no part of the condition"), rhs.span, Some(fix)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The fix for a second `where`, which is the token `start`: one line for both.
@@ -2970,10 +3100,12 @@ pub fn dump(ast: &Ast) -> String {
                         Clause::Ensures { debug, expr, .. } => {
                             format!("({}ensures {})", if *debug { "debug " } else { "" }, expr_str(ast, *expr))
                         }
-                        Clause::Example { expr, fails, .. } => match fails {
-                            None => format!("(example {})", expr_str(ast, *expr)),
-                            Some(p) => format!("(example {} fails {})", expr_str(ast, *expr), vpath(p)),
-                        },
+                        Clause::Example { expr, fails, output, .. } => {
+                            let fails = fails.as_ref().map_or(String::new(), |p| format!(" fails {}", vpath(p)));
+                            let texts = output.as_ref().map_or(vec![], output_texts);
+                            let output: String = texts.iter().map(|t| format!(" {t}")).collect();
+                            format!("(example {}{fails}{output})", expr_str(ast, *expr))
+                        }
                     };
                     out.push_str(&format!("  {line}\n"));
                 }

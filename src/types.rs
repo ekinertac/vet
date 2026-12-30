@@ -49,7 +49,7 @@ use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
 use crate::report::Report;
-use crate::rules::{check_rules, uses_local};
+use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -1334,11 +1334,11 @@ impl<'a> Checker<'a> {
                 }
                 // It has its own types, so it runs once and not for each copy.
                 Clause::Example { .. } if i >= self.p.declared as usize => {}
-                Clause::Example { expr, fails, span } => {
+                Clause::Example { expr, fails, output, span } => {
                     // An example has no parameter values and no types, only its own.
                     let params = std::mem::take(&mut self.scope);
                     let types = std::mem::take(&mut self.type_params);
-                    let example = self.example(*expr, fails.as_ref(), *span);
+                    let example = self.example(*expr, fails.as_ref(), output.as_ref(), *span);
                     self.scope = params;
                     self.type_params = types;
                     self.p.funcs[i].examples.push(example);
@@ -1362,15 +1362,26 @@ impl<'a> Checker<'a> {
         self.wanted(id, BOOL)
     }
 
-    fn example(&mut self, id: typed::ExprId, fails: Option<&VariantPath>, span: Span) -> Example {
+    fn example(&mut self, id: typed::ExprId, fails: Option<&VariantPath>, output: Option<&Output>, span: Span) -> Example {
         self.part = Part::Example;
+        if let Some((code, message, at, fix)) = self.output_mistake(id, output) {
+            self.report(code, message, at, Some(fix));
+            return Example { expr: self.hole(BOOL, self.span(id), vec![]), fails: None, output: None, span };
+        }
         let expr = self.expr(id, fails.is_none().then_some(BOOL));
         let Some(path) = fails else {
-            // A call without a result only has to end normally.
-            if self.ty(expr) != UNIT {
+            // A call without a result only has to end normally. With an output, the exit code
+            // of a call alone has to be 0.
+            if self.ty(expr) != UNIT && !(output.is_some() && self.ty(expr) == INT) {
                 self.expect(id, self.ty(expr), BOOL);
             }
-            return Example { expr, fails: None, span };
+            if let (Some(output), true) = (output, self.calls_of_main(expr) > 1) {
+                let message = format!("with `{}`, `main` can stand only once in an `example`", output.word());
+                self.report("C012", message, self.span(id), Some("write the exit code as a number".to_string()));
+            }
+            // The report R014 shows the texts itself, and cuts them.
+            let span = output.map_or(span, |o| Span { start: span.start, end: o.span.start });
+            return Example { expr, fails: None, output: output.cloned(), span };
         };
         let mut fails = None;
         match self.variant(path) {
@@ -1378,7 +1389,52 @@ impl<'a> Checker<'a> {
             Some(_) => self.report("C003", format!("`{}` is an enum, not an error", path.ty.name), path.span, None),
             None => {}
         }
-        Example { expr, fails, span }
+        Example { expr, fails, output: None, span }
+    }
+
+    /// What is wrong with an example that states what `main` prints: code, message, place and
+    /// fix. Also for `main(..) == "b\n"`, which means the same.
+    fn output_mistake(&self, id: typed::ExprId, output: Option<&Output>) -> Option<(&'static str, String, Span, String)> {
+        let ast = self.ast;
+        let kind = |e: typed::ExprId| &ast.exprs[e as usize].kind;
+        let (call, exit_code) = match kind(id) {
+            ExprKind::Binary { op: BinOp::Eq, lhs, rhs } => (*lhs, Some(*rhs)),
+            _ => (id, None),
+        };
+        let is_main = matches!(kind(call), ExprKind::Call { callee, .. } if callee.name == "main");
+        let Some(output) = output else {
+            let ExprKind::Text(text) = kind(exit_code.filter(|_| is_main)?) else { return None };
+            let text = text_lit(text);
+            let fix = format!("write `{PRINTS} {text}` instead of `== {text}`");
+            return Some(("C003", format!("the text that `main` writes stands after `{PRINTS}`"), self.span(id), fix));
+        };
+        let word = output.word();
+        if !is_main {
+            let fix = format!("write an example of `main` that leads to this output, or remove `{word}`");
+            return Some(("C012", format!("`{word}` stands only after `main(..)` or `main(..) == N`"), output.span, fix));
+        }
+        let ret = self.p.funcs.iter().find(|f| f.name == "main")?.ret;
+        match exit_code {
+            Some(code) if ret == UNIT => {
+                let fix = match kind(code) {
+                    ExprKind::Int(0) => "remove `== 0`",
+                    _ => "give `main` the result `Int`, or remove the comparison",
+                };
+                Some(("C003", "`main` has no result, so its exit code is always 0".to_string(), self.span(id), fix.to_string()))
+            }
+            // `prints` alone wants 0. But a program that complains and ends with 0 is a usual
+            // mistake, so nobody may leave the number out by accident here.
+            None if ret == INT && output.prints_error.is_some() => {
+                let fix = format!("write `== N` before `{word}`, with the exit code that the requirement names");
+                Some(("C003", format!("`{PRINTS_ERROR}` needs the exit code of `main`"), output.span, fix))
+            }
+            _ => None,
+        }
+    }
+
+    fn calls_of_main(&self, e: typed::ExprId) -> usize {
+        let is_main = matches!(self.p.exprs[e as usize].kind, TExprKind::Call { func, .. } if self.p.funcs[func as usize].name == "main");
+        usize::from(is_main) + children(&self.p, e).into_iter().map(|c| self.calls_of_main(c)).sum::<usize>()
     }
 
     /// Why a local cannot have this name here.
@@ -3346,7 +3402,7 @@ impl<'a> Checker<'a> {
         }
         let problem = match self.part {
             Part::Body => None,
-            // Nearly every `main` prints, and `vet check` hides the output of an example.
+            // Nearly every `main` prints. `prints` can check the output, and `vet check` hides it.
             Part::Example if name == "main" => None,
             _ if prints => Some("has the effect `Console`"),
             Part::Requires | Part::Ensures if fails => Some("can fail"),

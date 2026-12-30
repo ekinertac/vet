@@ -303,7 +303,7 @@ The full form of `main`. Leave out what you do not need:
 ```vet
 pub fn main(read args: List<Text>, read input: Text) -> Int
   effects Console
-  example main(list ["-c"], "ab") == 0
+  example main(list ["-c"], "ab") == 0 prints "2\n"
 {
   if len(args) != 1 || args[0] != "-c" {
     print_error("usage: count -c");
@@ -318,6 +318,7 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 - The exit code is 0 to 255, but 101 means a bug.
 - `main` has no `errors`: `return run(args, input) catch { UsageError.Unknown => 1 };`
 - With parameters it has no `requires`: anything can come. Use `if`.
+- Only an `example` of `main` can have `prints` and then `prints_error`, for stderr: `== 1 prints "" prints_error "usage: count -c\n"`. Each is the complete output as one text literal. Take it from the requirement, never from what your program printed. Without `== N`, `prints` wants exit code 0.
 
 ## Signatures
 

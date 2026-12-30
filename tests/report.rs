@@ -40,6 +40,7 @@ fn r012() -> (Report, Source) {
         values: vec![("count".into(), "0".into())],
         types: None,
         created: Some(Created::At { func: "build".into(), span: span_of(TEXT, "found - skipped") }),
+        output: vec![],
         blame: Some("caller".into()),
         fix: Some("check count before the call".into()),
         replay: Some("vet check report.build --replay r1_8f2c".into()),
@@ -83,6 +84,7 @@ fn text_omits_missing_fields() {
         values: vec![],
         types: None,
         created: None,
+        output: vec![],
         blame: None,
         fix: None,
         replay: None,
@@ -207,7 +209,7 @@ fn json_escapes_quotes() {
     let out = to_json(&report, &src);
     assert!(!out.trim_end().contains('\n'), "one line");
     let j = json::parse(&out);
-    for k in ["code", "severity", "message", "file", "line", "column", "func", "values", "types", "created", "blame", "fix", "replay"] {
+    for k in ["code", "severity", "message", "file", "line", "column", "func", "values", "types", "created", "output", "blame", "fix", "replay"] {
         j.get(k);
     }
     assert_eq!(j.get("message"), &json::J::Str("say \"hi\"\nthen \\ go".into()));
@@ -239,7 +241,7 @@ fn json_nulls_for_missing_fields() {
     report.fix = None;
     report.replay = None;
     let j = json::parse(&to_json(&report, &src));
-    for k in ["func", "types", "created", "blame", "fix", "replay"] {
+    for k in ["func", "types", "created", "output", "blame", "fix", "replay"] {
         assert_eq!(j.get(k), &json::J::Null);
     }
 }
@@ -256,6 +258,7 @@ fn at_line_shows_only_first_line_of_multiline_span() {
         values: vec![],
         types: None,
         created: None,
+        output: vec![],
         blame: None,
         fix: None,
         replay: None,
@@ -275,6 +278,7 @@ fn at_line_has_no_colon_when_span_is_empty() {
         values: vec![],
         types: None,
         created: None,
+        output: vec![],
         blame: None,
         fix: None,
         replay: None,

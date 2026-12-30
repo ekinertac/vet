@@ -38,14 +38,14 @@
 //   cut the link. The same test limits advice to add a new `requires` (P25).
 
 use crate::advice::{self, gets_whole, is_seen, runs_before};
-use crate::ast::BinOp;
+use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, function_at, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::lexer::{line_of, one_line, Span};
 use crate::own::changes;
 use crate::parallel;
-use crate::report::{target, Report, Severity};
+use crate::report::{target, OutputLine, Report, Severity, Stream};
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
@@ -921,9 +921,32 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 false => format!("check `{}` before this `return`, and return a number from 0 to {MAX_EXIT_CODE} in each case", text(code)),
             })
         }
-        "R014" => Some(format!("correct `{name}`, or the example if it states the wrong result")),
+        "R014" => {
+            let example = p.funcs.iter().flat_map(|f| &f.examples).find(|e| p.exprs[e.expr as usize].span == report.at)?;
+            Some(match &example.output {
+                Some(_) => output_fix(report, p.exprs[example.expr as usize].ty == INT),
+                None => format!("correct `{name}`, or the example if it states the wrong result"),
+            })
+        }
         _ => None,
     }
+}
+
+/// Advice for a broken example of `main` with an expected output. The expected text says what
+/// the program must do, so the advice never offers what the program printed.
+fn output_fix(report: &Report, has_no_exit_code: bool) -> String {
+    if !report.values.is_empty() {
+        let rule = if has_no_exit_code { ": without `==` it wants exit code 0" } else { "" };
+        return format!("correct `main`, or the example if it states the wrong result{rule}");
+    }
+    let wrong: Vec<&OutputLine> = report.output.iter().filter(|l| l.expected.is_some()).collect();
+    let start = if wrong.iter().all(|l| l.is_only_end) { "only the `\\n` at the end differs, which `print` writes and `write` does not: " } else { "" };
+    let texts = match wrong[..] {
+        [line] if line.stream == Stream::Out => format!("text after `{PRINTS}`"),
+        [_] => format!("text after `{PRINTS_ERROR}`"),
+        _ => format!("texts after `{PRINTS}` and `{PRINTS_ERROR}`"),
+    };
+    format!("{start}correct `main`, or the {texts} if the requirement says something else")
 }
 
 /// The parts of a statement that need a `let` before these values can be checked, in the

@@ -3,8 +3,8 @@
 // was made, and who is to blame.
 //
 // Called by: `verify.rs` with generated inputs and for each `example`, and tests.
-// Depends on: `typed.rs` (input), `value.rs`, `report.rs`, and `children` of
-// `rules.rs`. The C output (Task 8) must give the same results and bugs.
+// Depends on: `typed.rs` (input), `value.rs`, `report.rs`, `output.rs` (the output that an
+// `example` of `main` expects), and `children` of `rules.rs`. The C output (Task 8) must give the same results and bugs.
 //
 // How it works: there is no Rust recursion over the program. The work that
 // remains is a stack of small `Task`s, and results go on a stack of values. To
@@ -51,12 +51,13 @@
 //   `print_error` goes to `Run::errors`. So the order of the two outputs is only known in
 //   native code.
 
-use crate::ast::{BinOp, UnOp};
+use crate::ast::{BinOp, UnOp, PRINTS, PRINTS_ERROR};
 use crate::lexer::{one_line, Span};
+use crate::output::{differences, first_error};
 use crate::report::{Created, Report};
 use crate::rules::{children, has_edit};
 use crate::typed::*;
-use crate::value::{float_text, value_text, Chars, Items, Origin, Value, INPUT};
+use crate::value::{float_text, quoted_text, value_text, Chars, Items, Origin, Value, INPUT};
 use std::collections::{BTreeMap, HashSet};
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
@@ -165,11 +166,13 @@ pub fn watch_example(p: &Program, func: u32, index: u32, limits: &Limits, out: &
 fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String, seen: Option<&mut Seen>) -> Outcome {
     let f = &p.funcs[func as usize];
     let example = &f.examples[index as usize];
+    // `out` can have a text already, and `prints` must see only the one of this run.
+    let mut printed = String::new();
     // The example runs in a frame of its own function, because its patterns have
     // their slots there.
     let mut m = Machine {
         p,
-        out,
+        out: &mut printed,
         errors: String::new(),
         steps: limits.steps,
         depth: limits.depth,
@@ -187,14 +190,16 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
         Some((_, lhs, rhs)) => m.eval_all([lhs, rhs].into_iter()),
         None => m.tasks.push(Task::Eval(example.expr)),
     }
-    match (m.go(Ok(())), example.fails) {
+    let outcome = match (m.go(Ok(())), example.fails) {
         (Outcome::Failed(ty, Value::Enum { variant, .. }), Some(expected)) if expected == (ty, variant) => Outcome::Done(Value::Unit),
         (Outcome::Failed(ty, value), _) => {
             let error = ("error".to_string(), value_text(p, ty, &value));
             *m.broken_example(example, vec![error], m.common_origin(&value))
         }
         (other, _) => other,
-    }
+    };
+    out.push_str(&printed);
+    outcome
 }
 
 /// Work that remains. `Expr` numbers point into `Program::exprs`, `Stmt` numbers
@@ -1016,15 +1021,25 @@ impl<'a> Machine<'a, '_> {
             None => vec![(e, self.values.last().expect("the value of the example").clone())],
         };
         let result = self.pop();
-        // Without a result it holds, because all contracts did.
-        if example.fails.is_none() && matches!(result, Value::Bool(true, _) | Value::Unit) {
+        // Without a result it holds, because all contracts did. Only a `main` with an output
+        // can stand without a comparison and have a number, which is its exit code.
+        let is_right = matches!(result, Value::Bool(true, _) | Value::Unit | Value::Int(0, _));
+        let mut lines = example.output.as_ref().map_or(vec![], |o| differences(o, self.out, &self.errors));
+        if example.fails.is_none() && is_right && lines.is_empty() {
             return Err(Box::new(Outcome::Done(Value::Unit)));
         }
-        let (mut values, origin) = if self.expr(e).ty == UNIT { (vec![], None) } else { self.operands(&found) };
+        // With an output, a right exit code is no part of the problem.
+        let is_shown = self.expr(e).ty != UNIT && !(is_right && example.output.is_some());
+        let (mut values, origin) = if is_shown { self.operands(&found) } else { (vec![], None) };
         if example.fails.is_some() {
             values.push(("error".to_string(), "none".to_string()));
         }
-        Err(self.broken_example(example, values, origin))
+        lines.extend(example.output.as_ref().and_then(|o| first_error(o, &self.errors)));
+        let mut end = self.broken_example(example, values, origin);
+        if let Outcome::Bug(report) = &mut *end {
+            report.output = lines;
+        }
+        Err(end)
     }
 
     fn broken_example(&self, example: &Example, values: Vec<(String, String)>, origin: Option<Origin>) -> Box<Outcome> {
@@ -1718,10 +1733,18 @@ pub(crate) fn source_text(p: &Program, span: Span) -> String {
     one_line(p.text.get(span.start as usize..span.end as usize).unwrap_or(""))
 }
 
-/// The example as written, without the word `example`.
+/// The example as written, without the word `example`. An expected output is cut.
 pub(crate) fn example_text(p: &Program, example: &Example) -> String {
     let text = source_text(p, example.span);
-    text.strip_prefix("example").unwrap_or(&text).trim().to_string()
+    let mut text = text.strip_prefix("example").unwrap_or(&text).trim().to_string();
+    if let Some(output) = &example.output {
+        for (word, expected) in [(PRINTS, &output.prints), (PRINTS_ERROR, &output.prints_error)] {
+            if let Some(expected) = expected {
+                text.push_str(&format!(" {word} {}", quoted_text(expected)));
+            }
+        }
+    }
+    text
 }
 
 fn compare<T: PartialOrd>(op: BinOp, a: &T, b: &T) -> bool {
