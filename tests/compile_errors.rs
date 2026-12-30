@@ -1802,6 +1802,20 @@ fn a_type_without_an_order_is_c020() {
     one(&format!("{most}fn g() {{\n  let a = most(missing);\n}}\n"), "C002", 3);
 }
 
+/// The strongest ability stays, because `Order` also gives `==`.
+#[test]
+fn one_ability_for_one_name() {
+    let f = |clause: &str| format!("fn f<T, U>(read x: T, read y: U) {clause} {{ }}");
+    let message = "`T` appears twice in this `where`: one name has one ability";
+    for (wrong, right) in [
+        ("where T: Equal, T: Order", "where T: Order"),
+        ("where T: Order, T: Equal", "where T: Order"),
+        ("where T: Equal, U: Equal, T: Equal", "where T: Equal, U: Equal"),
+    ] {
+        function_fixes(&[(&f(wrong), "C010", message, &format!("write `{right}`"), &f(right))]);
+    }
+}
+
 /// What agents write for an ability. Each fix is the whole line, and it compiles.
 #[test]
 fn abilities_of_other_languages_have_right_fixes() {
@@ -1826,8 +1840,6 @@ fn abilities_of_other_languages_have_right_fixes() {
         ("where T: cmp.Ordered", "C001", "an ability is only a name".to_string(), order, "where T: Order"),
         ("where T: Order,", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order"),
         ("where T: Ord, requires true", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order requires true"),
-        ("where T: Equal, T: Order", "C010", "`T` appears twice in this `where`: one name has one ability".to_string(), order, "where T: Order"),
-        ("where T: Equal, U: Equal, T: Equal", "C010", "`T` appears twice in this `where`: one name has one ability".to_string(), "write `where T: Equal, U: Equal`", "where T: Equal, U: Equal"),
     ] {
         function_fixes(&[(&f(wrong), code, &message, fix, &f(right))]);
     }
