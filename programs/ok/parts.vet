@@ -1,4 +1,5 @@
-// Parts of lists and arrays, and loops over elements: sales of a week, read without a copy.
+// Parts of lists and arrays, and loops over elements: sales of a week, read without a copy, and
+// sorted in place.
 
 struct Shop {
   name: Text,
@@ -39,6 +40,45 @@ fn best_shop(read shops: List<Shop>) -> Text {
   return best;
 }
 
+// Quicksort. Each call gets only its own part, so an index outside of it is a bug.
+fn sort<T>(edit items: [T])
+  where T: Order
+  ensures len(items) == 0 || items[0] <= old(copy(items))[0]
+  example sort(edit list [3, 1, 2])
+  example sort(edit ["b", "a"])
+{
+  if len(items) < 2 {
+    return;
+  }
+  let last = len(items) - 1;
+  swap(edit items, last / 2, last);
+  var p = 0;
+  for i in 0..last {
+    if items[i] < items[last] {
+      swap(edit items, i, p);
+      p = p + 1;
+    }
+  }
+  swap(edit items, p, last);
+  sort(edit items[0..p]);
+  sort(edit items[p + 1..len(items)]);
+}
+
+// How many days had each number of sales from 0 to `most`.
+fn counts(read sales: List<Int>, most: Int) -> List<Int>
+  requires most >= 0 && most <= 100
+  ensures len(result) == most + 1
+  example counts(list [2, 0, 2, 9], 2) == list [1, 0, 2]
+{
+  var days = list [0; most + 1];
+  for n in sales {
+    if n >= 0 && n <= most {
+      days[n] = days[n] + 1;
+    }
+  }
+  return days;
+}
+
 pub fn main()
   effects Console
 {
@@ -63,4 +103,18 @@ pub fn main()
       break;
     }
   }
+  // An array, a part of it, and a list go to the same function.
+  var sorted = week;
+  sort(edit sorted[0..5]);
+  sort(edit sorted[2..len(sorted)]);
+  for n in sorted {
+    write(n);
+    write(",");
+  }
+  print("");
+  var names = copy(words);
+  sort(edit names);
+  print(joined(names));
+  let days = counts(week[0..len(week)], 8);
+  print(days[7] + days[8]);
 }

@@ -114,7 +114,7 @@ total
 | `Bool` | `true`, `false` |
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number, not a name, and at least 1. |
-| `List<T>` | Elements of one type, any number: `list [1, 2]`. Empty: `list<Int> []`. |
+| `List<T>` | Elements of one type, any number: `list [1, 2]`, or `list [0; n]` for `n` zeros. Empty: `list<Int> []`. |
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
@@ -181,10 +181,10 @@ pub fn main()
 - A `read` parameter cannot be given away. Return `copy(name)`.
 - `len`, `byte_at`, `print`, `==`, `!=` and `copy` only look, and so do a part and a loop.
 - `t[from..to]` is a **part**: its bytes or elements `from` to `to - 1`, not copied. A part of an array is a list: `board[0..len(board)]`. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
-- `for x in items { .. }` goes over a list, a part, or the characters of a text. `items` cannot change in the loop (C018), and an owned `x` only looks. To change elements, use `for i in 0..len(items)`. A character has 1 to 4 bytes: for byte positions, use `byte_at(t, i)`.
+- `for x in items { .. }` goes over a list, an array, a part, or the characters of a text. `items` cannot change in the loop (C018), and an owned `x` only looks. To change elements, use `for i in 0..len(items)`. A character has 1 to 4 bytes: for byte positions, use `byte_at(t, i)`.
 - After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
-- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`). Instead of `t[i]` and `+`, use `byte_at` and `append`.
+- Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`, `list [""; n]`): use `push` in a loop. Instead of `t[i]` and `+`, use `byte_at` and `append`.
 
 ## Changing a value of the caller
 
@@ -219,8 +219,36 @@ pub fn main()
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
 - After `let kept = take name;`, an `edit` parameter needs a new value before each `return`, `fail` and `?` (C017).
-- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
+- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements or parts always do: use `swap`, or pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value, and `old(..)` gives a value from before the body, also of a `take` parameter: `len(items) == old(len(items)) + 1`, `old(copy(name))`. It is always calculated, so `&&` does not protect `old(items[0])`.
+
+Only an `edit` parameter can have the type `[T]`. It takes a list, an array or a part of one, and changes the elements in place:
+
+```vet
+fn sort<T>(edit items: [T])
+  where T: Order
+  ensures len(items) == old(len(items))
+  example sort(edit list [3, 1, 2])
+{
+  if len(items) < 2 {
+    return;
+  }
+  let last = len(items) - 1;
+  swap(edit items, last / 2, last);
+  var p = 0;
+  for i in 0..last {
+    if items[i] < items[last] {
+      swap(edit items, i, p);
+      p = p + 1;
+    }
+  }
+  swap(edit items, p, last);
+  sort(edit items[0..p]);
+  sort(edit items[p + 1..len(items)]);
+}
+```
+
+- The caller writes `sort(edit scores)` or `sort(edit scores[2..5])`. Inside, `items` starts at 0 and works like a list with a fixed length: `push`, `pop`, `insert`, `remove` and `items = ..` are C021 and need `edit items: List<T>`. A part of a text cannot change.
 
 ## Functions with type parameters
 
@@ -282,6 +310,7 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 | `pop(edit xs)` | `Option<T>`: takes the last element out of a list |
 | `insert(edit xs, i, y)` | No result. `y` becomes element `i`, from 0 to `len(xs)`. |
 | `remove(edit xs, i)` | `T`: takes element `i` out. The next ones move. |
+| `swap(edit xs, i, j)` | No result. Elements `i` and `j` of a list or array change places. |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as in `print` |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
@@ -434,6 +463,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | R006 | Calls nested too deeply |
 | R007 | A part cuts a character |
 | R008 | No more memory, only in a native program |
+| R009 | `list [x; n]` with `n` below 0 |
 | R010 | `push` of a number that is no character |
 | R012 | `requires` broken |
 | R013 | `ensures` broken |

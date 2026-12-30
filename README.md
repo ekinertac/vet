@@ -27,7 +27,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 ## Language
 
-[docs/reference.md](docs/reference.md) is the complete language in about 3,500 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+[docs/reference.md](docs/reference.md) is the complete language in about 4,000 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
 
 ## Results
 

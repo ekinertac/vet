@@ -26,7 +26,7 @@ use vet::inputs::{draw, Range, Rng};
 use vet::interp::{call, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::native::build_with;
-use vet::typed::{Hold, Program, Ty, TyId,BOOL, FLOAT, INT, TEXT, UNIT};
+use vet::typed::{Program, Ty, TyId,BOOL, FLOAT, INT, TEXT, UNIT};
 use vet::value::{float_text, Value};
 
 // ---------------------------------------------------------------- helpers
@@ -181,7 +181,7 @@ fn compare_calls(path: &Path, inputs: usize) -> (usize, usize) {
             let given: Vec<String> = f.params.iter().zip(&args).enumerate().map(|(n, (l, v))| {
                 let value = literal(&p, l.ty, v);
                 let value = if p.is_owned(l.ty) { format!("copy({value})") } else { value };
-                if l.hold != Hold::Edit {
+                if !l.is_edit() {
                     return value;
                 }
                 let _ = writeln!(vars, "  var a{n} = {value};");

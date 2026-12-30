@@ -3447,6 +3447,17 @@ fn edit_a_part_after_an_error() {
     assert_eq!(out, "4\n1 102 103 4 5 6 \n1 102 103 4 5 6 9 \n5\n1 102 103 104 5 6 9 \n3\n1 102 7 204 105 106 9 3 \n3\n3\n101202003\n");
 }
 
+/// The caller never sees an element of which only the first field is new.
+#[test]
+fn an_error_leaves_no_half_element_in_a_run() {
+    let out = runs(
+        "run-half",
+        "fn half(edit items: [Pair], n: Int) -> Int\n  errors E\n{\n  items[1] = Pair { a: 9, b: len(risky(n)?) };\n  return 0;\n}\n",
+        "  var ps = list [Pair { a: 1, b: 2 }; 3];\n  print(half(edit ps[1..3], 5) catch {\n    E.Stop { at } => at,\n  });\n  print(ps[2].a);\n  print(half(edit ps[1..3], 1) catch {\n    E.Stop { at } => at,\n  });\n  print(ps[2].a);\n  print(ps[1].a);",
+    );
+    assert_eq!(out, "5\n1\n0\n9\n1\n");
+}
+
 #[test]
 fn edit_part_of_a_part() {
     let out = runs(
