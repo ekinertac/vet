@@ -474,6 +474,16 @@ fn number_token(read source: Text, start: Int) -> Token
 
 // ---------------------------------------------------------------- texts and characters
 
+// Often the writer put a real line end into the text, which other languages allow.
+fn open_text(start: Int, end: Int) -> Problem {
+  return problem_with(
+    "text is not closed",
+    start,
+    end,
+    "close it with `\"` on the same line; a line end inside a text is `\\n`",
+  );
+}
+
 // The character at `at`, inside the text that starts at `start`.
 fn char_of_text(read source: Text, start: Int, at: Int) -> Int
   errors LexError
@@ -486,7 +496,7 @@ fn char_of_text(read source: Text, start: Int, at: Int) -> Int
       return value;
     }
     Option.None => {
-      fail LexError.Stop { problem: problem("text is not closed", start, at) };
+      fail LexError.Stop { problem: open_text(start, at) };
     }
   }
 }
@@ -543,7 +553,7 @@ fn text_token(read source: Text, start: Int) -> Token
     } else {
       match char_at(source, at) {
         Option.None => {
-          fail LexError.Stop { problem: problem("text is not closed", start, at) };
+          fail LexError.Stop { problem: open_text(start, at) };
         }
         Option.Some { value: escape } => {
           let end = at + width(escape);

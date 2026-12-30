@@ -396,6 +396,13 @@ fn char_literal(text: &str, start: usize) -> Result<CharLiteral, Report> {
     Err(open_char(text, start, i))
 }
 
+/// Often the writer put a real line end into the text, which other languages allow.
+fn open_text(start: usize, end: usize) -> Report {
+    let mut report = c001(String::from("text is not closed"), start, end);
+    report.fix = Some(String::from("close it with `\"` on the same line; a line end inside a text is `\\n`"));
+    report
+}
+
 fn bad_char(start: usize, end: usize, fix: &str) -> Report {
     let mut report = c001(String::from("a character literal holds exactly one character"), start, end);
     report.fix = Some(String::from(fix));
@@ -515,13 +522,13 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
             let mut value = String::new();
             loop {
                 let Some(c) = text[i..].chars().next() else {
-                    return Err(c001("text is not closed".into(), start, i));
+                    return Err(open_text(start, i));
                 };
                 if let Some(report) = lone_cr(bytes, i) {
                     return Err(report);
                 }
                 if c == '\n' || c == '\r' {
-                    return Err(c001("text is not closed".into(), start, i));
+                    return Err(open_text(start, i));
                 }
                 i += c.len_utf8();
                 match c {
@@ -529,7 +536,7 @@ fn lex_into(text: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment>) ->
                     '\\' => {
                         let esc_start = i - 1;
                         let Some(e) = text[i..].chars().next() else {
-                            return Err(c001("text is not closed".into(), start, i));
+                            return Err(open_text(start, i));
                         };
                         i += e.len_utf8();
                         match e {
