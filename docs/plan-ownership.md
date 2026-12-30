@@ -26,7 +26,7 @@ An agent gets its own task and everything above "Stage A". The rules there have 
 - The same source and seed always give the same output. A program without the new types keeps its inputs, reports and `r1_` tokens, byte for byte.
 - After each task, interpreter and native code agree on every program in `programs/`, `cargo test` passes, and a form that is not ready gets a report and never a panic.
 - **No unsound state.** A task that makes a program possible also brings each rule that refuses its wrong forms. The column "Task" in "Test on paper" says which task tests which program.
-- `tests/reference.rs` compares the code table of `docs/reference.md` with the codes in `src/`. So a task that adds a code also adds its row and corrects each sentence that became false. A task that adds a form also adds one or two sentences about it, because agents write Vet between the stages. A1 raises the word limit in this test to 3,300 (question 5).
+- `tests/reference.rs` compares the code table of `docs/reference.md` with the codes in `src/`. So a task that adds a code also adds its row and corrects each sentence that became false. A task that adds a form also adds one or two sentences about it, because agents write Vet between the stages. A1 raises the word limit in this test to 3,300 (question 5). The input of programs (issue 53) raised it to 3,360, and that is the limit now.
 - "With the sanitizers" means `cargo test --test native --test lists --test ownership` with the `VET_CFLAGS` of S6.
 - Another branch changes `src/verify.rs` and `src/cli.rs` for parallel checks. Values must be `Send`, and no state is global.
 
@@ -641,7 +641,7 @@ First numbers for the sieve, measured for this plan with changed C code (user ti
 
 **Files:** Modify `docs/reference.md`, `README.md`, `tests/reference.rs`, `docs/design.md` (one line with the state).
 
-- [ ] **Step 1:** Rewrite for an agent that has never seen Vet, with at most 3,300 words. A section "Owned values" of about 350 words with the table of O2 in short form, `edit`, overlap and parts; "Lists and text" with the table of built-in functions, about 250 words; "Generics" of about 120 words; `old`; all code rows.
+- [ ] **Step 1:** Rewrite for an agent that has never seen Vet, with at most 3,360 words. A section "Owned values" of about 350 words with the table of O2 in short form, `edit`, overlap and parts; "Lists and text" with the table of built-in functions, about 250 words; "Generics" of about 120 words; `old`; all code rows.
 - [ ] **Step 2:** Make room, in this order, until the text fits: the `sorted` function of the first sample, the sample `take_two`, the notes on missing references, on copying an array to change it, and on `print` as the only place for a text (this one is false now, so it goes in any case), the lines about `Int` literals and `Float` text, the first line of "Limits".
 - [ ] **Step 3:** Add one `wrong C016`, one `wrong C018` and one `wrong R007` block. Say clearly what differs from Rust: no `&`, no returned reference, `read` has no word in the call, `take` has one, two elements always overlap, `'a'` is an `Int`, `return x` needs no word, there is no `unwrap`. Keep the warning of A6 about counting bytes in a `for` over a text, and the two `Option` forms of A7.
 - [ ] **Step 4:** Add a second complete sample of at most 45 lines: a word counter with a struct in a list, `Option`, a part and `old`. Run `cargo test --test reference`. Expected: pass, with all samples checked by the real compiler.
