@@ -1176,6 +1176,18 @@ fn old_in_a_generic_function() {
     assert_eq!(prints("old-generic", functions, body), "1\n3\n4\n6\n7\n9\n");
 }
 
+/// `==` on a `T` compares an old text, and each way out frees it.
+#[test]
+fn old_in_a_function_with_where() {
+    let function = "pub fn put<T>(edit place: T, take next: T, n: Int) -> Bool\n  where T: Equal\n  errors E\n  \
+        ensures place == old(copy(next)) && result == (old(copy(place)) != place)\n{\n  let is_new = place != next;\n  if n == 0 {\n    fail E.Stop { at: 0 };\n  }\n  place = take next;\n  return is_new;\n}\n";
+    let body = "  var t = to_text(1);\n  for n in 0..3 {\n    let is_new = put(edit t, to_text(23), n) catch {\n      _ => false,\n    };\n    print(is_new);\n    print(t);\n  }\n  var i = 4;\n  print(put(edit i, 5, 1) catch { _ => false });\n  print(i);";
+    assert_eq!(prints("old-where", function, body), "false\n1\ntrue\n23\nfalse\n23\ntrue\n5\n");
+    let call = main_with("  var t = to_text(1);\n  print(put(edit t, to_text(23), 1) catch { _ => false });");
+    let err = report("old-where-broken", &format!("{TOOLS}{}{call}", function.replace("  place = take next;\n", "")));
+    assert!(err.starts_with("error R013") && err.contains("  value     old(copy(next)) = \"23\"\n"), "{err}");
+}
+
 /// A broken contract shows each `old(..)` with its value, and a bug inside `old` stops both
 /// engines before the body runs, in the order of the text.
 #[test]
@@ -1194,6 +1206,10 @@ fn reports_with_old() {
         assert!(out.is_empty() && err.starts_with(want) && err.contains("  blame     first\n"), "{out}{err}");
     }
     assert_eq!(assert_same("old-no-bug", &format!("{first}{}", main("list [1, 1]", 2))).0, "body\n");
+    // A name of a pattern looks into the old value, which lives until the report is written.
+    let drop = "pub fn drop(edit o: Option<Text>)\n  ensures match old(copy(o)) { Option.Some { value } => len(value) < 3, Option.None => true }\n{\n  o = Option.None;\n}\n";
+    let err = report("old-pattern", &format!("{drop}{}", main_with("  var o = Option.Some { value: to_text(1234) };\n  drop(edit o);\n  print(1);")));
+    assert!(err.starts_with("error R013") && err.contains("  value     value = \"1234\"\n"), "{err}");
     // `requires` comes first.
     let checked = first.replace("  ensures len", "  requires len(xs) > 1\n  ensures len");
     assert!(report("old-requires", &format!("{checked}{}", main("list [1]", 0))).starts_with("error R012"));

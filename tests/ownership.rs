@@ -388,6 +388,12 @@ fn old_outside_ensures() {
     assert_eq!(r.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), [message, "unknown name `nope`"], "{r:#?}");
     // The name of a value is no contract.
     one(&body("  let old = take t;\n  return old(n);"), "C003", 3, "`old` is not a function", "");
+    let named = |name: &str| with_old(&format!("ensures match xs[0] == 1 {{ true => true, false => match (Option.Some {{ value: 1 }}) {{ Option.Some {{ value: {name} }} => {name} == old(n), Option.None => false }} }}"));
+    one(&named("old"), "C003", 2, "`old` is not a function", "rename the variable `old`, because `old(..)` is the value from before the body");
+    ok(&named("other"));
+    // The calls keep the old name otherwise.
+    let function = "fn old(n: Int) -> Int {\n  return n;\n}\nfn f() -> Int {\n  return old(1);\n}\n";
+    one(function, "C010", 1, "`old` is reserved for contracts, so a function cannot have this name", "choose another name, and use it in each call too");
 }
 
 #[test]

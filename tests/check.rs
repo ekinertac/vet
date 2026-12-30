@@ -2570,11 +2570,31 @@ error R013: contract broken: len(items) == old(len(items)) + 1
 #[test]
 fn a_bug_inside_old_says_when_it_runs() {
     let program = |clauses: &str| format!("fn first(edit xs: List<Int>, d: Int) -> Int\n  {clauses}\n{{\n  if len(xs) == 0 {{\n    return 0;\n  }}\n  return xs[0];\n}}\n");
-    let fix = |of: &str| format!("  fix       make `{of}` safe for each input, or add a `requires`: `old(..)` is always calculated, also when `&&` or `||` skips it\n");
+    let always = "`old(..)` is always calculated, also when `&&`, `||` or a `match` case skips it\n";
+    let fix = |of: &str| format!("  fix       make `{of}` safe for each input, or add a `requires`: {always}");
+    let index_fix = |of: &str, instead: &str| format!("  fix       make `{of}` safe for each input, add a `requires`, or write `{instead}` instead of `old({of})`: {always}");
     let r = check("old-index", &program("ensures len(xs) == 0 || result == old(xs[0])"));
-    assert_has(&r, 1, &["error R003", "  at        t.first, line 2: xs[0]\n", "  blame     first\n", &fix("xs[0]")]);
+    assert_has(&r, 1, &["error R003", "  at        t.first, line 2: xs[0]\n", "  blame     first\n", &index_fix("xs[0]", "old(copy(xs))[0]")]);
     assert_eq!(count(&r, "error"), 1, "{}", r.out);
-    // Both ways of the fix.
+    // All ways of the fix.
+    assert_has(&check("old-index-outside", &program("ensures len(xs) == 0 || result == old(copy(xs))[0]")), 0, &["no problems"]);
+    // The contract of `pop` has its check in the pattern.
+    let last = |element: &str, value: &str| format!("fn last(edit xs: List<{element}>) -> Option<{element}>\n  ensures match result {{ Option.Some {{ value }} => value == {value}, Option.None => old(len(xs)) == 0 }}\n{{\n  return pop(edit xs);\n}}\n");
+    for (name, element, wrong) in [("text", "Text", "copy(xs[len(xs) - 1])"), ("int", "Int", "xs[len(xs) - 1]")] {
+        let right = "old(copy(xs))[old(len(xs) - 1)]";
+        assert_has(&check(&format!("old-pop-{name}"), &last(element, &format!("old({wrong})"))), 1, &["error R003", &index_fix(wrong, right)]);
+        assert_has(&check(&format!("old-pop-{name}-right"), &last(element, right)), 0, &["no problems"]);
+    }
+    // A plain array needs no copy.
+    let array = |value: &str| format!("fn f(edit a: [Int; 3], i: Int)\n  ensures i < 0 || i > 2 || a[i] == {value}\n{{\n}}\n");
+    assert_has(&check("old-array", &array("old(a[i])")), 1, &[&index_fix("a[i]", "old(a)[old(i)]")]);
+    assert_has(&check("old-array-right", &array("old(a)[old(i)]")), 0, &["no problems"]);
+    // The arguments of `main` come from outside, so it cannot have a `requires`.
+    let r = check("old-main", "fn main(read args: List<Text>)\n  ensures len(args) == 0 || old(6 / len(args)) >= 0\n{\n}\n");
+    assert_has(&r, 1, &["error R002", &format!("  fix       make `6 / len(args)` safe for each input: {always}")]);
+    // No `requires` helps against calls without end.
+    let r = check("old-depth", "fn deep(n: Int) -> Int\n  ensures old(deep(n)) == 0\n{\n  return 0;\n}\n");
+    assert_has(&r, 1, &["error R006", "  fix       make sure that the calls stop before this depth, or use a loop\n"]);
     assert_has(&check("old-index-requires", &program("requires len(xs) > 0\n  ensures len(xs) == 0 || result == old(xs[0])")), 0, &["no problems"]);
     assert_has(&check("old-index-safe", &program("ensures result == old(match len(xs) { 0 => 0, _ => xs[0] })")), 0, &["no problems"]);
     let r = check("old-division", &program("ensures d != 0 && old(1 + 6 / d) > 9 || true"));

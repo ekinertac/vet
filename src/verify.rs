@@ -601,9 +601,29 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
     let quoted = |ids: &[ExprId]| ids.iter().map(|e| kept(*e)).collect::<Vec<_>>();
     // A check beside `old(..)` does not protect what is in it, so the usual fixes are wrong there.
     let holds = |s: Span| s.start <= report.at.start && report.at.end <= s.end;
-    if let Some(old) = func.olds.iter().find(|o| holds(p.exprs[o.expr as usize].span)) {
-        let or = if is_main { "" } else { ", or add a `requires`" };
-        return Some(format!("make `{}` safe for each input{or}: `old(..)` is always calculated, also when `&&` or `||` skips it", text(old.expr)));
+    // Calls that never end have only their own fix.
+    let old = func.olds.iter().find(|o| holds(p.exprs[o.expr as usize].span)).filter(|_| report.code != "R006");
+    if let Some(old) = old {
+        let mut ways = vec![format!("make `{}` safe for each input", text(old.expr))];
+        if !is_main {
+            ways.push("add a `requires`".to_string());
+        }
+        // An index outside `old` runs only when the check beside it allows it.
+        let element = match &p.exprs[old.expr as usize].kind {
+            TExprKind::Builtin { func: Builtin::Copy, args } => args[0],
+            _ => old.expr,
+        };
+        if let (TExprKind::Index { base, index }, "R003", true) = (&p.exprs[element as usize].kind, report.code, p.exprs[element as usize].span == report.at) {
+            let whole = kept(*base);
+            let index = if is_constant(p, *index) { text(*index) } else { format!("old({})", text(*index)) };
+            ways.push(format!("write `old({})[{index}]` instead of `old({})`", whole.trim_matches('`'), text(old.expr)));
+        }
+        let ways = match ways.as_slice() {
+            [way] => way.clone(),
+            [first, second] => format!("{first}, or {second}"),
+            _ => format!("{}, or {}", ways[..ways.len() - 1].join(", "), ways[ways.len() - 1]),
+        };
+        return Some(format!("{ways}: `old(..)` is always calculated, also when `&&`, `||` or a `match` case skips it"));
     }
     match report.code {
         "R001" => {

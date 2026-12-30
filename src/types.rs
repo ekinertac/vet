@@ -438,15 +438,18 @@ impl<'a> Checker<'a> {
     }
 
     fn declare(&mut self, name: &'a Ident, sym: Sym) {
+        let is_old = name.name == "old" && matches!(sym, Sym::Func(_));
         let taken = if name.name == "result" {
             Some("`result` is the returned value in `ensures`, so nothing else can have this name".to_string())
-        } else if name.name == "old" && matches!(sym, Sym::Func(_)) {
+        } else if is_old {
             Some("`old` is reserved for contracts, so a function cannot have this name".to_string())
         } else {
             self.taken(&name.name)
         };
+        // Its calls have no report of their own, so this one must name them.
+        let fix = if is_old { "choose another name, and use it in each call too" } else { "choose another name" };
         match taken {
-            Some(message) => self.report("C010", message, name.span, Some("choose another name".to_string())),
+            Some(message) => self.report("C010", message, name.span, Some(fix.to_string())),
             None => {
                 self.names.insert(&name.name, (sym, name.span));
             }
@@ -3294,6 +3297,7 @@ impl<'a> Checker<'a> {
                         "Float" => Some("write `to_float(..)`".to_string()),
                         "Option" => Some(OPTION_FORMS.to_string()),
                         "args" | "input" if args.is_empty() => Some(format!("write `{name}`")),
+                        "old" if self.part == Part::Ensures => Some("rename the variable `old`, because `old(..)` is the value from before the body".to_string()),
                         _ => None,
                     };
                     self.report("C003", format!("`{name}` is not a function"), callee.span, fix);
