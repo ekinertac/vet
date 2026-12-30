@@ -1,7 +1,10 @@
 // A folder with results that cost time, for all projects of one user. A name is a hash of
-// everything that the result depends on, so an entry is never out of date.
+// everything that the result depends on, so an entry is never out of date. The index of
+// `remember.rs` is the exception: its name says only which file it is for, and it has a key for
+// each result inside.
 //
-// Called by: `quick.rs`, for the parts of a program. Depends on: the file system only.
+// Called by: `quick.rs`, for the parts of a program, and `remember.rs`, for the results of
+// `vet check`. Depends on: the file system only.
 //
 // Where: always in a subfolder `vet-cache`, of `VET_CACHE`, or else of `~/Library/Caches` on
 // macOS and `~/.cache` elsewhere. It can be deleted at any time. An empty `VET_CACHE` means no
@@ -54,10 +57,14 @@ pub struct Cache {
     next: AtomicU64,
 }
 
-/// The name of an entry: 128 bits that depend on each of these texts. With 64 bits, a million
-/// entries would have two equal ones about once in 40 million folders. 128 bits put that
-/// out of reach.
+/// The name of an entry: `hash` as text.
 pub fn key(parts: &[&[u8]]) -> String {
+    format!("{:032x}", hash(parts))
+}
+
+/// 128 bits that depend on each of these texts. With 64 bits, a million entries would have two
+/// equal ones about once in 40 million folders. 128 bits put that out of reach.
+pub fn hash(parts: &[&[u8]]) -> u128 {
     let half = |start: u8| {
         let mut h = DefaultHasher::new();
         h.write_u8(start);
@@ -68,7 +75,7 @@ pub fn key(parts: &[&[u8]]) -> String {
         }
         h.finish()
     };
-    format!("{:016x}{:016x}", half(1), half(2))
+    u128::from(half(1)) << 64 | u128::from(half(2))
 }
 
 fn is_entry(name: &str) -> bool {
@@ -110,6 +117,11 @@ impl Cache {
     pub fn at(place: Option<PathBuf>, limit: u64) -> Cache {
         let folder = place.map(|p| p.join(FOLDER)).filter(|f| is_safe(f));
         Cache { folder, limit, added: AtomicU64::new(0), next: AtomicU64::new(0) }
+    }
+
+    /// Whether anything can be kept, so that nobody works for a cache that is not there.
+    pub fn is_open(&self) -> bool {
+        self.folder.is_some()
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {

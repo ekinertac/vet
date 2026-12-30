@@ -1028,7 +1028,8 @@ fn fmt_removes_a_byte_order_mark() {
     let path = file.to_str().unwrap();
     std::fs::write(&file, format!("\u{feff}{NEAT}")).unwrap();
     assert_eq!(run(args(&["fmt", "--check", path])), 1);
-    assert_eq!(run(args(&["check", path])), 0);
+    // With generated inputs it would write into the cache of the user.
+    assert_eq!(run(args(&["check", path, "--examples-only"])), 0);
     assert_eq!(run(args(&["fmt", path])), 0);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), NEAT);
     assert_eq!(run(args(&["fmt", "--check", path])), 0);

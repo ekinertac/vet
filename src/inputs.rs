@@ -14,8 +14,8 @@
 //   lists. So a few bytes cannot make it use all memory.
 // - The inputs of a function depend only on the seed, its name, its source, the source of the
 //   functions that it calls itself, the types and constants named there, and the arguments
-//   that it got while the examples ran. `vet check` is going to remember the result of a
-//   function (issue 2), and then a change anywhere else must leave its inputs as they were.
+//   that it got while the examples ran. `vet check` remembers the result of a function
+//   (`remember.rs`), so a change anywhere else must leave its inputs as they were.
 //   So nothing here may ask for more of the program, not even how many functions it has. A
 //   text that only a caller names is not among the inputs. An `example` with it gives it, or
 //   for a function that prints, which can have no `example`, one of `main` that reaches it.

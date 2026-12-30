@@ -187,7 +187,7 @@ fn the_named_value_is_in_the_report() {
 fn readme_report_is_real() {
     let readme = std::fs::read_to_string(root().join("README.md")).expect("README.md exists");
     let file = "programs/bugs/06_win_rate.vet";
-    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(["check", file]).current_dir(root()).output().expect("vet runs");
+    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(["check", file]).current_dir(root()).env("VET_CACHE", "").output().expect("vet runs");
     let want = format!("```text\n$ target/release/vet check {file}\n{}```\n", String::from_utf8(out.stdout).expect("UTF-8"));
     assert!(readme.contains(&want), "the README does not show this report:\n{want}");
 }

@@ -5,8 +5,9 @@
 // Called by: `cli.rs`, and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
-// same time), `rules.rs` for `children` and `parts`, `own.rs` for `changes`,
-// `advice.rs` for fixes with a `let`, `ast.rs` for operators and the words of an output.
+// same time), `remember.rs` (results of functions that did not change), `rules.rs` for
+// `children` and `parts`, `own.rs` for `changes`, `advice.rs` for fixes with a `let`, `ast.rs`
+// for operators and the words of an output.
 //
 // Constraints:
 // - Only the declared functions run here (`Program::declared`), one with type parameters
@@ -17,8 +18,9 @@
 //   generated input, because functions with a text or a list get variants of the arguments
 //   that calls got in them.
 // - What a function finds (`Found`) depends only on its source, the functions that it reaches
-//   and its inputs. Only `merge` may look at the rest of the program. `tests/remember.rs`
-//   changes other functions and compares.
+//   and its inputs. Only `merge` may look at the rest of the program. `remember.rs` relies on
+//   this: whatever else a run asks for must go into its key. `tests/remember.rs` and
+//   `tests/store.rs` change programs and compare.
 // - A bug is a code and a source position. Many inputs and many callers can reach
 //   the same one, and it gets one report. See `Found::rank` for which one stays.
 // - A generated report depends only on the function and the arguments. So the
@@ -48,10 +50,12 @@ use crate::interp::{call_counted, example_text, source_text, watch_example, Limi
 use crate::lexer::{one_line, Span};
 use crate::own::changes;
 use crate::parallel;
+use crate::remember::Store;
 use crate::report::{line_mark, target, Kept, OutputLine, Report, Severity, Stream};
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
+use std::sync::OnceLock;
 
 /// The limit for one run. `docs/reference.md` names it.
 pub const STEPS: u64 = 100_000;
@@ -116,13 +120,18 @@ pub struct Checked {
 /// Runs the checks. The error is about the options: an unknown function or a bad
 /// token.
 pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
-    let (found, checked) = results(p, opts)?;
-    Ok(Checked { reports: merge(p, found), ..checked })
+    verify_with(p, opts, None)
+}
+
+/// The same with the results of earlier checks, for the functions that did not change.
+pub fn verify_with(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Result<Checked, String> {
+    let (found, checked) = results(p, opts, store)?;
+    Ok(Checked { reports: merge(p, &opts.file, found), ..checked })
 }
 
 /// What the runs of each function found, and the rest of `Checked`, still without reports.
-pub fn results(p: &Program, opts: &CheckOptions) -> Result<(Vec<Found>, Checked), String> {
-    let c = Checker { p, file: &opts.file, seed: opts.replay.is_none().then_some(opts.seed) };
+pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Result<(Vec<Found>, Checked), String> {
+    let c = Checker { p, seed: opts.replay.is_none().then_some(opts.seed) };
     let only = match &opts.only {
         Some(name) => {
             let found = p.funcs.iter().position(|f| f.name == *name);
@@ -135,7 +144,6 @@ pub fn results(p: &Program, opts: &CheckOptions) -> Result<(Vec<Found>, Checked)
         let args = decode(p, func, token).map_err(|e| format!("cannot use this replay token: {e}"))?;
         return Ok(c.replay(func, args));
     }
-    let literals = Literals::new(p);
     // The other copies of a function with type parameters run only when a call reaches them.
     let funcs = only.map_or(0..p.declared, |f| f..f + 1);
     let functions = funcs.len();
@@ -156,13 +164,19 @@ pub fn results(p: &Program, opts: &CheckOptions) -> Result<(Vec<Found>, Checked)
     let mut inputs = 0;
     if !opts.examples_only {
         let calls = calls_of(p, watched.start, seen);
-        let results = parallel::map(opts.jobs, functions, |i| {
-            let func = funcs.start + i as u32;
+        // Only when a function runs, because they need a look at the whole program.
+        let literals = OnceLock::new();
+        // `remember.rs` has a key with everything that this depends on.
+        let run = |func: u32| {
             let mut found = vec![];
             let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
-            let ran = c.generated(func, Inputs::new(p, &literals, func, &calls[func as usize], rng), &mut found);
+            let ran = c.generated(func, Inputs::new(p, literals.get_or_init(|| Literals::new(p)), func, &calls[func as usize], rng), &mut found);
             (found, ran)
-        });
+        };
+        let results = match store {
+            Some(store) => store.results(p, funcs.clone(), opts.seed, &calls, opts.jobs, run),
+            None => parallel::map(opts.jobs, functions, |i| run(funcs.start + i as u32)),
+        };
         inputs = results.iter().map(|(_, ran)| ran).sum();
         found.extend(results.into_iter().flat_map(|(found, _)| found));
     }
@@ -207,7 +221,9 @@ fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<V
 }
 
 /// A report and the run that made it. What the runs of one function found does not hold a
-/// place in the file, so `vet check` can remember it (issue 2).
+/// place in the file, so `remember.rs` can keep it. `merge` completes three things that depend on
+/// the rest of the program or on the command: the places, a new name (`NEW_NAME`), and the
+/// replay line, which has only its last part here.
 #[derive(Debug)]
 pub struct Found {
     pub report: Kept,
@@ -228,12 +244,14 @@ impl Found {
 }
 
 /// One report for each bug, in source order. The order of the functions in `found` does not
-/// matter, only that of the reports of one function.
-pub fn merge(p: &Program, found: Vec<Found>) -> Vec<Report> {
+/// matter, only that of the reports of one function. `file` is the path as the user wrote it.
+pub fn merge(p: &Program, file: &str, found: Vec<Found>) -> Vec<Report> {
     let starts = p.function_starts();
     let placed = |f: Found| {
         let rank = f.rank();
+        let target = quoted_target(file, &p.funcs[f.func as usize].name);
         let mut report = f.report.report(&starts).expect("each function ran in this program");
+        report.replay = report.replay.map(|how| format!("vet check {target}{how}"));
         if let Some(fix) = report.fix.as_mut().filter(|fix| fix.contains(NEW_NAME)) {
             let func = p.function_at(report.at).expect("a bug is in a function");
             *fix = fix.replace(NEW_NAME, &unused_name(p, &p.funcs[func as usize]));
@@ -247,6 +265,15 @@ pub fn merge(p: &Program, found: Vec<Found>) -> Vec<Report> {
     found.into_iter().map(|(report, _)| report).collect()
 }
 
+/// The function as an argument for a shell.
+fn quoted_target(file: &str, func: &str) -> String {
+    let text = target(file, Some(func));
+    if text.chars().all(|c| c.is_alphanumeric() || "/._-+@:,%".contains(c)) {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// The same bug: code and position. One call can break two rules of a function,
 /// and then the text of the rule is part of the bug too.
 fn same_bug(a: &Report, b: &Report) -> bool {
@@ -255,7 +282,6 @@ fn same_bug(a: &Report, b: &Report) -> bool {
 
 struct Checker<'a> {
     p: &'a Program,
-    file: &'a str,
     /// `None` in a replay, whose input can come from any seed.
     seed: Option<u64>,
 }
@@ -307,7 +333,7 @@ impl Checker<'_> {
                         report.message.push_str(&format!(", in the example {text}"));
                     }
                     // An example needs no token: it runs again with its function.
-                    report.replay = Some(format!("vet check {}", self.quoted_target(func)));
+                    report.replay = Some(String::new());
                     report
                 }
                 Outcome::NotFinished => {
@@ -474,13 +500,12 @@ impl Checker<'_> {
             }
         }
         let token = encode(self.p, func, args);
-        let how = if token.len() <= LONGEST_TOKEN {
-            Some(format!("--replay {token}"))
+        report.replay = if token.len() <= LONGEST_TOKEN {
+            Some(format!(" --replay {token}"))
         } else {
             // One function draws the same inputs alone, so the seed finds this again.
-            self.seed.map(|seed| format!("--seed {seed}"))
+            self.seed.map(|seed| format!(" --seed {seed}"))
         };
-        report.replay = how.map(|how| format!("vet check {} {how}", self.quoted_target(func)));
         report
     }
 
@@ -521,15 +546,6 @@ impl Checker<'_> {
     /// The parameters with their values.
     fn named(&self, func: u32, args: &[Value]) -> Vec<(String, String)> {
         self.func(func).params.iter().zip(args).map(|(l, v)| (l.name.clone(), value_text(self.p, l.ty, v))).collect()
-    }
-
-    /// The function as an argument for a shell.
-    fn quoted_target(&self, func: u32) -> String {
-        let text = target(self.file, Some(&self.func(func).name));
-        if text.chars().all(|c| c.is_alphanumeric() || "/._-+@:,%".contains(c)) {
-            return text;
-        }
-        format!("'{}'", text.replace('\'', "'\\''"))
     }
 
     // ------------------------------------------------------------ replay

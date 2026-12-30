@@ -3,7 +3,7 @@
 //
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
 // Depends on: `lexer.rs` (`Source`), `parser.rs` (`parse`, `dump`), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
+// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
 // `native.rs` (`run --release` and `build`), `format.rs` and `report.rs`.
 //
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
@@ -27,16 +27,18 @@
 // The write goes to a temporary file in the same directory and is renamed over
 // the original, so a crash cannot leave half a file.
 
+use crate::cache::Cache;
 use crate::emit_c::emit_c;
 use crate::format::format;
 use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
 use crate::native;
 use crate::parser::{dump, parse};
 use crate::quick;
+use crate::remember::{Store, VERSION};
 use crate::report::{to_json, to_text, Report, Severity};
 use crate::typed::Program;
 use crate::types::check_types;
-use crate::verify::{verify, CheckOptions, Checked};
+use crate::verify::{verify_with, CheckOptions, Checked};
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -69,7 +71,7 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
   --emit-c        write C text and no program (default OUT ends in .c)
   fmt             rewrite each FILE in the one canonical layout
   --check         change nothing; exit 1 if a file would change
-finished parts are in ~/Library/Caches/vet-cache (on Linux ~/.cache/vet-cache),
+work that is done stays in ~/Library/Caches/vet-cache (on Linux ~/.cache/vet-cache),
 which you can delete at any time; VET_CACHE names another folder in the place of
 ~/Library/Caches, or no cache if it is empty; VET_CACHE_MB is the limit in
 megabytes (default 200)";
@@ -196,7 +198,12 @@ fn check_command(args: &[String]) -> i32 {
     let jobs = jobs.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZeroUsize::get);
     let (src, checked) = match Source::from_bytes(&file, bytes) {
         Ok(src) => {
-            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| verify(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }));
+            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| {
+                // These two run no generated inputs that a store could have.
+                let cache = if is_replay || examples_only { None } else { Some(Cache::open()) };
+                let store = cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
+                verify_with(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }, store.as_ref())
+            });
             (src, checked)
         }
         Err(report) => (Source::new(&file, ""), Err(vec![report])),

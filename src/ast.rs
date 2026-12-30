@@ -80,6 +80,16 @@ pub enum Item {
 }
 
 impl Item {
+    pub fn name(&self) -> &str {
+        match self {
+            Item::Const(c) => &c.name.name,
+            Item::Struct(s) => &s.name.name,
+            Item::Enum(e) | Item::Error(e) => &e.name.name,
+            Item::Fn(f) => &f.name.name,
+        }
+    }
+
+    /// From its first word to its last `}` or `;`.
     pub fn span(&self) -> Span {
         match self {
             Item::Const(c) => c.span,

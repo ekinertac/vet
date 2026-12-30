@@ -115,9 +115,9 @@ fn with_marks(text: &str, new: &mut dyn FnMut(u32) -> String) -> String {
 #[derive(Debug)]
 pub struct Kept {
     /// Each place in it is a distance, also in the marks.
-    report: Report,
+    pub(crate) report: Report,
     /// The function of each place, in the order of `Report::move_places`.
-    funcs: Vec<String>,
+    pub(crate) funcs: Vec<String>,
 }
 
 impl Kept {
@@ -138,6 +138,27 @@ impl Kept {
         let (mut report, mut starts) = (self.report, starts.into_iter());
         report.move_places(&mut |at| at + starts.next().expect("one for each place"));
         Some(report)
+    }
+
+    /// Whether `report` gives a report with all its places inside a source of `size` bytes. Only
+    /// a damaged one does not. The order of the places is that of `Report::move_places`.
+    pub(crate) fn fits(&self, starts: &HashMap<&str, u32>, size: u32) -> bool {
+        let mut funcs = self.funcs.iter();
+        let mut is_inside = |at: Span| {
+            let start = funcs.next().and_then(|f| starts.get(f.as_str()));
+            at.start <= at.end && start.and_then(|start| start.checked_add(at.end)).is_some_and(|end| end <= size)
+        };
+        let mut fits = is_inside(self.report.at);
+        if let Some(Created::At { span, .. }) = self.report.created {
+            fits &= is_inside(span);
+        }
+        for text in [Some(&self.report.message), self.report.fix.as_ref()].into_iter().flatten() {
+            with_marks(text, &mut |at| {
+                fits &= is_inside(Span { start: at, end: at });
+                String::new()
+            });
+        }
+        fits && funcs.next().is_none()
     }
 }
 

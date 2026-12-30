@@ -1,8 +1,9 @@
-// Tests for what `vet check` needs before it can remember the result of a function: each
+// Tests for what `vet check` needs so that it can remember the result of a function: each
 // function knows its own part of the tree, so nothing searches the whole program, its inputs
 // do not depend on the rest of the program, and a report keeps places instead of lines.
 //
-// Related: src/typed.rs (`Func::exprs`), src/verify.rs, src/inputs.rs, src/report.rs.
+// Related: src/typed.rs (`Func::exprs`), src/verify.rs, src/inputs.rs, src/report.rs, and
+// tests/store.rs for the remembered results.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -158,7 +159,7 @@ fn a_change_changes_only_the_inputs_of_its_function_and_the_callers() {
 }
 
 fn found(p: &Program) -> Vec<Found> {
-    vet::verify::results(p, &options()).expect("right options").0
+    vet::verify::results(p, &options(), None).expect("right options").0
 }
 
 /// The results of each function, before anything looks at the whole program.
@@ -253,7 +254,7 @@ fn the_first_function_in_the_source_keeps_its_report() {
         let mut turned = found(&p);
         turned.sort_by_key(|f| std::cmp::Reverse(f.func));
         let count = turned.len();
-        let merged = merge(&p, turned);
+        let merged = merge(&p, "t.vet", turned);
         shared += count - merged.len();
         assert_eq!(merged, checked(&p), "{name}");
     }

@@ -1,0 +1,453 @@
+// The results of `vet check` for functions that did not change since an earlier check, so that
+// only the others run again. The output is the same as without them, byte for byte.
+//
+// Called by: `verify.rs`, for the generated inputs of each function. `cli.rs` opens the store.
+// Depends on: `cache.rs` for the folder and safe writing, `verify.rs` (`Found`), `report.rs`
+// (`Kept`), `typed.rs` (`Program::items`), `parallel.rs`, and `build.rs` for the version.
+//
+// What a result depends on, and so what its key holds:
+// - The behaviour hash of the function: its text, each type and constant that it names, and the
+//   behaviour of each function that it calls. See `behaviours`.
+// - The seed, and the arguments that the function got while the examples ran, in their order.
+//   The arguments themselves and not the code that made them, so another caller changes
+//   nothing if it passes the same.
+// - The version of Vet, which is in the name of the index.
+//
+// What is not remembered: the examples run in each check, because they give those arguments. All
+// that looks at the whole program is made new each time from the results: one report for equal
+// bugs, their order, the counts and the last line. `Found` says which names and places are open.
+//
+// Constraints:
+// - A dependency too many costs time, and a missing one gives a wrong report. So a function
+//   depends on everything whose name stands anywhere in its text, also as the name of a field
+//   or in a comment. No stage of the compiler can read a name that is not there.
+// - Nothing from an index is trusted: each count and each place is checked, and an entry that is
+//   not right is like one that is missing. `Cache` finds damage of the file before that.
+// - There is one index for each start file, because a file for each function would take longer
+//   to read than all the rest. Two `vet check` at the same time can lose results of each
+//   other, because the last one to write wins. That only costs time.
+// - Nothing tells the user that a result was remembered.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+
+use crate::cache::{hash, key, Cache};
+use crate::lexer::{one_line, Span};
+use crate::parallel;
+use crate::report::{Created, Kept, Report, Severity};
+use crate::typed::Program;
+use crate::value::Value;
+use crate::verify::Found;
+
+/// Changes with the source of the compiler. See `build.rs`.
+pub const VERSION: &str = env!("VET_BUILD");
+
+/// What the generated inputs of one function found, and how many of them ran.
+pub type Ran = (Vec<Found>, u64);
+
+// ---------------------------------------------------------------- behaviour
+
+/// A declaration while the hashes are made.
+struct Node {
+    /// The hash of what it says itself.
+    own: u128,
+    /// The declarations that it names.
+    names: Vec<u32>,
+}
+
+/// The declared names in a text, each once.
+fn names(text: &str, all: &HashMap<&str, u32>) -> Vec<u32> {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    let (mut found, mut i) = (vec![], 0);
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && is_word(bytes[i]) {
+            i += 1;
+        }
+        if i > start && !bytes[start].is_ascii_digit() {
+            found.extend(all.get(&text[start..i]));
+        }
+        i += usize::from(i == start);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The behaviour hash of each declared function: two programs in which it is equal give the same
+/// run for the same arguments.
+///
+/// A type counts without its comments, and a constant with its value, so that not each change
+/// there runs all users again. A copy of a function with type parameters needs no entry: its
+/// text is that of the declared one, and the types come from its callers.
+pub fn behaviours(p: &Program, jobs: usize) -> Vec<u128> {
+    let all: HashMap<&str, u32> = p.items.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i as u32)).collect();
+    let functions: Vec<u32> = p.funcs[..p.declared as usize].iter().map(|f| all[f.name.as_str()]).collect();
+    let mut is_function = vec![false; p.items.len()];
+    functions.iter().for_each(|f| is_function[*f as usize] = true);
+    let nodes = parallel::map(jobs, p.items.len(), |i| {
+        let (name, at) = &p.items[i];
+        let text = &p.text[at.start as usize..at.end as usize];
+        if let Some(c) = p.const_named(name) {
+            return Node { own: hash(&[b"const", name.as_bytes(), format!("{:?} {}", c.value, c.is_char).as_bytes()]), names: vec![] };
+        }
+        let mut names = names(text, &all);
+        if is_function[i] {
+            return Node { own: hash(&[b"fn", text.as_bytes()]), names };
+        }
+        // A field can have the name of a function, but no type needs one.
+        names.retain(|n| !is_function[*n as usize]);
+        Node { own: hash(&[b"type", one_line(text).as_bytes()]), names }
+    });
+    let all = with_names(&nodes);
+    functions.into_iter().map(|f| all[f as usize]).collect()
+}
+
+/// For each node one hash of itself and of all that it reaches. Nodes that name each other in a
+/// circle have one hash together, and then each its own from that.
+///
+/// This is Tarjan's search for circles. It gives each one after those that it needs. It has its own
+/// stack, because a chain of calls can be as long as the file.
+fn with_names(nodes: &[Node]) -> Vec<u128> {
+    const NEW: u32 = u32::MAX;
+    let mut done = vec![0; nodes.len()];
+    // When the search came to each node, and the earliest open one that it reaches.
+    let (mut order, mut lowest) = (vec![NEW; nodes.len()], vec![NEW; nodes.len()]);
+    let mut is_open = vec![false; nodes.len()];
+    let (mut open, mut path, mut count) = (vec![], vec![], 0);
+    for first in 0..nodes.len() {
+        if order[first] != NEW {
+            continue;
+        }
+        path.push((first, 0));
+        while let Some((node, next)) = path.last_mut() {
+            let (n, i) = (*node, *next);
+            *next += 1;
+            if i == 0 {
+                (order[n], lowest[n]) = (count, count);
+                count += 1;
+                is_open[n] = true;
+                open.push(n);
+            }
+            if let Some(name) = nodes[n].names.get(i).map(|name| *name as usize) {
+                if order[name] == NEW {
+                    path.push((name, 0));
+                } else if is_open[name] {
+                    lowest[n] = lowest[n].min(order[name]);
+                }
+                continue;
+            }
+            path.pop();
+            if let Some((before, _)) = path.last() {
+                lowest[*before] = lowest[*before].min(lowest[n]);
+            }
+            if lowest[n] == order[n] {
+                let from = open.iter().rposition(|m| *m == n).expect("it is open");
+                let circle = open.split_off(from);
+                // All that these name is done, or it is in the circle and still open.
+                finish(nodes, &circle, &is_open, &mut done);
+                circle.iter().for_each(|m| is_open[*m] = false);
+            }
+        }
+    }
+    done
+}
+
+/// Hashes one circle, which is mostly a single node. The hashes are sorted, because the place of
+/// a function in the file is no part of what it does. Each one holds its name.
+fn finish(nodes: &[Node], circle: &[usize], is_open: &[bool], done: &mut [u128]) {
+    let bytes = |mut hashes: Vec<u128>| -> Vec<u8> {
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes.into_iter().flat_map(u128::to_le_bytes).collect()
+    };
+    let own = bytes(circle.iter().map(|m| nodes[*m].own).collect());
+    let others = bytes(circle.iter().flat_map(|m| &nodes[*m].names).map(|n| *n as usize).filter(|n| !is_open[*n]).map(|n| done[n]).collect());
+    let together = hash(&[&own, &others]).to_le_bytes();
+    for m in circle {
+        done[*m] = hash(&[&together, &nodes[*m].own.to_le_bytes()]);
+    }
+}
+
+// ---------------------------------------------------------------- the key
+
+/// The value without the places that made it. `==` of Vet is not enough: -0.0 and 0.0 are
+/// different inputs.
+fn write_value(v: &Value, out: &mut Vec<u8>) {
+    let kind = match v {
+        Value::Int(..) => 0,
+        Value::Float(..) => 1,
+        Value::Bool(..) => 2,
+        Value::Text(..) => 3,
+        Value::Array(_) => 4,
+        Value::List(..) => 5,
+        Value::Struct(_) => 6,
+        Value::Enum { .. } => 7,
+        Value::Unit => 8,
+    };
+    out.push(kind);
+    match v {
+        Value::Int(n, _) => out.extend(n.to_le_bytes()),
+        Value::Float(f, _) => out.extend(f.to_bits().to_le_bytes()),
+        Value::Bool(b, _) => out.push(u8::from(*b)),
+        Value::Text(t, _) => write_text(t.as_str(), out),
+        Value::Enum { variant, .. } => write_number(*variant, out),
+        Value::Array(_) | Value::List(..) | Value::Struct(_) | Value::Unit => {}
+    }
+    write_number(v.parts().len() as u32, out);
+    v.parts().iter().for_each(|part| write_value(part, out));
+}
+
+fn key_of(behaviour: u128, seed: u64, calls: &[Vec<Value>]) -> u128 {
+    let mut arguments = vec![];
+    for call in calls {
+        write_number(call.len() as u32, &mut arguments);
+        call.iter().for_each(|v| write_value(v, &mut arguments));
+    }
+    hash(&[&behaviour.to_le_bytes(), &seed.to_le_bytes(), &arguments])
+}
+
+// ---------------------------------------------------------------- the form of a result
+
+fn write_number(n: u32, out: &mut Vec<u8>) {
+    out.extend(n.to_le_bytes());
+}
+
+/// A text of 4 GiB does not fit into the source or into a report.
+fn write_text(text: &str, out: &mut Vec<u8>) {
+    write_number(text.len() as u32, out);
+    out.extend(text.as_bytes());
+}
+
+fn write_span(at: &Span, out: &mut Vec<u8>) {
+    write_number(at.start, out);
+    write_number(at.end, out);
+}
+
+fn write_option(text: Option<&str>, out: &mut Vec<u8>) {
+    out.push(u8::from(text.is_some()));
+    write_text(text.unwrap_or(""), out);
+}
+
+/// All codes that a run with a generated input can give. A report holds a text that lives
+/// forever, and this is where it comes from.
+const CODES: [&str; 15] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "N001", "N002", "N003"];
+
+const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Note];
+
+/// `None` for a report that has no form here. Then the function runs in each check.
+fn write_result((found, ran): &Ran) -> Option<Vec<u8>> {
+    let mut out = ran.to_le_bytes().to_vec();
+    write_number(found.len() as u32, &mut out);
+    for f in found {
+        // Without `..`, so that nobody adds a field and forgets it here.
+        let Found { report, severity: _, func: _, from_example, is_own } = f;
+        let Kept { report, funcs } = report;
+        let Report { code, severity, message, at, func, values, types, created, output, blame, fix, replay } = report;
+        debug_assert!(CODES.contains(code), "{code} is not in the list");
+        // Only an example has an output to compare, and examples are not remembered.
+        if *from_example || !output.is_empty() {
+            return None;
+        }
+        out.push(CODES.iter().position(|c| c == code)? as u8);
+        out.push(SEVERITIES.iter().position(|s| s == severity)? as u8);
+        out.push(u8::from(*is_own));
+        write_text(message, &mut out);
+        write_span(at, &mut out);
+        write_number(values.len() as u32, &mut out);
+        for (name, value) in values {
+            write_text(name, &mut out);
+            write_text(value, &mut out);
+        }
+        match created {
+            None => out.push(0),
+            Some(Created::Input { func }) => {
+                out.push(1);
+                write_text(func, &mut out);
+            }
+            Some(Created::At { func, span }) => {
+                out.push(2);
+                write_text(func, &mut out);
+                write_span(span, &mut out);
+            }
+        }
+        for text in [func, types, blame, fix, replay] {
+            write_option(text.as_deref(), &mut out);
+        }
+        write_number(funcs.len() as u32, &mut out);
+        funcs.iter().for_each(|name| write_text(name, &mut out));
+    }
+    Some(out)
+}
+
+/// Reads what the functions above write. `None` at the first thing that cannot be right.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (bytes, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(bytes)
+    }
+
+    fn byte(&mut self) -> Option<usize> {
+        self.bytes(1).map(|b| usize::from(b[0]))
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        self.bytes(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    fn long(&mut self) -> Option<u64> {
+        self.bytes(8)?.try_into().ok().map(u64::from_le_bytes)
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let size = self.number()? as usize;
+        std::str::from_utf8(self.bytes(size)?).ok().map(str::to_string)
+    }
+
+    fn option(&mut self) -> Option<Option<String>> {
+        let is_some = self.byte()? == 1;
+        self.text().map(|text| is_some.then_some(text))
+    }
+
+    fn span(&mut self) -> Option<Span> {
+        Some(Span { start: self.number()?, end: self.number()? })
+    }
+
+    /// So many items. The number can be wrong, so it asks for no memory before the items come.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let count = self.number()?;
+        let mut all = vec![];
+        for _ in 0..count {
+            all.push(item(self)?);
+        }
+        Some(all)
+    }
+
+    /// What `func` found, for a source of `size` bytes where the functions start at `starts`.
+    fn result(&mut self, func: u32, starts: &HashMap<&str, u32>, size: u32) -> Option<Ran> {
+        let ran = self.long()?;
+        let found = self.list(|r| r.found(func))?;
+        (self.0.is_empty() && found.iter().all(|f| f.report.fits(starts, size))).then_some((found, ran))
+    }
+
+    fn found(&mut self, func: u32) -> Option<Found> {
+        let code = CODES.get(self.byte()?)?;
+        let severity = *SEVERITIES.get(self.byte()?)?;
+        let is_own = self.byte()? == 1;
+        let message = self.text()?;
+        let at = self.span()?;
+        let values = self.list(|r| Some((r.text()?, r.text()?)))?;
+        let created = match self.byte()? {
+            0 => None,
+            1 => Some(Created::Input { func: self.text()? }),
+            2 => Some(Created::At { func: self.text()?, span: self.span()? }),
+            _ => return None,
+        };
+        let (name, types, blame, fix, replay) = (self.option()?, self.option()?, self.option()?, self.option()?, self.option()?);
+        let funcs = self.list(Reader::text)?;
+        let report = Report { code, severity, message, at, func: name, values, types, created, output: vec![], blame, fix, replay };
+        Some(Found { report: Kept { report, funcs }, severity, func, from_example: false, is_own })
+    }
+}
+
+// ---------------------------------------------------------------- the index
+
+/// How many results an index keeps for each function of the program, those of the last check
+/// first. So a step back to an older text finds its results, and an index stays small.
+const KEPT: usize = 2;
+
+/// The results of one start file.
+pub struct Store<'a> {
+    cache: &'a Cache,
+    name: String,
+    /// The functions that ran in the last check, for tests.
+    pub ran: RefCell<Vec<String>>,
+}
+
+/// The name of the index in the cache, for the real path of the start file.
+pub fn entry_name(version: &str, file: &Path) -> String {
+    key(&[b"check index", version.as_bytes(), file.as_os_str().as_encoded_bytes()])
+}
+
+/// The entries of an index: a key, the size, and a result.
+struct Index<'a> {
+    entries: Vec<(u128, &'a [u8])>,
+    places: HashMap<u128, usize>,
+}
+
+impl<'a> Index<'a> {
+    fn new(bytes: &'a [u8]) -> Index<'a> {
+        let mut r = Reader(bytes);
+        let mut entry = || {
+            let key = u128::from_le_bytes(r.bytes(16)?.try_into().ok()?);
+            let size = r.number()? as usize;
+            Some((key, r.bytes(size)?))
+        };
+        let entries: Vec<(u128, &[u8])> = std::iter::from_fn(&mut entry).collect();
+        let places = entries.iter().enumerate().map(|(i, (key, _))| (*key, i)).collect();
+        Index { entries, places }
+    }
+
+    fn get(&self, key: u128) -> Option<&'a [u8]> {
+        self.places.get(&key).map(|i| self.entries[*i].1)
+    }
+}
+
+impl<'a> Store<'a> {
+    /// `None` if there is no cache, or no path that is the same in the next check.
+    pub fn open(cache: &'a Cache, version: &str, file: &Path) -> Option<Store<'a>> {
+        let file = file.canonicalize().ok().filter(|_| cache.is_open())?;
+        Some(Store { cache, name: entry_name(version, &file), ran: RefCell::default() })
+    }
+
+    /// The result of each function in `funcs`, remembered or from `run`. `calls` has the
+    /// arguments from examples for each function of the program.
+    pub(crate) fn results(&self, p: &Program, funcs: Range<u32>, seed: u64, calls: &[Vec<Vec<Value>>], jobs: usize, run: impl Fn(u32) -> Ran + Sync) -> Vec<Ran> {
+        let behaviours = behaviours(p, jobs);
+        let keys: Vec<u128> = funcs.clone().map(|f| key_of(behaviours[f as usize], seed, &calls[f as usize])).collect();
+        let bytes = self.cache.get(&self.name).unwrap_or_default();
+        let index = Index::new(&bytes);
+        let (starts, size) = (p.function_starts(), p.text.len() as u32);
+        // The new ones also have the bytes for the index.
+        let results = parallel::map(jobs, keys.len(), |i| {
+            let func = funcs.start + i as u32;
+            let known = index.get(keys[i]).and_then(|bytes| Reader(bytes).result(func, &starts, size));
+            known.map(|result| (result, None)).unwrap_or_else(|| {
+                let result = run(func);
+                let bytes = write_result(&result);
+                (result, Some(bytes))
+            })
+        });
+        let ran = |i: usize| results[i].1.is_some();
+        *self.ran.borrow_mut() = (0..keys.len()).filter(|i| ran(*i)).map(|i| p.funcs[funcs.start as usize + i].name.clone()).collect();
+        if (0..keys.len()).any(ran) {
+            let now = keys.iter().zip(&results).filter_map(|(key, (_, new))| match new {
+                Some(new) => Some((*key, new.as_deref()?)),
+                None => Some((*key, index.get(*key)?)),
+            });
+            self.write(now, &index, KEPT * p.declared as usize);
+        }
+        results.into_iter().map(|(result, _)| result).collect()
+    }
+
+    /// Writes the results of this check, and then older ones up to `most` in all.
+    fn write<'b>(&self, now: impl Iterator<Item = (u128, &'b [u8])>, old: &Index<'b>, most: usize) {
+        let mut out = vec![];
+        let mut is_there = std::collections::HashSet::new();
+        for (key, result) in now.chain(old.entries.iter().copied()) {
+            if is_there.len() < most && is_there.insert(key) {
+                out.extend(key.to_le_bytes());
+                write_number(result.len() as u32, &mut out);
+                out.extend(result);
+            }
+        }
+        self.cache.put(&self.name, &out);
+        self.cache.clean();
+    }
+}

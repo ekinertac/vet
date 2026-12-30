@@ -32,7 +32,8 @@ fn folder(name: &str, text: &str) -> PathBuf {
 }
 
 fn vet(dir: &Path, args: &[&str]) -> Ran {
-    let o = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).current_dir(dir).output().expect("vet runs");
+    // Without remembered results, so that each check runs. `tests/store.rs` tests those.
+    let o = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).current_dir(dir).env("VET_CACHE", "").output().expect("vet runs");
     let text = |b: Vec<u8>| String::from_utf8(b).expect("UTF-8");
     Ran { code: o.status.code().expect("no signal"), out: text(o.stdout), err: text(o.stderr) }
 }
@@ -2130,7 +2131,7 @@ fn jobs_are_threads() {
         .into_iter()
         .map(|(jobs, workers)| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_vet"));
-            command.args(["check", "t.vet"]).args(jobs).current_dir(&dir).stdout(std::process::Stdio::null());
+            command.args(["check", "t.vet"]).args(jobs).current_dir(&dir).env("VET_CACHE", "").stdout(std::process::Stdio::null());
             (Running(command.spawn().expect("vet runs")), workers + 1)
         })
         .collect();

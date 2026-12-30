@@ -235,6 +235,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
             types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit],
             owned: vec![false, false, false, true, false],
             text: ast.text.clone(),
+            items: ast.items.iter().map(|i| (i.name().to_string(), i.span())).collect(),
             ..Program::default()
         },
         reports: vec![],

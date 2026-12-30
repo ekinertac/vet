@@ -125,6 +125,9 @@ pub struct Program {
     /// The source text that every span points into. A bug report names its
     /// values with it.
     pub text: String,
+    /// The name and the whole source of each declaration, in source order. `remember.rs` finds
+    /// there what a function depends on.
+    pub items: Vec<(String, Span)>,
 }
 
 /// A `const`. A use of it is a literal in the tree, and the span of that is the name.

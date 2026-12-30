@@ -71,7 +71,7 @@ fn files(dir: &str) -> Vec<PathBuf> {
 /// Runs `vet check` and returns the exit code and stdout. Fails the test when the
 /// run looks like a crash: other exit code, a panic on stderr, or a compile error.
 fn run(path: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_vet")).arg("check").args(args).arg(path).output().expect("vet runs");
+    let out = Command::new(env!("CARGO_BIN_EXE_vet")).arg("check").args(args).arg(path).env("VET_CACHE", "").output().expect("vet runs");
     let stdout = String::from_utf8(out.stdout).expect("UTF-8");
     let stderr = String::from_utf8(out.stderr).expect("UTF-8");
     let code = out.status.code().expect("no signal");
