@@ -195,7 +195,7 @@ fn right_form(wants: Vec<Want>, all: &str, near: &Near, end: usize) -> Wrong {
     }
     let message = if all.starts_with("pub") {
         "a file passes on no names of another one".to_string()
-    } else if capital.is_some() || (all.starts_with("use") && wants.iter().all(|w| w.parts.iter().any(|p| p.contains(char::is_uppercase)) && w.items.is_empty()) && then.is_empty()) {
+    } else if capital.is_some() || missing.is_none() && (all.starts_with("use") && wants.iter().all(|w| w.parts.iter().any(|p| p.contains(char::is_uppercase)) && w.items.is_empty()) && then.is_empty()) {
         "the name of a file in `use` has only small letters, digits and `_`".to_string()
     } else {
         ONE_LINE.to_string()

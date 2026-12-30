@@ -982,9 +982,20 @@ impl<'a> Parser<'a> {
                 [Token { kind: T::LBrace | T::Comma, .. }, Token { kind: T::Ident(name), .. }] => name == file,
                 _ => false,
             };
-            if !is_field && !self.toks.windows(2).any(is_new) && self.near.has(file) {
-                return Some(report("C002", format!("unknown name `{file}`"), *span, Some(format!("add `use {file};` at the top of the file"))));
+            if is_field || self.toks.windows(2).any(is_new) {
+                continue;
             }
+            // `use lexer as lx;` and then `lexer.lex(x)`.
+            let other = self.ast.items.iter().find_map(|item| match item {
+                Item::Use(u) if u.path == *file => u.alias.as_ref(),
+                _ => None,
+            });
+            let fix = match other {
+                Some(alias) => format!("write `{alias}.`, the name of this file in its `use` line"),
+                None if self.near.has(file) => format!("add `use {file};` at the top of the file"),
+                None => continue,
+            };
+            return Some(report("C002", format!("unknown name `{file}`"), *span, Some(fix)));
         }
         None
     }

@@ -198,6 +198,12 @@ impl<'a> Checker<'a> {
             return true;
         }
         let uses = &self.p.files[viewer as usize].uses;
+        // `use lexer as lx;` and then `lexer.MAX`.
+        if let Some(prefix) = uses.iter().find(|u| u.path == name).map(|u| u.prefix.clone()) {
+            self.report("C002", format!("unknown {what} `{name}`"), at, Some(format!("write `{prefix}.`, the name of this file in its `use` line")));
+            self.needed.insert((viewer, prefix));
+            return true;
+        }
         let found = uses.iter().find_map(|u| Some((u.prefix.clone(), *self.names[u.file? as usize].get(name)?)));
         let fix = match found {
             Some((prefix, d)) => {
