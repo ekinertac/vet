@@ -327,6 +327,15 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
   example main(list ["-F", "x"], "abc\n") == 1
   example main(list ["-v", ""], "abc\n") == 1
   example main(list [], "abc\n") == 2
+  example main(list ["b"], "abc\nxyz\n") == 0 prints "abc\n"
+  example main(list ["-F", "a.c"], "a.c\nabc\n") == 0 prints "a.c\n"
+  example main(list ["-c", "b"], "abc\nb\nx\n") == 0 prints "2\n"
+  example main(list ["-i", "B"], "abc\nx\n") == 0 prints "abc\n"
+  example main(list ["-n", "b"], "x\nabc\n") == 0 prints "2:abc\n"
+  example main(list ["-v", "b"], "abc\nxyz\n") == 0 prints "xyz\n"
+  example main(list ["-x", "ab"], "abc\nab\n") == 0 prints "ab\n"
+  example main(list ["x"], "abc\n") == 1 prints ""
+  example main(list ["a.c"], "abc\n") == 2 prints ""
 {
   return run(args, input) catch {
     UsageError.UnknownOption { letter } => refuse("unknown option -", letter),

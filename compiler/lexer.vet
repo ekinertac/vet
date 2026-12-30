@@ -1300,7 +1300,11 @@ fn mark_size(read input: Text) -> Int
 
 pub fn main(read input: Text) -> Int
   effects Console
-  example main("let a = 1;") == 0
+  example main("let a = 1;") == 0 prints "0 3 Let\n4 5 Ident\n6 7 Eq\n8 9 Int\n9 10 Semi\n"
+  example main("a // b\n") == 0 prints "0 1 Ident\n2 6 comment\n"
+  example main("\"a\\n\"") == 0 prints "0 5 Text \"a\\n\"\n"
+  example main("a & b") == 1
+    prints "0 1 Ident\n2 3 error \"unexpected character `&`\"\nfix \"for two conditions write `&&`; Vet has no operators on bits\"\n"
   example main("let a = #;") == 1
 {
   let lexed = lex(input[mark_size(input)..len(input)]);

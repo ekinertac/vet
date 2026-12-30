@@ -229,8 +229,15 @@ fn refuse(read problem: Text, read detail: Text) -> Int
 pub fn main(read args: List<Text>, read input: Text) -> Int
   effects Console
   ensures result <= 1
-  example main(list ["-c"], "a\na\nb\n") == 0
+  example main(list [], "a\na\nb\na\n") == 0 prints "a\nb\na\n"
+  example main(list ["-c"], "a\na\nb\n") == 0 prints "   2 a\n   1 b\n"
+  example main(list ["-d"], "a\na\nb\n") == 0 prints "a\n"
+  example main(list ["-u"], "a\na\nb\n") == 0 prints "b\n"
+  example main(list ["-i"], "a\nA\nb\n") == 0 prints "a\nb\n"
+  example main(list [], "a\na") == 0 prints "a\n"
   example main(list ["-x"], "") == 1
+    prints ""
+    prints_error "uniq: unknown option -x\nusage: uniq [-c] [-d] [-u] [-i] [-] < FILE\n"
 {
   return run(args, input) catch {
     UsageError.UnknownOption { letter } => refuse("unknown option -", letter),

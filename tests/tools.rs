@@ -21,7 +21,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::*;
+use vet::ast::{Clause, ExprKind, Item};
 use vet::lexer::Source;
+use vet::parser::parse;
 use vet::value::{Chars, Items, Value, NOWHERE};
 
 /// Standard output, standard error and the exit code. Bytes, because `cut -b` of macOS can
@@ -90,7 +92,7 @@ fn clone_of(tool: &str, table: &[Row]) -> PathBuf {
     program
 }
 
-/// `vet check` runs the interpreter and hides the output, so only this compares its output.
+/// `vet check` compares only the outputs that an example states, so this compares the rest.
 fn same_in_the_interpreter(native: &Path, code: &str, table: &[Row]) {
     let src = Source::new("t.vet", code);
     let p = strip(&common::program(&src));
@@ -134,6 +136,43 @@ fn compare(ours: &Path, real: &Path, args: &[&str], input: &str, wrong_use: i32)
         assert!(!a.1.is_empty() && !b.1.is_empty(), "a message for {args:?}");
     } else {
         assert_eq!((String::from_utf8_lossy(&a.0), &a), (String::from_utf8_lossy(&b.0), &b), "{args:?} {start:?}");
+    }
+}
+
+/// The examples of `main` that state what it prints: arguments, input, output and exit code.
+fn output_examples(tool: &str) -> Vec<(Vec<String>, String, String, i32)> {
+    let file = format!("{}/programs/tools/{tool}.vet", env!("CARGO_MANIFEST_DIR"));
+    let src = Source::new("t.vet", &std::fs::read_to_string(file).expect("readable"));
+    let ast = parse(&src).expect("it parses");
+    let kind = |e: u32| &ast.exprs[e as usize].kind;
+    let a_text = |e: u32| if let ExprKind::Text(t) = kind(e) { t.clone() } else { panic!("no text: {:?}", kind(e)) };
+    let main = ast.items.iter().find_map(|i| if let Item::Fn(f) = i { (f.name.name == "main").then_some(f) } else { None }).expect("a main");
+    main.clauses.iter().filter_map(|c| {
+        let Clause::Example { expr, output: Some(output), .. } = c else { return None };
+        let ExprKind::Binary { lhs, rhs, .. } = kind(*expr) else { panic!("no exit code") };
+        let (ExprKind::Call { args, .. }, ExprKind::Int(code)) = (kind(*lhs), kind(*rhs)) else { panic!("no call or no number") };
+        let ExprKind::List { items, .. } = kind(args[0]) else { panic!("no arguments") };
+        Some((items.iter().map(|e| a_text(*e)).collect(), a_text(args[1]), output.prints.clone()?, *code as i32))
+    }).collect()
+}
+
+/// An expected text that is copied from the clone would protect its bugs. So the real tool,
+/// which knows nothing of Vet, has to give each of them too.
+#[test]
+fn output_examples_are_those_of_the_real_tools() {
+    // In these two the header of the clone names a difference.
+    let different = [("cut", "é\n"), ("grep", "a.c")];
+    for (tool, table, count) in [("uniq", UNIQ, 7), ("cut", CUT, 10), ("grep", GREP, 9), ("wc", &[], 6)] {
+        let examples = output_examples(tool);
+        assert_eq!(examples.len(), count, "output examples of {tool}");
+        let Some(real) = real(tool, table) else { continue };
+        for (args, input, prints, code) in examples {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let got = see(&real, &words, &input);
+            let is_same = got.0 == prints.as_bytes() && got.2 == code;
+            let is_known = different.iter().any(|(t, word)| *t == tool && (input == *word || args == [*word]));
+            assert_eq!(is_same, !is_known, "{tool} {args:?} {input:?}: {got:?}");
+        }
     }
 }
 

@@ -146,8 +146,12 @@ fn refuse(read argument: Text) -> Int
 pub fn main(read args: List<Text>, read input: Text) -> Int
   effects Console
   ensures result <= 1
-  example main(list ["-l"], "a\n") == 0
-  example main(list ["-x"], "") == 1
+  example main(list [], "a b\nc\n") == 0 prints "       2       3       6\n"
+  example main(list ["-l"], "a b\nc\n") == 0 prints "       2\n"
+  example main(list ["-w"], "a b\nc\n") == 0 prints "       3\n"
+  example main(list ["-c"], "a b\nc\n") == 0 prints "       6\n"
+  example main(list ["-c", "-l"], "a b\nc\n") == 0 prints "       2       6\n"
+  example main(list ["-x"], "") == 1 prints ""
 {
   return run(args, input) catch {
     UsageError.Unknown { argument } => refuse(argument),
