@@ -1083,7 +1083,7 @@ impl Reader<'_> {
             }
             Ty::Text if self.zero()? => text(String::new()),
             Ty::Text => text(self.text()?),
-            Ty::Unit | Ty::Param(_) =>unreachable!("no parameter has this type"),
+            Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         })
     }
 

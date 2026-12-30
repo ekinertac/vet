@@ -34,7 +34,8 @@ pub(crate) const OPTION: u32 = 0;
 /// The most copies in one program. No normal program comes near it.
 const MAX_COPIES: usize = 10_000;
 /// The most characters of the types in the name of a copy. Each level can double them.
-const MAX_NAME: usize = 200;
+/// `Checker::report` leaves out a fix with a name that was cut.
+pub(crate) const MAX_NAME: usize = 200;
 
 /// A struct or an enum with type parameters, as it is declared.
 pub(crate) struct Generic {
@@ -255,7 +256,7 @@ impl Checker<'_> {
         let args: Vec<TyId> = known.iter().flatten().copied().collect();
         let ty = if args.len() < known.len() {
             // A value with a mistake can be the one that would fix the type.
-            if !self.generics[generic as usize].is_refused &&values.iter().all(|f| self.value_ty(f.value) != UNKNOWN) {
+            if !self.generics[generic as usize].is_refused && values.iter().all(|f| self.value_ty(f.value) != UNKNOWN) {
                 self.type_not_known(generic, name, name_at, &known, want);
             }
             UNKNOWN
@@ -297,7 +298,7 @@ impl Checker<'_> {
         if got == UNKNOWN || matches(&self.p, wanted, got, known) {
             return;
         }
-        *known = before;
+        known.clone_from(&before);
         // An array for a list, or a value for its `Option`, has a fix that needs the type.
         let inside = match (self.p.types[wanted as usize], self.p.types[got as usize]) {
             (Ty::List { elem }, Ty::Array { elem: found, .. }) => Some((elem, found)),
@@ -310,8 +311,27 @@ impl Checker<'_> {
                 }
             }
         }
-        self.expect_with(id, got, wanted, None);
+        // The types that are known help to see the mistake: `Pair<Int, B>`, not `Pair<A, B>`.
+        let mut shown = before;
+        self.keep_open(wanted, &mut shown);
+        let shown = self.substitute(wanted, &shown, self.span(id)).filter(|ty| *ty != UNKNOWN);
+        self.expect_with(id, got, shown.unwrap_or(wanted), None);
         // One report: the types that it leaves open have none.
         self.p.exprs[e as usize].ty = UNKNOWN;
+    }
+
+    /// Lets each parameter in `ty` that is not known stand for itself.
+    fn keep_open(&self, ty: TyId, known: &mut [Option<TyId>]) {
+        match self.p.types[ty as usize] {
+            Ty::Param(i) => {
+                known[self.p.params[i as usize].place as usize].get_or_insert(ty);
+            }
+            Ty::Array { elem, .. } | Ty::List { elem } => self.keep_open(elem, known),
+            _ => {
+                for arg in self.p.copy_of(ty).iter().flat_map(|c| &c.args) {
+                    self.keep_open(*arg, known);
+                }
+            }
+        }
     }
 }

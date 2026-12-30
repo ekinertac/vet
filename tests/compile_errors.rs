@@ -1176,6 +1176,19 @@ fn declarations_of_other_languages_have_right_fixes() {
         ("struct P { a: S[Int] }", "Vet has no type of the form `S[Int]`", "write `S<Int>`", "struct P { a: S<Int> }"),
         ("struct P { a: Int[] }", "Vet has no type of the form `Int[]`", "write `List<Int>`", "struct P { a: List<Int> }"),
         ("struct P { a: Int[3] }", "Vet has no type of the form `Int[3]`", "write `[Int; 3]`", "struct P { a: [Int; 3] }"),
+        // A length with a name. `Int<N>` would lead to `Int`: one number and no array.
+        ("struct P { a: Int[N] }", "Vet has no type of the form `Int[N]`", "an array is `[Int; 3]`, and its length is a number", "struct P { a: [Int; 3] }"),
+        ("struct P { a: Int[n + 1] }", "no `[` can follow a type", "an array is `[Int; 3]`, and its length is a number", "struct P { a: [Int; 3] }"),
+        ("enum C { Red } struct P { a: C[Int] }", "Vet has no type of the form `C[Int]`", "an array is `[C; 3]`, and its length is a number", "enum C { Red } struct P { a: [C; 3] }"),
+        ("struct Vector { x: Int } struct P { a: Vector[N] }", "Vet has no type of the form `Vector[N]`", "an array is `[Vector; 3]`, and its length is a number", "struct Vector { x: Int } struct P { a: [Vector; 3] }"),
+        ("struct P<T> { a: T[N] }", "Vet has no type of the form `T[N]`", "an array is `[T; 3]`, and its length is a number", "struct P<T> { a: [T; 3] }"),
+        ("struct P { a: S<Int>[N] }", "Vet has no type of the form `S<Int>[N]`", "an array is `[S<Int>; 3]`, and its length is a number", "struct P { a: [S<Int>; 3] }"),
+        ("struct P { a: List[Int] }", "Vet has no type of the form `List[Int]`", "write `List<Int>`", "struct P { a: List<Int> }"),
+        ("struct P { a: Option[Int] }", "Vet has no type of the form `Option[Int]`", "write `Option<Int>`", "struct P { a: Option<Int> }"),
+        ("struct P { a: Optional[Int] }", "Vet has no type of the form `Optional[Int]`", "write `Option<Int>`", "struct P { a: Option<Int> }"),
+        ("struct P { a: Array[Int] }", "Vet has no type of the form `Array[Int]`", "write `List<Int>`", "struct P { a: List<Int> }"),
+        ("struct P<A, B,> { a: A, b: B }", "no `,` stands before the `>` of type parameters", "write `<A, B>`", "struct P<A, B> { a: A, b: B }"),
+        ("struct P<\n  A,\n> { a: A }", "no `,` stands before the `>` of type parameters", "write `<A>`", "struct P<A> { a: A }"),
         ("impl<A> S<A> { }", "expected `fn`, `struct`, `enum` or `error`, found `impl`", "Vet has no `impl`: write each function at the top level, with the value as a parameter", "fn first(s: S<Int>) -> Int { return s.a; }"),
     ] {
         let r = parse(&Source::new("t.vet", &format!("{more}{wrong}\n"))).expect_err(wrong);
@@ -1195,6 +1208,76 @@ fn declarations_of_other_languages_have_right_fixes() {
     ] {
         assert_eq!(one(&format!("{more}{wrong}\n"), code, 2).message, message, "{wrong}");
     }
+    // A field without the types of its type. A C019 would lead to a type without `T`.
+    let two = "struct D<A, B> { a: A, b: B }";
+    for (wrong, message, fix, right) in [
+        ("struct Q<T> { p: S }", "`S` needs one type, found 0", "write `S<T>` with the right type", "struct Q<T> { p: S<T> }"),
+        ("struct Q<T> { p: [List; 2] }", "`List` needs one type, found 0", "write `List<T>` with the right type", "struct Q<T> { p: [List<T>; 2] }"),
+        ("struct Q<T> { p: List<Option> }", "`Option` needs one type, found 0", "write `Option<T>` with the right type", "struct Q<T> { p: List<Option<T>> }"),
+        ("struct Q<T, U> { p: D }", "`D` needs 2 types, found 0", "write `D<T, U>` with the right types", "struct Q<T, U> { p: D<T, U> }"),
+        ("struct Q<T, U> { p: D<T> }", "`D` needs 2 types, found 1", "write `D<T, U>` with the right types", "struct Q<T, U> { p: D<T, U> }"),
+        ("struct Q<T> { p: D }", "`D` needs 2 types, found 0", "write `D<T, T>` with the right types", "struct Q<T> { p: D<T, T> }"),
+        ("struct Q { p: S }", "`S` needs one type, found 0", "write `S<Int>` with the right type", "struct Q { p: S<Int> }"),
+    ] {
+        let r = one(&format!("{more}{two} {wrong}\nfn f(n: Int) {{\n}}\n"), "C003", 2);
+        assert_eq!((r.message.as_str(), r.fix.as_deref()), (message, Some(fix)), "{wrong}");
+        ok(&format!("{more}{two} {right}\n"));
+    }
+    // After the declarations no parameter has a meaning.
+    let r = one(&format!("{more}struct Q<T> {{ p: T }}\nfn f(a: S) {{ }}\n"), "C003", 3);
+    assert_eq!(r.fix.as_deref(), Some("write `S<Int>` with the right type"));
+}
+
+/// The types that a field fixes, when the field wants more than a parameter alone.
+#[test]
+fn a_field_that_does_not_fit_shows_what_is_known() {
+    let types = "struct One<T> { v: T }\nstruct Two<T> { v: T }\nstruct W<T> { a: One<T>, n: T }\nstruct Same<T> { p: Pair<T, T> }\n\
+                 struct L<T> { a: [T; 2] }\nstruct Q<A, B> { first: A, p: Pair<A, B> }\nstruct Tray<T> { all: List<T> }\nstruct May<T> { it: Option<T>, n: Int }\n";
+    let around = |s: &str| format!("{PAIR}{types}fn f(n: Int) {{\n  let x = {s};\n}}\n");
+    for (wrong, message, fix, right) in [
+        ("W { a: Two { v: 1 }, n: 2 }", "expected `One<T>`, found `Two<Int>`", "", "W { a: One { v: 1 }, n: 2 }"),
+        ("Same { p: Pair { a: 1, b: \"\" } }", "expected `Pair<T, T>`, found `Pair<Int, Text>`", "", "Same { p: Pair { a: 1, b: 2 } }"),
+        ("L { a: [1, 2, 3] }", "expected `[T; 2]`, found `[Int; 3]`", "", "L { a: [1, 2] }"),
+        ("Q { first: 1, p: Pair { a: true, b: 2 } }", "expected `Pair<Int, B>`, found `Pair<Bool, Int>`", "", "Q { first: 1, p: Pair { a: 1, b: 2 } }"),
+        ("Q { first: 1, p: 2 }", "expected `Pair<Int, B>`, found `Int`", "", "Q { first: 1, p: Pair { a: 1, b: 2 } }"),
+        // The value fixes the type, so the fix can name the right form.
+        ("Tray { all: [1, 2] }", "expected `List<Int>`, found `[Int; 2]`", "write `list [1, 2]`", "Tray { all: list [1, 2] }"),
+        ("May { it: 1, n: 2 }", "expected `Option<Int>`, found `Int`", "write `Option.Some { value: 1 }`", "May { it: Option.Some { value: 1 }, n: 2 }"),
+    ] {
+        let r = one(&around(wrong), "C003", 12);
+        assert_eq!((r.message.as_str(), r.fix.as_deref().unwrap_or("")), (message, fix), "{wrong}");
+        ok(&around(right));
+    }
+}
+
+/// A mistake that hides the wanted type is the only report: no value can follow from it.
+#[test]
+fn a_mistake_hides_the_types_that_follow_from_it() {
+    for (function, line) in [
+        ("fn f() -> Nope { return Either.Neither; }", 3),
+        ("fn f() -> Pair<Int, Nope> { return Pair { a: Option.None, b: Either.Neither }; }", 3),
+        ("fn f(e: Nope) { }\nfn g() { f(Either.Left { value: 1 }); }", 3),
+        ("struct H { e: Nope }\nfn g() { let h = H { e: Either.Neither }; }", 3),
+    ] {
+        one(&format!("{PAIR}{function}\n"), "C002", line);
+    }
+}
+
+/// A name that ends with `..` is no type, so no fix shows it, and two equal texts say why.
+#[test]
+fn a_type_with_a_cut_name_is_in_no_fix() {
+    let long = "N".repeat(210);
+    let types = format!("{PAIR}struct {long} {{ x: Int }}\nfn use(p: Pair<{long}, Int>) {{\n}}\n");
+    let cut = format!("Pair<{}..>", "N".repeat(200));
+    let r = one(&format!("{types}fn f(p: Pair<{long}, Bool>) {{\n  use(p);\n}}\n"), "C003", 7);
+    assert_eq!((r.message, r.fix), (format!("expected `{cut}`, found `{cut}`, and the types differ after the `..`"), None));
+    let r = one(&format!("{types}fn f(p: Pair<{long}, Bool>, q: Pair<{long}, Int>) {{\n  let same = p == q;\n}}\n"), "C003", 7);
+    assert_eq!(r.message, format!("`==` needs the same type on both sides, found `{cut}` and `{cut}`, and the types differ after the `..`"));
+    let r = one(&format!("{types}fn f(p: Pair<{long}, Bool>) {{\n  let x = Either.Left {{ value: p }};\n}}\n"), "C019", 7);
+    assert_eq!((r.message.as_str(), r.fix), ("the type of `Either.Left` is not known here", None));
+    // A long name that is whole stays in the fix.
+    let r = one(&format!("{types}fn f(p: {long}) {{\n  let x = Either.Left {{ value: p }};\n}}\n"), "C019", 7);
+    assert_eq!(r.fix, Some(format!("write `Either<{long}, Int>.Left` with the right types")));
 }
 
 /// O1 for a type with parameters: its contents decide.

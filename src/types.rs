@@ -6,10 +6,10 @@
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
-// (names and calls of the built-in functions), `infer.rs` (types with type parameters),`foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS` and the texts
-// of fixes for patterns and for `main`), and two passes
-// that it runs on the result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who
-// owns each value.
+// (names and calls of the built-in functions), `infer.rs` (types with type parameters),
+// `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS`, `foreign_generic` and the
+// texts of fixes for patterns and for `main`), and two passes that it runs on the result:
+// `rules.rs` for C004 to C008 and C011, and `own.rs` for who owns each value.
 //
 // Constraints:
 // - Two passes: all declarations first, then contracts and bodies, so the order
@@ -42,10 +42,10 @@ use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
 use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
-use crate::infer::{Generic, OPTION};
+use crate::infer::{Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
+use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
 use crate::report::Report;
 use crate::rules::{check_rules, uses_local};
 use crate::typed::{self, *};
@@ -331,6 +331,9 @@ fn braces(fields: &[FieldDef]) -> String {
 
 impl<'a> Checker<'a> {
     pub(crate) fn report(&mut self, code: &'static str, message: String, at: Span, fix: Option<String>) {
+        // No program can have the name of a copy that ends with `..`. The short fixes with
+        // `List<..>` are words for a person.
+        let fix = fix.filter(|f| !(f.contains("..>") && f.chars().count() > MAX_NAME));
         let mut r = Report::error(code, message, at, fix);
         r.func = self.func_name.clone();
         self.reports.push(r);
@@ -349,17 +352,17 @@ impl<'a> Checker<'a> {
     }
 
     fn unknown_type(&mut self, name: &str, at: Span) {
-        let fix = match foreign_type(name) {
-            Some(t) => Some(format!("write `{t}`")),
+        let fix = match (foreign_type(name), foreign_generic(name)) {
+            (Some(t), _) => Some(format!("write `{t}`")),
             // `Some { value: 1 }`: nothing else has the name of a type and is no type.
-            None if name == "Some" => Some("write `Option.Some { .. }`".to_string()),
-            None if matches!(name, "Optional" | "Maybe" | "Nullable" | "Vec" | "Vector" | "ArrayList" | "Array") => {
+            _ if name == "Some" => Some("write `Option.Some { .. }`".to_string()),
+            (_, Some(generic)) => {
                 let types = self.source_of(at).split_once('<').map_or("..>", |(_, types)| types).to_string();
-                let (generic, what) = if matches!(name, "Optional" | "Maybe" | "Nullable") { ("Option", "value") } else { ("List", "elements") };
+                let what = if generic == "Option" { "value" } else { "elements" };
                 let more = if types == "..>" { format!(" with the type of the {what}") } else { String::new() };
                 Some(format!("write `{generic}<{types}`{more}"))
             }
-            None => {
+            _ => {
                 let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none()).map(|s| s.name.as_str());
                 let enums = self.p.enums.iter().filter(|e| e.copy_of.is_none()).map(|e| e.name.as_str());
                 let generics = self.generics.iter().map(|g| g.name.as_str()).chain(self.type_params.iter().map(|(name, _)| *name));
@@ -529,7 +532,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(message) = message {
                 self.report("C010", message, p.span, Some("choose another name".to_string()));
-            } else if !is_used {
+            } else if !is_used && !fields.clone().any(|f| self.needs_types(f.ty)) {
                 let others: Vec<&str> = params.iter().map(|o| o.name.as_str()).filter(|o| *o != p.name).collect();
                 let remove = if others.is_empty() { format!("remove `<{}>`", p.name) } else { format!("write `<{}>`", others.join(", ")) };
                 let fix = format!("{remove}, or use `{}` as the type of a field", p.name);
@@ -545,6 +548,21 @@ impl<'a> Checker<'a> {
         match &self.ast.types[id as usize].kind {
             TypeKind::Named { name: n, args } => n == name || args.iter().any(|a| self.names_type(*a, name)),
             TypeKind::Array { elem, .. } => self.names_type(*elem, name),
+        }
+    }
+
+    /// Whether the written type `id` has too few types between `<` and `>`. Its C003 is the
+    /// only report, because the missing type can be the parameter that has no use.
+    fn needs_types(&self, id: TypeId) -> bool {
+        match &self.ast.types[id as usize].kind {
+            TypeKind::Named { name, args } => {
+                let count = match self.type_sym(name) {
+                    Some(Sym::Generic(g)) => self.generics[g as usize].params.len(),
+                    _ => (name == "List") as usize,
+                };
+                args.len() < count || args.iter().any(|a| self.needs_types(*a))
+            }
+            TypeKind::Array { elem, .. } => self.needs_types(*elem),
         }
     }
 
@@ -649,7 +667,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn types_between(&mut self, name: &str, count: usize, args: &[TypeId], at: Span) -> Option<Vec<TyId>> {
         if args.len() != count {
             let (needs, word) = if count == 1 { ("one type".to_string(), "type") } else { (format!("{count} types"), "types") };
-            let example = vec!["Int"; count].join(", ");
+            // In a declaration with parameters, `Int` would leave `T` without a use.
+            let names: Vec<&str> = if self.type_params.is_empty() { vec!["Int"] } else { self.type_params.iter().map(|(name, _)| *name).collect() };
+            let example = names.into_iter().cycle().take(count).collect::<Vec<_>>().join(", ");
             self.report("C003", format!("`{name}` needs {needs}, found {}", args.len()), at, Some(format!("write `{name}<{example}>` with the right {word}")));
             return None;
         }
@@ -2015,9 +2035,15 @@ impl<'a> Checker<'a> {
         } else if want == UNIT {
             format!("expected a call without a result, found `{}`", self.p.type_name(got))
         } else {
-            format!("expected `{}`, found `{}`", self.p.type_name(want), self.p.type_name(got))
+            format!("expected `{}`, found `{}`{}", self.p.type_name(want), self.p.type_name(got), self.after_cut(want, got))
         };
         self.report("C003", message, self.span(id), fix);
+    }
+
+    /// The end of a message about two different types. Their names can be equal when both
+    /// are cut.
+    fn after_cut(&self, a: TyId, b: TyId) -> &'static str {
+        if self.p.type_name(a) == self.p.type_name(b) { ", and the types differ after the `..`" } else { "" }
     }
 
     /// `expect` for a position that keeps the value `e`. The fix for a missing or needless
@@ -2929,7 +2955,7 @@ impl<'a> Checker<'a> {
                 _ if equality => self.between_array_and_list(rhs, rt, lt, true).or_else(|| self.between_array_and_list(lhs, lt, rt, true)),
                 _ => None,
             };
-            let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`", op.symbol(), self.p.type_name(lt), self.p.type_name(rt));
+            let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`{}", op.symbol(), self.p.type_name(lt), self.p.type_name(rt), self.after_cut(lt, rt));
             self.report("C003", message, at, fix);
             ty = UNKNOWN;
         } else if ty != UNKNOWN && !equality {

@@ -63,6 +63,15 @@ pub(crate) const CODE_OF_MAIN: &str = "end the program with a `return` of the ex
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
+/// What other languages write for `Option` and `List`. They are free names in Vet.
+pub(crate) fn foreign_generic(name: &str) -> Option<&'static str> {
+    match name {
+        "Optional" | "Maybe" | "Nullable" => Some("Option"),
+        "Vec" | "Vector" | "ArrayList" | "Array" => Some("List"),
+        _ => None,
+    }
+}
+
 /// The first place where the tokens from there on fit, outside all brackets in `tokens`.
 fn find_outside(tokens: &[Token], fits: impl Fn(&[Token]) -> bool) -> Option<usize> {
     let mut open = 0;
@@ -775,8 +784,13 @@ impl<'a> Parser<'a> {
                     let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
                     return Err(c001("a type parameter is only a name".to_string(), self.here(), fix));
                 }
+                let comma = self.here();
                 if !self.eat(&T::Comma) {
                     break;
+                }
+                if self.at(&T::Gt) {
+                    let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
+                    return Err(c001("no `,` stands before the `>` of type parameters".to_string(), comma, fix));
                 }
             }
             self.expect(&T::Gt)?;
@@ -1017,19 +1031,24 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// The report for `Pair[Int]`, `Int[]` and `Int[3]`, at the `[` behind a type that begins
-    /// at `start`.
+    /// The report for `Pair[Int]`, `Int[]`, `Int[3]` and `Int[N]`, at the `[` behind a type
+    /// that begins at `start`.
     fn no_brackets_after_type(&self, start: u32) -> Box<Report> {
         let ty = self.text(self.span_from(start));
-        let types = self.types_in_brackets(0).filter(|_| !ty.ends_with(['>', ']']));
-        let (end, right) = match (self.peek_at(1), self.peek_at(2), types) {
-            (Some(T::RBracket), ..) => (2, format!("List<{ty}>")),
-            (Some(T::Int(n)), Some(T::RBracket), _) => (3, format!("[{ty}; {n}]")),
-            (.., Some((types, end))) => (end, format!("{ty}<{types}>")),
-            _ => return c001("no `[` can follow a type".to_string(), self.here(), None),
+        // The program can have its own `struct Vector`.
+        let is_own = self.toks.windows(2).any(|t| matches!(t[0].kind, T::Struct | T::Enum) && matches!(&t[1].kind, T::Ident(n) if n == ty));
+        let generic = if ty == "List" || self.is_generic(ty) { Some(ty) } else { foreign_generic(ty).filter(|_| !is_own) };
+        // In `Int[N]` the `N` is a length and no type, and `Int<N>` would lead to one number.
+        let array = format!("an array is `[{ty}; 3]`, and its length is a number");
+        let (end, fix) = match (self.peek_at(1), self.peek_at(2), self.types_in_brackets(0), generic) {
+            (Some(T::RBracket), ..) => (2, format!("write `List<{ty}>`")),
+            (Some(T::Int(n)), Some(T::RBracket), ..) => (3, format!("write `[{ty}; {n}]`")),
+            (.., Some((types, end)), Some(generic)) => (end, format!("write `{generic}<{types}>`")),
+            (.., Some((_, end)), None) => (end, array),
+            _ => return c001("no `[` can follow a type".to_string(), self.here(), generic.is_none().then_some(array)),
         };
         let at = Span { start, end: self.toks[self.pos + end - 1].span.end };
-        c001(format!("Vet has no type of the form `{}`", self.text(at)), at, Some(format!("write `{right}`")))
+        c001(format!("Vet has no type of the form `{}`", self.text(at)), at, Some(fix))
     }
 
     /// The text of the types between the `[` at `n` and its `]`, and the place behind.
