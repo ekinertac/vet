@@ -2,8 +2,10 @@
 // forms of other languages, such as `import { lex } from "./lexer";` and `mod lexer;`.
 //
 // Called by: `files.rs` (which files a file needs, before it is parsed), `parser.rs` (the same
-// lines as items, and the reports for wrong ones).
-// Depends on: `files.rs` for `Near`, which knows what is on the disk.
+// lines as items, and the reports for wrong ones), `names.rs` and `typed.rs` (new lines for a
+// fix, and the file in a name such as `app.lexer.MAX`).
+// Depends on: `files.rs` for `Near`, which knows what is on the disk, and `File`; `builtins.rs`
+// for the names that no file can have.
 //
 // Constraints:
 // - This reads text and not tokens. `'./lexer'` of JavaScript is an error of the lexer, and
@@ -86,7 +88,8 @@ pub fn add_line(path: &str, own: &str) -> (String, String) {
     names.extend(path.rsplit('/').nth(1).filter(|folder| *folder != "..").map(|folder| format!("{folder}_{last}")));
     names.push(as_file(last));
     let is_free = |n: &String| is_prefix(n) && n != "result" && !FUNC_NAMES.contains(&n.as_str()) && !is_taken(own, n);
-    let name = names.into_iter().chain((2..).map(|n| format!("{last}_file{n}"))).chain((2..).map(|n| format!("file_{last}{n}"))).find(|n| is_free(n)).expect("one of so many names is free");
+    let more = (2..).map(|n| format!("{}{n}", as_file(last)));
+    let name = names.into_iter().chain(more).find(|n| is_free(n)).expect("one of so many names is free");
     let line = if name == last { format!("use {path};") } else { format!("use {path} as {name};") };
     (line, name)
 }

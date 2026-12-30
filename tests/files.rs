@@ -74,6 +74,7 @@ pub fn size_of(kind: Kind) -> Int {
 const FILES: Files<'static> = &[
     ("app/lexer.vet", LEXER),
     ("app/2d.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
+    ("app/_.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
     ("app/old/lexer.vet", "pub fn lex(n: Int) -> Int {\n  return n % 7;\n}\n"),
     ("app/text/words.vet", "pub fn split(n: Int) -> Int {\n  return n % 5;\n}\n"),
     ("common/ids.vet", "pub fn next_id(n: Int) -> Int\n  requires n < 1000\n{\n  return n + 1;\n}\n"),
@@ -198,7 +199,7 @@ fn forms_of_other_languages_have_a_line_that_works() {
         // A name that cannot stand before a `.`.
         ("use 2d;", "2d.one()", one, "write `use 2d as file_2d;`", "file_2d.one()"),
         ("use 0a;", "n", one, "write `use 0a as file_0a;` if a file `0a.vet` is next to this one, or remove this line: Vet has no libraries", ""),
-        ("use _;", "n", one, "write `use _ as file__;` if a file `_.vet` is next to this one, or remove this line: Vet has no libraries", ""),
+        ("use _;", "_.one()", one, "write `use _ as file__;`", "file__.one()"),
         ("use match;", "n", one, "write `use match as match_file;` if a file `match.vet` is next to this one, or remove this line: Vet has no libraries", ""),
     ];
     let program = |uses: &str, call: &str| {
@@ -513,6 +514,16 @@ fn a_use_line_is_needed_and_its_name_is_free() {
         assert!(message.is_empty() || got[1] == message, "{got:?}");
         accepted(&format!("built-in-{name}-right"), &[(&path, one), ("main.vet", &main(code_in(&got[3])[0], &format!("{name}_file")))], "main.vet");
     }
+}
+
+/// Every name that a fix could give to the file is taken, and the file begins with a digit.
+#[test]
+fn a_fix_finds_a_free_name_for_a_file() {
+    let one = "pub fn one() -> Int {\n  return 1;\n}\n";
+    let main = |line: &str, name: &str| format!("{line}\n\nfn file_2d() -> Int {{\n  return 2;\n}}\n\nfn f() -> Int {{\n  return {name}.one() + file_2d();\n}}\n");
+    let got = only("free-name", &[("2d.vet", one), ("main.vet", &main("use 2d as len;", "len"))], "main.vet");
+    assert_eq!([&got[0], &got[3]], ["C010", "write `use 2d as file_2d2;`"]);
+    accepted("free-name-right", &[("2d.vet", one), ("main.vet", &main(code_in(&got[3])[0], "file_2d2"))], "main.vet");
 }
 
 /// The report about a wrong use of the file is the only one: nobody must remove the line.
