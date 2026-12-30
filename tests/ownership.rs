@@ -3469,7 +3469,9 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 51] = [
+const SHAPES: [&str; 53] = [
+    "a struct of 40 bytes that is read before an `edit` of its list",
+    "a field of a made value",
     "a field with another name",
     "a field with another name inside a case with its own name",
     "a part of a list",
@@ -4104,7 +4106,12 @@ impl Writer {
         let held = if is_plain(ty) { std::mem::take(&mut self.held) } else { self.held.clone() };
         let base = match self.rng.below(12) {
             0 if !is_plain(whole) => self.taken_base(whole),
-            1 | 2 => self.call(whole, 1, false).map(|call| format!("({call})")),
+            1 | 2 => self.call(whole, 1, false).map(|call| {
+                if steps.starts_with('.') {
+                    self.shapes.insert("a field of a made value");
+                }
+                format!("({call})")
+            }),
             _ => self.variable_with(whole, steps, false).map(|i| {
                 if !self.ways.has(i, "") {
                     self.shapes.insert("a look at what a `take` of a field left");
@@ -4481,17 +4488,25 @@ impl Writer {
         self.shapes.insert("an element that is read before its list ends");
         let ends = |list: &str| format!("{}_{list}({word} {x})", if word == "take" { "eat" } else { "reset" });
         let big = if word == "take" { format!("last_big(take {x})") } else { format!("pull_big(edit {x})") };
+        let form = self.rng.below(match ty {
+            WORDS => 2,
+            PACKS => 3,
+            _ => 9,
+        });
+        if word == "edit" && ty == BIGS && (1..=5).contains(&form) {
+            self.shapes.insert("a struct of 40 bytes that is read before an `edit` of its list");
+        }
         Some(match ty {
-            WORDS => match self.rng.below(2) {
+            WORDS => match form {
                 0 => format!("print(len({x}[0]) + {});\n", ends("words")),
                 _ => format!("print(len({x}) + {});\n", ends("words")),
             },
-            PACKS => match self.rng.below(3) {
+            PACKS => match form {
                 0 if !self.is_visible("size") => format!("print(match {x}[0].mood {{ State.Named {{ size }} => size + {}, _ => 0, }});\n", ends("packs")),
                 1 => format!("print({x}[1].big.a + {});\n", ends("packs")),
                 _ => format!("print(sum_big({x}[0].big, {}));\n", ends("packs")),
             },
-            _ => match self.rng.below(9) {
+            _ => match form {
                 0 => format!("print({x}[0].a + {});\n", ends("bigs")),
                 1 if word == "take" => format!("print(big_and({x}[1], take {x}));\n"),
                 1 => format!("print(big_or({x}[1], edit {x}));\n"),
@@ -5720,7 +5735,9 @@ fn random_batch(seed: u64) -> usize {
 
 /// The checker must refuse each program that breaks a rule, and what it accepts must
 /// neither lose nor reuse memory. `VET_ROUNDS` sets how many batches of 10 programs run,
-/// and `VET_SEED` where they start. Long runs by hand use both, and the sanitizers:
+/// and `VET_SEED` where they start. The normal 50 are enough for `cargo test`: with a rule
+/// about overlap or an early read switched off, one of the first 8 failed, and 200 take
+/// about a minute. Long runs by hand use both, and the sanitizers:
 ///
 ///   VET_SEED=1000 VET_ROUNDS=200 VET_CFLAGS=".." cargo test --test ownership random_programs
 ///
