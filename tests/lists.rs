@@ -2297,7 +2297,7 @@ fn part_of_a_part() {
 #[test]
 fn empty_parts() {
     let out = views(
-        "part-empty",
+        "list-part-empty",
         "",
         "  let xs = ints(3);\n  let none = list<Int> [];\n  print(len(xs[0..0]) + len(xs[3..3]) + len(none[0..0]) + len(numbers()[5..5]));\n  print(total(none[0..0]));\n  for x in xs[1..1] {\n    print(x);\n  }\n  for x in none {\n    print(x);\n  }\n  \
          var made = copy(none[0..0]);\n  push(edit made, 4);\n  var other = copy(xs[2..2]);\n  insert(edit other, 0, 5);\n  show_ints(made);\n  show_ints(other);\n  for t in words(0) {\n    print(t);\n  }",
@@ -2309,7 +2309,7 @@ fn empty_parts() {
 #[test]
 fn part_of_a_made_value() {
     let out = views(
-        "part-made",
+        "list-part-made",
         "",
         "  print(total(ints(6)[2..4]) + noise(3));\n  print(total(numbers()[3..5]));\n  print(total([4, 5, 6][0..2]));\n  print(join(texts()[0..2]));\n  print(join(words(5)[3..5]));\n  print(total(grid().rows[2][0..2]) + total(grid().cells[2..4]));\n  \
          var xs = ints(4);\n  print(total((take xs)[1..3]) + noise(4));\n  xs = ints(5);\n  xs = copy((take xs)[3..5]);\n  show_ints(xs);\n  var ts = texts();\n  ts = [copy((take ts)[1]), \"a\", \"b\"];\n  print(join(ts[0..2]));\n  print(join((take ts)[0..1]));\n  \
