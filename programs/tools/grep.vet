@@ -20,6 +20,9 @@
 //   file matches.
 // - All other options, also the long ones, are refused.
 // - Input that is not UTF-8 stops the program.
+// - The whole input is in memory, because a program cannot read it in pieces.
+//
+// Example: vet run grep.vet -F -n TODO < notes.txt
 
 struct Options {
   fixed: Bool,
@@ -232,18 +235,19 @@ fn search(options: Options, read wanted: Text, read input: Text) -> Int
   return found;
 }
 
-fn usage(read problem: Text, read detail: Text) -> Int
+fn refuse(read problem: Text, read detail: Text) -> Int
   effects Console
 {
   var message = "grep: ";
   append(edit message, problem);
   append(edit message, detail);
-  append(edit message, "\nusage: grep [-Fcinvx] TEXT [-]");
   print_error(message);
+  print_error("usage: grep [-F] [-c] [-i] [-n] [-v] [-x] TEXT [-] < FILE");
   return 2;
 }
 
-fn start(read args: List<Text>, read input: Text) -> Int
+// Shows the lines. The result is the exit code.
+fn run(read args: List<Text>, read input: Text) -> Int
   effects Console
   errors UsageError
 {
@@ -260,17 +264,18 @@ fn start(read args: List<Text>, read input: Text) -> Int
 
 pub fn main(read args: List<Text>, read input: Text) -> Int
   effects Console
+  ensures result <= 2
   example main(list ["-F", "b"], "abc\n") == 0
   example main(list ["-F", "x"], "abc\n") == 1
   example main(list ["-v", ""], "abc\n") == 1
   example main(list [], "abc\n") == 2
 {
-  return start(args, input) catch {
-    UsageError.UnknownOption { letter } => usage("unknown option -", letter),
-    UsageError.File { name } => usage("only standard input can be read, not ", name),
-    UsageError.NoText => usage("the text to search is missing", ""),
-    UsageError.SeveralTexts => usage("a text with a newline is not possible", ""),
-    UsageError.Pattern => usage(
+  return run(args, input) catch {
+    UsageError.UnknownOption { letter } => refuse("unknown option -", letter),
+    UsageError.File { name } => refuse("only standard input can be read, not ", name),
+    UsageError.NoText => refuse("the text to search is missing", ""),
+    UsageError.SeveralTexts => refuse("a text with a newline is not possible", ""),
+    UsageError.Pattern => refuse(
       "patterns are not possible, and the text has one of . [ * ^ $ \\: add -F to search it as a fixed text",
       "",
     ),

@@ -20,6 +20,9 @@
 // - A number above 1000000000 counts as 1000000000. The real tool asks for as
 //   much memory as the number.
 // - Input that is not UTF-8 stops the program.
+// - The whole input is in memory, because a program cannot read it in pieces.
+//
+// Example: vet run cut.vet -d : -f 1,7 < /etc/passwd
 
 struct Range {
   from: Int,
@@ -205,8 +208,9 @@ fn add_list(edit selection: Selection, read items: Text)
 // Adds the open range. This is possible only when all lists are known.
 fn close(edit selection: Selection)
   requires is_sorted(selection.ranges)
-  requires selection.open_from >= 0 && selection.open_from < 1000000000
+  requires selection.open_from >= 0 && selection.open_from <= 1000000000
   ensures is_sorted(selection.ranges)
+  example close(edit Selection { ranges: list [], last: 1000000000, open_from: 1000000000 })
 {
   if selection.open_from > 0 {
     selection.last = selection.open_from;
@@ -448,7 +452,7 @@ fn count_characters(read text: Text) -> Int
   return count;
 }
 
-fn run(read command: Command, read input: Text)
+fn cut_lines(read command: Command, read input: Text)
   effects Console
   errors CutError
   requires is_sorted(command.selection.ranges) && is_character(command.separator)
@@ -488,21 +492,30 @@ fn run(read command: Command, read input: Text)
   }
 }
 
-fn usage(read problem: Text, read detail: Text) -> Int
+// Writes the parts of all lines. The result is the exit code.
+fn run(read args: List<Text>, read input: Text) -> Int
+  effects Console
+  errors UsageError, CutError
+{
+  let command = parse(args)?;
+  cut_lines(command, input)?;
+  return 0;
+}
+
+fn refuse(read problem: Text, read detail: Text) -> Int
   effects Console
 {
   var message = "cut: ";
   append(edit message, problem);
   append(edit message, detail);
-  append(
-    edit message,
-    "\nusage: cut -f LIST [-s] [-d X] [-]\n       cut -c LIST [-]\n       cut -b LIST [-]",
-  );
   print_error(message);
+  print_error("usage: cut -f LIST [-s] [-d X] [-] < FILE");
+  print_error("       cut -c LIST [-] < FILE");
+  print_error("       cut -b LIST [-] < FILE");
   return 1;
 }
 
-fn split_character(line: Int) -> Int
+fn refuse_line(line: Int) -> Int
   effects Console
 {
   var message = "cut: line ";
@@ -515,29 +528,21 @@ fn split_character(line: Int) -> Int
   return 1;
 }
 
-fn start(read args: List<Text>, read input: Text) -> Int
-  effects Console
-  errors UsageError, CutError
-{
-  let command = parse(args)?;
-  run(command, input)?;
-  return 0;
-}
-
 pub fn main(read args: List<Text>, read input: Text) -> Int
   effects Console
+  ensures result <= 1
   example main(list ["-d", ":", "-f", "2"], "a:b\n") == 0
   example main(list ["-c"], "a:b\n") == 1
   example main(list ["-b", "1"], "é\n") == 1
 {
-  return start(args, input) catch {
-    UsageError.UnknownOption { letter } => usage("unknown option -", letter),
-    UsageError.NoValue { letter } => usage("a value is missing after -", letter),
-    UsageError.File { name } => usage("only standard input can be read, not ", name),
-    UsageError.BadList => usage("the list has a wrong value", ""),
-    UsageError.Zero => usage("a number is missing in the list, or is zero", ""),
-    UsageError.BadSeparator => usage("the separator must be one character", ""),
-    UsageError.BadMix => usage("give one of -f, -c and -b, and -d and -s only with -f", ""),
-    CutError.SplitCharacter { line } => split_character(line),
+  return run(args, input) catch {
+    UsageError.UnknownOption { letter } => refuse("unknown option -", letter),
+    UsageError.NoValue { letter } => refuse("a value is missing after -", letter),
+    UsageError.File { name } => refuse("only standard input can be read, not ", name),
+    UsageError.BadList => refuse("the list has a wrong value", ""),
+    UsageError.Zero => refuse("a number is missing in the list, or is zero", ""),
+    UsageError.BadSeparator => refuse("the separator must be one character", ""),
+    UsageError.BadMix => refuse("give one of -f, -c and -b, and -d and -s only with -f", ""),
+    CutError.SplitCharacter { line } => refuse_line(line),
   };
 }
