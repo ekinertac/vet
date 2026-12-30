@@ -419,7 +419,8 @@ VET_INLINE bool vet_ne_bool(bool a, bool b) { return a != b; }
 
 // All memory of a program goes through `vet_alloc` and `vet_free`. With `-DVET_COUNT`
 // they count the blocks that live, and `vet_thread` looks at the count at the end.
-// Apple Clang has no leak sanitizer, so the tests use this. `-DVET_LIMIT=N` refuses
+// Apple Clang has no leak sanitizer, so the tests use this. `vet_len` then also stops
+// the program for a length that cannot be. `-DVET_LIMIT=N` refuses
 // blocks of more than N bytes, to test R008.
 #ifdef VET_COUNT
 static int64_t vet_blocks;
@@ -440,6 +441,7 @@ VET_STOP void vet_bug_memory(const vet_site *site) {
 // No block is larger. Today's processors cannot address so much, so `malloc` would refuse
 // it too, and no program loses anything. `vet_len` depends on this limit.
 #define VET_MOST_BYTES ((size_t)1 << 60)
+_Static_assert(sizeof(size_t) == 8, "VET_MOST_BYTES needs a size_t of 64 bits");
 
 VET_INLINE bool vet_is_refused(size_t size) {
 #ifdef VET_LIMIT
@@ -451,9 +453,19 @@ VET_INLINE bool vet_is_refused(size_t size) {
 // The `len` of a list or a text. An element has at least one byte, so `len` is at most
 // VET_MOST_BYTES, and Clang does not know that by itself. With it, Clang can prove that `i + 1` or
 // `i + j` cannot overflow for indexes below a length, and removes those checks. The check stays
-// wherever this proof does not work. For a wrong `len` the program would have undefined behaviour,
-// so each block must come from `vet_alloc` or `vet_grow`.
+// wherever this proof does not work.
+//
+// For a wrong `len` the program would have undefined behaviour. So a `len` may only count elements
+// that are in memory:
+// - in a block from `vet_alloc` or `vet_grow`, which refuse more bytes,
+// - in a literal, in `vet_empty` or in another array of this program,
+// - in an argument of the program, which the system has put into memory,
+// - in a part of one of these, after the check that both ends are inside and in order.
+// The sanitizers do not look at `__builtin_assume`, so the tests, which have `-DVET_COUNT`, stop here.
 VET_INLINE int64_t vet_len(int64_t len) {
+#ifdef VET_COUNT
+  if (len < 0 || len > (int64_t)VET_MOST_BYTES) abort();
+#endif
   __builtin_assume(len >= 0 && len <= (int64_t)VET_MOST_BYTES);
   return len;
 }

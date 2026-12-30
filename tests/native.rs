@@ -502,6 +502,15 @@ fn larger_blocks_are_refused() {
     assert_eq!(run_c("most-grown", body, ""), ("head\nend\n".to_string(), Some(101)));
 }
 
+/// The sanitizers do not see a false assumption, so all other tests trust this stop.
+#[test]
+fn a_wrong_length_stops_a_test() {
+    for (len, code) in [("0", Some(0)), ("(int64_t)VET_MOST_BYTES", Some(0)), ("-1", None), ("(int64_t)VET_MOST_BYTES + 1", None)] {
+        let body = format!("volatile int64_t len = {len}; vet_len(len);");
+        assert_eq!(run_c("wrong-length", &body, ""), (String::new(), code), "{len}");
+    }
+}
+
 /// Clang removes checks that the limit of a length makes needless. All others must stay.
 #[test]
 fn overflow_with_a_length_is_found() {
