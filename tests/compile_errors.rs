@@ -1131,6 +1131,31 @@ fn mistakes_with_generic_values_have_right_fixes() {
         // As for each literal in the head of a block.
         ("if p == Pair<Int, Bool> { a: 1, b: true } { }", "C001", "a struct literal here needs parentheses, because `{` starts a block", "wrap the literal in parentheses: `(Name { field: value })`", "if p == (Pair<Int, Bool> { a: 1, b: true }) { }"),
     ]);
+    // Where only an error can stand, no types make the value right.
+    for (function, message) in [
+        ("fn f() errors E { fail Either.Neither; }", "`fail` needs an error, found `Either.Neither`"),
+        ("fn f() errors E { fail Either.Left { value: 1 }; }", "`fail` needs an error, found `Either.Left { value: 1 }`"),
+        ("fn f() errors E { fail Either<Int, Int>.Neither; }", "`fail` needs an error, found `Either<Int, Int>`"),
+        ("fn f() errors E { fail Pair { a: 1, b: 2 }; }", "`fail` needs an error, found `Pair<Int, Int>`"),
+        ("fn f() errors E example f() fails Either.Neither { fail E.A; }", "`Either` is an enum, not an error"),
+        ("fn f() errors Pair { }", "`Pair` is not an error"),
+    ] {
+        let text = format!("{PAIR}error E {{ A }}\n{function}\n");
+        assert_eq!(one(&text, "C003", 4).message, message, "{function}");
+    }
+    // A type without fields in the head of a block, and the literal in each head.
+    let in_head = |head: &str| {
+        let text = format!("{PAIR}fn f(p: Pair<Int, Bool>) {{ {head} }}\n");
+        let r = parse(&Source::new("t.vet", &text)).expect_err(head);
+        assert_eq!((r.len(), r[0].code), (1, "C001"), "{head}: {r:#?}");
+        r[0].message.clone()
+    };
+    for head in ["if p == Pair<Int, Bool> { }", "while Pair<Int, Bool> { }"] {
+        assert_eq!(in_head(head), "`Pair<Int, Bool>` is a type, not a value", "{head}");
+    }
+    for head in ["while p == Pair<Int, Bool> { a: 1, b: true } { }", "match Pair<Int, Bool> { a: 1, b: true } { _ => { } }", "for i in 0..Pair<Int, Bool> { a: 1, b: true }.a { }"] {
+        assert_eq!(in_head(head), "a struct literal here needs parentheses, because `{` starts a block", "{head}");
+    }
     // Comparisons are no types.
     let compare = "let a = n < n && n > (n);\n  let b = [n < n, n > n];\n  let c = Pair { a: n < n, b: n > n };\n  if n < n { }\n  while n > n { }";
     ok(&format!("{PAIR}fn f(n: Int) {{\n  {compare}\n}}\n"));
@@ -1243,10 +1268,15 @@ fn generic_types_have_limits() {
 
 #[test]
 fn unused_type_parameter() {
-    for (wrong, line) in [("struct S<T,\n  U> { a: T }\n", 2), ("enum E<T> { A { n: Int }, B }\n", 1)] {
+    for (wrong, line, name, remove, right, used) in [
+        ("struct S<T,\n  U> { a: T }\n", 2, "U", "write `<T>`", "struct S<T> { a: T }\n", "struct S<T, U> { a: T, b: U }\n"),
+        ("struct S<A, T, B> { a: A, b: B }\n", 1, "T", "write `<A, B>`", "struct S<A, B> { a: A, b: B }\n", "struct S<A, T, B> { a: A, b: B, t: T }\n"),
+        ("enum E<T> { A { n: Int }, B }\n", 1, "T", "remove `<T>`", "enum E { A { n: Int }, B }\n", "enum E<T> { A { n: T }, B }\n"),
+    ] {
         let r = one(wrong, "C019", line);
-        let name = if line == 2 { "U" } else { "T" };
-        assert_eq!((r.message, r.fix), (format!("no field uses the type parameter `{name}`"), Some(format!("remove `{name}`, or use it as the type of a field"))));
+        assert_eq!((r.message, r.fix), (format!("no field uses the type parameter `{name}`"), Some(format!("{remove}, or use `{name}` as the type of a field"))));
+        ok(right);
+        ok(used);
     }
     // One mistake gives one report, also when the type is used.
     one("struct S<T, U> { a: T }\nfn f(s: S<Int, Text>) -> Int {\n  let x = S { a: 1 };\n  return x.a;\n}\n", "C019", 1);

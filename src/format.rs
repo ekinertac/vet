@@ -385,7 +385,7 @@ impl<'a> Fmt<'a> {
         self.lead(0, span.start, &[(span.start, header_end)], &[]);
         self.open(header, span.start);
         let close = span.end - 1;
-        self.trailing(header_end,members.first().map_or(close, |m| m.1.start));
+        self.trailing(header_end, members.first().map_or(close, |m| m.1.start));
         for (i, (text, m)) in members.iter().enumerate() {
             self.lead(2, m.start, &[(m.start, m.end)], &[]);
             self.put(format!("{}{text},", pad(2)), m.start, m.end);

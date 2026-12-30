@@ -3,8 +3,8 @@
 //
 // Called by: `types.rs`, which asks whether a name is reserved and hands over each
 // call of a built-in function. `own.rs` uses `builtin_name` in its messages.
-// Depends on: `Checker` of `types.rs`, `typed.rs` (the result), and `foreign.rs` for a
-// `print` with several values.
+// Depends on: `Checker` of `types.rs`, `typed.rs` (the result), `infer.rs` for the `Option`
+// that `pop` gives, and `foreign.rs` for a `print` with several values.
 //
 // Constraints:
 // - C012 for `print`, `write` and `print_error` is found here and not in `rules.rs`, see

@@ -530,7 +530,9 @@ impl<'a> Checker<'a> {
             if let Some(message) = message {
                 self.report("C010", message, p.span, Some("choose another name".to_string()));
             } else if !is_used {
-                let fix = format!("remove `{0}`, or use it as the type of a field", p.name);
+                let others: Vec<&str> = params.iter().map(|o| o.name.as_str()).filter(|o| *o != p.name).collect();
+                let remove = if others.is_empty() { format!("remove `<{}>`", p.name) } else { format!("write `<{}>`", others.join(", ")) };
+                let fix = format!("{remove}, or use `{}` as the type of a field", p.name);
                 self.report("C019", format!("no field uses the type parameter `{}`", p.name), p.span, Some(fix));
             }
             let ty = self.param_type(&p.name, place as u32);
@@ -1398,13 +1400,27 @@ impl<'a> Checker<'a> {
                 TStmtKind::Match { scrutinee: value, arms: out }
             }
             StmtKind::Return(value) => TStmtKind::Return { value: self.returned(*value, s.span), frees: vec![] },
+            // Also the bare `None` of other languages.
             StmtKind::Fail(e) if self.is_none(*e) => {
                 self.report("C003", format!("`fail` needs an error, found `{}`", self.source(*e)), self.span(*e), None);
                 TStmtKind::Fail { value: self.hole(UNKNOWN, self.span(*e), vec![]), frees: vec![] }
             }
             StmtKind::Fail(e) => {
-                let (v, ty) = self.value(*e, None);
-                if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
+                let head = match &self.ast.exprs[*e as usize].kind {
+                    ExprKind::Field { base, .. } => match &self.ast.exprs[*base as usize].kind {
+                        ExprKind::Name(n) => self.type_sym(n),
+                        _ => None,
+                    },
+                    ExprKind::StructLit { path, .. } => self.type_sym(&path[0].name),
+                    _ => None,
+                };
+                // No types make this one right, so it gets no C019.
+                let is_generic = matches!(head, Some(Sym::Generic(_)));
+                let before = self.reports.len();
+                let (v, ty) = self.value(*e, is_generic.then_some(UNKNOWN));
+                if is_generic && ty == UNKNOWN && self.reports.len() == before {
+                    self.report("C003", format!("`fail` needs an error, found `{}`", self.source(*e)), self.span(*e), None);
+                } else if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
                     let name = self.p.type_name(ty);
                     // An error has no type parameters.
                     let is_own_enum = matches!(self.p.types[ty as usize], Ty::Enum(_)) && self.p.copy_of(ty).is_none();
