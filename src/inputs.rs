@@ -17,8 +17,9 @@
 //   that it got while the examples ran. `vet check` is going to remember the result of a
 //   function (issue 2), and then a change anywhere else must leave its inputs as they were.
 //   So nothing here may ask for more of the program, not even how many functions it has. A
-//   text that only a caller names is not among the inputs: an `example` gives it. See
-//   `Literals` and `tests/remember.rs`.
+//   text that only a caller names is not among the inputs. An `example` with it gives it, or
+//   for a function that prints, which can have no `example`, one of `main` that reaches it.
+//   See `Literals` and `tests/remember.rs`.
 // - A function without a text or a list in its parameters keeps its inputs between versions,
 //   so that its reports stay the same. They changed once, when the literals of the whole
 //   program went. `Inputs::lengths` is empty for it, and only that decides
@@ -148,13 +149,13 @@ impl Pool {
 
 /// The texts and characters that a source names. Generated texts are made of them.
 #[derive(Clone, Default)]
-struct Words {
-    texts: Vec<String>,
+struct Words<'a> {
+    texts: Vec<&'a str>,
     chars: Vec<char>,
 }
 
-impl Words {
-    fn add(&mut self, other: &Words) {
+impl<'a> Words<'a> {
+    fn add(&mut self, other: &Words<'a>) {
         self.texts.extend_from_slice(&other.texts);
         self.chars.extend(&other.chars);
     }
@@ -175,13 +176,15 @@ impl Words {
 /// The literals for the inputs of each declared function. A rare case usually has its number
 /// or its text in the source, and most of all in the function under test.
 ///
-/// `own` also has the numbers in the contracts of the functions that it calls itself. `near`
-/// has all literals of the function and of those functions, and never more: see the header.
-pub struct Literals {
+/// Each entry is only for the source of that function. `Inputs::new` joins those of the
+/// functions that it calls itself, for one function at a time: with 5,000 callers of a
+/// function with 5,000 texts, all of them together need more than 1 GB.
+pub struct Literals<'a> {
     own: Vec<Pool>,
-    near: Vec<Pool>,
-    own_words: Vec<Words>,
-    near_words: Vec<Words>,
+    words: Vec<Words<'a>>,
+    /// The numbers in the contracts.
+    limits: Vec<Vec<i64>>,
+    called: Vec<BTreeSet<u32>>,
 }
 
 /// The most bytes of a text literal that is used as an input. A longer one is a message.
@@ -194,13 +197,13 @@ pub fn has_owned_input(p: &Program, func: u32) -> bool {
 
 /// The texts and characters of each function. A character literal is an Int in the typed
 /// tree, so the source tells them apart.
-fn words(p: &Program) -> Vec<Words> {
-    let mut own = vec![Words::default(); p.funcs.len()];
+fn words<'a>(p: &'a Program) -> Vec<Words<'a>> {
+    let mut own = vec![Words::default(); p.declared as usize];
     let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'') || p.const_at(span).is_some_and(|c| c.is_char);
-    let mut add = |span: Span, t: Option<&String>, n: Option<i64>| {
+    let mut add = |span: Span, t: Option<&'a String>, n: Option<i64>| {
         let Some(func) = p.function_at(span) else { return };
         let words = &mut own[func as usize];
-        words.texts.extend(t.filter(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL).cloned());
+        words.texts.extend(t.filter(|t| !t.is_empty() && t.len() <= LONGEST_LITERAL).map(String::as_str));
         words.chars.extend(n.filter(|_| is_char(span)).and_then(|n| char::from_u32(n as u32)));
     };
     let mut patterns: Vec<&TPattern> = vec![];
@@ -230,7 +233,7 @@ fn words(p: &Program) -> Vec<Words> {
 /// The numbers in the `requires` and `ensures` of each function. They are the limits that a
 /// caller must reach to break the rule, and the caller often does not name them.
 fn limits(p: &Program) -> Vec<Vec<i64>> {
-    let mut found = vec![vec![]; p.funcs.len()];
+    let mut found = vec![vec![]; p.declared as usize];
     for e in &p.exprs {
         let (TExprKind::Int(n), Some(func)) = (&e.kind, p.function_at(e.span)) else { continue };
         let f = &p.funcs[func as usize];
@@ -241,8 +244,8 @@ fn limits(p: &Program) -> Vec<Vec<i64>> {
     found
 }
 
-impl Literals {
-    pub fn new(p: &Program) -> Literals {
+impl<'a> Literals<'a> {
+    pub fn new(p: &'a Program) -> Literals<'a> {
         let mut own = vec![Pool::default(); p.declared as usize];
         let mut add = |span: Span, n: Option<i64>, f: Option<f64>| {
             if let Some(func) = p.function_at(span) {
@@ -269,27 +272,9 @@ impl Literals {
             }
         }
         own.iter_mut().for_each(Pool::sort);
-        let mut own_words = words(p);
-        own_words.iter_mut().for_each(Words::sort);
-
-        let mut near = own.clone();
-        let mut near_words = own_words.clone();
-        let limits = limits(p);
-        let called = called(p);
-        for (func, called) in called.iter().enumerate() {
-            for called in called.iter().map(|c| *c as usize) {
-                near[func].add(&own[called]);
-                near_words[func].add(&own_words[called]);
-            }
-            near[func].sort();
-            near_words[func].sort();
-        }
-        // Only after `near` is complete, or the numbers would come from two calls away.
-        for (func, called) in called.iter().enumerate() {
-            called.iter().for_each(|c| own[func].ints.extend(&limits[*c as usize]));
-            own[func].sort();
-        }
-        Literals { own, near, own_words, near_words }
+        let mut words = words(p);
+        words.iter_mut().for_each(Words::sort);
+        Literals { own, words, limits: limits(p), called: called(p) }
     }
 }
 
@@ -311,11 +296,11 @@ pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
     let (mut pool, mut words) = (Pool::default(), Words::default());
     literals.own.iter().for_each(|own| pool.add(own));
-    literals.own_words.iter().for_each(|own| words.add(own));
+    literals.words.iter().for_each(|own| words.add(own));
     pool.sort();
     words.sort();
     let turns = [rng.below(1 << 32) as usize; 3];
-    let mut inputs = Inputs::with(p, (&pool, &words), (&pool, &words), &[], Rng::new(rng.next()));
+    let mut inputs = Inputs::with(p, (pool.clone(), words.clone()), (pool, words), &[], Rng::new(rng.next()));
     inputs.turns = turns;
     inputs.value(ty, range)
 }
@@ -323,11 +308,12 @@ pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
 /// The source of all inputs of one function.
 pub struct Inputs<'a> {
     p: &'a Program,
-    /// See `Literals`.
-    own: &'a Pool,
-    near: &'a Pool,
-    own_words: &'a Words,
-    near_words: &'a Words,
+    /// The numbers of the function, and those in the contracts of the functions it calls itself.
+    own: Pool,
+    /// All literals of the function and of those functions, and never more: see the header.
+    near: Pool,
+    own_words: Words<'a>,
+    near_words: Words<'a>,
     /// Arguments that calls of the function got while the examples ran, and the number of the
     /// next one to use.
     examples: &'a [Vec<Value>],
@@ -385,12 +371,21 @@ fn ints_of<'v>(v: &'v mut Value, out: &mut Vec<&'v mut i64>) {
 
 impl<'a> Inputs<'a> {
     /// `examples` holds arguments of the function that came from examples of the program.
-    pub fn new(p: &'a Program, literals: &'a Literals, func: u32, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
-        let func = func as usize;
-        Inputs::with(p, (&literals.own[func], &literals.own_words[func]), (&literals.near[func], &literals.near_words[func]), examples, rng)
+    pub fn new(p: &'a Program, literals: &Literals<'a>, func: u32, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
+        let (mut own, words) = (literals.own[func as usize].clone(), literals.words[func as usize].clone());
+        let (mut near, mut near_words) = (own.clone(), words.clone());
+        for called in literals.called[func as usize].iter().map(|c| *c as usize) {
+            near.add(&literals.own[called]);
+            near_words.add(&literals.words[called]);
+            own.ints.extend(&literals.limits[called]);
+        }
+        own.sort();
+        near.sort();
+        near_words.sort();
+        Inputs::with(p, (own, words), (near, near_words), examples, rng)
     }
 
-    fn with(p: &'a Program, own: (&'a Pool, &'a Words), near: (&'a Pool, &'a Words), examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
+    fn with(p: &'a Program, own: (Pool, Words<'a>), near: (Pool, Words<'a>), examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
         Inputs {
             p,
             own: own.0,
@@ -603,7 +598,7 @@ impl<'a> Inputs<'a> {
 
     /// Half of them stand in the source of the function, or of one that it calls.
     fn character(&mut self) -> char {
-        let named = [self.own_words, self.near_words].into_iter().map(|w| &w.chars).filter(|c| !c.is_empty());
+        let named = [&self.own_words, &self.near_words].into_iter().map(|w| &w.chars).filter(|c| !c.is_empty());
         let named: Vec<&Vec<char>> = named.collect();
         if named.is_empty() || self.rng.below(2) == 0 {
             return self.rng.pick(&COMMON);
@@ -615,7 +610,7 @@ impl<'a> Inputs<'a> {
     fn literal(&mut self) -> &'a str {
         let own = &self.own_words.texts;
         let from = if own.is_empty() || self.rng.below(3) == 0 { &self.near_words.texts } else { own };
-        &from[self.rng.below(from.len() as u64) as usize]
+        from[self.rng.below(from.len() as u64) as usize]
     }
 
     /// A text of the source, or a similar one that a wrong comparison would take for it. With

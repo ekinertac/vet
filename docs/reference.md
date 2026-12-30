@@ -422,6 +422,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 
 - No files, no modules.
 - `vet check` tries about 250 inputs per function, so it misses rare cases, and bugs that need `nan`, `inf` or a huge `Float`.
+- A text that only a caller names is seldom tried: add an `example` with it or, for a function that prints, an `example` of `main` that reaches it.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls.
 
