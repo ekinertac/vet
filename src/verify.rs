@@ -289,7 +289,8 @@ impl Checker<'_> {
                 }
                 Outcome::NotFinished => {
                     let at = self.p.exprs[example.expr as usize].span;
-                    self.note("N001", func, at, format!("the example {text} did not finish in {STEPS} steps"))
+                    let rest = if example.output.is_some() { ", so its output was not compared completely" } else { "" };
+                    self.note("N001", func, at, format!("the example {text} did not finish in {STEPS} steps{rest}"))
                 }
                 Outcome::Done(_) | Outcome::Failed(..) | Outcome::Skipped => continue,
             };
@@ -940,12 +941,13 @@ fn output_fix(report: &Report, has_no_exit_code: bool) -> String {
         return format!("correct `main`, or the example if it states the wrong result{rule}");
     }
     let wrong: Vec<&OutputLine> = report.output.iter().filter(|l| l.expected.is_some()).collect();
-    let start = if wrong.iter().all(|l| l.is_only_end) { "only the `\\n` at the end differs, which `print` writes and `write` does not: " } else { "" };
-    let texts = match wrong[..] {
-        [line] if line.stream == Stream::Out => format!("text after `{PRINTS}`"),
-        [_] => format!("text after `{PRINTS_ERROR}`"),
-        _ => format!("texts after `{PRINTS}` and `{PRINTS_ERROR}`"),
+    // For the standard error there is only `print_error`, so nobody can leave out the `\n`.
+    let (writers, texts) = match wrong[..] {
+        [line] if line.stream == Stream::Out => ("`print` writes and `write` does not", format!("text after `{PRINTS}`")),
+        [_] => ("`print_error` always writes", format!("text after `{PRINTS_ERROR}`")),
+        _ => ("`print` and `print_error` write and `write` does not", format!("texts after `{PRINTS}` and `{PRINTS_ERROR}`")),
     };
+    let start = if wrong.iter().all(|l| l.is_only_end) { format!("only the `\\n` at the end differs, which {writers}: ") } else { String::new() };
     format!("{start}correct `main`, or the {texts} if the requirement says something else")
 }
 

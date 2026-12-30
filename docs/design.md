@@ -126,7 +126,8 @@ example main(list ["-x"], "") == 1 prints "" prints_error "uniq: unknown option 
 - Only `main` has these words. They are ordinary names everywhere else.
 - `prints` without an exit code wants 0, or a program that prints the right text and then fails would pass. `prints_error` needs a stated exit code: a program that complains and ends with 0 is a usual mistake, and without the rule it would pass unseen.
 - A text that is not stated is not compared. When the example breaks, the report shows the first line of a standard error that is not stated, because it often gives the reason.
-- A runtime bug comes before the comparison. An example that does not finish is N001, and its output is not compared.
+- A runtime bug comes before the comparison. When an example does not finish, each stated text must begin with the output so far. If not, the example is broken (R014), because later output cannot repair a wrong start. Else it is N001, and the note says that the output was not compared completely.
+- Hidden characters stand as numbers in each report, such as `\u{202e}`: control characters, characters without width, unusual spaces, and those that change the direction of text. Otherwise two different texts could look equal.
 
 Inputs come from a fixed seed, so the same code gives the same result. `--seed` changes it.
 

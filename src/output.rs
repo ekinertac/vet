@@ -1,7 +1,8 @@
 // Compares what `main` wrote in an `example` with the texts after `prints` and
 // `prints_error`, and makes the lines of R014 that show the difference.
 //
-// Called by: `interp.rs`, when an example with such a text has ended normally.
+// Called by: `interp.rs`, when an example with such a text has ended normally or has no steps
+// left.
 // Depends on: `ast.rs` (`Output`), `report.rs` (`OutputLine`), and `value.rs` for literals.
 //
 // Constraints:
@@ -10,9 +11,10 @@
 //   from the requirement, and a complete new output would invite the reader to paste it.
 // - A line is shown as a literal, so a tab, a space at the end and a missing `\n` can be
 //   seen. A long line is cut around the first difference, at the same place on both sides.
+//   `report.rs` shows the hidden characters of the whole report as numbers.
 
 use crate::ast::Output;
-use crate::report::{control_text, OutputLine, Stream};
+use crate::report::{OutputLine, Stream};
 use crate::value::quoted_text;
 
 /// How many characters stand before the first difference in a cut line, and the length from
@@ -28,6 +30,21 @@ pub fn differences(output: &Output, out: &str, errors: &str) -> Vec<OutputLine> 
     }
     if let Some(expected) = &output.prints_error {
         lines.extend(difference(Stream::Error, errors, expected));
+    }
+    lines
+}
+
+/// The same for a run that was stopped. More output can follow, but it cannot repair a wrong
+/// start. An output that is a right start is no difference.
+pub fn wrong_starts(output: &Output, out: &str, errors: &str) -> Vec<OutputLine> {
+    let mut lines = differences(output, out, errors);
+    lines.retain(|line| {
+        let (expected, found) = if line.stream == Stream::Out { (&output.prints, out) } else { (&output.prints_error, errors) };
+        expected.as_ref().is_some_and(|text| !text.starts_with(found))
+    });
+    for line in &mut lines {
+        // Nobody knows the end.
+        line.is_only_end = false;
     }
     lines
 }
@@ -71,14 +88,6 @@ fn cut(a: &str, b: &str) -> usize {
 /// The line as a literal without its first `from` characters. `quoted_text` cuts the end.
 fn shown(line: &str, from: usize) -> String {
     let start = line.char_indices().nth(from).map_or(line.len(), |(i, _)| i);
-    let mut out = if start > 0 { format!("(after {start} bytes) ") } else { String::new() };
-    for c in quoted_text(&line[start..]).chars() {
-        // Two lines that differ must not look equal: a no-break space is no space.
-        match c {
-            '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' => out.push_str(&control_text(c)),
-            c if !c.is_ascii() && c.is_whitespace() => out.push_str(&control_text(c)),
-            c => out.push(c),
-        }
-    }
-    out
+    let before = if start > 0 { format!("(after {start} bytes) ") } else { String::new() };
+    before + &quoted_text(&line[start..])
 }

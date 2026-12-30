@@ -145,6 +145,35 @@ fn a_missing_line_end_is_named() {
     // More output follows, so this is another problem.
     let got = report_of("end-more", &shout("example main(\"a\\nb\") prints \"a\""));
     assert!(got.contains("  line 1    \"a\\n\"\n  expected  \"a\"\n") && !got.contains("only the"), "{got}");
+    // `write` has no form for the standard error.
+    let error = "shout: no input\\nusage: shout < FILE";
+    let got = report_of("end-stderr", &shout(&format!("example main(\"\") == 1 prints \"\" prints_error \"{error}\"")));
+    assert!(got.contains("  fix       only the `\\n` at the end differs, which `print_error` always writes: correct `main`, or the text after `prints_error` if"), "{got}");
+    let both = shout(&format!("example main(\"\") == 1 prints \"a\" prints_error \"{error}\"")).replace("    return 1;", "    print(\"a\");\n    return 1;");
+    let got = report_of("end-both", &both);
+    assert!(got.contains("  fix       only the `\\n` at the end differs, which `print` and `print_error` write and `write` does not: correct `main`, or the texts after"), "{got}");
+    // In one of the two outputs more differs.
+    for (name, from, to) in [("end-stdout-only", "usage: shout < FILE\"\n", "usage\"\n"), ("end-stderr-only", "prints \"a\"", "prints \"b\"")] {
+        let got = report_of(name, &both.replacen(from, to, 1));
+        assert!(got.contains("  line 1 ") && got.contains("  stderr ") && !got.contains("only the"), "{got}");
+    }
+}
+
+/// These have no width, look like a space or change the direction of the text around them. In
+/// each part of a report they stand as numbers, or two different texts look equal.
+#[test]
+fn hidden_characters_are_shown() {
+    for (i, c) in "\u{ad}\u{34f}\u{200b}\u{2028}\u{202e}\u{2061}\u{2066}\u{3000}\u{3164}\u{fe0f}\u{feff}\u{e0041}".chars().enumerate() {
+        let code = shout(&format!("example main(\"a{c}\") prints \"a!\\n\""));
+        let got = report_of(&format!("hidden-{i}"), &code);
+        let number = format!("a\\u{{{:x}}}", c as u32);
+        assert!(got.starts_with(&format!("error R014: example broken: main(\"{number}\") prints")) && got.contains(&format!("  line 1    \"{number}!\\n\"\n")), "{got}");
+        assert!(!got.contains(c), "{got}");
+        // JSON keeps the character and writes it as an escape.
+        let got = check_with(&format!("hidden-json-{i}"), &code, &["--examples-only", "--json"]).1;
+        let units: String = c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect();
+        assert!(!got.contains(c) && got.contains(&format!("\"found\":\"\\\"a{units}!\\\\n\\\"\"")), "{got}");
+    }
 }
 
 #[test]
@@ -214,23 +243,75 @@ fn a_bug_comes_first() {
     assert!(!got.contains("expected"), "{got}");
 }
 
+/// `main` runs `start` and then a loop that needs more steps than there are. The loop is in
+/// another function, so the run stops inside a call.
+fn endless(example: &str, start: &str) -> String {
+    format!("fn turn()\n  effects Console\n{{\n  while true {{\n    write(\"\");\n  }}\n}}\n\npub fn main() -> Int\n  effects Console\n  example {example}\n{{\n  {start}\n  turn();\n  return 0;\n}}\n")
+}
+
+/// Later output cannot repair a wrong start.
+#[test]
+fn a_wrong_start_without_an_end() {
+    let got = report_of("start-wrong", &endless("main() == 0 prints \"start\\n0\\n\"", "print(\"start\");\n  print(\"WRONG\");"));
+    assert_eq!(got, "\
+error R014: example broken: main() == 0 prints \"start\\n0\\n\", and it did not finish in 100000 steps
+  at        t.main, line 11: main() == 0
+  line 2    \"WRONG\\n\"
+  expected  \"0\\n\"
+  blame     main
+  fix       correct `main`, or the text after `prints` if the requirement says something else
+  replay    vet check t.main
+");
+    for (name, example, start, lines) in [
+        ("start-more", "main() prints \"a\"", "print(\"a\");", "  line 1    \"a\\n\"\n  expected  \"a\"\n  blame"),
+        ("start-any", "main() prints \"\"", "write(\"a\");", "  line 1    \"a\"\n  expected  (no more output)\n  blame"),
+        // The other output is a right start, so it is no part of the problem.
+        ("start-stderr", "main() == 1 prints \"a\\nb\\n\" prints_error \"c\\n\"", "print(\"a\");\n  print_error(\"d\");", "main() == 1\n  stderr 1  \"d\\n\"\n  expected  \"c\\n\"\n  blame"),
+        ("start-stdout", "main() == 1 prints \"a\\n\" prints_error \"c\\nd\\n\"", "print(\"b\");\n  print_error(\"c\");", "main() == 1\n  line 1    \"b\\n\"\n  expected  \"a\\n\"\n  blame"),
+        ("start-why", "main() == 1 prints \"a\\n\"", "print(\"b\");\n  print_error(\"c\");", "  expected  \"a\\n\"\n  stderr 1  \"c\\n\"\n  blame"),
+    ] {
+        let got = report_of(name, &endless(example, start));
+        // Nobody knows if only the `\n` would differ at the end.
+        assert!(got.starts_with("error R014") && got.contains(lines) && !got.contains("only the"), "{example}\n{got}");
+    }
+}
+
+/// A right start proves nothing, and the note says so.
+#[test]
+fn a_right_start_without_an_end() {
+    for (name, example, start) in [
+        ("open-none", "main() == 0 prints \"a\\n\"", ""),
+        ("open-part", "main() == 0 prints \"a\\nb\\n\" prints_error \"c\\n\"", "write(\"a\\nb\");"),
+        ("open-all", "main() == 0 prints \"a\\n\" prints_error \"c\\n\"", "print(\"a\");\n  print_error(\"c\");"),
+        ("open-ignored", "main() == 0 prints \"a\\n\"", "print_error(\"c\");"),
+    ] {
+        let got = check(name, &endless(example, start));
+        let note = format!("note N001: the example {example} did not finish in 100000 steps, so its output was not compared completely\n");
+        assert!(got.0 == 0 && got.1.starts_with(&note), "{}", got.1);
+    }
+    let got = check("open-plain", &endless("main() == 0", ""));
+    assert!(got.1.starts_with("note N001: the example main() == 0 did not finish in 100000 steps\n"), "{}", got.1);
+}
+
 /// Printed texts cost steps, so the step limit also limits the memory.
 #[test]
 fn output_without_end_stays_limited() {
     let long = "x".repeat(5000);
-    for (name, body) in [
-        ("endless", "while true {\n    print(input);\n  }".to_string()),
-        ("endless-error", "while true {\n    print_error(input);\n  }".to_string()),
-        ("endless-long", format!("while true {{\n    write(\"{long}\");\n  }}")),
-        ("endless-empty", "while true {\n    write(\"\");\n  }".to_string()),
+    for (name, body, start) in [
+        ("endless", "while true {\n    print(input);\n  }".to_string(), "a\na\na\n"),
+        ("endless-error", "while true {\n    print_error(input);\n  }".to_string(), ""),
+        ("endless-long", format!("while true {{\n    write(\"{long}\");\n  }}"), &long),
+        ("endless-empty", "while true {\n    write(\"\");\n  }".to_string(), ""),
     ] {
         let code = format!("pub fn main(read input: Text)\n  effects Console\n  example main(\"a\") prints \"a\\n\"\n{{\n  {body}\n}}\n");
         let got = check(name, &code);
-        assert!(got.0 == 0 && got.1.starts_with("note N001: the example main(\"a\") prints \"a\\n\" did not finish in 100000 steps\n"), "{}", got.1);
+        assert_eq!(got.0, i32::from(!start.is_empty()), "{}", got.1);
+        assert!(got.1.len() < 1000, "{}", got.1);
         let p = program(&Source::new("t.vet", &code));
         let mut out = String::new();
         let end = run_example(&p, 0, 0, &Limits { steps: STEPS, depth: MAX_DEPTH }, &mut out);
-        assert!(matches!(end, Outcome::NotFinished) && out.len() < 4_000_000, "{name}: {} bytes", out.len());
+        assert_eq!(matches!(end, Outcome::NotFinished), start.is_empty(), "{name}");
+        assert!(out.starts_with(start) && out.is_empty() == start.is_empty() && out.len() < 4_000_000, "{name}: {} bytes", out.len());
     }
     // Much output that ends is compared completely.
     let code = "pub fn main(read input: Text)\n  effects Console\n  example main(\"a\") prints \"a\\n\"\n{\n  for _i in 0..20000 {\n    print(input);\n  }\n}\n";
@@ -263,6 +344,9 @@ fn wrong_forms_with_a_code_fix() {
         ("main(\"\") prints \"\" prints_error \"shout: no input\\nusage: shout < FILE\\n\" == 1", "C001: the exit code stands before `prints`", "prints \"\" prints_error \"shout: no input\\nusage: shout < FILE\\n\" == 1", "== 1 prints \"\" prints_error \"shout: no input\\nusage: shout < FILE\\n\""),
         ("main(\"a\") == 0 prints_error \"\" prints \"a!\\n\"", "C001: `prints` stands before `prints_error`", "prints_error \"\" prints \"a!\\n\"", "prints \"a!\\n\" prints_error \"\""),
         ("main(\"a\") == \"a!\\n\"", "C003: the text that `main` writes stands after `prints`", "== \"a!\\n\"", "prints \"a!\\n\""),
+        ("main(\"a\") == \"a\" + \"!\" + \"\\n\"", "C003: the text that `main` writes stands after `prints`", "== \"a\" + \"!\" + \"\\n\"", "prints \"a!\\n\""),
+        ("\"a!\\n\" == main(\"a\")", "C003: the text that `main` writes stands after `prints`", "\"a!\\n\" == main(\"a\")", "main(\"a\") prints \"a!\\n\""),
+        ("\"a!\" + \"\\n\" == main(\"a\")", "C003: the text that `main` writes stands after `prints`", "\"a!\" + \"\\n\" == main(\"a\")", "main(\"a\") prints \"a!\\n\""),
     ]
     .iter()
     .enumerate()
@@ -279,7 +363,21 @@ fn wrong_forms_with_a_code_fix() {
 #[test]
 fn wrong_forms_with_a_fix_in_words() {
     let in_quotes = "write the expected text itself in quotes, with `\\n` at the end of each line";
+    let behind = "put `prints` after `main(..)`, and write the expected text itself in quotes, with `\\n` at the end of each line";
+    let behind_main = "C003: the text that `main` writes stands after `prints`";
     for (i, (example, message, fix)) in [
+        ("main(\"a\") == \"a\" + wanted", behind_main, behind),
+        ("main(\"a\") == to_text(1) + \"\\n\"", behind_main, behind),
+        ("to_text(1) + \"\\n\" == main(\"a\")", behind_main, behind),
+        ("main(\"a\") > \"a\"", behind_main, behind),
+        ("main(\"a\") != \"a\"", behind_main, behind),
+        ("\"a\" <= main(\"a\")", behind_main, behind),
+        ("main(\"a\") == to_text(1)", "C003: `==` needs the same type on both sides, found `Int` and `Text`", behind),
+        ("main(\"a\") == \"a\" && true", "C003: `==` needs the same type on both sides, found `Int` and `Text`", behind),
+        ("main(\"a\") == \"a\" prints \"a!\\n\"", "C003: the exit code of `main` is a number, not a text", "write the exit code as a number"),
+        ("main(\"a\") prints \"a!\\n\";", "C001: no `;` stands after a clause", "remove `;`"),
+        ("main(\"\") == 1 prints \"\" && prints_error \"\"", "C001: no `&&` stands before `prints_error`", "remove `&&`"),
+        ("main(\"a\") == 0 and prints \"a!\\n\"", "C001: no `and` stands before `prints`", "remove `and`"),
         ("main(\"a\") prints wanted", "C001: `prints` needs a text literal, found `wanted`", in_quotes),
         ("main(\"a\") prints 2", "C001: `prints` needs a text literal, found `2`", in_quotes),
         ("main(\"a\") prints", "C001: `prints` needs a text literal, found `{`", in_quotes),

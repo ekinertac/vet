@@ -53,7 +53,7 @@
 
 use crate::ast::{BinOp, UnOp, PRINTS, PRINTS_ERROR};
 use crate::lexer::{one_line, Span};
-use crate::output::{differences, first_error};
+use crate::output::{differences, first_error, wrong_starts};
 use crate::report::{Created, Report};
 use crate::rules::{children, has_edit};
 use crate::typed::*;
@@ -196,6 +196,7 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
             let error = ("error".to_string(), value_text(p, ty, &value));
             *m.broken_example(example, vec![error], m.common_origin(&value))
         }
+        (Outcome::NotFinished, _) => m.stopped(example, limits.steps),
         (other, _) => other,
     };
     out.push_str(&printed);
@@ -1040,6 +1041,24 @@ impl<'a> Machine<'a, '_> {
             report.output = lines;
         }
         Err(end)
+    }
+
+    /// The end of an example that has no steps left: R014 if its output is wrong already.
+    fn stopped(&mut self, example: &Example, steps: u64) -> Outcome {
+        let Some(output) = &example.output else { return Outcome::NotFinished };
+        let mut lines = wrong_starts(output, self.out, &self.errors);
+        if lines.is_empty() {
+            return Outcome::NotFinished;
+        }
+        lines.extend(first_error(output, &self.errors));
+        // The report is about the example and not about the call where the run stopped.
+        self.frames.truncate(1);
+        let mut end = *self.broken_example(example, vec![], None);
+        if let Outcome::Bug(report) = &mut end {
+            report.message.push_str(&format!(", and it did not finish in {steps} steps"));
+            report.output = lines;
+        }
+        end
     }
 
     fn broken_example(&self, example: &Example, values: Vec<(String, String)>, origin: Option<Origin>) -> Box<Outcome> {

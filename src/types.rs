@@ -47,7 +47,7 @@ use crate::format::{char_lit, float_text, text_lit};
 use crate::infer::{Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
+use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
 use crate::report::Report;
 use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
@@ -336,6 +336,11 @@ fn renamed(text: &str, from: &str, to: &str) -> String {
 
 pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+}
+
+/// The fix for a comparison of `main(..)` with a text that only the writer knows.
+fn output_in_words() -> String {
+    format!("put `{PRINTS}` after `main(..)`, and {TEXT_IN_QUOTES}")
 }
 
 /// The character of a text that has only one.
@@ -1397,17 +1402,25 @@ impl<'a> Checker<'a> {
     fn output_mistake(&self, id: typed::ExprId, output: Option<&Output>) -> Option<(&'static str, String, Span, String)> {
         let ast = self.ast;
         let kind = |e: typed::ExprId| &ast.exprs[e as usize].kind;
+        let is_main = |e: typed::ExprId| self.is_call_of_main(e);
+        let Some(output) = output else {
+            let ExprKind::Binary { op, lhs, rhs } = kind(id) else { return None };
+            let (call, other) = if is_main(*lhs) { (*lhs, *rhs) } else { (*rhs, *lhs) };
+            if !is_main(call) || op.prec() != BinOp::Eq.prec() {
+                return None;
+            }
+            let fix = match self.joined_literals(other)? {
+                Some(text) if *op == BinOp::Eq && call == *lhs => format!("write `{PRINTS} {}` instead of `== {}`", text_lit(&text), self.source(other)),
+                Some(text) if *op == BinOp::Eq => format!("write `{} {PRINTS} {}`", self.source(call), text_lit(&text)),
+                _ => output_in_words(),
+            };
+            return Some(("C003", format!("the text that `main` writes stands after `{PRINTS}`"), self.span(id), fix));
+        };
         let (call, exit_code) = match kind(id) {
             ExprKind::Binary { op: BinOp::Eq, lhs, rhs } => (*lhs, Some(*rhs)),
             _ => (id, None),
         };
-        let is_main = matches!(kind(call), ExprKind::Call { callee, .. } if callee.name == "main");
-        let Some(output) = output else {
-            let ExprKind::Text(text) = kind(exit_code.filter(|_| is_main)?) else { return None };
-            let text = text_lit(text);
-            let fix = format!("write `{PRINTS} {text}` instead of `== {text}`");
-            return Some(("C003", format!("the text that `main` writes stands after `{PRINTS}`"), self.span(id), fix));
-        };
+        let is_main = is_main(call);
         let word = output.word();
         if !is_main {
             let fix = format!("write an example of `main` that leads to this output, or remove `{word}`");
@@ -1428,8 +1441,32 @@ impl<'a> Checker<'a> {
                 let fix = format!("write `== N` before `{word}`, with the exit code that the requirement names");
                 Some(("C003", format!("`{PRINTS_ERROR}` needs the exit code of `main`"), output.span, fix))
             }
+            Some(code) if self.joined_literals(code).is_some() => {
+                Some(("C003", "the exit code of `main` is a number, not a text".to_string(), self.span(code), "write the exit code as a number".to_string()))
+            }
             _ => None,
         }
+    }
+
+    fn is_call_of_main(&self, id: typed::ExprId) -> bool {
+        matches!(&self.ast.exprs[id as usize].kind, ExprKind::Call { callee, .. } if callee.name == "main")
+    }
+
+    /// The text of `"a" + "b"`, or of one literal. The outer `None` means that no part is a
+    /// literal, and the inner one that some part is something else. A long sum needs no stack.
+    fn joined_literals(&self, id: typed::ExprId) -> Option<Option<String>> {
+        let mut parts = vec![];
+        let mut rest = id;
+        while let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &self.ast.exprs[rest as usize].kind {
+            parts.push(*rhs);
+            rest = *lhs;
+        }
+        parts.push(rest);
+        let texts: Vec<Option<&String>> = parts.iter().rev().map(|e| match &self.ast.exprs[*e as usize].kind {
+            ExprKind::Text(text) => Some(text),
+            _ => None,
+        }).collect();
+        texts.iter().any(|t| t.is_some()).then(|| texts.into_iter().map(|t| t.map(String::as_str)).collect())
     }
 
     fn calls_of_main(&self, e: typed::ExprId) -> usize {
@@ -2279,6 +2316,10 @@ impl<'a> Checker<'a> {
         // would compile and add them.
         if op == BinOp::Add {
             return self.convert(number, INT, TEXT);
+        }
+        // The exit code is never a character, and as a text it is not what `main` prints.
+        if self.part == Part::Example && self.is_call_of_main(number) {
+            return Some(output_in_words());
         }
         if let Some(c) = literal {
             let c_lit = char_lit(c as u32);

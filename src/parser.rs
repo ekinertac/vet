@@ -302,7 +302,7 @@ fn misplaced_edit(at: Span, fix: &str) -> Box<Report> {
 const STORE_FOR_EDIT: &str = "store the value in a `var` first, and write `edit` before its name";
 const EDIT_IN_EXAMPLE: &str = "in an `example`, `edit` marks an argument that can change";
 
-const TEXT_IN_QUOTES: &str = "write the expected text itself in quotes, with `\\n` at the end of each line";
+pub(crate) const TEXT_IN_QUOTES: &str = "write the expected text itself in quotes, with `\\n` at the end of each line";
 
 fn is_item_start(k: &T) -> bool {
     matches!(k, T::Fn | T::Pub | T::Struct | T::Enum | T::Error)
@@ -1277,6 +1277,9 @@ impl<'a> Parser<'a> {
             let fix = format!("write `== {code} {}`", texts.join(" "));
             return Err(c001(format!("the exit code stands before `{word}`"), self.here(), Some(fix)));
         }
+        if self.at(&T::Semi) {
+            return Err(c001("no `;` stands after a clause".to_string(), self.here(), Some("remove `;`".to_string())));
+        }
         Ok(Some(out))
     }
 
@@ -1327,12 +1330,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Refuses other words for `prints`, such as `outputs "b\n"`, and `&& prints "b\n"`.
+    /// Refuses other words for `prints`, such as `outputs "b\n"`, and a word or an operator that
+    /// joins it to the part before, such as `&& prints "b\n"`.
     fn no_other_word(&self, expr: ExprId) -> R<()> {
         let at = self.here();
-        if let (Some(T::Comma), Some(T::Ident(word))) = (self.peek(), self.peek_at(1)) {
+        let joiner = match self.peek() {
+            Some(T::Comma) => "comma",
+            Some(T::AndAnd) => "`&&`",
+            Some(T::Ident(word)) if word == "and" => "`and`",
+            _ => "",
+        };
+        if let (false, Some(T::Ident(word))) = (joiner.is_empty(), self.peek_at(1)) {
             if [PRINTS, PRINTS_ERROR].contains(&word.as_str()) {
-                return Err(c001(format!("no comma stands before `{word}`"), at, Some("remove the comma".to_string())));
+                let fix = if joiner == "comma" { "remove the comma".to_string() } else { format!("remove {joiner}") };
+                return Err(c001(format!("no {joiner} stands before `{word}`"), at, Some(fix)));
             }
         }
         if let (Some(T::Ident(word)), Some((text, is_whole)), None) = (self.peek(), self.text_near(1), self.output_word()) {
