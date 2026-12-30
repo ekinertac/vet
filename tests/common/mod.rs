@@ -7,8 +7,8 @@
 //
 // - `build` makes a program that `ends` and `sh` run, for tests of its arguments, its input
 //   and where its output goes.
-// - `assert_same` runs one program in both engines and compares stdout, the bug
-//   report on stderr and the exit code.
+// - `assert_same` runs one program in both engines, native code as a quick and as an optimized
+//   build, and compares stdout, the bug report on stderr and the exit code.
 // - `build_cases` puts many cases into one native program, for tests with hundreds.
 // - Native code has no contracts on private functions and no `debug` contracts.
 //   `strip` removes them for the interpreter too, so both engines do the same.

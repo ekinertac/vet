@@ -56,7 +56,7 @@ impl Folder {
         c
     }
 
-    /// Runs the program. The result has the starts of Clang since the last call.
+    /// Runs the program. The result has the starts of Clang for it, without the linker.
     fn run_with(&self, code: &str, change: impl FnOnce(&mut Command)) -> (End, usize) {
         std::fs::write(self.dir.join("t.vet"), code).expect("writable");
         let _ = std::fs::remove_file(self.dir.join("log"));
@@ -65,8 +65,12 @@ impl Folder {
         change(&mut c);
         let got = end(&c.output().expect("vet runs"));
         let log = std::fs::read_to_string(self.dir.join("log")).unwrap_or_default();
-        assert!(!log.contains(" -o /"), "a program file was made, so the start in memory did not work: {log}");
-        (got, log.lines().count())
+        let (links, builds): (Vec<&str>, Vec<&str>) = log.lines().partition(|line| line.contains(" -o /"));
+        // A sanitizer needs the linker.
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) && !sanitized() {
+            assert!(links.is_empty(), "a program file was made, so the start in memory did not work: {log}");
+        }
+        (got, builds.len())
     }
 
     fn run(&self, code: &str) -> (End, usize) {
@@ -217,8 +221,8 @@ fn names_that_look_like_numbers_of_types() {
     let code = "struct T5 {\n  T3: Int,\n  eq5: Float,\n  v_copy3: Text,\n}\n\nfn eq5(read T4: T5) -> Int {\n  let copy5 = \"T5 eq5 g7_x\";\n  print_all(copy5);\n  return T4.T3 + len(copy5);\n}\n\n\
         fn print_all(read R2_x: Text)\n  effects Console\n{\n  print(R2_x);\n}\n\n";
     let code = code.replace("-> Int {\n  let", "-> Int\n  effects Console\n{\n  let");
-    let body = "  let g7 = T5 { T3: 5, eq5: 100000000000000000000.0, v_copy3: \"free3\" };\n  print(eq5(g7));\n  print(g7.eq5);\n  print(g7.v_copy3);\n  print(g7 == copy(g7));";
-    assert_eq!(assert_same("names", &format!("{code}{}", main_with(body))).0, "T5 eq5 g7_x\n16\n1e20\nfree3\ntrue\n");
+    let body = "  let g7 = T5 { T3: 5, eq5: 100000000000000000000.0, v_copy3: \"free3\" };\n  print(eq5(g7));\n  print(g7.eq5);\n  print(g7.v_copy3);\n  print(g7 == copy(g7));\n  print(byte_at(\"a\\\"T5\\\\\", 1) == '\"');\n  print(\"\\\"T5\\\\\");";
+    assert_eq!(assert_same("names", &format!("{code}{}", main_with(body))).0, "T5 eq5 g7_x\n16\n1e20\nfree3\ntrue\ntrue\n\"T5\\\n");
 }
 
 // ---------------------------------------------------------------- the key
