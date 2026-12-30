@@ -3,16 +3,17 @@
 //
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
 // Depends on: `lexer.rs` (`Source`), `parser.rs` (`parse`, `dump`), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `emit_c.rs` and `native.rs` (`run` and
-// `build`), `format.rs` and `report.rs`.
+// `verify.rs` (the runs of `vet check`), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
+// `native.rs` (`run --release` and `build`), `format.rs` and `report.rs`.
 //
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
 // found a file that would change), 2 wrong usage, a file that cannot be read or
 // written, or no Clang. With several files the worst code wins, and every file is
 // tried. After a successful build, `vet run` becomes the program and so has its code.
 //
-// `vet run` has no options of its own: everything after the file goes to the program, also
-// `-h` and bytes that are not UTF-8. So arguments are `OsString` until `run_os` has split them.
+// `vet run` has one option, `--release`, and it stands before the file: everything after the file
+// goes to the program, also `-h` and bytes that are not UTF-8. So arguments are `OsString` until
+// `run_os` has split them.
 //
 // `vet run` and `vet build` do not run generated inputs. They print compile errors
 // to stderr, because stdout belongs to the program.
@@ -31,6 +32,7 @@ use crate::format::format;
 use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
 use crate::native;
 use crate::parser::{dump, parse};
+use crate::quick;
 use crate::report::{to_json, to_text, Report, Severity};
 use crate::typed::Program;
 use crate::types::check_types;
@@ -40,10 +42,13 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+/// The only option of `vet run`. It stands before FILE.
+const RELEASE: &str = "--release";
+
 const USAGE: &str = "\
 usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [--json] [--jobs N]
-       vet run FILE [ARGUMENT...]
-       vet build FILE [-o OUT] [--emit-c]
+       vet run [--release] FILE [ARGUMENT...]
+       vet build FILE [-o OUT] [--quick | --emit-c]
        vet fmt [--check] FILE...
   check           find compile errors, then run each function with generated inputs
                   `vet check report.build` checks only `build` in report.vet
@@ -55,12 +60,18 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
                   each core); the output is the same for every N
   run             build the program, run `main` and return its exit code;
                   a program that stops on a bug exits 101; the program gets
-                  every ARGUMENT, also one that starts with `-`
-  build           build a native program with Clang
+                  every ARGUMENT, also one that starts with `-`; only the parts
+                  that changed are built again, without optimization
+  --release       build with optimization: slower to start, faster to run
+  build           build a native program with Clang, with optimization
+  --quick         build without optimization, only the parts that changed
   -o OUT          the file to write (default: the name of FILE without .vet)
   --emit-c        write C text and no program (default OUT ends in .c)
   fmt             rewrite each FILE in the one canonical layout
-  --check         change nothing; exit 1 if a file would change";
+  --check         change nothing; exit 1 if a file would change
+finished parts are in ~/Library/Caches/vet (on Linux ~/.cache/vet), which you
+can delete at any time; VET_CACHE names another folder, or none if it is empty;
+VET_CACHE_MB is the limit in megabytes (default 200)";
 
 /// Formatted text of `src`, or the text of the errors that stopped it. An error
 /// is either a syntax error in `src` or a formatter result that failed its own
@@ -84,10 +95,13 @@ pub fn format_checked(src: &Source) -> Result<String, String> {
 /// `run` for the arguments of the process, which can be any bytes. `vet run` gives the ones
 /// after FILE to the program, and a wrong one is reported there, as for a built program.
 pub fn run_os(mut args: Vec<OsString>) -> i32 {
-    let ours = if args.first().is_some_and(|a| a == "run") { args.len().min(2) } else { args.len() };
+    let ours = match args.first() {
+        Some(a) if a == "run" => args.len().min(if args.get(1).is_some_and(|a| a == RELEASE) { 3 } else { 2 }),
+        _ => args.len(),
+    };
     let program_args = args.split_off(ours);
     match args.into_iter().map(OsString::into_string).collect::<Result<Vec<String>, _>>() {
-        Ok(args) if args.first().is_some_and(|a| a == "run") => run_command(args.get(1), &program_args),
+        Ok(args) if args.first().is_some_and(|a| a == "run") => run_command(&args[1..], &program_args),
         Ok(args) => run(args),
         Err(bad) => usage(format!("an argument is not UTF-8 text: {}", bad.to_string_lossy())),
     }
@@ -249,8 +263,12 @@ fn read(path: &str) -> Option<Vec<u8>> {
 
 // -------------------------------------------------------------------- run, build
 
-/// `vet run` has no options, so everything after FILE belongs to the program, also `--help`.
-fn run_command(file: Option<&String>, program_args: &[OsString]) -> i32 {
+/// `args` ends with FILE. Everything after it belongs to the program, also `--help`.
+fn run_command(args: &[String], program_args: &[OsString]) -> i32 {
+    let (is_release, file) = match args {
+        [first, rest @ ..] if first == RELEASE => (true, rest.first()),
+        _ => (false, args.first()),
+    };
     let Some(file) = file else { return usage("run needs a FILE".to_string()) };
     if file == "-h" || file == "--help" {
         println!("{USAGE}");
@@ -259,22 +277,24 @@ fn run_command(file: Option<&String>, program_args: &[OsString]) -> i32 {
     if file.starts_with('-') {
         return usage(format!("unknown option `{file}`; the arguments of the program come after FILE"));
     }
-    let c = match c_text(file) {
-        Ok(c) => c,
+    let (program, src) = match program(file) {
+        Ok(both) => both,
         Err(code) => return code,
     };
     // A program that starts takes the place of this process.
-    eprintln!("vet: {}", native::run(&c, program_args));
+    let message = if is_release { native::run(&emit_c(&program, &src), program_args) } else { quick::run(program, &src, program_args) };
+    eprintln!("vet: {message}");
     2
 }
 
 fn build_command(args: &[String]) -> i32 {
-    let (mut only_c, mut out) = (false, None);
+    let (mut only_c, mut is_quick, mut out) = (false, false, None);
     let mut files = vec![];
     let mut args = args.iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--emit-c" => only_c = true,
+            "--quick" => is_quick = true,
             "-o" => match args.next() {
                 Some(path) => out = Some(path.clone()),
                 None => return usage("-o needs a file name".to_string()),
@@ -282,6 +302,9 @@ fn build_command(args: &[String]) -> i32 {
             s if s.starts_with('-') => return usage(format!("unknown option `{s}`")),
             _ => files.push(a),
         }
+    }
+    if only_c && is_quick {
+        return usage("--emit-c writes the text of an optimized build, so it does not go with --quick".to_string());
     }
     let [file] = files[..] else { return usage("build needs one FILE".to_string()) };
     let stem = Path::new(file).file_stem().map_or("program".to_string(), |s| s.to_string_lossy().into_owned());
@@ -292,11 +315,15 @@ fn build_command(args: &[String]) -> i32 {
             return usage(format!("the output {out} would replace the source"));
         }
     }
-    let c = match c_text(file) {
-        Ok(c) => c,
+    let (program, src) = match program(file) {
+        Ok(both) => both,
         Err(code) => return code,
     };
-    let result = if only_c { std::fs::write(&out, c).map_err(|e| format!("cannot write {out}: {e}")) } else { native::build(&c, Path::new(&out)) };
+    let result = match (only_c, is_quick) {
+        (true, _) => std::fs::write(&out, emit_c(&program, &src)).map_err(|e| format!("cannot write {out}: {e}")),
+        (_, true) => quick::build(&program, &src, Path::new(&out)),
+        _ => native::build(&emit_c(&program, &src), Path::new(&out)),
+    };
     match result {
         Ok(()) => 0,
         Err(message) => {
@@ -306,8 +333,8 @@ fn build_command(args: &[String]) -> i32 {
     }
 }
 
-/// The program in C, or the exit code after a message.
-fn c_text(file: &str) -> Result<String, i32> {
+/// The checked program and its source, or the exit code after a message.
+fn program(file: &str) -> Result<(Program, Source), i32> {
     if !file.ends_with(".vet") {
         return Err(usage(format!("`{file}` is not a .vet file")));
     }
@@ -324,7 +351,7 @@ fn c_text(file: &str) -> Result<String, i32> {
         eprint!("{}", texts.join("\n"));
         1
     })?;
-    Ok(emit_c(&program, &src))
+    Ok((program, src))
 }
 
 /// Not a rule of the type checker, because `vet check` also takes files that only

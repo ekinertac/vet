@@ -649,9 +649,11 @@ fn contract_reports_match() {
 fn contract_on_main() {
     let dir = folder("main-contract");
     std::fs::write(dir.join("t.vet"), "pub fn main()\n  requires 1 > 2\n{\n}\n").expect("writable");
-    let got = vet(&dir, &["run", "t.vet"]);
-    assert_eq!(text(&got.stderr), "error R012: contract broken: 1 > 2\n  at        t.main, line 1: main\n  blame     caller\n");
-    assert_eq!(got.status.code(), Some(101));
+    for args in RUNS {
+        let got = vet(&dir, args);
+        assert_eq!(text(&got.stderr), "error R012: contract broken: 1 > 2\n  at        t.main, line 1: main\n  blame     caller\n");
+        assert_eq!(got.status.code(), Some(101));
+    }
 }
 
 // ---------------------------------------------------------------- statements and values
@@ -772,9 +774,15 @@ fn stack_report(name: &str, code: &str) -> Option<String> {
     }
     let dir = folder(name);
     std::fs::write(dir.join("t.vet"), code).expect("writable");
-    let got = vet(&dir, &["run", "t.vet"]);
-    assert_eq!((text(&got.stdout).as_str(), got.status.code()), ("before\n", Some(101)), "{}", text(&got.stderr));
-    Some(text(&got.stderr))
+    let [quick, release] = RUNS.map(|args| {
+        let got = vet(&dir, args);
+        assert_eq!((text(&got.stdout).as_str(), got.status.code()), ("before\n", Some(101)), "{args:?} {}", text(&got.stderr));
+        text(&got.stderr)
+    });
+    // Which of two functions was running can differ.
+    assert_eq!(quick.lines().next(), release.lines().next());
+    assert_eq!(quick.lines().count(), release.lines().count(), "{quick}{release}");
+    Some(quick)
 }
 
 #[test]

@@ -412,7 +412,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | --- | --- |
 | `vet check FILE.vet` | Compile errors, examples and generated inputs. It hides all output. |
 | `vet check FILE.FUNCTION` | One function: `vet check shelf.shelf_count` |
-| `vet run FILE.vet -l x` | Runs `main` with the arguments `-l` and `x` |
+| `vet run FILE.vet -l x` | Runs `main` with the arguments `-l` and `x`. For long calculations: `vet run --release FILE.vet` |
 | `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 

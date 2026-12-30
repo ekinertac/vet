@@ -1,6 +1,7 @@
 // C output: turns a typed program into one C file that Clang can build alone.
 //
-// Called by: `cli.rs` for `vet run` and `vet build`, and tests.
+// Called by: `cli.rs` for `vet run --release` and `vet build`, `parts.rs` for the pieces of a
+// quick build, and tests.
 // Depends on: `typed.rs` (input), `report.rs` (the fixed text of bug reports),
 // `interp.rs` and `value.rs` for the text of values, `rules.rs` for `children`,
 // `emit_own.rs` for everything that frees or copies owned values, and
@@ -71,7 +72,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::interp::{is_listed, source_text, MAX_EXIT_CODE};
 use crate::lexer::{Source, Span};
-use crate::report::{to_text, visible, Report};
+use crate::report::{to_text, to_text_at, visible, Report};
 use crate::own::{changes, place_of};
 use crate::rules::{children, has_edit, uses_local};
 use crate::typed::*;
@@ -89,44 +90,62 @@ pub(crate) const NUMBER: char = '\u{ffff}';
 /// file name in it appears in bug reports. Without a `main` in the program, the C
 /// text has none.
 pub fn emit_c(p: &Program, src: &Source) -> String {
-    let mut e = Emitter { p, src, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![] };
+    let mut e = Emitter::new(p, src, None);
     let types = e.types();
     let mut prototypes = String::new();
     for ty in 0..p.types.len() as TyId {
-        // A type with a parameter has the size 0, and no value has it.
-        if !e.is_simple(ty) && p.sizes[ty as usize] > 0 {
-            let _ = writeln!(prototypes, "{};\n{};", e.equality_signature(ty), e.show_signature(ty));
-            e.equality(ty);
-            e.show_function(ty);
-            if p.is_owned(ty) {
-                let _ = writeln!(prototypes, "{};\n{};", e.free_signature(ty), e.copy_signature(ty));
-                e.owner_functions(ty);
-            }
-            if let Some(elem) = p.list_elem(ty) {
-                e.list_functions(ty, elem);
-            }
-        }
+        e.type_code(ty, &mut prototypes);
     }
     for f in 0..p.funcs.len() as u32 {
-        e.func = f;
-        if e.has_requires(f) {
-            let _ = writeln!(prototypes, "{};", e.requires_signature(f));
-            e.requires(f);
-        }
-        let _ = writeln!(prototypes, "{};", e.signature(f));
-        e.function(f);
+        e.func_code(f, &mut prototypes);
     }
     let start = e.start();
-    format!("{RUNTIME}\n{types}\n{prototypes}\n{}\n{}{start}", e.data, e.code)
+    format!("{}\n{types}\n{prototypes}\n{}\n{}{start}", runtime(false), e.data, e.code)
 }
+
+/// The text of the runtime. A block between the lines `#ifdef VET_QUICK` and `#endif` is only
+/// for a quick build, and the lines behind its `#else` only for an optimized one. So the C
+/// text of an optimized program shows nothing of the other kind.
+pub(crate) fn runtime(quick: bool) -> String {
+    let mut out = String::with_capacity(RUNTIME.len());
+    // Whether the line is in a block, and in which half.
+    let mut half = None;
+    for line in RUNTIME.split_inclusive('\n') {
+        match (line.trim_end(), half) {
+            ("#ifdef VET_QUICK", None) => half = Some(true),
+            ("#else", Some(true)) => half = Some(false),
+            ("#endif", Some(_)) => half = None,
+            _ if half.is_none_or(|h| h == quick) => out.push_str(line),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a quick build writes in place of numbers that change when something else in the
+/// program changes. See `parts.rs`.
+pub(crate) struct Names {
+    /// Whether reports have `LINE` and not the number of the line.
+    pub(crate) has_marks: bool,
+    /// For each function, the name of its group of lines, and the first line of the group.
+    pub(crate) lines: Vec<(String, u32)>,
+    /// For each function, its name in C.
+    pub(crate) funcs: Vec<String>,
+}
+
+/// In the text of a quick build, this character, the name of a group of lines and a number
+/// stand for a line: the number counts from the first line of the group.
+pub(crate) const LINE: char = '\u{fdd0}';
 
 /// The parts that `emit_own.rs` uses are visible to it.
 pub(crate) struct Emitter<'a> {
     pub(crate) p: &'a Program,
     src: &'a Source,
+    /// Only for a quick build.
+    names: Option<&'a Names>,
     /// Constants and report functions, which stand before all functions.
-    data: String,
-    code: String,
+    pub(crate) data: String,
+    pub(crate) code: String,
     indent: usize,
     /// For new names.
     next: u32,
@@ -138,7 +157,7 @@ pub(crate) struct Emitter<'a> {
     /// whether they have a value.
     pub(crate) bound: Vec<LocalId>,
     /// Caller, called function, and the call.
-    calls: Vec<(u32, u32, Span)>,
+    pub(crate) calls: Vec<(u32, u32, Span)>,
     /// The owned temporaries that have a value now: type and C place. See `emit_own.rs`.
     pub(crate) alive: Vec<(TyId, String)>,
 }
@@ -159,19 +178,26 @@ struct OpenLoop {
 fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for b in s.bytes() {
-        match b {
-            b'"' | b'\\' | b'?' => {
-                out.push('\\');
-                out.push(b as char);
-            }
-            b' '..=b'~' => out.push(b as char),
+    // Plain characters go out in one piece.
+    let mut done = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let is_escape = matches!(b, b'"' | b'\\' | b'?');
+        if !is_escape && matches!(b, b' '..=b'~') {
+            continue;
+        }
+        out.push_str(s.get(done..i).unwrap_or(""));
+        done = i + 1;
+        out.push('\\');
+        if is_escape {
+            out.push(b as char);
+        } else {
             // Always three digits, so a digit that follows is not part of it.
-            _ => {
-                let _ = write!(out, "\\{b:03o}");
+            for digit in [b >> 6, b >> 3 & 7, b & 7] {
+                out.push((b'0' + digit) as char);
             }
         }
     }
+    out.push_str(&s[done..]);
     out.push('"');
     out
 }
@@ -212,6 +238,39 @@ fn value_line(name: &str) -> String {
 }
 
 impl<'a> Emitter<'a> {
+    pub(crate) fn new(p: &'a Program, src: &'a Source, names: Option<&'a Names>) -> Emitter<'a> {
+        Emitter { p, src, names, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![] }
+    }
+
+    /// The functions that belong to a type, such as `eqN`. Nothing for a type without them.
+    pub(crate) fn type_code(&mut self, ty: TyId, prototypes: &mut String) {
+        // A type with a parameter has the size 0, and no value has it.
+        if self.is_simple(ty) || self.p.sizes[ty as usize] == 0 {
+            return;
+        }
+        let _ = writeln!(prototypes, "{};\n{};", self.equality_signature(ty), self.show_signature(ty));
+        self.equality(ty);
+        self.show_function(ty);
+        if self.p.is_owned(ty) {
+            let _ = writeln!(prototypes, "{};\n{};", self.free_signature(ty), self.copy_signature(ty));
+            self.owner_functions(ty);
+        }
+        if let Some(elem) = self.p.list_elem(ty) {
+            self.list_functions(ty, elem);
+        }
+    }
+
+    /// The function `f` and the one that checks its `requires`.
+    pub(crate) fn func_code(&mut self, f: u32, prototypes: &mut String) {
+        self.func = f;
+        if self.has_requires(f) {
+            let _ = writeln!(prototypes, "{};", self.requires_signature(f));
+            self.requires(f);
+        }
+        let _ = writeln!(prototypes, "{};", self.signature(f));
+        self.function(f);
+    }
+
     pub(crate) fn line(&mut self, text: &str) {
         for _ in 0..self.indent {
             self.code.push_str("  ");
@@ -311,7 +370,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// All type definitions. C needs the parts of a type before the type.
-    fn types(&mut self) -> String {
+    pub(crate) fn types(&mut self) -> String {
         let mut out = String::new();
         let mut done = vec![false; self.p.types.len()];
         for ty in 0..self.p.types.len() as TyId {
@@ -535,7 +594,10 @@ impl<'a> Emitter<'a> {
     pub(crate) fn head(&self, code: &'static str, message: String, at: Span) -> String {
         let mut report = Report::error(code, message, at, None);
         report.func = Some(self.p.funcs[self.func as usize].name.clone());
-        to_text(&report, self.src)
+        let Some(names) = self.names.filter(|n| n.has_marks) else { return to_text(&report, self.src) };
+        let (group, first) = &names.lines[self.func as usize];
+        let (line, _) = self.src.line_col(at.start);
+        to_text_at(&report, self.src, &format!("{LINE}{group}{}", line - first))
     }
 
     pub(crate) fn blame(&self) -> String {
@@ -810,6 +872,9 @@ impl<'a> Emitter<'a> {
 
     /// The copies of one function have the same name in the source, so theirs has a number.
     fn function_name(&self, f: u32) -> String {
+        if let Some(names) = self.names {
+            return names.funcs[f as usize].clone();
+        }
         let func = &self.p.funcs[f as usize];
         if func.type_args.is_empty() { format!("v_{}", func.name) } else { format!("g{f}_{}", func.name) }
     }
@@ -943,7 +1008,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The table of recursive functions for R006, and `main`.
-    fn start(&mut self) -> String {
+    pub(crate) fn start(&mut self) -> String {
         let p = self.p;
         let Some(main) = p.funcs.iter().position(|f| f.name == "main") else { return String::new() };
         let mut out = self.begin(main as u32);

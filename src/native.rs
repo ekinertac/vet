@@ -2,7 +2,8 @@
 // temporary folder. `vet run` becomes the program (`exec`), so a signal or a time
 // limit ends the program too.
 //
-// Called by: `cli.rs` for `vet build` and `vet run`, and tests.
+// Called by: `cli.rs` for `vet build` and `vet run --release`, tests, and `quick.rs`, which starts
+// Clang and a linked program with the functions here.
 // Depends on: the `clang` command in `PATH`. The C text comes from `emit_c.rs`.
 //
 // Constraints:
@@ -50,10 +51,14 @@ pub fn build_with(c: &str, out: &Path, flags: &str) -> Result<(), String> {
     if cfg!(target_os = "linux") {
         clang.args(["-lm", "-pthread", "-ldl"]);
     }
-    let mut child = clang.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => {
-            "cannot find Clang, which builds the program. Install it and make sure that `clang` is in PATH (on macOS: xcode-select --install)".to_string()
-        }
+    run_clang(clang, c, &format!("Clang could not build {}", out.display())).map(|_| ())
+}
+
+/// Starts Clang with this text as its input. Returns what it wrote to stdout. `problem` is the
+/// start of the message if Clang refuses the text.
+pub(crate) fn run_clang(mut clang: Command, c: &str, problem: &str) -> Result<Vec<u8>, String> {
+    let mut child = clang.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => NO_CLANG.to_string(),
         _ => format!("cannot start Clang: {e}"),
     })?;
     // Clang reads everything before it prints. If it stops early, its message says
@@ -61,17 +66,19 @@ pub fn build_with(c: &str, out: &Path, flags: &str) -> Result<(), String> {
     let _ = child.stdin.take().expect("a pipe").write_all(c.as_bytes());
     let end = child.wait_with_output().map_err(|e| format!("cannot wait for Clang: {e}"))?;
     if !end.status.success() {
-        return Err(format!("Clang could not build {}:\n{}", out.display(), String::from_utf8_lossy(&end.stderr).trim_end()));
+        return Err(format!("{problem}:\n{}", String::from_utf8_lossy(&end.stderr).trim_end()));
     }
-    Ok(())
+    Ok(end.stdout)
 }
+
+pub(crate) const NO_CLANG: &str = "cannot find Clang, which builds the program. Install it and make sure that `clang` is in PATH (on macOS: xcode-select --install)";
 
 /// A folder that is removed when the value goes away. After a successful `exec` that
 /// never happens, and the program removes the folder itself: see `remove_itself`.
-struct TempFolder(PathBuf);
+pub(crate) struct TempFolder(pub(crate) PathBuf);
 
 impl TempFolder {
-    fn new() -> std::io::Result<TempFolder> {
+    pub(crate) fn new() -> std::io::Result<TempFolder> {
         let base = std::env::temp_dir();
         let mut n = 0;
         loop {
@@ -96,17 +103,24 @@ impl Drop for TempFolder {
     }
 }
 
-/// Builds the C text and replaces this process with the program, so nothing can end
-/// the one and leave the other running. The program gets `args`, and the standard input of
-/// this process. Returns only a message, when that failed.
-#[cfg(unix)]
+/// Builds the C text and replaces this process with the program. Returns only a message, when
+/// that failed.
 pub fn run(c: &str, args: &[OsString]) -> String {
+    run_from(args, |program, remove| build(&format!("{c}{remove}"), program))
+}
+
+/// Lets `build` make a program in a temporary folder and replaces this process with it, so
+/// nothing can end the one and leave the other running. `build` gets the path and C code that
+/// must be in the program. The program gets `args`, and the standard input of this process.
+/// Returns only a message, when that failed.
+#[cfg(unix)]
+pub(crate) fn run_from(args: &[OsString], build: impl FnOnce(&Path, &str) -> Result<(), String>) -> String {
     let folder = match TempFolder::new() {
         Ok(folder) => folder,
         Err(e) => return format!("cannot make a temporary folder: {e}"),
     };
     let program = folder.0.join("program");
-    if let Err(message) = build(&format!("{c}{}", remove_itself(&folder.0, &program)), &program) {
+    if let Err(message) = build(&program, &remove_itself(&folder.0, &program)) {
         return message;
     }
     // The program can remove only an empty folder. With `-g`, Clang on macOS also
@@ -120,7 +134,7 @@ pub fn run(c: &str, args: &[OsString]) -> String {
 
 /// The C runtime needs POSIX, so there is no program to run elsewhere.
 #[cfg(not(unix))]
-pub fn run(_: &str, _: &[OsString]) -> String {
+pub(crate) fn run_from(_: &[OsString], _: impl FnOnce(&Path, &str) -> Result<(), String>) -> String {
     "`vet run` needs macOS or Linux".to_string()
 }
 

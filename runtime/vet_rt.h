@@ -249,9 +249,48 @@ static void vet_err(const char *text, size_t size) {
   }
 }
 
+#ifdef VET_QUICK
+// The number of a line would change the code of all later functions when a line is added. So in
+// a quick build the texts of the reports have a mark: the byte 1 three times, the name of a
+// group of functions, and a number that counts from the first line of the group.
+// `src/parts.rs` writes this table and the marks. No other text of a report has the byte 1,
+// but a text of `print_error` can have it.
+enum { VET_GROUP_NAME = 16 };
+typedef struct {
+  const char *name;
+  int64_t line;
+} vet_group;
+extern const vet_group vet_groups[];
+extern const size_t vet_group_count;
+static bool vet_is_report;
+
+static void vet_err_int(int64_t n);
+
+static void vet_err_str(vet_str s) {
+  size_t from = 0, at = 0;
+  while (vet_is_report && at < s.size) {
+    if (s.text[at] != 1) {
+      at++;
+      continue;
+    }
+    vet_err(s.text + from, at - from);
+    const uint8_t *name = s.text + at + 3;
+    int64_t line = 0;
+    for (size_t i = 0; i < vet_group_count; i++) {
+      if (memcmp(vet_groups[i].name, name, VET_GROUP_NAME) == 0) line = vet_groups[i].line;
+    }
+    int64_t more = 0;
+    for (at += 3 + VET_GROUP_NAME; at < s.size && s.text[at] >= '0' && s.text[at] <= '9'; at++) more = more * 10 + (s.text[at] - '0');
+    vet_err_int(line + more);
+    from = at;
+  }
+  vet_err(s.text + from, s.size - from);
+}
+#else
 static void vet_err_str(vet_str s) {
   vet_err(s.text, s.size);
 }
+#endif
 
 static void vet_err_int(int64_t n) {
   char text[VET_INT_TEXT];
@@ -283,6 +322,9 @@ static void vet_error_str(vet_str s) {
 static void vet_bug_begin(vet_str head) {
   vet_write(1, vet_out, vet_out_used);
   vet_out_used = 0;
+#ifdef VET_QUICK
+  vet_is_report = true;
+#endif
   vet_err_str(head);
 }
 
@@ -988,7 +1030,13 @@ VET_INLINE void vet_check_exit_code(int64_t code, int64_t high, const vet_site *
 // is 100 KB for each of 10,000 nested calls. The system gives memory only for the
 // part that is used. The guard below the stack cannot be read or written. It is much
 // larger than one page, so a call with several large values cannot jump over it.
+#ifdef VET_QUICK
+// Without optimization a call needs more. `src/parts.rs` keeps the functions with large values
+// near their optimized size. A call without end fills all of it, so it is not larger still.
+#define VET_STACK ((size_t)2 << 30)
+#else
 #define VET_STACK ((size_t)1 << 30)
+#endif
 #define VET_GUARD ((size_t)1 << 28)
 
 // A function that can call itself, maybe through others, with the end of its R006

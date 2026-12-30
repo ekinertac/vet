@@ -87,7 +87,8 @@ pub fn folder(name: &str) -> PathBuf {
 
 pub fn vet_command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_vet"));
-    c.current_dir(dir).args(args).env("VET_CFLAGS", flags());
+    // Never the cache of the user.
+    c.current_dir(dir).args(args).env("VET_CFLAGS", flags()).env("VET_CACHE", dir.join("cache"));
     c
 }
 
@@ -216,7 +217,10 @@ pub fn build_cases(src: &Source, cases: &[String], batch: &[usize], exe: &Path, 
     build_with(&c, exe, &format!("{} {more}", flags()))
 }
 
-/// Runs the program with `vet run` and compares it with the interpreter. Returns
+/// `vet run` with each kind of build.
+pub const RUNS: [&[&str]; 2] = [&["run", "t.vet"], &["run", "--release", "t.vet"]];
+
+/// Runs the program with both kinds of `vet run` and compares it with the interpreter. Returns
 /// stdout and stderr.
 pub fn assert_same(name: &str, code: &str) -> (String, String) {
     let dir = folder(name);
@@ -227,10 +231,12 @@ pub fn assert_same(name: &str, code: &str) -> (String, String) {
         expected(&p, &src, index_of(&p, "main"), vec![], 50_000_000).expect("the program finishes")
     })
     .expect("a thread");
-    let got = vet(&dir, &["run", "t.vet"]);
-    let got = (text(&got.stdout), text(&got.stderr), got.status.code().expect("no signal"));
-    assert_eq!(got, want, "native code and the interpreter differ for {name}:\n{code}");
-    (got.0, got.1)
+    for args in RUNS {
+        let got = vet(&dir, args);
+        let got = (text(&got.stdout), text(&got.stderr), got.status.code().expect("no signal"));
+        assert_eq!(got, want, "native code of {args:?} and the interpreter differ for {name}:\n{code}");
+    }
+    (want.0, want.1)
 }
 
 pub fn main_with(body: &str) -> String {

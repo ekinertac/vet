@@ -51,7 +51,7 @@ fn vet(test: &str, text: &str, args: &[&str]) -> (i32, String) {
     let dir = std::env::temp_dir().join(format!("vet-reference-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp folder");
     std::fs::write(dir.join("shelf.vet"), text).expect("write");
-    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).arg("shelf.vet").current_dir(&dir).output().expect("vet runs");
+    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).arg("shelf.vet").current_dir(&dir).env("VET_CACHE", dir.join("cache")).output().expect("vet runs");
     std::fs::remove_dir_all(Path::new(&dir)).expect("remove");
     (out.status.code().expect("no signal"), String::from_utf8(out.stdout).expect("UTF-8"))
 }

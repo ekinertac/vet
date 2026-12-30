@@ -189,6 +189,8 @@ Agreed on 2026-12-29. Agents run `vet check` after almost every change, so its t
 3. **Build in parallel.** For large programs, the C code is split into several files that Clang compiles at the same time. An optimized build must not become slower code because of the split, so this starts with quick builds.
 4. **A quick build** without optimization for daily work, with the same safety checks. It is not used for speed comparisons.
 
+Points 3 and 4 work since 2026-12-30. `vet run` makes a quick build, and `vet run --release` an optimized one. `vet build` is optimized, and `vet build --quick` is not. A quick build cuts the C text into parts of about 12 functions, and Clang builds only the parts whose text is new. The finished parts are kept for all projects in one folder of the user, `~/Library/Caches/vet`, with a limit of 200 MB. On a Mac with Apple Silicon, `vet run` puts the parts into its own memory and starts the program there, without a file: macOS looks for malware in each new program file, which takes 90 ms or more. The consequence is that this search does not see a quick program. The numbers are in `bench/RESULTS.md`.
+
 Measured before and after: 1, 2, 4 and all cores, with the same program. The aim for `vet check` is at least 3 times faster on 4 fast cores, and more with more cores. One function with a very slow input still limits the total time, so large functions may also split their inputs.
 
 Point 2 was measured on 2026-12-29 on an Apple M4 with 4 fast and 6 efficient cores and a load average between 3 and 4 from other work. Both programs have 1,000 numbered functions, with 16,000 lines in one and 15,600 in the other. They are not the program of the first measurement, so compare only inside this table. Medians of 11 and 3 runs:

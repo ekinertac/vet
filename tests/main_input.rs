@@ -42,6 +42,8 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 fn same(name: &str, code: &str, args: &[&str], input: &str) -> End {
     let program_file = build(name, code, "");
     let got = ends(&program_file, args, input.as_bytes());
+    let quick = feed(&mut vet_command(program_file.parent().expect("a folder"), &[&["run", "t.vet"], args].concat()), input.as_bytes());
+    assert_eq!(end(&quick), got, "a quick build and an optimized one differ for {name}");
     let src = Source::new("t.vet", code);
     let p = strip(&program(&src));
     let main = index_of(&p, "main");
@@ -77,14 +79,16 @@ fn main_gets_arguments_and_input() {
 fn run_passes_all_arguments_on() {
     let dir = folder("run");
     std::fs::write(dir.join("t.vet"), SHOW).expect("writable");
-    let args = ["-l", "--help", "-h", "--", "--json", "t.vet"];
-    let got = feed(&mut vet_command(&dir, &[&["run", "t.vet"], &args[..]].concat()), b"in");
-    assert_eq!(end(&got), (format!("{}\n2\nin\n", args.join("\n")), String::new(), 6));
-    // The program reports a wrong argument, and not `vet`.
-    let bad = OsString::from_vec(b"a\xffb".to_vec());
-    let got = end(&vet_command(&dir, &["run", "t.vet", "ok"]).arg(&bad).output().expect("vet runs"));
-    assert_eq!(got.1, "error R016: `args[1]` is not valid UTF-8: the character at byte 1 is broken\n  at        t.main, line 1: args\n  blame     caller\n");
-    assert_eq!((got.0.as_str(), got.2), ("", 101));
+    let args = ["-l", "--help", "-h", "--", "--json", "--release", "t.vet"];
+    for run in RUNS {
+        let got = feed(&mut vet_command(&dir, &[run, &args[..]].concat()), b"in");
+        assert_eq!(end(&got), (format!("{}\n2\nin\n", args.join("\n")), String::new(), 7));
+        // The program reports a wrong argument, and not `vet`.
+        let bad = OsString::from_vec(b"a\xffb".to_vec());
+        let got = end(&vet_command(&dir, &[run, &["ok"]].concat()).arg(&bad).output().expect("vet runs"));
+        assert_eq!(got.1, "error R016: `args[1]` is not valid UTF-8: the character at byte 1 is broken\n  at        t.main, line 1: args\n  blame     caller\n");
+        assert_eq!((got.0.as_str(), got.2), ("", 101));
+    }
     // Before FILE, an option is a mistake.
     let got = end(&vet(&dir, &["run", "-l", "t.vet"]));
     assert!(got.2 == 2 && got.1.contains("come after FILE"), "{}", got.1);

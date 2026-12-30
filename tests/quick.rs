@@ -1,15 +1,589 @@
-// Tests for the C output of large programs: what depends on the whole program.
+// Tests for the quick build: which parts a change builds again, that a part from the cache is
+// always the right one, and what happens when the cache or the start in memory does not work.
+// Also the C output of large programs, as far as it depends on the whole program.
 //
-// Calls `emit_c`. The helpers are in `tests/common/mod.rs`.
+// That a quick program does the same as an optimized one is not tested here: `assert_same` in
+// `tests/common/mod.rs` runs both, so nearly all tests of native code do it.
+//
+// How it counts: `Folder` puts a script with the name `clang` first in PATH. It writes a line
+// for each start and then starts the real one.
 
 mod common;
 
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 
-use common::program;
+use common::*;
+use vet::cache::{key, Cache};
 use vet::emit_c::emit_c;
 use vet::inputs::Rng;
 use vet::lexer::Source;
+use vet::quick::object_key;
+
+// ---------------------------------------------------------------- helpers
+
+/// A folder with a program, a cache and a `clang` that counts.
+struct Folder {
+    dir: PathBuf,
+}
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let f = Folder { dir: folder(name) };
+        f.write_clang("");
+        f
+    }
+
+    /// `more` runs before the real Clang.
+    fn write_clang(&self, more: &str) {
+        let (bin, log) = (self.dir.join("bin"), self.dir.join("log"));
+        std::fs::create_dir_all(&bin).expect("a folder");
+        let script = format!("#!/bin/sh\necho \"$@\" >> '{}'\n{more}\nexec /usr/bin/clang \"$@\"\n", log.display());
+        std::fs::write(bin.join("clang"), script).expect("writable");
+        std::fs::set_permissions(bin.join("clang"), std::fs::Permissions::from_mode(0o755)).expect("it is ours");
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = vet_command(&self.dir, args);
+        c.env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display()));
+        c
+    }
+
+    /// Runs the program. The result has the starts of Clang since the last call.
+    fn run_with(&self, code: &str, change: impl FnOnce(&mut Command)) -> (End, usize) {
+        std::fs::write(self.dir.join("t.vet"), code).expect("writable");
+        let _ = std::fs::remove_file(self.dir.join("log"));
+        let _core = Core::take();
+        let mut c = self.command(&["run", "t.vet"]);
+        change(&mut c);
+        let got = end(&c.output().expect("vet runs"));
+        let log = std::fs::read_to_string(self.dir.join("log")).unwrap_or_default();
+        assert!(!log.contains(" -o /"), "a program file was made, so the start in memory did not work: {log}");
+        (got, log.lines().count())
+    }
+
+    fn run(&self, code: &str) -> (End, usize) {
+        self.run_with(code, |_| {})
+    }
+
+    /// The finished parts and the version of Clang.
+    fn entries(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = std::fs::read_dir(self.cache()).into_iter().flatten().map(|e| e.expect("readable").path()).collect();
+        all.retain(|p| p.file_name().is_some_and(|n| n.len() == 32));
+        all.sort();
+        all
+    }
+}
+
+fn printed(text: &str) -> End {
+    (text.to_string(), String::new(), 0)
+}
+
+/// 60 functions in a chain, a struct, a list of it, and a function with a type parameter.
+/// Each function has a report with its line. `f7` is the one that the tests change.
+fn chain() -> String {
+    let mut code = "struct Point {\n  x: Int,\n  y: Int,\n}\n\nfn twice<T>(read x: T) -> List<T> {\n  return list [copy(x), copy(x)];\n}\n\n".to_string();
+    for i in 0..60 {
+        let next = if i == 59 { "n".to_string() } else { format!("f{}(n)", i + 1) };
+        let _ = match i % 10 {
+            3 => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let p = Point {{ x: n, y: {i} }};\n  return p.y + {next};\n}}\n"),
+            5 => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let all = twice(n);\n  return len(all) + {next};\n}}\n"),
+            _ => writeln!(code, "fn f{i}(n: Int) -> Int {{\n  let step = {i};\n  return step + {next};\n}}\n"),
+        };
+    }
+    code + "pub fn main()\n  effects Console\n{\n  print(f0(1));\n}\n"
+}
+
+const CHAIN: i64 = 1 + 59 * 60 / 2 - (5 + 15 + 25 + 35 + 45 + 55) + 6 * 2;
+
+// ---------------------------------------------------------------- which parts are built
+
+#[test]
+fn a_second_run_starts_no_clang() {
+    let f = Folder::new("second");
+    let (got, first) = f.run(&chain());
+    assert_eq!(got, printed(&format!("{CHAIN}\n")));
+    // The version, the runtime and at least two parts.
+    assert!((4..=20).contains(&first), "{first} starts");
+    assert_eq!(f.run(&chain()), (printed(&format!("{CHAIN}\n")), 0));
+    // A comment changes no code. The lines stand only in the last part.
+    let (got, starts) = f.run(&format!("// A new line.\n{}", chain()));
+    assert_eq!((got, starts), (printed(&format!("{CHAIN}\n")), 1));
+}
+
+/// Each change builds the parts that it must, and no others. The number on the right is the
+/// most that can be right: the part of the function, the last part with the lines, and the
+/// neighbour of a new or a removed boundary.
+#[test]
+fn a_change_builds_only_its_parts() {
+    let f = Folder::new("changes");
+    let base = chain();
+    let (_, all) = f.run(&base);
+    let change = |from: &str, to: &str| {
+        assert_eq!(base.matches(from).count(), 1, "{from}");
+        base.replace(from, to)
+    };
+    let changes = [
+        ("a number", change("let step = 7;", "let step = 107;"), 100, 1),
+        ("a line", change("let step = 7;", "let step = 7;\n  let more = 10;").replace("return step + f8(n)", "return step + more + f8(n)"), 10, 2),
+        // Every later temporary gets another number in the optimized build.
+        ("a type that is new", change("let step = 7;", "let step = 7 + len(list [2.5, 3.5]);"), 2, 3),
+        // `[Int; 9]` and `List<Point>` come before all other uses of types.
+        ("a type at the start", change("let step = 0;", "let all = [n; 9];\n  let points = list [Point { x: 1, y: 2 }];\n  let step = len(all) + len(points);"), 10, 4),
+        ("a new function", change("fn f7(", "fn new_one(n: Int) -> Int {\n  return n * 3;\n}\n\nfn f7("), 0, 3),
+        ("a new use of a copy", change("let step = 7;", "let step = 7 + len(twice(2.5));"), 2, 5),
+        // `f6` calls it.
+        ("a signature", change("fn f7(n: Int)", "fn f7(n: Int, more: Int)").replace("+ f7(n)", "+ f7(n, 1)").replace("let step = 7;", "let step = 7 + more;"), 1, 3),
+    ];
+    for (name, code, more, most) in changes {
+        let (got, starts) = f.run(&code);
+        assert_eq!(got, printed(&format!("{}\n", CHAIN + more)), "{name}");
+        assert!((1..=most).contains(&starts) && starts < all / 2 + 1, "{name}: {starts} starts of {all}");
+        // The old parts are still there.
+        assert_eq!(f.run(&base), (printed(&format!("{CHAIN}\n")), 0), "back after {name}");
+    }
+    // A new field changes each function that has the struct, and gives them its real size.
+    let field = base.replace("  y: Int,\n}", "  y: Int,\n  z: Int,\n}").replace(" }};", " };");
+    let mut wide = String::new();
+    for line in field.lines() {
+        let line = if line.contains("let p = Point") { line.replace(" };", ", z: n };") } else { line.replace("return p.y", "return p.y + p.z - n") };
+        wide += &format!("{line}\n");
+    }
+    let (got, starts) = f.run(&wide);
+    assert_eq!(got, printed(&format!("{CHAIN}\n")));
+    assert!(starts >= 2 && starts < all, "{starts} of {all}");
+}
+
+/// A part from the cache reports the line of today. The bug is in the last function, so all
+/// the others stand before it.
+#[test]
+fn a_report_has_the_new_line_without_a_new_part() {
+    let f = Folder::new("lines");
+    let code = |before: &str, inside: &str| {
+        let chain = chain().replace("let step = 7;", &format!("{inside}let step = 7;"));
+        let bugs = "pub fn part(n: Int, d: Int) -> Int\n  requires n > 0\n  ensures result > 0\n{\n  return n / d;\n}\n\nfn deep(n: Int) -> Int {\n  return 1 + deep(n + 1) % 7;\n}\n\n";
+        let (start, main) = chain.split_once("pub fn main()").expect("a main");
+        let main = main.replace("print(f0(1));", "print(f0(1));\n  print(part(6, 3));\n  print(KIND);");
+        format!("{before}{start}{bugs}pub fn main(){main}")
+    };
+    let mut starts = vec![];
+    for kind in ["part(6, 0)", "part(0, 1)", "part(-0 + 1, 2)", "deep(1)"] {
+        for (before, inside) in [("", ""), ("// one\n// two\n", ""), ("", "\n\n"), ("\n", "// three\n")] {
+            let code = code(before, inside).replace("KIND", kind);
+            let (got, started) = f.run(&code);
+            starts.push(started);
+            let line = |what: &str| code.lines().position(|l| l.contains(what)).expect("a line") + 1;
+            let want = match kind {
+                "part(6, 0)" => format!("error R002: division by zero: n / d\n  at        t.part, line {}: n / d\n  value     n = 6\n  value     d = 0\n  blame     part\n", line("return n / d")),
+                "part(0, 1)" => format!("error R012: contract broken: n > 0\n  at        t.main, line {}: part(0, 1)\n  value     n = 0\n  blame     caller\n", line("print(part(0, 1))")),
+                "deep(1)" => format!("error R006: calls are nested too deeply: the stack is full\n  at        t.deep, line {}: deep(n + 1)\n  blame     deep\n", line("1 + deep(n + 1)")),
+                _ => format!("error R013: contract broken: result > 0\n  at        t.part, line {}: result > 0\n  value     result = 0\n  blame     part\n", line("ensures result > 0")),
+            };
+            if sanitized() && kind == "deep(1)" {
+                continue;
+            }
+            assert_eq!(got, (format!("{CHAIN}\n2\n"), want, 101), "{kind} {before:?} {inside:?}");
+        }
+    }
+    // Only the part of the change and the last one.
+    assert!(starts[1..4].iter().all(|n| (1..=3).contains(n)), "{starts:?}");
+}
+
+/// The mark for a line is no secret, so a program can print it or have it in its source.
+#[test]
+fn the_mark_of_a_line_in_a_program() {
+    let raw = "  var t = \"\";\n  for i in 0..3 {\n    push(edit t, 1);\n  }\n  append(edit t, \"0123456789abcdef7\");\n  print_error(t);\n  print(t);\n";
+    assert_eq!(assert_same("mark-raw", &main_with(raw)).0, "\u{1}\u{1}\u{1}0123456789abcdef7\n");
+    let source = "  let t = \"\u{fdd0}0123456789abcdef7\";\n  print(t);\n  let zero = 0;\n  print(len(t) / zero);\n";
+    let (out, err) = assert_same("mark-source", &main_with(source));
+    assert_eq!(out, "\u{fdd0}0123456789abcdef7\n");
+    assert!(err.contains("line 7: len(t) / zero"), "{err}");
+}
+
+/// Names of the user that look like the ones of the emitter, and numbers with letters.
+#[test]
+fn names_that_look_like_numbers_of_types() {
+    let code = "struct T5 {\n  T3: Int,\n  eq5: Float,\n  v_copy3: Text,\n}\n\nfn eq5(read T4: T5) -> Int {\n  let copy5 = \"T5 eq5 g7_x\";\n  print_all(copy5);\n  return T4.T3 + len(copy5);\n}\n\n\
+        fn print_all(read R2_x: Text)\n  effects Console\n{\n  print(R2_x);\n}\n\n";
+    let code = code.replace("-> Int {\n  let", "-> Int\n  effects Console\n{\n  let");
+    let body = "  let g7 = T5 { T3: 5, eq5: 100000000000000000000.0, v_copy3: \"free3\" };\n  print(eq5(g7));\n  print(g7.eq5);\n  print(g7.v_copy3);\n  print(g7 == copy(g7));";
+    assert_eq!(assert_same("names", &format!("{code}{}", main_with(body))).0, "T5 eq5 g7_x\n16\n1e20\nfree3\ntrue\n");
+}
+
+// ---------------------------------------------------------------- the key
+
+#[test]
+fn each_part_of_the_key_counts() {
+    let base = ["1.0", "clang", "-O0 -c", "int x;"];
+    let of = |k: [&str; 4]| object_key(k[0], k[1], k[2], k[3]);
+    let mut seen = vec![of(base)];
+    for i in 0..4 {
+        for change in ["", "other", &format!("{} ", base[i])] {
+            let mut k = base;
+            k[i] = change;
+            seen.push(of(k));
+        }
+    }
+    // The same characters, cut at another place.
+    seen.push(of(["1.0c", "lang", "-O0 -c", "int x;"]));
+    seen.push(of(["1.0", "clang", "-O0 -cint", " x;"]));
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 15);
+    assert!(seen.iter().all(|k| k.len() == 32));
+}
+
+/// Another Clang, other flags or another variable for Clang: all parts are built again.
+#[test]
+fn another_clang_or_flag_builds_everything() {
+    let f = Folder::new("key");
+    let (want, all) = f.run(&chain());
+    let parts = all - 1;
+    // The flags come from a variable, so the last value counts.
+    assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CFLAGS", format!("{} -DOTHER", flags())); }), (want.clone(), parts));
+    assert_eq!(f.run_with(&chain(), |c| { c.env("MACOSX_DEPLOYMENT_TARGET", "14.0"); }), (want.clone(), all));
+    assert_eq!(f.run(&chain()), (want.clone(), 0));
+    // A Clang with another size.
+    f.write_clang("# a new version");
+    assert_eq!(f.run(&chain()), (want.clone(), all));
+    // With another time only, as after an update with the same size.
+    let clang = std::fs::File::options().append(true).open(f.dir.join("bin/clang")).expect("a file");
+    clang.set_modified(SystemTime::now() - Duration::from_secs(1000)).expect("it is ours");
+    assert_eq!(f.run(&chain()), (want.clone(), all));
+    // At another path, with the same size and time.
+    std::fs::rename(f.dir.join("bin"), f.dir.join("bin2")).expect("it is ours");
+    let path = format!("{}:/usr/bin:/bin", f.dir.join("bin2").display());
+    assert_eq!(f.run_with(&chain(), |c| { c.env("PATH", path); }), (want, all));
+}
+
+// ---------------------------------------------------------------- a cache that does not work
+
+#[test]
+fn damaged_entries_are_built_again() {
+    let f = Folder::new("damaged");
+    let (want, all) = f.run(&chain());
+    let entries = f.entries();
+    assert_eq!(entries.len(), all);
+    let whole: Vec<Vec<u8>> = entries.iter().map(|e| std::fs::read(e).expect("readable")).collect();
+    let damages: [(&str, &dyn Fn(&[u8]) -> Vec<u8>); 5] = [
+        ("empty", &|_| vec![]),
+        ("short", &|b| b[..b.len() / 2].to_vec()),
+        ("zeros", &|b| vec![0; b.len()]),
+        ("one bit", &|b| {
+            let mut b = b.to_vec();
+            let middle = b.len() / 2;
+            b[middle] ^= 1;
+            b
+        }),
+        ("longer", &|b| [b, &[0]].concat()),
+    ];
+    for (name, damage) in damages {
+        for (entry, bytes) in entries.iter().zip(&whole) {
+            std::fs::write(entry, damage(bytes)).expect("writable");
+        }
+        assert_eq!(f.run(&chain()), (want.clone(), all), "{name}");
+        assert_eq!(f.run(&chain()), (want.clone(), 0), "after {name}");
+    }
+    // A whole entry under the name of another one.
+    for (i, entry) in entries.iter().enumerate() {
+        std::fs::write(entry, &whole[(i + 1) % whole.len()]).expect("writable");
+    }
+    assert_eq!(f.run(&chain()), (want, all));
+}
+
+#[test]
+fn a_folder_that_cannot_be_used() {
+    let f = Folder::new("folder");
+    let (want, all) = f.run(&chain());
+    let mode = |mode: u32| std::fs::set_permissions(f.cache(), std::fs::Permissions::from_mode(mode)).expect("it is ours");
+    // Nobody can write: what is there still helps.
+    mode(0o500);
+    assert_eq!(f.run(&chain()), (want.clone(), 0));
+    let changed = chain().replace("let step = 7;", "let step = 107;");
+    for _ in 0..2 {
+        assert_eq!(f.run(&changed), (printed(&format!("{}\n", CHAIN + 100)), 1));
+    }
+    // Others can write, so somebody could have put code there. It is not even read.
+    for open in [0o777, 0o770, 0o702] {
+        mode(open);
+        assert_eq!(f.run(&chain()), (want.clone(), all), "{open:o}");
+    }
+    mode(0o700);
+    assert_eq!(f.run(&chain()), (want.clone(), 0));
+    // Through a link, a file in its place, no permission above it, and no cache at all.
+    std::os::unix::fs::symlink(f.cache(), f.dir.join("link")).expect("a link");
+    std::fs::write(f.dir.join("file"), "x").expect("writable");
+    for other in ["link", "file", "file/below", ""] {
+        let other = if other.is_empty() { PathBuf::new() } else { f.dir.join(other) };
+        for _ in 0..2 {
+            assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE", &other); }), (want.clone(), all), "{other:?}");
+        }
+    }
+    // A folder that is not there yet is made for the user alone.
+    let new = f.dir.join("a/b/c");
+    assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE", &new); }), (want.clone(), all));
+    assert_eq!(new.metadata().expect("it is there").permissions().mode() & 0o777, 0o700);
+    // Without HOME there is no place, and nothing breaks.
+    assert_eq!(f.run_with(&chain(), |c| { c.env_remove("VET_CACHE").env_remove("HOME"); }), (want, all));
+}
+
+/// The default place, in a home folder of this test.
+#[test]
+fn the_default_folder() {
+    let f = Folder::new("home");
+    let home = f.dir.join("home");
+    let (_, all) = f.run_with(&chain(), |c| { c.env_remove("VET_CACHE").env_remove("XDG_CACHE_HOME").env("HOME", &home); });
+    let place = home.join(if cfg!(target_os = "macos") { "Library/Caches/vet" } else { ".cache/vet" });
+    assert_eq!(std::fs::read_dir(place).expect("it is there").filter(|e| e.as_ref().is_ok_and(|e| e.file_name().len() == 32)).count(), all);
+}
+
+#[test]
+fn many_at_the_same_time() {
+    let f = Folder::new("together");
+    std::fs::write(f.dir.join("t.vet"), chain()).expect("writable");
+    let other = chain().replace("let step = 7;", "let step = 107;");
+    std::fs::write(f.dir.join("other.vet"), other).expect("writable");
+    let start = |i: usize| f.command(&["run", if i % 2 == 0 { "t.vet" } else { "other.vet" }]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
+    let running: Vec<_> = (0..8).map(start).collect();
+    for (i, child) in running.into_iter().enumerate() {
+        let got = end(&child.wait_with_output().expect("it ends"));
+        assert_eq!(got, printed(&format!("{}\n", CHAIN + if i % 2 == 0 { 0 } else { 100 })), "{i}");
+    }
+    assert_eq!(f.run(&chain()).1, 0);
+    let left: Vec<_> = std::fs::read_dir(f.cache()).expect("readable").map(|e| e.expect("readable").file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A kill during the build. Nothing half done is used, and the program is right after it.
+#[test]
+fn a_kill_in_the_middle() {
+    let f = Folder::new("kill");
+    let (want, _) = f.run(&chain());
+    for wait in [20, 60, 120, 200] {
+        std::fs::remove_dir_all(f.cache()).expect("it is ours");
+        let mut child = f.command(&["run", "t.vet"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs");
+        std::thread::sleep(Duration::from_millis(wait));
+        let _ = child.kill();
+        let _ = child.wait();
+        // No count here: a Clang of the killed run can still write its line into the log.
+        assert_eq!(f.run(&chain()).0, want, "after {wait} ms");
+        assert_eq!(f.run(&chain()), (want.clone(), 0), "after {wait} ms");
+    }
+}
+
+/// Clang stops in the middle: its error is shown, and nothing of it is kept.
+#[test]
+fn a_clang_that_fails() {
+    let f = Folder::new("fails");
+    f.write_clang("case \"$*\" in *-O0*) echo 'no more memory' >&2; printf half; exit 1;; esac");
+    for _ in 0..2 {
+        let ((out, err, code), _) = f.run(&chain());
+        assert_eq!((out.as_str(), code), ("", 2));
+        assert!(err.starts_with("vet: Clang could not build") && err.contains("no more memory"), "{err}");
+    }
+}
+
+// ---------------------------------------------------------------- the size of the cache
+
+fn size(folder: &Path) -> u64 {
+    std::fs::read_dir(folder).expect("readable").map(|e| e.expect("readable").metadata().expect("readable").len()).sum()
+}
+
+#[test]
+fn old_entries_go_away() {
+    let dir = folder("limit").join("cache");
+    let open = || Cache::at(Some(dir.clone()), 100_000);
+    let name = |i: usize| key(&[&i.to_le_bytes()]);
+    let old = |i: usize, seconds: u64| {
+        let file = std::fs::File::open(dir.join(name(i))).expect("an entry");
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds)).expect("it is ours");
+    };
+    for i in 0..9 {
+        open().put(&name(i), &[i as u8; 10_000]);
+        old(i, 1_000_000 - i as u64 * 1000);
+    }
+    open().clean();
+    assert_eq!((0..9).filter(|i| open().get(&name(*i)).is_some()).count(), 9, "nothing goes away below the limit");
+    // `get` made all of them new, so set the times again. Then somebody uses number 0.
+    for i in 0..9 {
+        old(i, 1_000_000 - i as u64 * 1000);
+    }
+    assert_eq!(open().get(&name(0)), Some(vec![0; 10_000]));
+    let cache = open();
+    for i in 9..12 {
+        cache.put(&name(i), &[i as u8; 10_000]);
+    }
+    std::fs::write(dir.join("1-1.tmp"), "young").expect("writable");
+    std::fs::write(dir.join("1-2.tmp"), "old").expect("writable");
+    std::fs::File::open(dir.join("1-2.tmp")).expect("it is there").set_modified(SystemTime::now() - Duration::from_secs(7200)).expect("it is ours");
+    std::fs::write(dir.join("notes.txt"), "of the user").expect("writable");
+    cache.clean();
+    let left: Vec<usize> = (0..12).filter(|i| dir.join(name(*i)).exists()).collect();
+    assert_eq!(left, [0, 6, 7, 8, 9, 10, 11]);
+    assert!(size(&dir) <= 75_000, "{}", size(&dir));
+    assert!(dir.join("1-1.tmp").exists() && !dir.join("1-2.tmp").exists() && dir.join("notes.txt").exists());
+}
+
+/// The same through `vet run`, with a limit that one program goes over.
+#[test]
+fn a_program_that_is_larger_than_the_cache() {
+    let f = Folder::new("small");
+    let want = f.run_with(&chain(), |c| { c.env("VET_CACHE_MB", "0"); }).0;
+    assert_eq!(want, printed(&format!("{CHAIN}\n")));
+    assert_eq!(f.entries().len(), 0);
+    assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE_MB", "0"); }).0, want);
+}
+
+// ---------------------------------------------------------------- other ways to start
+
+fn built(f: &Folder, args: &[&str]) -> Output {
+    let _core = Core::take();
+    f.command(args).output().expect("vet runs")
+}
+
+/// `vet build --quick` makes a normal program file, also with reports that need the table of
+/// lines and the names of functions.
+#[test]
+fn a_quick_program_file() {
+    let f = Folder::new("file");
+    let code = format!("fn deep(n: Int) -> Int {{\n  return 1 + deep(n + 1) % 7;\n}}\n\nfn deeper(n: Int) -> Int {{\n  return 1 + deeper(n + 1) % 7;\n}}\n\n{}", chain().replace("effects Console\n{\n", "effects Console\n{\n  print(len(twice(\"a\")));\n"));
+    let bug = format!("{}  let zero = 0;\n  print(1 / zero);\n}}\n", code.trim_end().strip_suffix('}').expect("the end of main"));
+    let stack = bug.replace("print(1 / zero)", "print(deep(1))");
+    for (code, want) in [
+        (&code, (format!("2\n{CHAIN}\n"), String::new(), 0)),
+        (&bug, (format!("2\n{CHAIN}\n"), format!("error R002: division by zero: 1 / zero\n  at        t.main, line {}: 1 / zero\n  value     zero = 0\n  blame     main\n", bug.lines().count() - 1), 101)),
+        (&stack, (format!("2\n{CHAIN}\n"), "error R006: calls are nested too deeply: the stack is full\n  at        t.deep, line 2: deep(n + 1)\n  blame     deep\n".to_string(), 101)),
+    ] {
+        std::fs::write(f.dir.join("t.vet"), code).expect("writable");
+        for args in [&["build", "--quick", "t.vet"][..], &["build", "t.vet", "-o", "t", "--quick"]] {
+            let _ = std::fs::remove_file(f.dir.join("t"));
+            assert_eq!(end(&built(&f, args)), printed(""), "{args:?}");
+            if sanitized() && want.1.contains("R006") {
+                continue;
+            }
+            assert_eq!(end(&Command::new(f.dir.join("t")).output().expect("it starts")), want);
+        }
+    }
+    assert_eq!(built(&f, &["build", "--quick", "--emit-c", "t.vet"]).status.code(), Some(2));
+    assert_eq!(built(&f, &["build", "--quick", "t.vet", "-o", "no/such/folder/t"]).status.code(), Some(2));
+}
+
+/// What the start in memory refuses goes to the linker: here code that must run before `main`,
+/// and a function that nobody has. The first program is right. The second has the message of the
+/// linker and no crash.
+#[test]
+fn what_cannot_start_in_memory_is_linked() {
+    let f = Folder::new("linked");
+    let code = main_with("  print(1);\n  let zero = 0;\n  print(1 / zero);");
+    std::fs::write(f.dir.join("t.vet"), code).expect("writable");
+    let header = f.dir.join("more.h");
+    let start = |text: &str| {
+        std::fs::write(&header, text).expect("writable");
+        let _core = Core::take();
+        let mut c = f.command(&["run", "t.vet"]);
+        c.env("VET_CFLAGS", format!("{} -include {}", flags(), header.display())).env("TMPDIR", &f.dir);
+        // The text of the header is not in the key, because `VET_CFLAGS` is only for tests.
+        c.env("VET_CACHE", "");
+        end(&c.output().expect("vet runs"))
+    };
+    let (out, err, code) = start("static __attribute__((constructor)) void early(void) {}\n");
+    assert_eq!((out.as_str(), code), ("1\n", 101));
+    assert!(err.starts_with("error R002") && err.contains("line 6: 1 / zero"), "{err}");
+    let (out, err, code) = start("void nobody_has_this(void);\nstatic __attribute__((used)) void call(void) { nobody_has_this(); }\n");
+    assert!(out.is_empty() && code == 2 && err.contains("nobody_has_this"), "{err}");
+    let left: Vec<_> = std::fs::read_dir(&f.dir).expect("readable").map(|e| e.expect("readable").file_name()).filter(|n| n.to_string_lossy().starts_with("vet-run")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn release_stands_before_the_file() {
+    let f = Folder::new("options");
+    std::fs::write(f.dir.join("t.vet"), main_with("  print(1);")).expect("writable");
+    assert_eq!(end(&built(&f, &["run", "--release", "t.vet"])).0, "1\n");
+    let log = std::fs::read_to_string(f.dir.join("log")).expect("Clang started");
+    assert!(log.contains("-O3") && !log.contains("-O0"), "{log}");
+    assert!(!f.cache().exists(), "an optimized build uses no cache");
+    for args in [&["run", "--release"][..], &["run", "--release", "--release", "t.vet"], &["run", "--quick", "t.vet"], &["build", "--release", "t.vet"]] {
+        assert_eq!(built(&f, args).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(built(&f, &["run", "--release", "--help"]).status.code(), Some(0));
+}
+
+// ---------------------------------------------------------------- the stack
+
+/// Functions that need little memory after optimization and much without. Each program must
+/// reach 10,000 calls in both kinds of build, as in the interpreter (P5).
+#[test]
+fn ten_thousand_calls_fit_without_optimization() {
+    if sanitized() {
+        return;
+    }
+    let mut sums = String::new();
+    let mut arrays = String::new();
+    let mut texts = String::new();
+    for i in 0..60 {
+        let _ = writeln!(sums, "  x = (x * {} + n) % 1000;", i + 3);
+        let _ = writeln!(arrays, "  x = x + changed(a, {i})[{i}] % 3;");
+        let _ = writeln!(texts, "  x = x + len(to_text(x)) % 2;");
+    }
+    let changed = |size: u32| format!("fn changed(a: [Int; {size}], n: Int) -> [Int; {size}] {{\n  var b = a;\n  b[n] = n;\n  return b;\n}}\n");
+    let down = |more: &str, body: &str, call: &str| format!("fn down(n: Int{more}) -> Int {{\n  if n == 0 {{\n    return 0;\n  }}\n  var x = 1;\n{body}  return x % 5 + down({call}) % 1000;\n}}\n");
+    for (name, code, first) in [
+        // Together with `main`, `down(0)` and `changed`, these are 10,000 calls.
+        ("sums", down("", &sums, "n - 1"), "9997"),
+        ("texts", down("", &texts, "n - 1"), "9997"),
+        // 60 arrays of 480 bytes and of 1,200 bytes in each call.
+        ("arrays", changed(60) + &down(", a: [Int; 60]", &arrays, "n - 1, a"), "9997, [1; 60]"),
+        ("large", changed(150) + &down(", a: [Int; 150]", &arrays, "n - 1, a"), "9997, [1; 150]"),
+    ] {
+        assert_same(&format!("deep-{name}"), &format!("{code}{}", main_with(&format!("  print(down({first}));"))));
+    }
+}
+
+/// A frame that is larger than the guard below the stack: the report comes, and no crash.
+#[test]
+fn a_frame_larger_than_the_guard() {
+    if sanitized() {
+        return;
+    }
+    let mut body = String::new();
+    for i in 0..300 {
+        let _ = writeln!(body, "  var a{i} = [n; 130000];\n  a{i}[n % 1000] = {i};");
+    }
+    body += "  var r = down(n + 1);\n";
+    for i in 0..300 {
+        let _ = writeln!(body, "  r = r + a{i}[r % 9] % 2;");
+    }
+    let code = format!("fn down(n: Int) -> Int {{\n{body}  return r;\n}}\n{}", main_with("  print(\"before\");\n  print(down(0));"));
+    let dir = folder("huge-frame");
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    for args in RUNS {
+        let (out, err, code) = end(&vet(&dir, args));
+        assert_eq!((out.as_str(), code), ("before\n", 101), "{args:?} {err}");
+        assert!(err.starts_with("error R006: calls are nested too deeply: the stack is full\n  at        t.down, line 602"), "{err}");
+    }
+}
+
+// ---------------------------------------------------------------- the text of large programs
+
+/// An optimized program has nothing of the quick build in its text.
+#[test]
+fn the_optimized_text_has_only_its_own_runtime() {
+    let code = chain();
+    let src = Source::new("t.vet", &code);
+    let c = emit_c(&program(&src), &src);
+    assert!(!c.contains("VET_QUICK") && !c.contains("vet_group") && !c.contains("vet_is_report"));
+    assert!(c.contains("#define VET_STACK ((size_t)1 << 30)\n") && c.contains("static void vet_err_str(vet_str s) {\n  vet_err(s.text, s.size);\n}\n"));
+    // The other blocks of the runtime stay.
+    assert!(c.contains("#ifdef VET_COUNT\n") && c.matches("\n#if").count() == c.matches("\n#endif").count());
+}
 
 /// The functions in the table for R006, each with the line that its row names.
 fn recursive_rows(c: &str) -> Vec<(String, usize)> {

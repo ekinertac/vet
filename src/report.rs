@@ -237,6 +237,10 @@ fn is_hidden(c: char) -> bool {
 /// The text with each hidden character as a number. A literal or comment in the source can
 /// hold them, and two texts that differ must not look equal. Line ends and tabs stay.
 pub(crate) fn visible(text: &str) -> String {
+    // Nearly every text. The control characters above 0x7F begin with the byte C2.
+    if !text.bytes().any(|b| b < b' ' && b != b'\n' && b != b'\t' || b == 0x7f || b == 0xc2) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_hidden(c) && c != '\n' && c != '\t' {
@@ -249,9 +253,14 @@ pub(crate) fn visible(text: &str) -> String {
 }
 
 pub fn to_text(report: &Report, src: &Source) -> String {
+    to_text_at(report, src, &src.line_col(report.at.start).0.to_string())
+}
+
+/// `to_text` with this text as the number of the line. A quick build knows the number only
+/// when the program runs.
+pub(crate) fn to_text_at(report: &Report, src: &Source, line: &str) -> String {
     let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, lines(&report.message, src));
     let place_at = place(src, report.func.as_deref());
-    let (line, _) = src.line_col(report.at.start);
     // Only the first line of the span: a multi-line call would break the layout.
     let at_text = span_text(src, report.at).lines().next().unwrap_or("").trim_end();
     if at_text.is_empty() {
