@@ -182,9 +182,18 @@ impl<'a> Checker<'a> {
         let params: Vec<&str> = f.type_params.iter().map(|p| p.name.as_str()).collect();
         let is_free = self.taken_for_param(name).is_none();
         if is_free && f.params.iter().any(|p| self.names_type(p.ty, name)) {
-            // The declaration is the only mistake, so the type itself has no report.
-            self.once(&format!("type {name}"));
-            return format!("write `{owner}<{}>`", [&params[..], &[name]].concat().join(", "));
+            // One declaration is the fix for all such names in the `where`.
+            let mut all = params;
+            for (other, _) in bounds {
+                let other = other.name.as_str();
+                let is_missing = !all.contains(&other) && self.taken_for_param(other).is_none();
+                if is_missing && f.params.iter().any(|p| self.names_type(p.ty, other)) {
+                    // The declaration is the only mistake, so the type itself has no report.
+                    self.once(&format!("type {other}"));
+                    all.push(other);
+                }
+            }
+            return format!("write `{owner}<{}>`", all.join(", "));
         }
         if params.is_empty() {
             return format!("remove `{}`: `{owner}` has no type parameters", self.source_of(at));

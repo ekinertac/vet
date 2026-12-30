@@ -1838,6 +1838,12 @@ fn abilities_of_other_languages_have_right_fixes() {
         ("where T: Equal + Order, U: Eq + Hash", "C001", "a type parameter has one ability".to_string(), "write `where T: Order, U: Equal`", "where T: Order, U: Equal"),
         ("where T: Comparable<T>", "C001", "an ability is only a name".to_string(), order, "where T: Order"),
         ("where T: cmp.Ordered", "C001", "an ability is only a name".to_string(), order, "where T: Order"),
+        ("where T: order", "C002", unknown("order"), order, "where T: Order"),
+        ("where T: equal", "C002", unknown("equal"), equal, "where T: Equal"),
+        ("where T: Order;", "C001", "no `;` stands in a `where`".to_string(), "remove `;`", "where T: Order"),
+        ("where T: Order; requires true", "C001", "no `;` stands in a `where`".to_string(), "remove `;`", "where T: Order requires true"),
+        ("where T: Order; U: Order", "C001", "no `;` stands in a `where`".to_string(), "separate the names with `,`: write `,` instead of `;`", "where T: Order, U: Order"),
+        ("where T: Order && U: Order", "C001", "no `&&` stands in a `where`".to_string(), "separate the names with `,`: write `,` instead of `&&`", "where T: Order, U: Order"),
         ("where T: Order,", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order"),
         ("where T: Ord, requires true", "C001", "no `,` stands at the end of `where`".to_string(), order, "where T: Order requires true"),
     ] {
@@ -1874,7 +1880,9 @@ fn an_unknown_name_in_where() {
         ("fn f(n: Int) where T: Order { }", "T", "remove `where T: Order`: `f` has no type parameters", "fn f(n: Int) { }"),
         ("fn f(n: Int) where Int: Order { }", "Int", "remove `where Int: Order`: `f` has no type parameters", "fn f(n: Int) { }"),
         ("fn f(read x: List<T>) where T: Order { }", "T", "write `f<T>`", "fn f<T>(read x: List<T>) where T: Order { }"),
-        ("fn f<T>(read x: List<T>, read y: U) where U: Order { }", "U", "write `f<T, U>`", "fn f<T, U>(read x: List<T>, read y: U) where U: Order { }"),
+        ("fn f(read k: K, read v: List<V>) where K: Equal, V: Order { }", "K", "write `f<K, V>`", "fn f<K, V>(read k: K, read v: List<V>) where K: Equal, V: Order { }"),
+        ("fn f<T>(read x: T, read k: K, read v: V) where K: Equal, T: Equal, V: Order { }", "K", "write `f<T, K, V>`", "fn f<T, K, V>(read x: T, read k: K, read v: V) where K: Equal, T: Equal, V: Order { }"),
+        ("fn f<T>(read x: List<T>, read y: U) where U: Order { }", "U","write `f<T, U>`", "fn f<T, U>(read x: List<T>, read y: U) where U: Order { }"),
         ("fn f<T>(read x: T) where U: Order { }", "U", "write `where T: Order`", "fn f<T>(read x: T) where T: Order { }"),
         ("fn f<T>(read x: T, n: Int) where T: Order, Int: Order { }", "Int", "write `where T: Order`", "fn f<T>(read x: T, n: Int) where T: Order { }"),
         ("fn f<T>(read x: T, n: Int) where Int: Order { }", "Int", "remove `where Int: Order`", "fn f<T>(read x: T, n: Int) { }"),
@@ -1983,6 +1991,39 @@ fn copies_have_a_limit() {
     let r = errs(&text);
     assert_eq!((r.len(), r[0].code, r[0].message.as_str()), (1, "C013", "the program needs more than 10000 copies of its functions with type parameters"));
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+/// A function has one `where`, so the abilities in `<..>` go into the one that is there.
+#[test]
+fn abilities_in_two_places_become_one_where() {
+    let f = |params: &str, clauses: &str| format!("fn f<{params}>(read k: K, read v: List<V>) -> Bool {clauses} {{ return true; }}");
+    for (params, old, fix, line) in [
+        ("K: Eq, V", "where V: Ord", "write `<K, V>`, and write `where K: Equal, V: Order` instead of `where V: Ord`", "where K: Equal, V: Order"),
+        ("K: Order, V", "where K: Equal", "write `<K, V>`, and write `where K: Order` instead of `where K: Equal`", "where K: Order"),
+        ("K: Equal, V", "where K: Order", "write `<K, V>`", "where K: Order"),
+        ("K: Copy, V", "where V: Clone", "write `<K, V>`, and remove `where V: Clone`", ""),
+        ("K: Copy, V", "where V: Ord", "write `<K, V>`, and write `where V: Order` instead of `where V: Ord`", "where V: Order"),
+    ] {
+        for rest in ["", " requires len(v) > 0"] {
+            function_fixes(&[(&f(params, &format!("{old}{rest}")), "C001", "a type parameter is only a name", fix, &f("K, V", &format!("{line}{rest}")))]);
+        }
+    }
+    // The `where` of the next function, and a variable with this name, are something else.
+    let add = "write `<K, V>`, and add `where K: Order` to the signature, before its other clauses";
+    let next = "fn g<T>(read x: T) where T: Equal { }";
+    function_fixes(&[(&format!("{} {next}", f("K: Order, V", "")), "C001", "a type parameter is only a name", add, &format!("{} {next}", f("K, V", "where K: Order")))]);
+    let g = |params: &str, line: &str| format!("fn f<{params}>(read k: K, where: Int) {line} requires where > 0 {{ }}");
+    function_fixes(&[(&g("K: Order", ""), "C001", "a type parameter is only a name", "write `<K>`, and add `where K: Order` to the signature, before its other clauses", &g("K", "where K: Order"))]);
+    // Two lines.
+    let h = |clauses: &str| f("K, V", clauses);
+    for (wrong, fix, right) in [
+        ("where K: Equal where K: Order", "write `where K: Order` instead of `where K: Equal`, and remove the later `where K: Order`", "where K: Order"),
+        ("where K: Order where K: Equal", "remove the later `where K: Equal`", "where K: Order"),
+        ("where K: Order where V: Ord requires true", "write `where K: Order, V: Order` instead of `where K: Order`, and remove the later `where V: Ord`", "where K: Order, V: Order requires true"),
+        ("where K: Number where V: Order", "list all names on one `where` line, separated by commas", "where V: Order"),
+    ] {
+        function_fixes(&[(&h(wrong), "C014", "`where` appears twice", fix, &h(right))]);
+    }
 }
 
 /// What agents write from Rust, Go, C++, Java and TypeScript.

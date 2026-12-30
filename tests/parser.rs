@@ -122,7 +122,7 @@ fn where_comes_first() {
         ("requires true where T: Order", "`where` must not come after `requires`", order),
         ("effects Console where T: Order", "`where` must not come after `effects`", order),
         ("example f(1) where T: Order", "`where` must not come after `example`", order),
-        ("where T: Order where K: Equal", "`where` appears twice", "list all names on one `where` line, separated by commas"),
+        ("where T: Order where K: Equal", "`where` appears twice", "write `where T: Order, K: Equal` instead of `where T: Order`, and remove the later `where K: Equal`"),
     ] {
         let r = errs(&format!("fn f<T, K>(read x: T, read y: K) {clauses} {{ }}"));
         assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref())).collect::<Vec<_>>(), [("C014", message, Some(fix))], "{clauses}");

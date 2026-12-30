@@ -184,7 +184,7 @@ impl Clause {
         match self {
             Clause::Where { span, .. }
             | Clause::Effects { span, .. }
-            |Clause::Errors { span, .. }
+            | Clause::Errors { span, .. }
             | Clause::Requires { span, .. }
             | Clause::Ensures { span, .. }
             | Clause::Example { span, .. } => *span,

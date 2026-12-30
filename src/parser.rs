@@ -99,8 +99,8 @@ impl Ability {
 /// `None` for a name that nobody knows. A `Hash` of Rust says nothing about `==`.
 pub(crate) fn ability(name: &str) -> Option<Ability> {
     match name {
-        "Equal" | "Eq" | "PartialEq" | "Equatable" | "Hashable" | "IEquatable" | "comparable" => Some(Ability::Equal),
-        "Order" | "Ord" | "PartialOrd" | "Ordered" | "Comparable" | "IComparable" => Some(Ability::Order),
+        "Equal" | "equal" | "Eq" | "PartialEq" | "Equatable" | "Hashable" | "IEquatable" | "comparable" => Some(Ability::Equal),
+        "Order" | "order" | "Ord" | "PartialOrd" | "Ordered" | "Comparable" | "IComparable" => Some(Ability::Order),
         "Copy" | "Clone" | "Cloneable" | "Sized" | "Send" | "Sync" | "Default" | "Hash" | "Debug" | "Display" | "any" | "Any" => Some(Ability::Nothing),
         _ => None,
     }
@@ -948,7 +948,8 @@ impl<'a> Parser<'a> {
         let mut fix = format!("write `<{}>`", names.join(", "));
         let inside = &self.toks[open + 1..];
         let close = if self.toks[open].kind == T::Lt { T::Gt } else { T::RBracket };
-        let inside = &inside[..find_in_types(inside, &close).unwrap_or(0)];
+        let end = find_in_types(inside, &close).unwrap_or(0);
+        let inside = &inside[..end];
         let mut bounds = vec![];
         for (name, part) in names.iter().zip(split_at_commas(inside)) {
             // `T: Ord`, `T extends Ord` and `T Ord`.
@@ -959,11 +960,34 @@ impl<'a> Parser<'a> {
             };
             bounds.push((name.to_string(), ability.unwrap_or(Ability::Nothing)));
         }
-        let line = where_line(&bounds);
-        if is_fn && !line.is_empty() {
-            fix.push_str(&format!(", and add `{line}` to the signature, before its other clauses"));
+        if !is_fn {
+            return Some(fix);
+        }
+        // A function has one `where`, so the one that follows gets these abilities too.
+        let old = self.next_where(open + 1 + end).map(|start| self.where_at(start));
+        let line = where_line(&[bounds, old.iter().flat_map(|(_, bounds)| bounds.clone()).flatten().collect()].concat());
+        match old {
+            None if line.is_empty() => {}
+            None => fix.push_str(&format!(", and add `{line}` to the signature, before its other clauses")),
+            // This one has its own report later, or it is right.
+            Some((_, None)) => {}
+            Some((old, _)) if old == line => {}
+            Some((old, _)) if line.is_empty() => fix.push_str(&format!(", and remove `{old}`")),
+            Some((old, _)) => fix.push_str(&format!(", and write `{line}` instead of `{old}`")),
         }
         Some(fix)
+    }
+
+    /// The `where` of the signature that goes on at the token `from`. In a contract,
+    /// `where` can be a variable, but then no name follows it.
+    fn next_where(&self, from: usize) -> Option<usize> {
+        let rest = &self.toks[from..];
+        let is_where = |t: &[Token]| matches!(t, [Token { kind: T::Ident(word), .. }, Token { kind: T::Ident(_), .. }, ..] if word == "where");
+        let found = find_outside(rest, |t| matches!(t[0].kind, T::LBrace | T::Fn) || is_where(t));
+        if found.is_none() {
+            self.looked_past_end.set(true);
+        }
+        found.filter(|n| is_where(&rest[*n..])).map(|n| from + n)
     }
 
     /// `T: Equal, K: Order`, behind the `where` that is the token `start`.
@@ -982,6 +1006,15 @@ impl<'a> Parser<'a> {
                 Some(t) if ends_where(t) => {}
                 Some(T::Ident(_)) | None => return Err(self.expected("`,`, a clause or `{`")),
                 Some(T::Arrow) => return Err(self.where_is_early()),
+                Some(t @ (T::Semi | T::AndAnd)) => {
+                    let word = if *t == T::Semi { ";" } else { "&&" };
+                    let fix = match (self.peek_at(1), self.peek_at(2)) {
+                        (Some(T::Ident(_)), Some(T::Colon)) => format!("separate the names with `,`: write `,` instead of `{word}`"),
+                        (Some(next), _) if word == ";" && ends_where(next) => "remove `;`".to_string(),
+                        _ => self.meant_where(start),
+                    };
+                    return Err(c001(format!("no `{word}` stands in a `where`"), self.here(), Some(fix)));
+                }
                 Some(T::Plus) => return Err(c001("a type parameter has one ability".to_string(), self.here(), Some(self.meant_where(start)))),
                 _ => return Err(c001("an ability is only a name".to_string(), self.here(), Some(self.meant_where(start)))),
             }
@@ -999,6 +1032,13 @@ impl<'a> Parser<'a> {
     /// The fix for the wrong `where` that is the token `start`: the whole line as Vet writes
     /// it.
     fn meant_where(&self, start: usize) -> String {
+        let (old, bounds) = self.where_at(start);
+        right_where(&old, bounds.as_deref())
+    }
+
+    /// The text of the `where` that is the token `start`, and what it means. `None` for
+    /// bounds that nobody knows.
+    fn where_at(&self, start: usize) -> (String, Option<Vec<(String, Ability)>>) {
         let inside = &self.toks[start + 1..];
         let end = inside.iter().position(|t| ends_where(&t.kind));
         if end.is_none() {
@@ -1009,16 +1049,11 @@ impl<'a> Parser<'a> {
         if parts.last().is_some_and(|part| part.is_empty()) {
             parts.pop();
         }
-        let mut bounds = vec![];
-        for part in parts {
-            let found = match part {
-                [name, colon, rest @ ..] if colon.kind == T::Colon => ability_in(rest).map(|ability| (self.text(name.span).to_string(), ability)),
-                _ => None,
-            };
-            let Some(found) = found else { return right_where("", None) };
-            bounds.push(found);
-        }
-        right_where(&one_line(self.text_of(all)), Some(&bounds))
+        let bounds = parts.into_iter().map(|part| match part {
+            [name, colon, rest @ ..] if colon.kind == T::Colon => ability_in(rest).map(|ability| (self.text(name.span).to_string(), ability)),
+            _ => None,
+        });
+        (one_line(self.text_of(all)), bounds.collect())
     }
 
     /// The names in `<T: Copy, U = Int>` or `[T any]`, whose first bracket is the token
@@ -1152,12 +1187,9 @@ impl<'a> Parser<'a> {
                         Some(format!("write the clauses in this order: {ORDER}")),
                     ));
                 } else if rank == l && rank < 3 {
-                    self.reports.push(*report(
-                        "C014",
-                        format!("`{name}` appears twice"),
-                        kw_span,
-                        Some(format!("list all names on one `{name}` line, separated by commas")),
-                    ));
+                    let merged = if rank == 0 { self.merged_where(&out, first) } else { None };
+                    let fix = merged.unwrap_or_else(|| format!("list all names on one `{name}` line, separated by commas"));
+                    self.reports.push(*report("C014", format!("`{name}` appears twice"), kw_span, Some(fix)));
                 }
             }
             if last.is_none_or(|(l, _)| rank > l) {
@@ -1194,6 +1226,23 @@ impl<'a> Parser<'a> {
             out.push(clause);
         }
         Ok(out)
+    }
+
+    /// The fix for a second `where`, which is the token `start`: one line for both.
+    fn merged_where(&self, clauses: &[Clause], start: usize) -> Option<String> {
+        let [Clause::Where { bounds, span }] = clauses else { return None };
+        let (later, more) = self.where_at(start);
+        let mut all = vec![];
+        for (name, word) in bounds {
+            all.push((name.name.clone(), ability(&word.name)?));
+        }
+        all.extend(more?);
+        let (old, line) = (one_line(self.text(*span)), where_line(&all));
+        match line.is_empty() {
+            true => None,
+            false if line == old => Some(format!("remove the later `{later}`")),
+            false => Some(format!("write `{line}` instead of `{old}`, and remove the later `{later}`")),
+        }
     }
 
     fn variant_path(&mut self) -> R<VariantPath> {
