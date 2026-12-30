@@ -92,8 +92,9 @@ impl Folder {
 // ---------------------------------------------------------------- what runs again
 
 /// `top` calls `middle`, and that calls `deep`. The bug of `deep` depends on everything that a
-/// change below touches, and all three find it. `ping` and `pong` call each other. `use_t` gets
-/// its bad argument only from the example of `gives`.
+/// change below touches, and all three find it. `holds` depends on
+/// `Item` only through `Kind`. `ping` and `pong` call each other. `use_t` fails only for the
+/// text "12345678", which no generated input meets, so it gets it from the example of `gives`.
 const SHOP: &str = "\
 const LIMIT = 40;
 const STEP = LIMIT / 8;
@@ -132,6 +133,13 @@ fn top(kind: Kind) -> Int {
   };
 }
 
+fn holds(kind: Kind) -> Int {
+  return match kind {
+    Kind.Empty => 0,
+    Kind.Full { item } => 10 / (item.price - 7),
+  };
+}
+
 fn alone(n: Int) -> Int {
   return 10 / (n - 3);
 }
@@ -162,10 +170,11 @@ fn uses_first(n: Int) -> Text {
 }
 
 fn use_t(read t: Text) -> Int {
-  if len(t) == 9 {
-    return 1 / (len(t) - 9);
+  var sum = 7;
+  for i in 0..len(t) {
+    sum = (sum * 31 + byte_at(t, i)) % 100003;
   }
-  return 1;
+  return 10 / (sum - 59368);
 }
 
 fn gives(n: Int) -> Int
@@ -201,9 +210,9 @@ const RUNS_AGAIN: &[Case] = &[
     ("a constant of a constant", "LIMIT = 40", "LIMIT = 80", DEEP),
     ("a constant with the same value", "STEP = LIMIT / 8", "STEP = 5", &[]),
     ("a character with the same value", "STEP = LIMIT / 8", "STEP = '\\u'", DEEP),
-    ("the order of the fields", "  count: Int,\n  price: Int,\n", "  price: Int,\n  count: Int,\n", DEEP),
+    ("the order of the fields", "  count: Int,\n  price: Int,\n", "  price: Int,\n  count: Int,\n", &["deep", "middle", "top", "holds"]),
     ("a comment in a struct", "  count: Int,\n", "  count: Int, // new\n", &[]),
-    ("the order of the variants", "  Empty,\n  Full { item: Item },\n", "  Full { item: Item },\n  Empty,\n", &["top"]),
+    ("the order of the variants", "  Empty,\n  Full { item: Item },\n", "  Full { item: Item },\n  Empty,\n", &["top", "holds"]),
     ("a type with type parameters", "  first: A,\n  second: B,\n", "  second: B,\n  first: A,\n", &["first", "uses_first"]),
     ("a body with type parameters", "pair.second == 6", "pair.second >= 6", &["first", "uses_first"]),
     ("one of a circle", "return 10 / (n + 4)", "return 10 / (n + 5)", &["ping", "pong"]),
@@ -226,7 +235,7 @@ fn replaced(text: &str, old: &str, new: &str) -> String {
 fn a_change_runs_only_the_functions_that_it_reaches() {
     for (what, old, new, again) in RUNS_AGAIN {
         let f = Folder::new("again");
-        assert_eq!(f.ran(SHOP).len(), 11, "{what}: the first check");
+        assert_eq!(f.ran(SHOP).len(), 12, "{what}: the first check");
         let text = replaced(SHOP, old, new);
         assert_eq!(f.ran(&text), *again, "{what}");
         assert_eq!(f.ran(&text), [""; 0], "{what}: the second check");
@@ -258,9 +267,9 @@ fn a_seed_and_a_version_have_their_own_results() {
     let (zero, one) = (options("t.vet", 0, None, 2), options("t.vet", 1, None, 2));
     let first = f.check(&p, &zero);
     let other = f.check(&p, &one);
-    assert_eq!((first.0.len(), other.0.len()), (11, 11));
+    assert_eq!((first.0.len(), other.0.len()), (12, 12));
     assert_ne!(first.1, other.1, "the seed changes nothing, so this test cannot see it");
-    assert_eq!(f.check_as("another version", &p, &zero).0.len(), 11);
+    assert_eq!(f.check_as("another version", &p, &zero).0.len(), 12);
     for opts in [&zero, &one] {
         assert_eq!(f.check(&p, opts).0, [""; 0]);
     }
@@ -635,7 +644,7 @@ impl Changes {
             let mut start = from;
             text[from..to].split_inclusive('\n').map(|line| { start += line.len(); (start - line.len(), start) }).filter(|(a, b)| words.iter().any(|w| text[*a..*b].starts_with(w))).collect()
         };
-        Some(match self.rng.below(20) {
+        Some(match self.rng.below(22) {
             0..=2 => ("body", self.number(text, at)?),
             3 => {
                 const SAME: [&[&str]; 4] = [&[" < ", " <= ", " > ", " >= ", " == ", " != "], &[" + ", " - ", " * ", " / ", " % "], &[" && ", " || "], &[" 0 ", " 1 "]];
@@ -675,7 +684,7 @@ impl Changes {
                 let (_, at) = *self.pick(&consts)?;
                 ("constant", self.number(text, at)?)
             }
-            13 => {
+            13 | 20 | 21 => {
                 let all: Vec<(usize, usize)> = lines_with(&["  example"]);
                 let (a, b) = *self.pick(&all)?;
                 match self.rng.below(3) {
