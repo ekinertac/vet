@@ -94,6 +94,9 @@ impl Folder {
 /// A test that fails must not leave a folder that nobody can delete.
 impl Drop for Folder {
     fn drop(&mut self) {
+        if cfg!(target_os = "macos") {
+            let _ = Command::new("/bin/chmod").arg("-N").args([self.dir.join("cache"), self.cache()]).stderr(Stdio::null()).status();
+        }
         let _ = std::fs::set_permissions(self.cache(), std::fs::Permissions::from_mode(0o700));
     }
 }
