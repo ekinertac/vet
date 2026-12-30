@@ -1231,6 +1231,7 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Select(id));
                 self.tasks.push(Task::Eval(*scrutinee));
             }
+            TExprKind::Fail(stmt) => self.exec(*stmt),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
         Ok(())

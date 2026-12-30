@@ -823,7 +823,7 @@ impl<'a> Fmt<'a> {
                 self.arm_gaps(*base, out);
                 self.arm_gaps(*index, out);
             }
-            ExprKind::Try(x) => self.arm_gaps(*x, out),
+            ExprKind::Try(x) | ExprKind::Fail(x) => self.arm_gaps(*x, out),
             ExprKind::Catch { call, arms } => {
                 self.arm_gaps(*call, out);
                 arms.iter().for_each(|a| self.arm_gaps(a.value, out));
@@ -914,6 +914,7 @@ impl<'a> Fmt<'a> {
             ExprKind::Call { callee, args } => format!("{}({})", callee.name, list(args)?),
             ExprKind::Named { name, value } => format!("{}={}", name.name, self.flat(*value, false)?),
             ExprKind::Try(x) => format!("{}?", self.operand(*x, 7, ns)?),
+            ExprKind::Fail(x) => format!("fail {}", self.flat(*x, ns)?),
             ExprKind::Catch { call, arms } if arms.is_empty() => format!("{} catch {{}}", self.operand(*call, 7, ns)?),
             ExprKind::Match { scrutinee, arms } if arms.is_empty() => format!("match {} {{}}", self.flat(*scrutinee, true)?),
             ExprKind::Catch { .. } | ExprKind::Match { .. } => return None,
@@ -1064,6 +1065,7 @@ impl<'a> Fmt<'a> {
                 format!("{b}[{i}]")
             }
             ExprKind::Try(x) => format!("{}?", self.child(*x, 7, ind, col, 1, ns)),
+            ExprKind::Fail(x) => format!("fail {}", self.render(*x, ind, col + 5, tail, ns)),
             ExprKind::Catch { call, arms } => {
                 let c = self.child(*call, 7, ind, col, 8, ns);
                 format!("{c} catch {{{}", self.arms(arms, e.span.end, ind))

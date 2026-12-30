@@ -1411,6 +1411,11 @@ impl Owner<'_> {
                 self.way_out("this `?`", Some(at), Some(*call));
                 *frees = self.alive(0);
             }
+            TExprKind::Fail(stmt) => {
+                let around = self.stmt_at;
+                self.stmt(*stmt);
+                self.stmt_at = around;
+            }
             TExprKind::Catch { call, arms, frees } => {
                 self.walk(*call);
                 *frees = self.arms(&Subject { at, owns: true, place: None, is_made: true, is_renewed: false }, arms, true);

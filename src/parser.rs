@@ -1726,6 +1726,7 @@ impl<'a> Parser<'a> {
                 Ok(self.push_stmt(kind, start))
             }
             _ => {
+                self.no_foreign_fail()?;
                 let first = self.pos;
                 if self.at(&T::LParen) || self.at(&T::LBracket) {
                     if let Some(r) = self.two_assignments(first) {
@@ -2092,14 +2093,51 @@ impl<'a> Parser<'a> {
         let pat = self.pattern()?;
         self.expect(&T::FatArrow)?;
         if self.at(&T::LBrace) {
-            return Err(c001(
-                "an arm of a `match` or `catch` used as a value is an expression, not a block".to_string(),
-                self.here(),
-                None,
-            ));
+            return Err(self.block_as_value());
         }
-        let value = self.expr()?;
+        self.no_foreign_fail()?;
+        if let Some(T::Return | T::Break | T::Continue) = self.peek() {
+            let word = self.text(self.here());
+            let fix = format!("give a value here, and write the `{word}` in an `if` or a `match` statement");
+            return Err(c001(format!("`{word}` cannot be the value of a case"), self.here(), Some(fix)));
+        }
+        let begin = self.start();
+        let value = if self.eat(&T::Fail) {
+            let e = self.expr()?;
+            let span = self.span_from(begin);
+            self.mk(ExprKind::Fail(e), span, &[e])?
+        } else {
+            self.expr()?
+        };
         Ok(ExprArm { pat, value, span: self.span_from(start) })
+    }
+
+    /// The report for `Pat => { .. }` where a value stands. It has code if the block holds
+    /// only a value or a `fail`.
+    fn block_as_value(&mut self) -> Box<Report> {
+        let message = "an arm of a `match` or `catch` used as a value is an expression, not a block".to_string();
+        let (start, at) = (self.start(), self.here());
+        self.pos += 1;
+        let begin = self.start();
+        let fails = self.eat(&T::Fail);
+        if self.expr().is_ok() {
+            let inside = self.span_from(begin);
+            // `{ f(); }` gives no value.
+            if (!fails || self.eat(&T::Semi) || self.at(&T::RBrace)) && self.eat(&T::RBrace) {
+                return c001(message, self.span_from(start), Some(format!("write `{}`", one_line(self.text(inside)))));
+            }
+        }
+        c001(message, at, None)
+    }
+
+    /// The report for `throw e` and `raise e`, where a statement or the value of a case
+    /// starts.
+    fn no_foreign_fail(&self) -> R<()> {
+        let is_foreign = (self.at_word("throw") || self.at_word("raise")) && matches!(self.peek_at(1), Some(T::Ident(_)));
+        if !is_foreign {
+            return Ok(());
+        }
+        Err(c001(format!("Vet has no `{}`", self.text(self.here())), self.here(), Some("write `fail`".to_string())))
     }
 
     // ------------------------------------------------------------ expressions
@@ -3113,6 +3151,7 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 self.mk(ExprKind::Match { scrutinee, arms }, span, &kids)
             }
+            Some(T::Fail) => Err(c001("`fail` stands only at the start of a statement or a case".to_string(), self.here(), None)),
             _ => {
                 self.no_double_colon(NamePlace::Value)?;
                 Err(self.expected("an expression"))
@@ -3215,6 +3254,7 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::Part { base, from, to } => format!("(part {} {} {})", e(*base), e(*from), e(*to)),
         ExprKind::Call { callee, args } => format!("(call {}{})", callee.name, list(args)),
         ExprKind::Try(x) => format!("(? {})", e(*x)),
+        ExprKind::Fail(x) => format!("(fail {})", e(*x)),
         ExprKind::Catch { call, arms: a } => format!("(catch {}{})", e(*call), arms(a)),
         ExprKind::Match { scrutinee, arms: a } => format!("(match {}{})", e(*scrutinee), arms(a)),
     }

@@ -428,6 +428,8 @@ pub enum ExprKind {
     Catch { call: ExprId, arms: Vec<ExprArm> },
     /// `match x { Pat => value, .. }` as a value.
     Match { scrutinee: ExprId, arms: Vec<ExprArm> },
+    /// `fail e`, only as the whole value of an `ExprArm`.
+    Fail(ExprId),
 }
 
 #[derive(Clone, Debug)]

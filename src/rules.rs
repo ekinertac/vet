@@ -165,6 +165,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Part { base, from, to } => vec![*base, *from, *to],
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.clone(),
         TExprKind::Take(e) | TExprKind::Try { call: e, .. } => vec![*e],
+        TExprKind::Fail(stmt) => parts(p, *stmt).0,
         TExprKind::Edit { place, init } => init.iter().copied().chain(place_indexes(place)).collect(),
         TExprKind::Catch { call, arms, .. } | TExprKind::Match { scrutinee: call, arms } => {
             std::iter::once(*call).chain(arms.iter().map(|a| a.value)).collect()
@@ -225,16 +226,19 @@ fn find_in_block(p: &Program, stmts: &[StmtId], out: &mut Found) {
         for e in &exprs {
             find_in_expr(p, *e, out);
         }
-        if let TStmtKind::Fail { value: e, .. } = &p.stmts[*s as usize].kind {
-            match p.types.get(p.exprs[*e as usize].ty as usize) {
-                Some(Ty::Error(id)) => out.uses.push(Use { kind: Kind::Fail(*id), expr: *e }),
-                // `fail` with a wrong value: the writer meant some error.
-                _ => out.hole = true,
-            }
-        }
+        find_fail(p, *s, out);
         for b in blocks {
             find_in_block(p, b, out);
         }
+    }
+}
+
+fn find_fail(p: &Program, id: StmtId, out: &mut Found) {
+    let TStmtKind::Fail { value: e, .. } = p.stmts[id as usize].kind else { return };
+    match p.types.get(p.exprs[e as usize].ty as usize) {
+        Some(Ty::Error(id)) => out.uses.push(Use { kind: Kind::Fail(*id), expr: e }),
+        // `fail` with a wrong value: the writer meant some error.
+        _ => out.hole = true,
     }
 }
 
@@ -251,6 +255,10 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
         }
         TExprKind::Builtin { func: Builtin::Print(_), .. } => {
             out.uses.push(Use { kind: Kind::Print, expr: id });
+            None
+        }
+        TExprKind::Fail(stmt) => {
+            find_fail(p, *stmt, out);
             None
         }
         _ => None,

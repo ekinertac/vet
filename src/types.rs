@@ -1649,35 +1649,7 @@ impl<'a> Checker<'a> {
                 TStmtKind::Match { scrutinee: value, arms: out }
             }
             StmtKind::Return(value) => TStmtKind::Return { value: self.returned(*value, s.span), frees: vec![] },
-            // Also the bare `None` of other languages.
-            StmtKind::Fail(e) if self.is_none(*e) => {
-                self.report("C003", format!("`fail` needs an error, found `{}`", self.source(*e)), self.span(*e), None);
-                TStmtKind::Fail { value: self.hole(UNKNOWN, self.span(*e), vec![]), frees: vec![] }
-            }
-            StmtKind::Fail(e) => {
-                let head = match &self.ast.exprs[*e as usize].kind {
-                    ExprKind::Field { base, .. } => match &self.ast.exprs[*base as usize].kind {
-                        ExprKind::Name(n) => self.type_sym(n),
-                        _ => None,
-                    },
-                    ExprKind::StructLit { path, .. } => self.type_sym(&path[0].name),
-                    _ => None,
-                };
-                // No types make this one right, so it gets no C019.
-                let is_generic = matches!(head, Some(Sym::Generic(_)));
-                let before = self.reports.len();
-                let (v, ty) = self.value(*e, is_generic.then_some(UNKNOWN));
-                if is_generic && ty == UNKNOWN && self.reports.len() == before {
-                    self.report("C003", format!("`fail` needs an error, found `{}`", self.source(*e)), self.span(*e), None);
-                } else if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
-                    let name = self.p.type_name(ty);
-                    // An error has no type parameters.
-                    let is_own_enum = matches!(self.p.types[ty as usize], Ty::Enum(_)) && self.p.copy_of(ty).is_none();
-                    let fix = is_own_enum.then(|| format!("declare `{name}` with `error` and not with `enum`"));
-                    self.report("C003", format!("`fail` needs an error, found `{name}`"), self.span(*e), fix);
-                }
-                TStmtKind::Fail { value: v, frees: vec![] }
-            }
+            StmtKind::Fail(e) => self.fail(*e),
             StmtKind::Break | StmtKind::Continue => {
                 let is_break = matches!(s.kind, StmtKind::Break);
                 if self.loops == 0 {
@@ -1687,8 +1659,54 @@ impl<'a> Checker<'a> {
                 if is_break { TStmtKind::Break } else { TStmtKind::Continue }
             }
         };
-        self.p.stmts.push(TStmt { kind, span: s.span });
+        self.add_stmt(kind, s.span)
+    }
+
+    fn add_stmt(&mut self, kind: TStmtKind, span: Span) -> typed::StmtId {
+        self.p.stmts.push(TStmt { kind, span });
         self.p.stmts.len() as typed::StmtId - 1
+    }
+
+    fn fail(&mut self, e: typed::ExprId) -> TStmtKind {
+        // Also the bare `None` of other languages.
+        if self.is_none(e) {
+            self.report("C003", format!("`fail` needs an error, found `{}`", self.source(e)), self.span(e), None);
+            return TStmtKind::Fail { value: self.hole(UNKNOWN, self.span(e), vec![]), frees: vec![] };
+        }
+        let head = match &self.ast.exprs[e as usize].kind {
+            ExprKind::Field { base, .. } => match &self.ast.exprs[*base as usize].kind {
+                ExprKind::Name(n) => self.type_sym(n),
+                _ => None,
+            },
+            ExprKind::StructLit { path, .. } => self.type_sym(&path[0].name),
+            _ => None,
+        };
+        // No types make this one right, so it gets no C019.
+        let is_generic = matches!(head, Some(Sym::Generic(_)));
+        let before = self.reports.len();
+        let (v, ty) = self.value(e, is_generic.then_some(UNKNOWN));
+        if is_generic && ty == UNKNOWN && self.reports.len() == before {
+            self.report("C003", format!("`fail` needs an error, found `{}`", self.source(e)), self.span(e), None);
+        } else if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
+            let name = self.p.type_name(ty);
+            // An error has no type parameters.
+            let is_own_enum = matches!(self.p.types[ty as usize], Ty::Enum(_)) && self.p.copy_of(ty).is_none();
+            let fix = is_own_enum.then(|| format!("declare `{name}` with `error` and not with `enum`"));
+            self.report("C003", format!("`fail` needs an error, found `{name}`"), self.span(e), fix);
+        }
+        TStmtKind::Fail { value: v, frees: vec![] }
+    }
+
+    /// The value of a case that fails. `arms` gives it the type of the other cases.
+    fn failing(&mut self, error: typed::ExprId, at: Span) -> typed::ExprId {
+        if self.part != Part::Body {
+            let message = if self.part == Part::Example { "an example cannot fail" } else { "a contract cannot fail" };
+            self.report("C012", message.to_string(), at, Some("write a value".to_string()));
+            return self.hole(UNKNOWN, at, vec![]);
+        }
+        let kind = self.fail(error);
+        let stmt = self.add_stmt(kind, at);
+        self.add(TExprKind::Fail(stmt), UNKNOWN, at)
     }
 
     /// The report for `for x in items` on a value without elements.
@@ -2873,6 +2891,7 @@ impl<'a> Checker<'a> {
                 }
                 self.add(TExprKind::Try { call: c, frees: vec![] }, self.ty(c), at)
             }
+            ExprKind::Fail(_) => unreachable!("only a case has it, and `arms` checks that one"),
             ExprKind::Catch { call, arms } => {
                 let c = self.expr(*call, None);
                 let ok = self.can_handle(*call, c, "catch", at);
@@ -2893,6 +2912,10 @@ impl<'a> Checker<'a> {
                     // Without a case there is no type for the value.
                     self.report("C004", "a `match` that gives a value needs at least one case".to_string(), at, None);
                     return self.hole(UNKNOWN, at, vec![s]);
+                }
+                if self.part == Part::Body && arms.iter().all(|a| matches!(self.ast.exprs[a.value as usize].kind, ExprKind::Fail(_))) {
+                    let fix = "write the `match` as a statement, with a block for each case";
+                    self.report("C003", "each case of this `match` fails, so it gives no value".to_string(), at, Some(fix.to_string()));
                 }
                 let (arms, ty) = self.arms(arms, Some(t), self.hold_of_names(s), None, want);
                 self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
@@ -3073,6 +3096,12 @@ impl<'a> Checker<'a> {
         for a in arms {
             let mark = self.scope.len();
             let pat = self.pattern(&a.pat, subject, hold, &mut seen);
+            if let ExprKind::Fail(error) = self.ast.exprs[a.value as usize].kind {
+                let value = self.failing(error, self.span(a.value));
+                self.scope.truncate(mark);
+                out.push(TExprArm { pat, value, span: a.span, frees: vec![] });
+                continue;
+            }
             let value = self.expr(a.value, want);
             self.scope.truncate(mark);
             let got = self.ty(value);
@@ -3088,6 +3117,12 @@ impl<'a> Checker<'a> {
             }
             self.expect_kept(a.value, value, got, ty);
             out.push(TExprArm { pat, value, span: a.span, frees: vec![] });
+        }
+        for a in &out {
+            let e = &mut self.p.exprs[a.value as usize];
+            if let TExprKind::Fail(_) = e.kind {
+                e.ty = ty;
+            }
         }
         (out, ty)
     }
@@ -3619,6 +3654,7 @@ impl<'a> Checker<'a> {
                     let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().map(|f| f.name.as_str())));
                     let fix = fix.or_else(|| match name.as_str() {
                         "exit" | "abort" | "quit" => Some(self.of_exit(args)),
+                        "panic" => Some("write `fail` with an error that the caller handles, or `requires` if the caller has the bug".to_string()),
                         "before" | "pre" | "prev" | "previous" | "original" | "Old" if self.part == Part::Ensures => Some(USE_OLD.to_string()),
                         _ => Self::of_main(name).map(str::to_string),
                     });

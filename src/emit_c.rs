@@ -1277,9 +1277,9 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Whether a `?` in the expression can end the function.
+    /// Whether a `?` or a `fail` in the expression can end the function.
     fn can_leave(&self, id: ExprId) -> bool {
-        matches!(self.p.exprs[id as usize].kind, TExprKind::Try { .. }) || children(self.p, id).iter().any(|c| self.can_leave(*c))
+        matches!(self.p.exprs[id as usize].kind, TExprKind::Try { .. } | TExprKind::Fail(_)) || children(self.p, id).iter().any(|c| self.can_leave(*c))
     }
 
     // ------------------------------------------------------------ match
@@ -1388,6 +1388,9 @@ impl<'a> Emitter<'a> {
 
     /// The value of a case. The case is the only code that knows its temporaries.
     fn arm_value(&mut self, arm: &'a TExprArm, dest: &str) {
+        if let TExprKind::Fail(stmt) = self.p.exprs[arm.value as usize].kind {
+            return self.statement(stmt);
+        }
         let alive = self.alive.len();
         self.into(arm.value, dest);
         self.frees(&arm.frees);
@@ -1729,6 +1732,7 @@ impl<'a> Emitter<'a> {
             }
             TExprKind::Part { .. } => unreachable!("a part has no owner, so `look` writes it"),
             TExprKind::Edit { .. } => unreachable!("`call` and `append` write the place of an `edit`"),
+            TExprKind::Fail(_) => unreachable!("only a case has it, and `arm_value` writes that one"),
             TExprKind::Hole(_) => unreachable!("a checked program has no holes"),
         }
     }

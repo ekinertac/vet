@@ -263,3 +263,218 @@ fn inputs_come_from_each_side() {
     let (out, exit) = checked("small_or_inputs", code, &["--json"]);
     assert!(exit == 1 && out.contains("R002"), "{out}");
 }
+
+// ---------------------------------------------------------------- `fail` in a case
+
+const ERRORS: &str = "error Bad {
+  Empty,
+  Word { text: Text },
+}
+error Outer {
+  Wrapped { text: Text, n: Int },
+}
+fn found(n: Int) -> Option<Text> {
+  if n == 0 {
+    return Option.None;
+  }
+  return Option.Some { value: to_text(n) };
+}
+fn risky(n: Int) -> Text
+  errors Bad
+{
+  return match found(n) {
+    Option.None => fail Bad.Empty,
+    Option.Some { value } => match value {
+      \"1\" => fail Bad.Word { text: take value },
+      _ => take value,
+    },
+  };
+}
+";
+
+/// The temporaries of the expression around the case, the names of patterns, the caught
+/// error and the variables all end on this way out.
+#[test]
+fn a_failing_case_frees_what_is_alive() {
+    let code = ERRORS.to_string()
+        + "fn joined(take a: Text, take b: Text, take rest: List<Text>) -> Text {
+  var all = take a;
+  append(edit all, b);
+  for r in rest {
+    append(edit all, r);
+  }
+  return all;
+}
+fn deep(n: Int, take held: Text) -> Text
+  errors Bad, Outer
+{
+  var local = to_text(n + 100);
+  local = joined(to_text(7), risky(n) catch {
+    Bad.Empty => fail Outer.Wrapped { text: take held, n: n },
+    Bad.Word { text } => match found(n - 1) {
+      Option.Some => to_text(n),
+      Option.None => fail Outer.Wrapped { text: take text, n: -1 },
+    },
+  }, list [to_text(8), match n {
+    2 | 3 => fail Bad.Word { text: to_text(n) },
+    _ => take local,
+  }]);
+  return local;
+}
+fn shown(n: Int) -> Text {
+  return deep(n, to_text(50)) catch {
+    Outer.Wrapped { text, n: m } => joined(take text, to_text(m), list []),
+    Bad.Word { text } => take text,
+    Bad.Empty => \"empty\",
+  };
+}
+"
+        + &main_with("  for i in 0..6 {\n    print(shown(i));\n  }");
+    let (out, err) = assert_same("small_fail_frees", &code);
+    assert_eq!((out.as_str(), err.as_str()), ("500\n1-1\n2\n3\n748104\n758105\n", ""));
+}
+
+/// `old(..)` holds a value until the function ends, also on this way out.
+#[test]
+fn a_failing_case_in_other_functions() {
+    let code = ERRORS.to_string()
+        + "fn unwrap<T>(take o: Option<T>) -> T
+  errors Bad
+{
+  return match take o {
+    Option.None => fail Bad.Empty,
+    Option.Some { value } => take value,
+  };
+}
+fn grow(edit t: Text, n: Int)
+  errors Bad
+  ensures len(t) >= len(old(copy(t)))
+  example grow(edit \"a\", 3) fails Bad.Empty
+{
+  for i in 0..n {
+    append(edit t, match i == 2 {
+      true => fail Bad.Empty,
+      false => to_text(i),
+    });
+  }
+}
+"
+        + &main_with(
+            "  var t = to_text(5);
+  grow(edit t, 2) catch { Bad.Empty | Bad.Word => print(\"no\") };
+  print(t);
+  grow(edit t, 9) catch { Bad.Empty | Bad.Word => print(\"yes\") };
+  print(t);
+  print(unwrap(found(4)) catch { _ => \"none\" });
+  print(unwrap(found(0)) catch { _ => \"none\" });
+  print(to_text(unwrap(Option.Some { value: 2.5 }) catch { _ => 0.0 }));",
+        );
+    let (out, err) = assert_same("small_fail_other", &code);
+    assert_eq!((out.as_str(), err.as_str()), ("501\nyes\n50101\n4\nnone\n2.5\n", ""));
+    let (out, exit) = checked("small_fail_other_check", &code, &[]);
+    assert_eq!(exit, 0, "{out}");
+}
+
+#[test]
+fn a_catch_can_only_fail() {
+    let code = ERRORS.to_string()
+        + "fn other(n: Int) -> Text
+  errors Outer
+{
+  return risky(n) catch {
+    Bad.Empty => fail Outer.Wrapped { text: \"\", n: n },
+    Bad.Word { text } => fail Outer.Wrapped { text: take text, n: n },
+  };
+}
+"
+        + &main_with("  for i in 0..3 {\n    print(other(i) catch { Outer.Wrapped { text } => take text });\n  }");
+    assert_eq!(assert_same("small_fail_catch", &code), ("\n1\n2\n".to_string(), String::new()));
+}
+
+#[test]
+fn the_type_comes_from_the_other_cases() {
+    let f = |cases: &str| format!("error E {{\n  A,\n}}\nfn f(n: Int) -> Int\n  errors E\n{{\n  let x = match n {{ {cases} }};\n  return x;\n}}\n");
+    for cases in ["1 => fail E.A, _ => 2", "1 => 2, _ => fail E.A", "1 => fail E.A, 2 => fail E.A, 3 => 5, _ => fail E.A"] {
+        assert_eq!(reports(&f(cases)), [], "{cases}");
+    }
+    let (code, at, _, _) = wrong(&f("1 => fail E.A, 2 => 1, _ => \"a\""));
+    assert_eq!((code, at.as_str()), ("C003", "\"a\""));
+    let (code, _, message, fix) = wrong(&f("1 => fail E.A, _ => fail E.A"));
+    assert_eq!((code, message.as_str()), ("C003", "each case of this `match` fails, so it gives no value"));
+    assert_eq!(fix, "write the `match` as a statement, with a block for each case");
+}
+
+/// All rules for a `fail` stay.
+#[test]
+fn a_failing_case_has_the_rules_of_fail() {
+    let f = |head: &str, value: &str| format!("error E {{\n  A {{ t: Text }},\n}}\nfn f(n: Int, edit t: Text) -> Int{head}{{\n  let x = {value};\n  return x;\n}}\nfn eat(take t: Text, n: Int) -> Int {{\n  return n + len(t);\n}}\n");
+    let bad = "match n { 1 => fail E.A { t: \"\" }, _ => 2 }";
+    let (code, _, _, fix) = wrong(&f(" ", bad));
+    assert_eq!((code, fix.contains("errors E")), ("C005", true), "{fix}");
+    let e = "\n  errors E\n";
+    assert_eq!(reports(&f(e, bad)), []);
+    // The caller gets `t` back.
+    assert_eq!(wrong(&f(e, "match n { 1 => fail E.A { t: take t }, _ => 2 }")).0, "C017");
+    let (code, _, message, _) = wrong(&f(e, "eat(take t, match n { 1 => fail E.A { t: \"\" }, _ => 2 })"));
+    assert_eq!((code, message.as_str()), ("C017", "`t` has no value at this `fail`"));
+    assert_eq!(wrong(&f(e, "match n { 1 => fail E.A { t: t }, _ => 2 }")).0, "C016");
+    let (code, _, message, _) = wrong(&f(e, "match n { 1 => fail 5, _ => 2 }"));
+    assert_eq!((code, message.as_str()), ("C003", "`fail` needs an error, found `Int`"));
+    // A variable that only the failing case takes has its value after the `match`.
+    let after = "fn g(take t: Text, n: Int) -> Text\n  errors E\n{\n  let x = match n {\n    1 => fail E.A { t: take t },\n    _ => 2,\n  };\n  return t;\n}\n";
+    assert_eq!(reports(&(f(e, bad) + after)), []);
+}
+
+#[test]
+fn contracts_and_examples_cannot_fail() {
+    for (clause, name) in [("requires match n { 1 => fail E.A, _ => true }", "contract"), ("ensures match n { 1 => fail E.A, _ => true }", "contract"), ("example match 1 { 1 => fail E.A, _ => true }", "example")] {
+        let (code, _, message, fix) = wrong(&format!("error E {{\n  A,\n}}\nfn f(n: Int) -> Int\n  errors E\n  {clause}\n{{\n  if n == 3 {{\n    fail E.A;\n  }}\n  return n;\n}}\n"));
+        let article = if name == "example" { "an" } else { "a" };
+        assert_eq!((code, message, fix.as_str()), ("C012", format!("{article} {name} cannot fail"), "write a value"), "{clause}");
+    }
+}
+
+#[test]
+fn fail_has_no_other_place_in_an_expression() {
+    let f = |body: &str| format!("error E {{\n  A,\n}}\nfn f(n: Int) -> Int\n  errors E\n{{\n  {body}\n}}\n");
+    for body in ["return fail E.A;", "let x = 1 + fail E.A;", "return match n { 1 => 1 + fail E.A, _ => 2 };", "return match n { 1 => (fail E.A), _ => 2 };"] {
+        let (code, at, message, _) = wrong(&f(body));
+        assert_eq!((code, at.as_str(), message.as_str()), ("C001", "fail", "`fail` stands only at the start of a statement or a case"), "{body}");
+    }
+    for block in ["{ fail E.A; }", "{ fail E.A }"] {
+        fixed(&f(&format!("return match n {{ 1 => {block}, _ => 2 }};")), "fail E.A");
+    }
+    fixed(&f("return match n { 1 => { n + 1 }, 3 => fail E.A, _ => 2 };"), "n + 1");
+    // Two statements have no short form.
+    assert_eq!(wrong(&f("return match n { 1 => { print(\"\"); fail E.A; }, _ => 2 };")).3, "");
+    for word in ["return 1", "break", "continue"] {
+        let (code, _, message, fix) = wrong(&f(&format!("return match n {{ 1 => {word}, _ => 2 }};")));
+        let first = word.split(' ').next().expect("a word");
+        assert_eq!((code, message), ("C001", format!("`{first}` cannot be the value of a case")));
+        assert_eq!(fix, format!("give a value here, and write the `{first}` in an `if` or a `match` statement"));
+    }
+}
+
+#[test]
+fn throw_and_panic_have_a_fix() {
+    let f = |body: &str| format!("error E {{\n  A,\n}}\nfn f(n: Int) -> Int\n  errors E\n{{\n  {body}\n}}\n");
+    for word in ["throw", "raise"] {
+        fixed(&f(&format!("return match n {{ 1 => {word} E.A, _ => 2 }};")), "fail");
+        fixed(&f(&format!("{word} E.A;")), "fail");
+    }
+    let (code, _, message, fix) = wrong(&f("return match n { 1 => panic(\"no\"), 3 => fail E.A, _ => 2 };"));
+    assert_eq!((code, message.as_str()), ("C002", "unknown function `panic`"));
+    assert_eq!(fix, "write `fail` with an error that the caller handles, or `requires` if the caller has the bug");
+}
+
+#[test]
+fn a_failing_case_has_one_layout() {
+    let code = "fn f(n: Int) -> Int\n  errors E\n{\n  return match n {\n    1 => fail   E.A{t:\"a\"}, // one\n    _ => 2,\n  };\n}\n";
+    let want = code.replace("fail   E.A{t:\"a\"}", "fail E.A { t: \"a\" }");
+    assert_eq!(formatted(code), want);
+    assert_eq!(formatted(&want), want);
+    let long = format!("fn f(n: Int) -> Int\n  errors E\n{{\n  return match n {{\n    1 => fail E.A {{ t: \"{0}\", u: \"{0}\", v: \"{0}\" }},\n    _ => 2,\n  }};\n}}\n", "x".repeat(30));
+    let once = formatted(&long);
+    assert!(once.contains("=> fail E.A {\n      t: \""), "{once}");
+    assert_eq!(formatted(&once), once);
+}

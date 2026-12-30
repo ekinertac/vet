@@ -95,7 +95,7 @@ fn indexes(p: &Program, id: ExprId) -> Vec<ExprId> {
 pub(crate) fn is_seen(p: &Program, e: ExprId) -> bool {
     let is_it = match &p.exprs[e as usize].kind {
         TExprKind::Call { func, .. } => p.funcs[*func as usize].uses_console,
-        TExprKind::Try { .. } => true,
+        TExprKind::Try { .. } | TExprKind::Fail(_) => true,
         _ => false,
     };
     is_it || children(p, e).into_iter().any(|c| is_seen(p, c))

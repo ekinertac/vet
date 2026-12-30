@@ -528,6 +528,10 @@ pub enum TExprKind {
     /// call that does not fail: what an arm takes is gone after all ways.
     Catch { call: ExprId, arms: Vec<TExprArm>, frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TExprArm> },
+    /// The value of a case that fails. It holds a `TStmtKind::Fail`, so that each stage
+    /// has one place for a `fail`. No value comes from it, and its type is that of the
+    /// other cases.
+    Fail(StmtId),
     /// An expression with a mistake that has its report. Holds the checked
     /// parts, so the rules still see the calls inside. Never in a program that
     /// `check_types` returns, so later stages can treat it as unreachable.
