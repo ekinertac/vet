@@ -506,6 +506,7 @@ impl<'a> Checker<'a> {
         let mut consts = 0;
         for item in &self.ast.items {
             match item {
+                Item::Use(_) => {}
                 Item::Const(c) => {
                     self.declare(&c.name, Sym::Const(consts));
                     consts += 1;
@@ -561,7 +562,7 @@ impl<'a> Checker<'a> {
     fn declare_fields(&mut self) {
         let mut decls = self.decls.clone().into_iter();
         for item in &self.ast.items {
-            let decl = if matches!(item, Item::Fn(_) | Item::Const(_)) { None } else { decls.next() };
+            let decl = if matches!(item, Item::Fn(_) | Item::Const(_) | Item::Use(_)) { None } else { decls.next() };
             let Some(decl) = decl else { continue };
             let mut variants = vec![];
             match item {
@@ -577,7 +578,7 @@ impl<'a> Checker<'a> {
                         variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Use(_) => {}
             }
             match decl {
                 Decl::Generic(g) => self.generics[g as usize].variants = variants,

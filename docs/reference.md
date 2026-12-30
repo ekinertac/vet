@@ -420,7 +420,6 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 
 ## Limits
 
-- No files, no modules.
 - `vet check` tries about 250 inputs per function, so it misses rare cases, and bugs that need `nan`, `inf` or a huge `Float`.
 - A text that only a caller names is seldom tried: add an `example` with it or, for a function that prints, an `example` of `main` that reaches it.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
@@ -451,6 +450,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | C019 | The type of a value such as `Option.None` or `list []` is not known, or no field or parameter uses a type parameter |
 | C020 | A type has no `Equal` or `Order` |
 | C021 | `read`, `edit` or `take` is missing or wrong |
+| C022 | File not found, or files use each other in a circle |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |
 | R003 | Index or part out of range |

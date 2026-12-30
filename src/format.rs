@@ -15,7 +15,7 @@
 // - `prints` and `prints_error` of an `example` each get a line when the clause does not
 //   fit on one line.
 // - Blank lines, one rule: exactly one blank line between top-level items, except
-//   between two constants, where the source decides as below. In
+//   between two constants or two `use` lines, where the source decides as below. In
 //   every other place the source keeps at most one blank line between two
 //   lines of output, and a blank line directly after `{` or before `}` is
 //   dropped. Blank lines inside an expression are dropped.
@@ -110,6 +110,10 @@ pub fn char_lit(number: u32) -> String {
     }
     out.push('\'');
     out
+}
+
+fn pub_word(is_pub: bool) -> &'static str {
+    if is_pub { "pub " } else { "" }
 }
 
 /// `Pair<A, B>` as a declaration writes it, or only the name.
@@ -329,31 +333,46 @@ impl<'a> Fmt<'a> {
         let ast = self.ast;
         for (i, item) in ast.items.iter().enumerate() {
             let limit = ast.items.get(i + 1).map_or(u32::MAX, |n| n.span().start);
-            // Constants stand in one block, and `put` keeps a blank line between them.
-            let mut is_next_const = false;
+            // Constants stand in one block, and so do `use` lines. `put` keeps a blank line
+            // between them. The order of the `use` lines stays, because the order of the reports
+            // depends on it.
+            let mut is_in_block = false;
             if i > 0 {
-                if let (Item::Const(_), Item::Const(_)) = (&ast.items[i - 1], item) {
-                    is_next_const = true;
-                }
+                is_in_block = matches!((&ast.items[i - 1], item), (Item::Const(_), Item::Const(_)) | (Item::Use(_), Item::Use(_)));
             }
-            if !is_next_const {
+            if !is_in_block {
                 self.sep();
             }
             match item {
+                Item::Use(u) => {
+                    let mut line = "use ".to_string();
+                    line.push_str(&u.path);
+                    if let Some(alias) = &u.alias {
+                        line.push_str(" as ");
+                        line.push_str(alias);
+                    }
+                    line.push(';');
+                    self.lead(0, u.span.start, &[], &[]);
+                    self.put(line, u.span.start, u.span.end);
+                }
                 Item::Const(c) => {
-                    let mut head = "const ".to_string();
+                    let mut head = pub_word(c.is_pub).to_string();
+                    head.push_str("const ");
                     head.push_str(&c.name.name);
                     head.push_str(" = ");
                     self.leaf_with(0, c.span, &head, c.value);
                 }
                 Item::Struct(s) => {
                     let members = s.fields.iter().map(|f| (self.field_text(f), f.span)).collect();
-                    self.braced("struct ", &s.name, &s.type_params, s.span, members);
+                    let mut word = pub_word(s.is_pub).to_string();
+                    word.push_str("struct ");
+                    self.braced(&word, &s.name, &s.type_params, s.span, members);
                 }
                 Item::Enum(d) | Item::Error(d) => {
-                    let word = if matches!(item, Item::Error(_)) { "error " } else { "enum " };
+                    let mut word = pub_word(d.is_pub).to_string();
+                    word.push_str(if matches!(item, Item::Error(_)) { "error " } else { "enum " });
                     let members = d.variants.iter().map(|v| (self.variant_text(v), v.span)).collect();
-                    self.braced(word, &d.name, &d.type_params, d.span, members);
+                    self.braced(&word,&d.name, &d.type_params, d.span, members);
                 }
                 Item::Fn(f) => self.func(f),
             }

@@ -496,7 +496,30 @@ fn a_foreign_main_gets_the_right_form() {
         assert_eq!(messages(&format!("{start} {{ }}")).len(), 1, "{start}");
     }
     assert_eq!(messages("fn f(argc, argv) { }")[0].1, None);
-    assert_eq!(messages("use std::env;\nfn main() { }"), [("expected `fn`, `struct`, `enum`, `error` or `const`, found `use`".to_string(), Some("remove this line: Vet has no modules".to_string()))]);
+}
+
+/// `tests/files.rs` has the fixes, which depend on the files on the disk.
+#[test]
+fn a_file_starts_with_its_use_lines() {
+    let ast = ok("// why\nuse lexer;\nuse ../text/words as w; // here\npub struct A { x: lexer.Token }\npub enum B { C }\npub error D { E }\npub const F = w.G;\nfn f() -> Int { return lexer.lex(w.K.One, w.N, x.lexer.y).z; }");
+    let d = dump(&ast);
+    assert!(d.starts_with("(use lexer)\n(use ../text/words as w)\n(pub struct A (x lexer.Token))\n(pub enum B C)\n(pub error D E)\n(pub const F w.G)\n"), "{d}");
+    assert!(d.contains("(call lexer.lex (. w.K One) w.N (. (. x lexer) y))"), "{d}");
+    let r = errs("fn f() { }\nuse lexer;\nfn g() { lexer.lex(1); }");
+    assert_eq!(r.iter().map(|r| (r.code, r.fix.as_deref())).collect::<Vec<_>>(), [("C014", Some("move `use lexer;` to the top of the file"))]);
+    // A name of another file is no new name.
+    for (wrong, fix) in [("fn f() { let lexer.x = 1; }", "write only `x`"), ("fn lexer.f() { }", "write only `f`"), ("fn f() { let a = A { lexer.x: 1 }; }", "write only `x`")] {
+        assert_eq!(messages(&format!("use lexer;\n{wrong}"))[0].1.as_deref(), Some(fix), "{wrong}");
+    }
+    // The words are free names in other places.
+    ok("fn f(use: Int, import: Int, from: Int) -> Int { let mod = use + from; return mod; }");
+}
+
+/// One wrong line hides no report of the others, and its file is known below.
+#[test]
+fn a_wrong_use_line_is_one_mistake() {
+    let r = errs("import lexer\nmod words;\nuse parser;\nfn f() { let a = lexer.lex(words.split(1), parser.parse(2)); }\nfn g() { let = 1; }\n");
+    assert_eq!(r.iter().map(|r| (r.code, r.at.start)).collect::<Vec<_>>(), [("C001", 0), ("C001", 13), ("C001", 112)], "{r:#?}");
 }
 
 /// Each place takes another form of a name. The third text is the program with the
@@ -1160,8 +1183,10 @@ fn local_with_type_annotation_is_c001() {
 }
 
 #[test]
-fn pub_applies_to_fn_only() {
-    assert_c001("pub struct S { a: Int }");
+fn pub_stands_before_a_declaration() {
+    for text in ["pub use a;", "pub { }", "pub pub fn f() { }", "fn f() { pub let a = 1; }"] {
+        assert_c001(text);
+    }
 }
 
 #[test]

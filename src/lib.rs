@@ -5,7 +5,9 @@ pub mod lexer;
 pub mod report;
 
 pub mod ast;
+pub mod files;
 pub mod parser;
+mod uses;
 
 mod advice;
 mod builtins;

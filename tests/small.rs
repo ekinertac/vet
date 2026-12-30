@@ -671,13 +671,18 @@ fn a_constant_cannot_change() {
 fn constants_of_other_languages_have_a_fix() {
     let rest = "fn f() -> Int {\n  return LIMIT;\n}\n";
     for wrong in [
-        "const LIMIT: Int", "static LIMIT: Int", "const int LIMIT", "static const int LIMIT", "public static final int LIMIT", "final int LIMIT", "let LIMIT", "var LIMIT", "let limit", "pub const LIMIT", "pub const limit: usize", "static LIMIT",
+        "const LIMIT: Int", "static LIMIT: Int", "const int LIMIT", "static const int LIMIT", "final int LIMIT", "let LIMIT", "var LIMIT", "let limit", "static LIMIT",
         "constexpr int limit", "const limit: Int",
         // Go has the type behind the name.
         "const Limit int", "const LIMIT int64", "var limit int", "const Limit uint8",
     ] {
         fixed(&format!("{wrong} = 1;\n{rest}"), "const LIMIT");
     }
+    // The other files still see it.
+    for wrong in ["pub const LIMIT: Int", "pub const limit: usize", "public static final int LIMIT", "export const LIMIT: Int", "export let limit"] {
+        fixed(&format!("{wrong} = 1;\n{rest}"), "pub const LIMIT");
+    }
+    assert_eq!(reports(&format!("pub const LIMIT = 1;\n{rest}")), []);
     fixed("const Name string = \"x\";\nfn f(read t: Text) -> Bool {\n  return t == NAME;\n}\n", "const NAME");
     fixed(&format!("const int = 1;\n{}", rest.replace("LIMIT", "INT")), "INT");
     let (code, at, message, _) = wrong("const SIZES: [Int; 2] = [1, 2];\n");

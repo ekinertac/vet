@@ -1102,6 +1102,23 @@ fn format_checked_returns_text_or_the_syntax_errors() {
     assert!(err.contains("C001"), "{err}");
 }
 
+// ---------------------------------------------------------------- several files
+
+/// Each place where a name of another file can stand.
+const WITH_FILES: &str = "use a; pub struct S<T> { x: a.Pair<a.T, T>, y: [Int; a.N] } pub const N = a.M + 1; pub enum K { A { x: a.T } } pub error E { B } pub fn f<T>(x: a.T, edit y: [a.T]) -> List<a.T> where T: Equal errors a.E, E requires a.ok(x) && x.n < a.MAX example f(a.T { n: 1 }) fails a.E.Bad { let k = a.make(edit y, a.K.One)? + a.MAX; let p = a.Option2<Int>.None; let q = a.K.Two { x: [0; a.N] }; match k { a.K.One | a.MAX => { } a.K.Two { x } => { fail a.E.Bad; } _ => { } } return list<a.T> []; }";
+
+#[test]
+fn names_of_other_files_have_one_layout() {
+    assert_fmt(
+        "// about\nuse   lexer ;\n\n\nuse text/words as w;// why\nuse ../common/ids;\npub struct A{x:lexer . Token}\nstruct B { x: w.W }\npub const N=lexer.MAX;\npub error E { X } pub enum K { Y }\nfn f(){}",
+        "// about\nuse lexer;\n\nuse text/words as w; // why\nuse ../common/ids;\n\npub struct A {\n  x: lexer.Token,\n}\n\nstruct B {\n  x: w.W,\n}\n\npub const N = lexer.MAX;\n\npub error E {\n  X,\n}\n\npub enum K {\n  Y,\n}\n\nfn f() {}\n",
+    );
+    let once = fmt_checked(WITH_FILES);
+    for part in ["use a;\n", "pub struct S<T> {\n  x: a.Pair<a.T, T>,\n  y: [Int; a.N],\n", "pub const N = a.M + 1;", "  errors a.E, E\n", "  example f(a.T { n: 1 }) fails a.E.Bad\n", "a.Option2<Int>.None", "    a.K.One | a.MAX => {}\n"] {
+        assert!(once.contains(part), "{part}\n{once}");
+    }
+}
+
 // ---------------------------------------------------------------- comment sweep
 
 /// A comment after every single token, one position per run: no position may
@@ -1116,10 +1133,13 @@ fn a_comment_after_any_token_is_kept() {
         NEW_FORMS,
         "fn f() { let x = g(edit xs, list<Int> [match a { 1 => take b, _ => 'c', }, 2], xs[g() catch { E.A => 1, }..2]); }",
         "fn f() { for i in 0..3 { if !(i < 2) && true { break; } else if i == 1 { continue; } } while false { } match 1 { -5 => { } true => { } E.A { x, y } => { } _ => { } } }",
+        WITH_FILES,
     ];
     for text in programs {
         let tokens = lex(&Source::new("t.vet", text)).tokens;
-        for (n, t) in tokens.iter().enumerate() {
+        // A `use` line has no comment inside.
+        let uses_end = if text.starts_with("use ") { text.find(';').expect("the end of the line") } else { 0 };
+        for (n, t) in tokens.iter().enumerate().filter(|(_, t)| t.span.end as usize > uses_end) {
             let at = t.span.end as usize;
             let mut with = String::new();
             with.push_str(&text[..at]);

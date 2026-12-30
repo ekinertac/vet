@@ -6,8 +6,10 @@
 // Depends on: `report.rs` for the C001 error it returns.
 //
 // Constraints:
-// - Spans are byte offsets into `Source::text`, as u32. Files over 4 GiB are
+// - Spans are byte offsets into `Source::text`, as u32. Programs over 4 GiB are
 //   not supported.
+// - A `Source` can hold all files of a program one after the other (`add`, called by
+//   `files.rs`). Then only it knows which file and which line a place belongs to.
 // - An integer token holds a u64, not an i64. The literal 9223372036854775808
 //   must lex, so a later stage can accept the lowest Int as a negated literal.
 //   Whether a number fits an Int is not the lexer's decision.
@@ -40,6 +42,18 @@ pub struct Source {
     /// Where each line starts. The C output asks for the line of every operation, so
     /// counting from the start each time took 6 s for 100,000 lines.
     line_starts: Vec<u32>,
+    /// The files, if `text` holds the text of several ones. See `files.rs`.
+    parts: Vec<Part>,
+}
+
+/// One file in the text of a program.
+#[derive(Clone, Debug)]
+struct Part {
+    name: String,
+    /// Where it begins in the text.
+    start: u32,
+    /// The index of its first line in `Source::line_starts`.
+    line: u32,
 }
 
 /// A piece of source that starts and ends with whole tokens, on one line and without
@@ -91,7 +105,35 @@ impl Source {
                 line_starts.push(i as u32 + 1);
             }
         }
-        Source { name: name.to_string(), text, line_starts }
+        Source { name: name.to_string(), text, line_starts, parts: Vec::new() }
+    }
+
+    /// For `add`. `name` is the start file, for an error without a place.
+    pub fn empty(name: &str) -> Source {
+        Source { name: name.to_string(), text: String::new(), line_starts: Vec::new(), parts: Vec::new() }
+    }
+
+    /// Puts another file behind the ones before, and returns where it begins. A line end is
+    /// between two files, so no line belongs to both.
+    pub fn add(&mut self, file: &Source) -> u32 {
+        let start = self.text.len() as u32;
+        self.parts.push(Part { name: file.name.clone(), start, line: self.line_starts.len() as u32 });
+        self.text.push_str(&file.text);
+        self.text.push('\n');
+        for line in &file.line_starts {
+            self.line_starts.push(start + line);
+        }
+        start
+    }
+
+    fn part_at(&self, offset: u32) -> Option<&Part> {
+        let after = self.parts.partition_point(|p| p.start <= offset);
+        self.parts.get(after.checked_sub(1)?)
+    }
+
+    /// The path of the file with this place.
+    pub fn name_at(&self, offset: u32) -> &str {
+        self.part_at(offset).map_or(&self.name, |p| &p.name)
     }
 
     /// A file that is not UTF-8 is a syntax error (C001), not a crash.
@@ -102,8 +144,8 @@ impl Source {
         }
     }
 
-    /// 1-based line and column of a byte offset. The column counts characters,
-    /// so a reader sees the same number as in an editor.
+    /// 1-based line and column of a byte offset, in the file of this place. The column counts
+    /// characters, so a reader sees the same number as in an editor.
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
         let mut end = (offset as usize).min(self.text.len());
         // An offset inside a multi-byte character counts as that character.
@@ -117,13 +159,25 @@ impl Source {
             Err(next) => next - 1,
         };
         let start = self.line_starts[line] as usize;
-        (line as u32 + 1, self.text[start..end].chars().count() as u32 + 1)
+        let first = self.part_at(offset).map_or(0, |p| p.line);
+        (line as u32 - first + 1, self.text[start..end].chars().count() as u32 + 1)
     }
 
-    /// Text of a 1-based line, without the line ending. Empty when past the end.
+    /// Text of a 1-based line of a source with one file, without the line ending. Empty when
+    /// past the end.
     pub fn line_text(&self, line: u32) -> &str {
         let Some(start) = self.line_starts.get(line.saturating_sub(1) as usize) else { return "" };
-        let l = self.text[*start as usize..].split('\n').next().unwrap_or("");
+        self.line_from(*start)
+    }
+
+    /// Text of the line with this place, without the line ending.
+    pub fn line_at(&self, offset: u32) -> &str {
+        let after = self.line_starts.partition_point(|start| *start <= offset);
+        after.checked_sub(1).map_or("", |line| self.line_from(self.line_starts[line]))
+    }
+
+    fn line_from(&self, start: u32) -> &str {
+        let l = self.text[start as usize..].split('\n').next().unwrap_or("");
         l.strip_suffix('\r').unwrap_or(l)
     }
 }
@@ -181,6 +235,10 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "list" => List,
         _ => return None,
     })
+}
+
+pub(crate) fn is_keyword(word: &str) -> bool {
+    keyword(word).is_some()
 }
 
 fn c001(message: String, start: usize, end: usize) -> Report {

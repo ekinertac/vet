@@ -30,7 +30,13 @@
 // - Clauses of a function keep the order they were written in, so a stage can
 //   report or print them as written. The parser already reports a wrong order
 //   (C014).
+// - A name of another file is one name with a dot in it, `lexer.Token`, in each place where
+//   a name can stand. The parser knows the names of the files from the `use` lines, so
+//   `lexer.Kind.Word` is a `Field` whose base is the name `lexer.Kind`.
+// - A tree can hold all files of a program one after the other. `files.rs` makes it.
+//   `comments` and `line_starts` are for the formatter, so only `parse` fills them.
 
+use crate::files::File;
 use crate::lexer::{Comment, Span};
 
 pub type ExprId = u32;
@@ -52,6 +58,8 @@ pub struct Ast {
     /// The whole source text. The type checker hands it to `Program::text`, so a
     /// runtime bug can name its operands as they were written.
     pub text: String,
+    /// In the order of `items` and `text`. One entry for a program with one file.
+    pub files: Vec<File>,
 }
 
 impl Ast {
@@ -77,6 +85,7 @@ pub enum Item {
     Error(EnumDecl),
     Fn(FnDecl),
     Const(ConstDecl),
+    Use(UseDecl),
 }
 
 impl Item {
@@ -92,6 +101,7 @@ impl Item {
     /// From its first word to its last `}` or `;`.
     pub fn span(&self) -> Span {
         match self {
+            Item::Use(u) => u.span,
             Item::Const(c) => c.span,
             Item::Struct(s) => s.span,
             Item::Enum(e) | Item::Error(e) => e.span,
@@ -100,9 +110,19 @@ impl Item {
     }
 }
 
+/// `use text/words as w;`, before all other items of its file. `File::uses` has the same lines
+/// with the files that they name.
+#[derive(Clone, Debug)]
+pub struct UseDecl {
+    pub path: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
 /// `const LIMIT = 100;`. The value can be any expression here: `consts.rs` calculates it.
 #[derive(Clone, Debug)]
 pub struct ConstDecl {
+    pub is_pub: bool,
     pub name: Ident,
     pub value: ExprId,
     pub span: Span,
@@ -127,6 +147,7 @@ impl std::fmt::Display for ArrayLen {
 
 #[derive(Clone, Debug)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: Ident,
     /// The `A` and `B` of `struct Pair<A, B>`. Empty without `<..>`: the parser refuses
     /// `struct Pair<>`.
@@ -144,6 +165,7 @@ pub struct FieldDecl {
 
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: Ident,
     /// As in `StructDecl`. Always empty for an `error`.
     pub type_params: Vec<Ident>,

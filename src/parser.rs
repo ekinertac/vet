@@ -10,7 +10,14 @@
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
 //   the first two tokens of a parameter, of an argument (`edit`) or of a value (`take`).
-//   `where` is a name too, and starts a clause only where a clause can start. `prints` and
+//   `use`, `as` and the words of other languages for it are names too: `uses.rs` reads a line
+//   that begins with one of them from the text.
+// - A name of another file is one token, `lexer.lex` (`joined`), so each place that takes a
+//   name takes it too. Only `own_part` and `types.rs` look at the two parts. A new name and a
+//   field have no file before them (`NamePlace::Plain`).
+// - One tree has the items of all files. `parse_file` adds a file behind those before it, and
+//   the places in it are places in the text of the whole program.
+// - `where` is a name too, and starts a clause only where a clause can start. `prints` and
 //   `prints_error` are words only behind the expression of an `example`.
 // - `Name <` starts types only if the matching `>` stands before a `.` or a `{`, which can
 //   follow no comparison. Before a `(` it is C001 if the names between can only be types. Everything else is a
@@ -54,11 +61,13 @@
 use std::cell::Cell;
 
 use crate::ast::*;
+use crate::files::{alone, Near};
 use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
-use crate::lexer::{lex, one_line, Source, Span, Token, TokenKind as T};
+use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 use crate::types::foreign_type;
+use crate::uses::{right_line, wrong_line, wrong_pub, Wrong};
 
 const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
@@ -272,13 +281,19 @@ fn is_built_in_type(name: &str) -> bool {
     matches!(name, "Int" | "Float" | "Bool" | "Text" | "List" | "Option")
 }
 
+/// The name without its file: `Token` for `lexer.Token`.
+pub(crate) fn own_part(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(_, own)| own)
+}
+
 fn is_upper(name: &str) -> bool {
-    name.starts_with(char::is_uppercase)
+    own_part(name).starts_with(char::is_uppercase)
 }
 
 /// Capital letters, digits and `_`. No variable or function of a careful writer looks so, and
 /// `types.rs` refuses the same name for two things.
 fn is_const_name(name: &str) -> bool {
+    let name = own_part(name);
     is_upper(name) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
@@ -387,28 +402,85 @@ struct Parser<'a> {
     /// The token where a type `[T]` can start: right behind the name of an `edit` parameter.
     run_at: Option<usize>,
     ast: Ast,
-    /// Height of each expression, parallel to `ast.exprs`.
+    /// The first expression of this file. The ones before it are of other files.
+    first_expr: u32,
+    /// Height of each expression of this file.
     heights: Vec<u32>,
     reports: Vec<Report>,
     /// A decision needed a token after the last one.
     looked_past_end: Cell<bool>,
+    /// The names of the used files. A token such as `lexer.lex` begins with one of them.
+    prefixes: &'a [String],
+    /// Only `use` lines stand before this place.
+    is_header: bool,
+    near: Near,
 }
 
+/// One text without the files that it uses.
 pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
-    let lexed = lex(src);
-    let end = src.text.len() as u32;
+    let mut ast = Ast { text: src.text.clone(), files: vec![alone(src)], ..Ast::default() };
+    let (comments, reports) = add_file(&mut ast, src);
+    if !reports.is_empty() {
+        return Err(reports);
+    }
+    ast.comments = comments;
+    ast.line_starts = std::iter::once(0)
+        .chain(src.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1))
+        .collect();
+    Ok(ast)
+}
+
+/// Puts the items of the last file in `ast.files` behind those of the files before it.
+/// `ast.text` has the text of all files, and `src` only that of this one.
+pub(crate) fn parse_file(ast: &mut Ast, src: &Source) -> Vec<Report> {
+    add_file(ast, src).1
+}
+
+fn add_file(ast: &mut Ast, src: &Source) -> (Vec<Comment>, Vec<Report>) {
+    let mut lexed = lex(src);
+    let file = ast.files.last().expect("the caller added this file");
+    let (start, near) = (file.start, file.near.clone());
+    let prefixes: Vec<String> = file.uses.iter().map(|u| u.prefix.clone()).collect();
+    if start > 0 {
+        let error = lexed.error.iter_mut().map(|e| &mut e.at);
+        for span in lexed.tokens.iter_mut().map(|t| &mut t.span).chain(error) {
+            *span = Span { start: span.start + start, end: span.end + start };
+        }
+    }
+    let end = start + src.text.len() as u32;
+    let tokens = joined(lexed.tokens, &prefixes);
+    let mut reports = items(ast, &tokens, &prefixes, end, lexed.error.as_ref(), &near);
+    if !reports.is_empty() {
+        // A wrong or late `use` line also names a file. Without this, each `lexer.lex(x)` in
+        // the file would be one more mistake.
+        let more = named_files(&tokens, &ast.text[..end as usize], &near);
+        if more.iter().any(|name| !prefixes.contains(name)) {
+            let all = [prefixes, more].concat();
+            let tokens = joined(tokens, &all);
+            reports = items(ast, &tokens, &all, end, lexed.error.as_ref(), &near);
+        }
+    }
+    (lexed.comments, reports)
+}
+
+/// The items behind each other, and the reports. After a report the tree is not complete.
+fn items(ast: &mut Ast, tokens: &[Token], prefixes: &[String], end: u32, error: Option<&Report>, near: &Near) -> Vec<Report> {
     let mut p = Parser {
-        toks: &lexed.tokens,
+        toks: tokens,
         pos: 0,
         eof: Span { start: end, end },
         depth: 0,
         no_struct: false,
         in_example: false,
         run_at: None,
-        ast: Ast { text: src.text.clone(), ..Ast::default() },
+        first_expr: ast.exprs.len() as u32,
+        ast: std::mem::take(ast),
         heights: Vec::new(),
         reports: Vec::new(),
         looked_past_end: Cell::new(false),
+        prefixes,
+        is_header: true,
+        near: near.clone(),
     };
     while p.pos < p.toks.len() {
         let start = p.pos;
@@ -416,8 +488,9 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
             Ok(item) => p.ast.items.push(item),
             // The tokens end at a bad character, not at the end of the program. An
             // error that depends on that end would be false.
-            Err(_) if lexed.error.is_some() && p.looked_past_end.get() => break,
+            Err(_) if error.is_some() && p.looked_past_end.get() => break,
             Err(r) => {
+                let r = p.missing_use(r.at).unwrap_or(r);
                 p.reports.push(*r);
                 p.recover(start);
             }
@@ -425,17 +498,53 @@ pub fn parse(src: &Source) -> Result<Ast, Vec<Report>> {
     }
     // A report about more text around the bad character has a fix for both.
     let is_inside = |outer: Span, inner: Span| outer.start <= inner.start && inner.end <= outer.end;
-    let bad = lexed.error.filter(|e| !p.reports.iter().any(|r| is_inside(r.at, e.at)));
-    p.reports.extend(bad);
-    if p.reports.is_empty() {
-        p.ast.comments = lexed.comments;
-        p.ast.line_starts = std::iter::once(0)
-            .chain(src.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1))
-            .collect();
-        Ok(p.ast)
-    } else {
-        Err(p.reports)
+    let bad = error.filter(|e| !p.reports.iter().any(|r| is_inside(r.at, e.at)));
+    p.reports.extend(bad.cloned());
+    *ast = p.ast;
+    p.reports
+}
+
+/// The tokens with one name for each `lexer.lex`. Then a name of another file can stand where
+/// any name can, and only the type checker looks inside. The span can hold spaces and a comment.
+fn joined(tokens: Vec<Token>, prefixes: &[String]) -> Vec<Token> {
+    if prefixes.is_empty() {
+        return tokens;
     }
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut n = 0;
+    while n < tokens.len() {
+        if let [Token { kind: T::Ident(file), span: a }, Token { kind: T::Dot, .. }, Token { kind: T::Ident(name), span: b }, ..] = &tokens[n..] {
+            let is_field = out.last().is_some_and(|t| t.kind == T::Dot);
+            if !is_field && prefixes.contains(file) {
+                out.push(Token { kind: T::Ident(format!("{file}.{name}")), span: Span { start: a.start, end: b.end } });
+                n += 3;
+                continue;
+            }
+        }
+        out.push(tokens[n].clone());
+        n += 1;
+    }
+    out
+}
+
+/// The words that begin a `use` line, also in other languages.
+const USE_WORDS: [&str; 5] = ["use", "mod", "import", "from", "package"];
+
+/// The names that the wrong lines give to files.
+fn named_files(tokens: &[Token], text: &str, near: &Near) -> Vec<String> {
+    let mut out = vec![];
+    for t in tokens {
+        let start = t.span.start as usize;
+        let is_line = matches!(&t.kind, T::Ident(word) if USE_WORDS.contains(&word.as_str())) && (start == 0 || text[..start].ends_with(['\n', ' ']));
+        if !is_line {
+            continue;
+        }
+        match right_line(text, start) {
+            Some(line) => out.push(line.prefix().to_string()),
+            None => out.extend(wrong_line(text, start, near).into_iter().flat_map(|w| w.prefixes)),
+        }
+    }
+    out
 }
 
 impl<'a> Parser<'a> {
@@ -518,6 +627,9 @@ impl<'a> Parser<'a> {
         if let Some(T::Ident(n)) = self.peek() {
             let name = n.clone();
             let span = self.here();
+            if let (NamePlace::Plain, Some((_, own))) = (place, name.rsplit_once('.')) {
+                return Err(c001(format!("a new name and a field have no file before them, found `{name}`"), span, Some(format!("write only `{own}`"))));
+            }
             self.pos += 1;
             self.no_double_colon(place)?;
             Ok(Ident { name, span })
@@ -608,6 +720,20 @@ impl<'a> Parser<'a> {
             self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
         let has_variants = |name: &str| is_declared(name, |k| matches!(k, T::Enum | T::Error));
+        // `crate::lexer::lex` and `lexer::lex`.
+        let path = match &names[..] {
+            ["crate" | "self" | "super", rest @ ..] => rest,
+            all => all,
+        };
+        if let ([file, _, ..], false) = (path, matches!(place, NamePlace::Plain | NamePlace::Effects)) {
+            // All variants of an error stand in the clause together.
+            let path = if matches!(place, NamePlace::Errors) { &path[..2] } else { path };
+            let is_used = self.prefixes.iter().any(|p| p == file);
+            if is_used || !is_upper(file) && self.near.has(file) {
+                let more = if is_used { String::new() } else { format!(", and add `use {file};` at the top of the file") };
+                return Err(c001("Vet has no `::`".to_string(), at, Some(format!("write `{}`{more}", path.join(".")))));
+            }
+        }
         let fix = match (place, &names[..]) {
             (NamePlace::Type, [name]) if is_upper(name) => format!("write `{name}`"),
             (NamePlace::Type, [.., module, name]) if !is_upper(module) && is_upper(name) => format!("write `{name}`"),
@@ -806,7 +932,7 @@ impl<'a> Parser<'a> {
     fn array_len(&mut self) -> R<ArrayLen> {
         let at = self.here();
         let len = match self.peek() {
-            Some(T::Ident(n)) if is_const_name(n) => ArrayLen::Const(self.ident()?),
+            Some(T::Ident(n)) if is_const_name(n) => ArrayLen::Const(self.ident_at(NamePlace::Value)?),
             _ => match self.int_literal()? {
                 0 => return Err(c001("an array needs at least one element".to_string(), at, None)),
                 n => ArrayLen::Number(n),
@@ -827,9 +953,77 @@ impl<'a> Parser<'a> {
         self.no_struct = false;
         self.in_example = false;
         self.pos = self.pos.max(item_start + 1);
-        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) && !self.is_const_line() {
+        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) && !self.is_const_line() && !self.is_use_line() {
             self.pos += 1;
         }
+    }
+
+    /// Whether a `use` or a word for it stands at the start of a line, as none in a body does.
+    fn is_use_line(&self) -> bool {
+        let start = self.start() as usize;
+        USE_WORDS.iter().any(|w| self.at_word(w)) && (start == 0 || self.ast.text.as_bytes()[start - 1] == b'\n') && !matches!(self.peek_at(1), Some(T::Eq | T::Dot))
+    }
+
+    /// The report for a name of a file that this one does not use, close to a mistake at `at`:
+    /// `lexer.lex(x)` and `lexer.Token` are no Vet without the `use` line.
+    fn missing_use(&self, at: Span) -> Option<Box<Report>> {
+        let end = self.toks.partition_point(|t| t.span.start <= at.start);
+        for n in end.saturating_sub(4)..end {
+            let Some([Token { kind: T::Ident(file), span }, Token { kind: T::Dot, .. }, Token { kind: T::Ident(_), .. }]) = self.toks.get(n..n + 3) else { continue };
+            let is_field = n > 0 && self.toks[n - 1].kind == T::Dot;
+            // The parser knows no variables, but each one is new somewhere.
+            let is_new = |t: &[Token]| match t {
+                [Token { kind: T::Let | T::Var | T::For, .. }, Token { kind: T::Ident(name), .. }] | [Token { kind: T::Ident(name), .. }, Token { kind: T::Colon, .. }] => name == file,
+                [Token { kind: T::LBrace | T::Comma, .. }, Token { kind: T::Ident(name), .. }] => name == file,
+                _ => false,
+            };
+            if !is_field && !self.toks.windows(2).any(is_new) && self.near.has(file) {
+                return Some(report("C002", format!("unknown name `{file}`"), *span, Some(format!("add `use {file};` at the top of the file"))));
+            }
+        }
+        None
+    }
+
+    /// Goes behind this place in the text.
+    fn skip_to(&mut self, end: usize) {
+        while self.toks.get(self.pos).is_some_and(|t| (t.span.start as usize) < end) {
+            self.pos += 1;
+        }
+    }
+
+    fn wrong(&mut self, start: u32, wrong: Wrong) -> Box<Report> {
+        self.skip_to(wrong.end);
+        c001(wrong.message, Span { start, end: wrong.end as u32 }, Some(wrong.fix))
+    }
+
+    /// `use lexer;`, or the report for the same in another form. `None` if the item is
+    /// something else.
+    fn use_line(&mut self) -> R<Option<UseDecl>> {
+        let start = self.start();
+        let at = start as usize;
+        let word = match (self.peek(), self.toks.get(self.pos + 1).map(|t| &t.kind)) {
+            (Some(T::Ident(w)), _) | (Some(T::Pub), Some(T::Ident(w))) => w.as_str(),
+            (Some(T::Let), _) => "let",
+            (Some(T::Var), _) => "var",
+            _ => return Ok(None),
+        };
+        let is_require = |line: &str| line.lines().next().is_some_and(|l| l.contains("require("));
+        if !(USE_WORDS.contains(&word) || matches!(word, "const" | "let" | "var") && is_require(&self.ast.text[at..])) {
+            return Ok(None);
+        }
+        let Some(line) = right_line(&self.ast.text, at) else {
+            return match wrong_line(&self.ast.text[..self.eof.end as usize], at, &self.near) {
+                Some(wrong) => Err(self.wrong(start, wrong)),
+                None => Ok(None),
+            };
+        };
+        self.skip_to(line.end);
+        let span = self.span_from(start);
+        if !self.is_header {
+            let fix = format!("move `{}` to the top of the file", self.text(span));
+            self.reports.push(*report("C014", "a `use` line stands before everything else".to_string(), span, Some(fix)));
+        }
+        Ok(Some(UseDecl { path: line.path, alias: line.alias, span }))
     }
 
     /// Whether a `const` stands at the start of a line, as none in a body does.
@@ -855,7 +1049,7 @@ impl<'a> Parser<'a> {
     }
 
     fn mk(&mut self, kind: ExprKind, span: Span, kids: &[ExprId]) -> R<ExprId> {
-        let h = 1 + kids.iter().map(|k| self.heights[*k as usize]).max().unwrap_or(0);
+        let h = 1 + kids.iter().map(|k| self.heights[(*k - self.first_expr) as usize]).max().unwrap_or(0);
         if h > MAX_DEPTH {
             return Err(c001(
                 // Recursion is guarded by `nested`, so a tree this high is a
@@ -902,8 +1096,10 @@ impl<'a> Parser<'a> {
     /// `const NAME = value;`. `None` if no constant of any language starts here.
     fn const_decl(&mut self) -> R<Option<ConstDecl>> {
         let start = self.start();
-        if self.at_word("const") && self.is_name(1) && self.peek_at(2) == Some(&T::Eq) {
-            self.pos += 1;
+        let is_pub = self.at(&T::Pub);
+        let word = usize::from(is_pub);
+        if matches!(self.peek_at(word), Some(T::Ident(w)) if w == "const") && self.is_name(word + 1) && self.peek_at(word + 2) == Some(&T::Eq) {
+            self.pos += word + 1;
             let name = self.ident()?;
             if !is_const_name(&name.name) {
                 let fix = format!("write `{}`, also where it is used", right_const_name(&name.name));
@@ -913,7 +1109,7 @@ impl<'a> Parser<'a> {
             self.expect(&T::Eq)?;
             let value = self.expr()?;
             self.expect(&T::Semi)?;
-            return Ok(Some(ConstDecl { name, value, span: self.span_from(start) }));
+            return Ok(Some(ConstDecl { is_pub, name, value, span: self.span_from(start) }));
         }
         // `pub const x: T =`, `static final int X =` and `let X =`: words, a name and maybe a type.
         let is_word = |t: &Token| matches!(t.kind, T::Ident(_) | T::Let | T::Var | T::Pub);
@@ -935,10 +1131,9 @@ impl<'a> Parser<'a> {
         if !["const", "static", "final", "constexpr", "let", "var"].iter().any(|w| words.contains(w)) {
             return Ok(None);
         }
-        let message = if words == ["const"] {
+        let is_pub = ["pub", "public", "export"].iter().any(|w| words.contains(w));
+        let message = if words == ["const"] || words == ["pub", "const"] {
             "a constant has no type, because its value shows it"
-        } else if words == ["pub", "const"] {
-            "a constant has no `pub`"
         } else {
             "a value at the top level is a constant, as `const NAME = value;`"
         };
@@ -954,14 +1149,27 @@ impl<'a> Parser<'a> {
                 return Err(c001(CONST_VALUES.to_string(), at, Some(NO_CONST.to_string())));
             }
         }
-        Err(c001(message.to_string(), at, Some(format!("write `const {}`", right_const_name(name)))))
+        let word = if is_pub { "pub " } else { "" };
+        Err(c001(message.to_string(), at, Some(format!("write `{word}const {}`", right_const_name(name)))))
     }
 
     fn item(&mut self) -> R<Item> {
+        if let Some(u) = self.use_line()? {
+            return Ok(Item::Use(u));
+        }
+        self.is_header = false;
         let start = self.start();
         if let Some(c) = self.const_decl()? {
             return Ok(Item::Const(c));
         }
+        let is_pub = self.at(&T::Pub);
+        let kind = self.peek_at(usize::from(is_pub));
+        if !matches!(kind, Some(T::Fn | T::Struct | T::Enum | T::Error)) {
+            if let Some(wrong) = wrong_pub(&self.ast.text[..self.eof.end as usize], start as usize) {
+                return Err(self.wrong(start, wrong));
+            }
+        }
+        self.pos += usize::from(is_pub);
         match self.peek() {
             Some(T::Struct) => {
                 self.pos += 1;
@@ -972,7 +1180,7 @@ impl<'a> Parser<'a> {
                 if fields.is_empty() {
                     return Err(c001("a struct needs at least one field".to_string(), self.span_from(start), None));
                 }
-                Ok(Item::Struct(StructDecl { name, type_params, fields, span: self.span_from(start) }))
+                Ok(Item::Struct(StructDecl { is_pub, name, type_params, fields, span: self.span_from(start) }))
             }
             Some(T::Enum) | Some(T::Error) => {
                 let is_error = self.at(&T::Error);
@@ -990,19 +1198,17 @@ impl<'a> Parser<'a> {
                     let what = if is_error { "error" } else { "enum" };
                     return Err(c001(format!("an {what} needs at least one variant"), self.span_from(start), None));
                 }
-                let decl = EnumDecl { name, type_params, variants, span: self.span_from(start) };
+                let decl = EnumDecl { is_pub, name, type_params, variants, span: self.span_from(start) };
                 Ok(if is_error { Item::Error(decl) } else { Item::Enum(decl) })
             }
-            Some(T::Fn) | Some(T::Pub) => self.fn_decl().map(Item::Fn),
+            Some(T::Fn) => self.fn_decl(is_pub, start).map(Item::Fn),
+            _ if is_pub => Err(self.expected("`fn`, `struct`, `enum`, `error` or `const` after `pub`")),
             _ => {
                 if self.at_word("const") && self.is_name(1) {
                     self.pos += 2;
                     return Err(self.expected("`=`"));
                 }
                 let mut r = self.expected("`fn`, `struct`, `enum`, `error` or `const`");
-                if self.at_word("use") || self.at_word("import") {
-                    r.fix = Some("remove this line: Vet has no modules".to_string());
-                }
                 if self.at_word("impl") {
                     r.fix = Some("Vet has no `impl`: write each function at the top level, with the value as a parameter".to_string());
                 }
@@ -1237,9 +1443,8 @@ impl<'a> Parser<'a> {
         Ok(VariantDecl { name, fields, span: self.span_from(start) })
     }
 
-    fn fn_decl(&mut self) -> R<FnDecl> {
-        let start = self.start();
-        let is_pub = self.eat(&T::Pub);
+    /// At the `fn`. `start` is the place of its `pub`, if it has one.
+    fn fn_decl(&mut self, is_pub: bool, start: u32) -> R<FnDecl> {
         self.expect(&T::Fn)?;
         let name = self.ident()?;
         let type_params = self.type_params(true)?;
@@ -3471,6 +3676,10 @@ fn stmt_str(ast: &Ast, id: StmtId) -> String {
     }
 }
 
+fn pub_str(is_pub: bool) -> &'static str {
+    if is_pub { "pub " } else { "" }
+}
+
 fn enum_str(ast: &Ast, keyword: &str, d: &EnumDecl) -> String {
     let variants: String = d
         .variants
@@ -3483,7 +3692,7 @@ fn enum_str(ast: &Ast, keyword: &str, d: &EnumDecl) -> String {
             }
         })
         .collect();
-    format!("({keyword} {}{}{variants})\n", d.name.name, type_params_str(&d.type_params))
+    format!("({}{keyword} {}{}{variants})\n", pub_str(d.is_pub), d.name.name, type_params_str(&d.type_params))
 }
 
 /// `<A, B>`, or nothing.
@@ -3499,15 +3708,16 @@ pub fn dump(ast: &Ast) -> String {
         match item {
             Item::Struct(s) => {
                 let fields: String = s.fields.iter().map(|f| format!(" {}", field_str(ast, f))).collect();
-                out.push_str(&format!("(struct {}{}{fields})\n", s.name.name, type_params_str(&s.type_params)));
+                out.push_str(&format!("({}struct {}{}{fields})\n", pub_str(s.is_pub), s.name.name, type_params_str(&s.type_params)));
             }
-            Item::Const(c) => out.push_str(&format!("(const {} {})\n", c.name.name, expr_str(ast, c.value))),
+            Item::Const(c) => out.push_str(&format!("({}const {} {})\n", pub_str(c.is_pub), c.name.name, expr_str(ast, c.value))),
+            Item::Use(u) => out.push_str(&format!("(use {}{})\n", u.path, u.alias.as_ref().map_or(String::new(), |a| format!(" as {a}")))),
             Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
             Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),
             Item::Fn(f) => {
                 let params = f.params.iter().map(|p| param_str(ast, p)).collect::<Vec<_>>().join(" ");
                 let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", ty_str(ast, t)));
-                out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name.clone() + &type_params_str(&f.type_params)));
+                out.push_str(&format!("(fn {}{} ({params}){ret}\n", pub_str(f.is_pub), f.name.name.clone() + &type_params_str(&f.type_params)));
                 for c in &f.clauses {
                     let line = match c {
                         Clause::Where { bounds, .. } => {
