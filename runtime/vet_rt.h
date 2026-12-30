@@ -81,14 +81,15 @@ static bool vet_write(int fd, const char *text, size_t size) {
 static int vet_exit_code;
 
 // Without a reader there is nothing left to do, so the program ends quietly, as if
-// it had finished. Any other failure, such as a full disk, loses data. After the end of
+// it had finished. Any other failure, such as a full disk or a closed output, loses data that
+// somebody can still want. After the end of
 // `main` its exit code counts, so a short output ends in the same way with and without a
 // reader.
 static __attribute__((cold, noinline)) void vet_flush(void) {
   size_t used = vet_out_used;
   vet_out_used = 0;
   if (vet_write(1, vet_out, used)) return;
-  if (errno == EPIPE || errno == EBADF) _exit(vet_exit_code);
+  if (errno == EPIPE) _exit(vet_exit_code);
   const char *why = strerror(errno);
   vet_write(2, "vet: cannot write the output: ", 30);
   vet_write(2, why, strlen(why));

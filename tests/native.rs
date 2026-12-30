@@ -482,6 +482,17 @@ fn a_matched_text_is_freed_once() {
     assert_eq!(frees(1), frees(50));
 }
 
+/// The memory ends with the cut character, so the address sanitizer finds a look behind it.
+/// The start code always keeps a free byte there, so a program cannot test this.
+#[test]
+fn a_cut_character_at_the_end_of_the_memory() {
+    for (bytes, valid) in [("C3", 0), ("E2, 0x82", 0), ("F0, 0x9F, 0x98", 0), ("F0", 0), ("61, 0xE2", 1), ("C3, 0xA9", 2)] {
+        let size = bytes.split(',').count();
+        let body = format!("uint8_t all[] = {{0x{bytes}}}; uint8_t *t = malloc({size}); memcpy(t, all, {size}); size_t at = vet_find_not_utf8(t, {size}); free(t); if (at != {valid}) exit(1);");
+        assert_eq!(run_c("cut-character", &body, ""), (String::new(), Some(0)), "{bytes}");
+    }
+}
+
 /// All other tests trust this count, so it must see a leak and a second free.
 #[test]
 fn lost_memory_is_counted() {

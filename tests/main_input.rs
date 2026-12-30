@@ -13,9 +13,10 @@
 
 mod common;
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -128,6 +129,25 @@ fn run_passes_all_arguments_on() {
         assert!(got.2 == 0 && got.0.contains("usage"), "{args:?}");
     }
     assert_eq!(vet(&dir, &["run"]).status.code(), Some(2));
+}
+
+/// A caller can leave out even the name of the program.
+#[test]
+fn a_start_without_any_argument() {
+    extern "C" {
+        fn execv(path: *const std::ffi::c_char, args: *const *const std::ffi::c_char) -> i32;
+    }
+    let program = build("no-name", SHOW, "");
+    let path = CString::new(program.to_str().expect("UTF-8")).expect("no zero byte");
+    let mut command = Command::new(&program);
+    // SAFETY: `execv` is allowed between fork and exec. Both pointers live until it runs.
+    unsafe {
+        command.pre_exec(move || {
+            execv(path.as_ptr(), [std::ptr::null()].as_ptr());
+            Err(std::io::Error::last_os_error())
+        });
+    }
+    assert_eq!(end(&feed(&mut command, b"in")), ("2\nin\n".to_string(), String::new(), 0));
 }
 
 /// A program without `input` must not wait for it.
@@ -256,11 +276,21 @@ fn the_result_is_the_exit_code() {
     }
 }
 
-/// Nobody reads the output. A short one ends in the same way with a reader.
+/// A pipe without a reader is no failure. Any other output that cannot be written is lost, and
+/// the program says so. Without output there is nothing to lose.
 #[test]
-fn a_closed_output_keeps_the_exit_code() {
-    let program = build("closed", "fn main() -> Int\n  effects Console\n{\n  print(1);\n  return 3;\n}\n", "");
-    assert_eq!(sh(&program, "exec ./t >&-"), (String::new(), String::new(), 3));
+fn lost_output_is_reported() {
+    let program = build("closed", "fn main(read args: List<Text>) -> Int\n  effects Console\n{\n  if len(args) == 0 {\n    print(1);\n  }\n  return 3;\n}\n", "");
+    // The address sanitizer can take the free number 1 for itself.
+    let closed = if sanitized() { None } else { Some(">&-") };
+    for to in closed.into_iter().chain(["1</dev/null"]) {
+        let got = sh(&program, &format!("exec ./t {to}"));
+        assert!(got.0.is_empty() && got.1.starts_with("vet: cannot write the output: ") && got.2 == 1, "{to}: {got:?}");
+        assert_eq!(sh(&program, &format!("exec ./t quiet {to}")), (String::new(), String::new(), 3), "{to}");
+    }
+    // The reader is gone before the program writes. `main` has ended, so its code counts.
+    let gone = "{ sleep 0.3; ./t; echo $? >code; } | true; while ! [ -s code ]; do sleep 0.1; done; cat code";
+    assert_eq!(sh(&program, gone), ("3\n".to_string(), String::new(), 0));
     let many = build("closed-many", "fn main() -> Int\n  effects Console\n{\n  while true {\n    print(1);\n  }\n  return 3;\n}\n", "");
     assert_eq!(sh(&many, "./t | head -1"), ("1\n".to_string(), String::new(), 0));
 }
