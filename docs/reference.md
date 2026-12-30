@@ -252,7 +252,8 @@ fn sorted<T>(read items: List<T>) -> List<T>
 
 - A call names no types: `first_or(words, "none")`. The arguments give them, so a parameter must use each type parameter.
 - In the body, `T` is always owned, also for an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
-- The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`.- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
+- The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`.
+- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
 - An `example` uses real types. The generated inputs of `vet check` have `Int` for each type parameter.
 
 ## Expressions
