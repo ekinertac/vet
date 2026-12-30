@@ -11,9 +11,17 @@
 //   types have equal `TyId`s, so types are compared by number. A type with type
 //   parameters, such as `Option<T>`, has no entry of its own: each use with other types
 //   is a normal struct or enum here (`args`), a copy of the declaration.
-// - Only the fields in declarations with type parameters have `Ty::Param`, or a type that
-//   holds one. No local, field or value of the program does. Such a type stays in `types`
-//   with the size 0, and the C emitter skips it.
+// - Only declarations with type parameters have `Ty::Param`, or a type that holds one. No
+//   local, field or value of the program does. Such a type stays in `types` with the size
+//   0, and the C emitter skips it.
+// - A function with type parameters is here once for each list of types that a call gives
+//   it, as a normal function (`type_args`). All of them have the same name and the same
+//   spans. The first `declared` functions are those of the source, where such a function
+//   stands with `Int` for each parameter, and all tools that ask for "the function here"
+//   mean this one.
+// - `check_types` works on a tree with `Ty::Param` in it first, where a parameter of a
+//   function is an owned type that nobody knows. `rules.rs` and `own.rs` see that tree too,
+//   but it never leaves `check_types`.
 // - A `Program` that `check_types` returns as `Ok` never contains a `Hole` node
 //   or the type `UNKNOWN`. They exist only while a program with errors is
 //   checked; then `check_types` returns the reports and not the program.
@@ -36,6 +44,7 @@
 
 use crate::ast::{BinOp, UnOp};
 use crate::lexer::Span;
+use std::collections::HashSet;
 
 pub type TyId = u32;
 pub type ExprId = u32;
@@ -83,6 +92,9 @@ pub struct TypeParam {
     pub name: String,
     /// 1 for the `B` of `Pair<A, B>`.
     pub place: u32,
+    /// Whether a function declares it. Then its body must work also for an owned type. A
+    /// struct or an enum is owned or not by the types of each copy.
+    pub of_function: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,8 +109,10 @@ pub struct Program {
     pub structs: Vec<StructDef>,
     /// Enums and errors.
     pub enums: Vec<EnumDef>,
-    /// In source order.
+    /// First the declared ones in source order, then the other copies.
     pub funcs: Vec<Func>,
+    /// How many of `funcs` are declared ones.
+    pub declared: u32,
     pub exprs: Vec<TExpr>,
     pub stmts: Vec<TStmt>,
     /// The source text that every span points into. A bug report names its
@@ -232,6 +246,10 @@ pub struct Func {
     /// Span of the name.
     pub span: Span,
     pub is_pub: bool,
+    /// The names between `<` and `>`, and the type that this copy has for each. Both are
+    /// empty for a function without type parameters.
+    pub type_params: Vec<String>,
+    pub type_args: Vec<TyId>,
     pub params: Vec<Local>,
     /// Every local of the function, one slot per declaration. The parameters
     /// come first, in order. Names bound by a `match` or `catch` inside a
@@ -248,6 +266,7 @@ pub struct Func {
     pub console_span: Option<Span>,
     pub requires: Vec<Contract>,
     pub ensures: Vec<Contract>,
+    /// Empty in a copy that is not a declared function: an example has its own types.
     pub examples: Vec<Example>,
     pub body: Vec<StmtId>,
 }
@@ -538,6 +557,35 @@ impl Program {
             Ty::Enum(e) => self.enums[e as usize].copy_of.as_ref(),
             _ => None,
         }
+    }
+
+    /// This type and each type inside it, once. Two types can hold the same one, so a walk
+    /// without this memory can take a time that doubles with each level.
+    fn inside(&self, ty: TyId) -> Vec<TyId> {
+        let mut out = vec![ty];
+        let mut seen = HashSet::from([ty]);
+        let mut next = 0;
+        while let Some(ty) = out.get(next) {
+            let parts: Vec<TyId> = match self.types.get(*ty as usize) {
+                Some(Ty::Array { elem, .. } | Ty::List { elem }) => vec![*elem],
+                Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().map(|f| f.ty).collect(),
+                Some(Ty::Enum(e) | Ty::Error(e)) => self.enums[*e as usize].variants.iter().flat_map(|v| &v.fields).map(|f| f.ty).collect(),
+                _ => vec![],
+            };
+            out.extend(parts.into_iter().filter(|part| seen.insert(*part)));
+            next += 1;
+        }
+        out
+    }
+
+    /// The parameters that this type holds, as indexes into `Program::params`.
+    pub fn params_in(&self, ty: TyId) -> Vec<u32> {
+        self.inside(ty).into_iter().filter_map(|ty| if let Some(Ty::Param(i)) = self.types.get(ty as usize) { Some(*i) } else { None }).collect()
+    }
+
+    /// Whether this type counts as owned only because a type parameter of a function can be.
+    pub fn can_be_owned(&self, ty: TyId) -> bool {
+        self.is_owned(ty) && !self.inside(ty).iter().any(|ty| matches!(self.types.get(*ty as usize), Some(Ty::Text | Ty::List { .. })))
     }
 
     /// Whether a value of this type can have a list inside. No type contains itself, so

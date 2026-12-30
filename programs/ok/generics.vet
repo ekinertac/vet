@@ -1,0 +1,113 @@
+// Functions that work for each type: values that move, lists, a table of keys, and one
+// function that calls another.
+
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+struct Queue<T> {
+  waiting: List<T>,
+  is_open: Bool,
+}
+
+fn exchange<T>(edit a: T, edit b: T) {
+  let kept = take a;
+  a = take b;
+  b = take kept;
+}
+
+fn reversed<T>(read items: List<T>) -> List<T>
+  ensures len(result) == len(items)
+  example reversed(list [1, 2, 3]) == list [3, 2, 1]
+  example reversed(list ["a", "b"]) == list ["b", "a"]
+{
+  var out = list<T> [];
+  for i in 0..len(items) {
+    push(edit out, copy(items[len(items) - 1 - i]));
+  }
+  return out;
+}
+
+fn last_or<T>(read items: List<T>, take other: T) -> T
+  example last_or(list [4, 5], 0) == 5
+  example last_or(list<Text> [], "none") == "none"
+{
+  if len(items) == 0 {
+    return other;
+  }
+  return copy(items[len(items) - 1]);
+}
+
+fn turned<A, B>(take p: Pair<A, B>) -> Pair<B, A> {
+  return Pair { first: take p.second, second: take p.first };
+}
+
+fn join<T>(edit queue: Queue<T>, take item: T) {
+  push(edit queue.waiting, take item);
+}
+
+fn serve<T>(edit queue: Queue<T>) -> Option<T> {
+  if len(queue.waiting) == 0 {
+    queue.is_open = false;
+    return Option.None;
+  }
+  return Option.Some { value: remove(edit queue.waiting, 0) };
+}
+
+fn serve_all<T>(edit queue: Queue<T>) -> List<T> {
+  var out = list<T> [];
+  while queue.is_open {
+    match serve(edit queue) {
+      Option.Some { value } => {
+        push(edit out, take value);
+      }
+      Option.None => {}
+    }
+  }
+  return out;
+}
+
+fn show_all(read items: List<Text>)
+  effects Console
+{
+  for item in items {
+    print(item);
+  }
+}
+
+pub fn main()
+  effects Console
+{
+  var a = 1;
+  var b = 2;
+  exchange(edit a, edit b);
+  print(a);
+  var left = "left";
+  var right = "right";
+  exchange(edit left, edit right);
+  print(left);
+
+  show_all(reversed(list ["one", "two", "three"]));
+  print(reversed(list [1, 2, 3])[0]);
+  print(last_or(list<Float> [], 2.5));
+
+  let p = turned(turned(Pair { first: 7, second: "seven" }));
+  print(p.first);
+  print(p.second);
+
+  var queue = Queue { waiting: list<Text> [], is_open: true };
+  join(edit queue, "Ada");
+  join(edit queue, "Alan");
+  show_all(serve_all(edit queue));
+  print(queue.is_open);
+
+  var numbers = Queue { waiting: list [10, 20], is_open: true };
+  match serve(edit numbers) {
+    Option.Some { value } => {
+      print(value);
+    }
+    Option.None => {}
+  }
+  print(len(numbers.waiting));
+}

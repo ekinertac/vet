@@ -238,7 +238,8 @@ fn print_end(checked: &Checked, examples_only: bool, json: bool) {
         true => format!("{} and no generated inputs", plural(checked.examples as u64, "example")),
         false => plural(checked.inputs, "input"),
     };
-    print(&format!("{space}checked {} with {with}: {found}\n", plural(checked.functions as u64, "function")));
+    let types = checked.types.as_ref().map_or(String::new(), |types| format!(" (generic functions with {types})"));
+    print(&format!("{space}checked {} with {with}: {found}{types}\n", plural(checked.functions as u64, "function")));
 }
 
 /// The bytes of a file, or `None` after a message.

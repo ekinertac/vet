@@ -46,6 +46,8 @@ pub struct Report {
     pub at: Span,
     pub func: Option<String>,
     pub values: Vec<(String, String)>,
+    /// The types that a checked function with type parameters had.
+    pub types: Option<String>,
     pub created: Option<Created>,
     pub blame: Option<String>,
     pub fix: Option<String>,
@@ -62,6 +64,7 @@ impl Report {
             at,
             func: None,
             values: vec![],
+            types: None,
             created: None,
             blame: None,
             fix,
@@ -135,6 +138,9 @@ pub fn to_text(report: &Report, src: &Source) -> String {
     for (name, value) in &report.values {
         out.push_str(&format!("  value     {name} = {value}\n"));
     }
+    if let Some(types) = &report.types {
+        out.push_str(&format!("  types     {types}\n"));
+    }
     match &report.created {
         Some(Created::At { func, span }) => {
             let (cline, _) = src.line_col(span.start);
@@ -199,7 +205,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         Some(Created::Input { func }) => format!("{{\"kind\":\"input\",\"func\":{}}}", json_str(func)),
     };
     format!(
-        "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"created\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
+        "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"types\":{},\"created\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
         json_str(report.code),
         json_str(report.severity.word()),
         json_str(&report.message),
@@ -208,6 +214,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         column,
         json_opt(&report.func),
         values.join(","),
+        json_opt(&report.types),
         created,
         json_opt(&report.blame),
         json_opt(&report.fix),

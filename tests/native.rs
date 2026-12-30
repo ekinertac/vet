@@ -102,7 +102,8 @@ fn pattern(p: &Program, e: u32, variant: usize) -> (String, String) {
 /// `show_N` for each type of the program.
 fn show_functions(p: &Program) -> String {
     let mut out = String::new();
-    for (i, ty) in p.types.iter().enumerate() {
+    // A type without a size holds a type parameter, so no value has it.
+    for (i, ty) in p.types.iter().enumerate().filter(|(i, _)| p.sizes[*i] > 0) {
         let body = match *ty {
             // The length shows where a list inside a list ends.
             Ty::Array { elem, .. } | Ty::List { elem } => format!("  print(len(all));\n  for place in 0..len(all) {{\n    {}\n  }}\n", show(elem, "all[place]")),

@@ -109,6 +109,19 @@ pub fn char_lit(number: u32) -> String {
     out
 }
 
+/// `Pair<A, B>` as a declaration writes it, or only the name.
+fn with_type_params(name: &Ident, params: &[Ident]) -> String {
+    let mut text = name.name.clone();
+    for (i, param) in params.iter().enumerate() {
+        text.push_str(if i == 0 { "<" } else { ", " });
+        text.push_str(&param.name);
+    }
+    if !params.is_empty() {
+        text.push('>');
+    }
+    text
+}
+
 fn path_text(p: &VariantPath) -> String {
     format!("{}.{}", p.ty.name, p.variant.name)
 }
@@ -374,14 +387,12 @@ impl<'a> Fmt<'a> {
     /// refuses a declaration without members.
     fn braced(&mut self, word: &str, name: &Ident, params: &[Ident], span: Span, members: Vec<(String, Span)>) {
         let mut header = String::from(word);
-        header.push_str(&name.name);
+        header.push_str(&with_type_params(name, params));
+        header.push_str(" {");
         let mut header_end = name.span.end;
-        for (i, param) in params.iter().enumerate() {
-            header.push_str(if i == 0 { "<" } else { ", " });
-            header.push_str(&param.name);
-            header_end = param.span.end;
+        if let Some(last) = params.last() {
+            header_end = last.span.end;
         }
-        header.push_str(if params.is_empty() { " {" } else { "> {" });
         self.lead(0, span.start, &[(span.start, header_end)], &[]);
         self.open(header, span.start);
         let close = span.end - 1;
@@ -398,9 +409,13 @@ impl<'a> Fmt<'a> {
 
     fn func(&mut self, f: &FnDecl) {
         let first_inner = f.clauses.first().map_or(f.body.span.start, |c| c.span().start);
+        let mut name_end = f.name.span.end;
+        if let Some(last) = f.type_params.last() {
+            name_end = last.span.end;
+        }
         let header_end = f.ret.map(|t| self.ast.types[t as usize].span.end)
             .or_else(|| f.params.last().map(|p| p.span.end))
-            .unwrap_or(f.name.span.end);
+            .unwrap_or(name_end);
         // Comments inside the header move above the function. With clauses, a
         // comment after the header on its line stays at the end of that line;
         // without clauses `{` ends the header line, so nothing can stay.
@@ -436,7 +451,7 @@ impl<'a> Fmt<'a> {
             params.push(self.param_text(p));
         }
         let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", self.ty(t)));
-        let head = format!("{}fn {}(", if f.is_pub { "pub " } else { "" }, f.name.name);
+        let head = format!("{}fn {}(", if f.is_pub { "pub " } else { "" }, with_type_params(&f.name, &f.type_params));
         let flat = format!("{head}{}){ret}", params.join(", "));
         // A function without clauses also needs room for ` {`.
         let room = if f.clauses.is_empty() { 2 } else { 0 };

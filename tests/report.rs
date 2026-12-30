@@ -38,6 +38,7 @@ fn r012() -> (Report, Source) {
         at: span_of(TEXT, "average(total, count)"),
         func: Some("build".into()),
         values: vec![("count".into(), "0".into())],
+        types: None,
         created: Some(Created::At { func: "build".into(), span: span_of(TEXT, "found - skipped") }),
         blame: Some("caller".into()),
         fix: Some("check count before the call".into()),
@@ -61,6 +62,15 @@ error R012: contract broken: count > 0
     assert_eq!(to_text(&report, &src), want);
 }
 
+/// After the values, because it says what they stand for.
+#[test]
+fn types_of_a_generic_function() {
+    let (mut report, src) = r012();
+    report.types = Some("checked with `T = Int`".into());
+    assert!(to_text(&report, &src).contains("  value     count = 0\n  types     checked with `T = Int`\n  created   "));
+    assert_eq!(json::parse(&to_json(&report, &src)).get("types"), &json::J::Str("checked with `T = Int`".into()));
+}
+
 #[test]
 fn text_omits_missing_fields() {
     let src = Source::new("a.vet", "let a = #;\n");
@@ -71,6 +81,7 @@ fn text_omits_missing_fields() {
         at: Span { start: 8, end: 9 },
         func: None,
         values: vec![],
+        types: None,
         created: None,
         blame: None,
         fix: None,
@@ -196,7 +207,7 @@ fn json_escapes_quotes() {
     let out = to_json(&report, &src);
     assert!(!out.trim_end().contains('\n'), "one line");
     let j = json::parse(&out);
-    for k in ["code", "severity", "message", "file", "line", "column", "func", "values", "created", "blame", "fix", "replay"] {
+    for k in ["code", "severity", "message", "file", "line", "column", "func", "values", "types", "created", "blame", "fix", "replay"] {
         j.get(k);
     }
     assert_eq!(j.get("message"), &json::J::Str("say \"hi\"\nthen \\ go".into()));
@@ -228,7 +239,7 @@ fn json_nulls_for_missing_fields() {
     report.fix = None;
     report.replay = None;
     let j = json::parse(&to_json(&report, &src));
-    for k in ["func", "created", "blame", "fix", "replay"] {
+    for k in ["func", "types", "created", "blame", "fix", "replay"] {
         assert_eq!(j.get(k), &json::J::Null);
     }
 }
@@ -243,6 +254,7 @@ fn at_line_shows_only_first_line_of_multiline_span() {
         at: span_of("let x = f(\n  1,\n  2);\n", "f(\n  1,\n  2)"),
         func: None,
         values: vec![],
+        types: None,
         created: None,
         blame: None,
         fix: None,
@@ -261,6 +273,7 @@ fn at_line_has_no_colon_when_span_is_empty() {
         at: Span { start: 9, end: 9 },
         func: None,
         values: vec![],
+        types: None,
         created: None,
         blame: None,
         fix: None,

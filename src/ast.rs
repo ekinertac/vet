@@ -127,6 +127,8 @@ pub struct VariantDecl {
 pub struct FnDecl {
     pub is_pub: bool,
     pub name: Ident,
+    /// As in `StructDecl`.
+    pub type_params: Vec<Ident>,
     pub params: Vec<Param>,
     /// `None` when there is no `->`.
     pub ret: Option<TypeId>,

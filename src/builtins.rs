@@ -117,6 +117,9 @@ impl Checker<'_> {
             _ => None,
         };
         let (e, ty) = self.value(arg, want);
+        if func == Builtin::Copy && self.is_plain_copy(ty) {
+            return e;
+        }
         let is_wrong = match func {
             Builtin::Print(_) => {
                 let is_wrong = !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN);
@@ -312,6 +315,11 @@ impl Checker<'_> {
         let mut fix = inner.map(|inner| self.unwrapped(arg, inner));
         if matches!((name, &self.p.types[ty as usize]), ("push" | "pop" | "insert" | "remove", Ty::Array { .. })) {
             fix = Some("an array keeps its length: make it a list, such as `list [1, 2]`".to_string());
+        }
+        if matches!(name, "print" | "write" | "print_error" | "to_text") {
+            if let Some(param) = self.type_param_in(ty) {
+                fix = Some(format!("`{param}` can be any type: let the caller make the text and pass it as another parameter, such as `read shown: Text`"));
+            }
         }
         self.report("C003", format!("`{name}` takes {takes}, not `{}`", self.p.type_name(ty)), self.span(arg), fix);
     }

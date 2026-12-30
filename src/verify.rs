@@ -102,6 +102,8 @@ pub struct Checked {
     pub examples: usize,
     /// Generated inputs that satisfied `requires` and ran.
     pub inputs: u64,
+    /// The types that the functions with type parameters had, if there are any.
+    pub types: Option<String>,
     /// For a replay without a bug: how the run ended.
     pub gone: Option<String>,
 }
@@ -123,13 +125,15 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
         return Ok(c.replay(func, args));
     }
     let literals = Literals::new(p);
-    let funcs = only.map_or(0..p.funcs.len() as u32, |f| f..f + 1);
+    // The other copies of a function with type parameters run only when a call reaches them.
+    let funcs = only.map_or(0..p.declared, |f| f..f + 1);
     let functions = funcs.len();
+    let types = types_of(&p.funcs[funcs.start as usize..funcs.end as usize]);
     let examples = funcs.clone().map(|f| p.funcs[f as usize].examples.len()).sum();
     // The inputs of a function also come from the examples of others, so one function alone
     // needs them all too. Else it would get other inputs than in a check of the whole file.
     let needs_all = !opts.examples_only && funcs.clone().any(|f| has_owned_input(p, f));
-    let watched = if needs_all { 0..p.funcs.len() as u32 } else { funcs.clone() };
+    let watched = if needs_all { 0..p.declared } else { funcs.clone() };
     // Each function has the same share, so the number of threads does not matter.
     let share = MOST_COLLECTED / watched.len().max(1) as u64;
     let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32, share));
@@ -153,7 +157,19 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
         inputs = results.iter().map(|(_, ran)| ran).sum();
         found.extend(results.into_iter().flat_map(|(found, _)| found));
     }
-    Ok(Checked { reports: merge(found), functions, examples, inputs, gone: None })
+    Ok(Checked { reports: merge(found), functions, examples, inputs, types, gone: None })
+}
+
+/// `T = Int` for the type parameters of these declared functions. `None` if they have none.
+fn types_of(funcs: &[Func]) -> Option<String> {
+    let mut lists: Vec<&[String]> = funcs.iter().map(|f| &f.type_params[..]).filter(|names| !names.is_empty()).collect();
+    lists.sort();
+    lists.dedup();
+    match lists[..] {
+        [] => None,
+        [names] => Some(names.iter().map(|name| format!("`{name} = Int`")).collect::<Vec<_>>().join(", ")),
+        _ => Some("`Int` for each type parameter".to_string()),
+    }
 }
 
 /// The most arguments from examples that one function gets as inputs.
@@ -415,6 +431,7 @@ impl Checker<'_> {
         let own = function_at(self.p, report.at) == Some(func);
         let (input, matters) = if own { (self.named(func, args), self.matters(func, args, &report)) } else { (vec![], vec![]) };
         report.fix = fix(self.p, &report, &input, &matters);
+        report.types = types_of(std::slice::from_ref(self.func(func))).map(|types| format!("checked with {types}"));
         if report.code == "R001" && args.iter().any(is_wide) {
             report.severity = Severity::Warning;
             report.message.push_str(", found only with a number beyond 32 bits");
@@ -496,7 +513,7 @@ impl Checker<'_> {
         let name = &self.func(func).name;
         let values: Vec<String> = self.named(func, &args).iter().map(|(n, v)| format!("{n} = {v}")).collect();
         let with = if values.is_empty() { String::new() } else { format!(" with {}", values.join(", ")) };
-        let mut checked = Checked { reports: vec![], functions: 1, examples: 0, inputs: 1, gone: None };
+        let mut checked = Checked { reports: vec![], functions: 1, examples: 0, inputs: 1, types: None, gone: None };
         match run.outcome {
             Outcome::Bug(report) => checked.reports.push(self.complete(func, &args, report, run.depth)),
             Outcome::NotFinished => {

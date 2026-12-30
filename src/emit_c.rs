@@ -43,6 +43,7 @@
 //
 // Names in C:
 //   v_NAME        function, field or variant of the user
+//   g7_NAME       the function with the number 7, one copy of a function with type parameters
 //   v3_NAME       local with the number 3, so equal names in two blocks stay apart
 //   L7, V5        the list with the type number 7, and a look at a list of type 5
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
@@ -784,7 +785,13 @@ impl<'a> Emitter<'a> {
         let ret = if func.errors.is_empty() { self.type_name(func.ret) } else { self.result_type(f) };
         let params = self.params(f);
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-        format!("static {ret} v_{}({params})", func.name)
+        format!("static {ret} {}({params})", self.function_name(f))
+    }
+
+    /// The copies of one function have the same name in the source, so theirs has a number.
+    fn function_name(&self, f: u32) -> String {
+        let func = &self.p.funcs[f as usize];
+        if func.type_args.is_empty() { format!("v_{}", func.name) } else { format!("g{f}_{}", func.name) }
     }
 
     fn requires_signature(&mut self, f: u32) -> String {
@@ -902,7 +909,7 @@ impl<'a> Emitter<'a> {
             let at = call.unwrap_or(p.funcs[f as usize].span);
             let head = self.head("R006", String::new(), at);
             let end = format!("{}{}", head.split_once('\n').map_or("", |(_, rest)| rest), self.blame());
-            rows.push(format!("  {{\"v_{}\", {{{}}}}},\n", p.funcs[f as usize].name, sized(&end)));
+            rows.push(format!("  {{\"{}\", {{{}}}}},\n", self.function_name(f), sized(&end)));
         }
         if !rows.is_empty() {
             let _ = write!(out, "static const vet_recursive recursive[] = {{\n{}}};\n", rows.concat());
@@ -1422,7 +1429,7 @@ impl<'a> Emitter<'a> {
             self.given(&value);
         }
         self.calls.push((self.func, *func, self.span(id)));
-        let call = format!("v_{}({})", f.name, given.join(", "));
+        let call = format!("{}({})", self.function_name(*func), given.join(", "));
         if self.has_requires(*func) {
             let site = self.call_site(self.span(id));
             given.push(site);

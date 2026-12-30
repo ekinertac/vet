@@ -7,6 +7,7 @@
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
 // (names and calls of the built-in functions), `infer.rs` (types with type parameters),
+// `copies.rs` (functions with type parameters, and why they need a second round),
 // `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS`, `foreign_generic` and the
 // texts of fixes for patterns and for `main`), and two passes that it runs on the result:
 // `rules.rs` for C004 to C008 and C011, and `own.rs` for who owns each value.
@@ -40,6 +41,7 @@
 
 use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
+use crate::copies::Copies;
 use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::infer::{Generic, MAX_NAME, OPTION};
@@ -133,11 +135,11 @@ impl Layout {
     }
 }
 
-/// The parts that `builtins.rs` uses are visible to it.
+/// The parts that `builtins.rs`, `infer.rs` and `copies.rs` use are visible to them.
 pub(crate) struct Checker<'a> {
     pub(crate) ast: &'a Ast,
     pub(crate) p: Program,
-    reports: Vec<Report>,
+    pub(crate) reports: Vec<Report>,
     arrays: HashMap<(TyId, u32), TyId>,
     /// The list type for each type of elements.
     lists: HashMap<TyId, TyId>,
@@ -148,8 +150,10 @@ pub(crate) struct Checker<'a> {
     pub(crate) param_types: Vec<TyId>,
     /// Whether a type holds a `Ty::Param`, by `TyId`.
     pub(crate) open: Vec<bool>,
-    /// The names of parameters in the declaration whose fields are read now.
-    type_params: Vec<(&'a str, TyId)>,
+    /// The type parameters of the declaration or the function that is checked now. In the
+    /// second round those of a function have real types.
+    pub(crate) type_params: Vec<(&'a str, TyId)>,
+    pub(crate) copies_of_functions: Copies,
     /// In source order.
     decls: Vec<Decl>,
     /// The fields of all declarations are known.
@@ -162,8 +166,8 @@ pub(crate) struct Checker<'a> {
     unknown: HashSet<String>,
 
     // State of the function being checked.
-    func: usize,
-    func_name: Option<String>,
+    pub(crate) func: usize,
+    pub(crate) func_name: Option<String>,
     func_span: Span,
     /// Each word in the text of the function, for `name_for`. Only the first fix that needs
     /// a new name collects them.
@@ -185,6 +189,15 @@ pub(crate) struct Checker<'a> {
 }
 
 pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
+    if let Some(p) = check_round(ast, false)? {
+        return Ok(p);
+    }
+    Ok(check_round(ast, true)?.expect("the second round has real types"))
+}
+
+/// See `copies.rs`. `None` when the program is right, but has functions with type
+/// parameters, so it needs the second round.
+fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<Report>> {
     let mut c = Checker {
         ast,
         p: Program {
@@ -201,6 +214,7 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         param_types: vec![],
         open: vec![false; 5],
         type_params: vec![],
+        copies_of_functions: Copies::default(),
         decls: vec![],
         has_fields: false,
         names: HashMap::new(),
@@ -219,24 +233,35 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         over: HashMap::new(),
         loops: 0,
     };
+    c.copies_of_functions.is_second_round = is_second_round;
     c.declare_names();
     c.declare_fields();
     c.find_owned();
     c.check_layouts();
     c.declare_signatures();
     c.check_functions();
+    let has_copies = (0..c.p.declared).any(|f| c.has_type_params(f));
+    if is_second_round && !c.reports.is_empty() {
+        // The first round accepted this program, so only the size of a type can be wrong.
+        assert!(c.reports.iter().all(|r| r.code == "C013"), "a mistake of the compiler in a copy: {:?}", c.reports);
+        return Err(c.reports);
+    }
     c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).filter(|_| !c.open[ty as usize]).map_or(0, |l| l.size)).collect();
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
     let Checker { mut p, mut reports, open, .. } = c;
     reports.extend(check_rules(&p));
     // The last pass, because it writes into the tree where values are freed.
     reports.extend(check_owned(&mut p));
+    assert!(!is_second_round || reports.is_empty(), "a mistake of the compiler in a copy: {reports:?}");
+    if reports.is_empty() && has_copies && !is_second_round {
+        return Ok(None);
+    }
     if reports.is_empty() {
         debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN && !matches!(e.kind, TExprKind::Hole(_))), "a hole without a report");
         debug_assert!(p.sizes.iter().enumerate().all(|(ty, size)| *size > 0 || ty == UNIT as usize || open[ty]), "a type without a size");
         debug_assert!(p.exprs.iter().all(|e| !open[e.ty as usize]), "a value of an open type");
         debug_assert!(p.funcs.iter().all(|f| f.locals.iter().all(|l| l.ty != UNKNOWN)), "an untyped local without a report");
-        return Ok(p);
+        return Ok(Some(p));
     }
     reports.sort_by_key(|r| r.at.start);
     Err(reports)
@@ -356,6 +381,9 @@ impl<'a> Checker<'a> {
             (Some(t), _) => Some(format!("write `{t}`")),
             // `Some { value: 1 }`: nothing else has the name of a type and is no type.
             _ if name == "Some" => Some("write `Option.Some { .. }`".to_string()),
+            _ if self.part == Part::Example && self.p.funcs.get(self.func).is_some_and(|f| f.type_params.iter().any(|p| p == name)) => {
+                Some("an example chooses its own types: write one, such as `Int`".to_string())
+            }
             (_, Some(generic)) => {
                 let types = self.source_of(at).split_once('<').map_or("..>", |(_, types)| types).to_string();
                 let what = if generic == "Option" { "value" } else { "elements" };
@@ -520,11 +548,7 @@ impl<'a> Checker<'a> {
     fn read_type_params(&mut self, decl: Decl, params: &'a [Ident], fields: impl Iterator<Item = &'a FieldDecl> + Clone) {
         self.type_params.clear();
         for (place, p) in params.iter().enumerate() {
-            let message = if self.type_params.iter().any(|(name, _)| *name == p.name) {
-                Some(format!("the type parameter `{}` appears twice", p.name))
-            } else {
-                self.taken(&p.name)
-            };
+            let message = self.taken_for_param(&p.name);
             let is_used = message.is_none() && fields.clone().any(|f| self.names_type(f.ty, &p.name));
             if let (false, Decl::Generic(g)) = (is_used, decl) {
                 // The fix decides whether the type is owned, so its uses get no reports.
@@ -533,18 +557,31 @@ impl<'a> Checker<'a> {
             if let Some(message) = message {
                 self.report("C010", message, p.span, Some("choose another name".to_string()));
             } else if !is_used && !fields.clone().any(|f| self.needs_types(f.ty)) {
-                let others: Vec<&str> = params.iter().map(|o| o.name.as_str()).filter(|o| *o != p.name).collect();
-                let remove = if others.is_empty() { format!("remove `<{}>`", p.name) } else { format!("write `<{}>`", others.join(", ")) };
-                let fix = format!("{remove}, or use `{}` as the type of a field", p.name);
+                let fix = format!("{}, or use `{}` as the type of a field", Self::without_param(params, &p.name), p.name);
                 self.report("C019", format!("no field uses the type parameter `{}`", p.name), p.span, Some(fix));
             }
-            let ty = self.param_type(&p.name, place as u32);
+            let ty = self.param_type(&p.name, place as u32, false);
             self.type_params.push((&p.name, ty));
         }
     }
 
+    /// Why no type parameter can have this name after those in `type_params`.
+    pub(crate) fn taken_for_param(&self, name: &str) -> Option<String> {
+        if self.is_type_param(name) { Some(format!("the type parameter `{name}` appears twice")) } else { self.taken(name) }
+    }
+
+    pub(crate) fn is_type_param(&self, name: &str) -> bool {
+        self.type_params.iter().any(|(param, _)| *param == name)
+    }
+
+    /// How to write the type parameters without this one.
+    pub(crate) fn without_param(params: &[Ident], name: &str) -> String {
+        let others: Vec<&str> = params.iter().map(|p| p.name.as_str()).filter(|other| *other != name).collect();
+        if others.is_empty() { format!("remove `<{name}>`") } else { format!("write `<{}>`", others.join(", ")) }
+    }
+
     /// Whether the written type `id` is `name` or holds it.
-    fn names_type(&self, id: TypeId, name: &str) -> bool {
+    pub(crate) fn names_type(&self, id: TypeId, name: &str) -> bool {
         match &self.ast.types[id as usize].kind {
             TypeKind::Named { name: n, args } => n == name || args.iter().any(|a| self.names_type(*a, name)),
             TypeKind::Array { elem, .. } => self.names_type(*elem, name),
@@ -553,7 +590,7 @@ impl<'a> Checker<'a> {
 
     /// Whether the written type `id` has too few types between `<` and `>`. Its C003 is the
     /// only report, because the missing type can be the parameter that has no use.
-    fn needs_types(&self, id: TypeId) -> bool {
+    pub(crate) fn needs_types(&self, id: TypeId) -> bool {
         match &self.ast.types[id as usize].kind {
             TypeKind::Named { name, args } => {
                 let count = match self.type_sym(name) {
@@ -955,9 +992,10 @@ impl<'a> Checker<'a> {
 
     fn declare_signatures(&mut self) {
         let ast = self.ast;
-        for item in &ast.items {
-            let Item::Fn(f) = item else { continue };
+        let decls = ast.items.iter().filter_map(|i| if let Item::Fn(f) = i { Some(f) } else { None });
+        for (number, f) in decls.enumerate() {
             self.func_name = Some(f.name.name.clone());
+            self.read_params_of_function(number as u32, f);
             let is_main = f.name.name == "main";
             let mut params = vec![];
             for (n, p) in f.params.iter().enumerate() {
@@ -972,6 +1010,8 @@ impl<'a> Checker<'a> {
                 name: f.name.name.clone(),
                 span: f.name.span,
                 is_pub: f.is_pub,
+                type_params: f.type_params.iter().map(|p| p.name.clone()).collect(),
+                type_args: self.type_params.iter().map(|(_, ty)| *ty).collect(),
                 params,
                 locals: vec![],
                 ret: f.ret.map_or(UNIT, |t| if is_main { self.main_result(t) } else { self.written(t) }),
@@ -1013,8 +1053,14 @@ impl<'a> Checker<'a> {
                 self.check_main(f, &func);
             }
             self.p.funcs.push(func);
+            self.keep_signature(number as u32);
         }
+        self.type_params.clear();
         self.func_name = None;
+        self.p.declared = self.p.funcs.len() as u32;
+        if self.copies_of_functions.is_second_round {
+            self.declare_with_int();
+        }
     }
 
     /// Checks the mode of a parameter.
@@ -1025,7 +1071,12 @@ impl<'a> Checker<'a> {
             Mode::Edit => Hold::Edit,
             Mode::None if is_owned => {
                 let fix = format!("write `read {name}: ..` to look, `edit` to change it, or `take` to own it");
-                self.report("C021", format!("the owned parameter `{name}` needs a mode"), p.span, Some(fix));
+                let message = if self.p.can_be_owned(ty) {
+                    format!("`{name}` has the type `{}`, which can be an owned type, so it needs a mode", self.p.type_name(ty))
+                } else {
+                    format!("the owned parameter `{name}` needs a mode")
+                };
+                self.report("C021", message, p.span, Some(fix));
                 // Each use and each call would depend on the word that is missing.
                 ty = UNKNOWN;
                 Hold::Own
@@ -1186,66 +1237,87 @@ impl<'a> Checker<'a> {
 
     fn check_functions(&mut self) {
         let ast = self.ast;
-        let decls = ast.items.iter().filter_map(|i| if let Item::Fn(f) = i { Some(f) } else { None });
-        for (i, f) in decls.enumerate() {
-            self.func = i;
-            self.func_name = Some(f.name.name.clone());
-            self.func_span = f.span;
-            self.words = OnceCell::new();
-            self.next_name.set(0);
-            self.locals.clear();
-            self.scope.clear();
-            self.c009.clear();
-            self.bytes.clear();
-            self.over.clear();
-            self.loops = 0;
-            for (n, p) in f.params.iter().enumerate() {
-                let Local { ty, hold, .. } = self.p.funcs[i].params[n];
-                let reserved = match p.name.name.as_str() {
-                    "result" => Some("`result` is the returned value in `ensures`, so a parameter cannot have this name"),
-                    "old" => Some("`old` is reserved for contracts, so a parameter cannot have this name"),
-                    _ => None,
-                };
-                if let Some(message) = reserved {
-                    self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
-                }
-                // C015 fixes the names of these two, so the other item must give way.
-                let fix = match self.names.get(p.name.name.as_str()) {
-                    _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
-                    Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, self.ast.line_of(span.start)),
-                    None => "remove this parameter".to_string(),
-                };
-                let id = self.add_local(&p.name, ty, false, hold, &fix);
-                // With the right word it can perhaps change, so the C021 comes alone.
-                // Only this can put a C021 on a whole parameter before the bodies.
-                if self.reports.iter().any(|r| r.code == "C021" && r.at == p.span) {
-                    self.c009.insert(id);
-                }
+        let decls: Vec<&FnDecl> = ast.items.iter().filter_map(|i| if let Item::Fn(f) = i { Some(f) } else { None }).collect();
+        for (i, f) in decls.iter().enumerate() {
+            self.check_function(i, f);
+        }
+        // Each body can ask for more copies. The first report of the second round is enough.
+        let mut next = decls.len();
+        while next < self.p.funcs.len() && self.reports.is_empty() {
+            self.check_function(next, decls[self.declared_function(next as u32) as usize]);
+            next += 1;
+        }
+        self.check_endless();
+    }
+
+    /// Checks the function `i`, which is `f` or a copy of it.
+    fn check_function(&mut self, i: usize, f: &'a FnDecl) {
+        self.func = i;
+        self.func_name = Some(f.name.name.clone());
+        self.func_span = f.span;
+        self.type_params.clear();
+        self.type_params.extend(f.type_params.iter().map(|p| p.name.as_str()).zip(self.p.funcs[i].type_args.iter().copied()));
+        self.words = OnceCell::new();
+        self.next_name.set(0);
+        self.locals.clear();
+        self.scope.clear();
+        self.c009.clear();
+        self.bytes.clear();
+        self.over.clear();
+        self.loops = 0;
+        for (n, p) in f.params.iter().enumerate() {
+            let Local { ty, hold, .. } = self.p.funcs[i].params[n];
+            let reserved = match p.name.name.as_str() {
+                "result" => Some("`result` is the returned value in `ensures`, so a parameter cannot have this name"),
+                "old" => Some("`old` is reserved for contracts, so a parameter cannot have this name"),
+                _ => None,
+            };
+            if let Some(message) = reserved {
+                self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
             }
-            for clause in &f.clauses {
-                match clause {
-                    Clause::Requires { debug, expr, span } => {
-                        let expr = self.contract(*expr, Part::Requires);
-                        self.p.funcs[i].requires.push(Contract { expr, debug: *debug, span: *span });
-                    }
-                    Clause::Ensures { debug, expr, span } => {
-                        let expr = self.contract(*expr, Part::Ensures);
-                        self.p.funcs[i].ensures.push(Contract { expr, debug: *debug, span: *span });
-                    }
-                    Clause::Example { expr, fails, span } => {
-                        // An example has no parameter values, only its own.
-                        let params = std::mem::take(&mut self.scope);
-                        let example = self.example(*expr, fails.as_ref(), *span);
-                        self.scope = params;
-                        self.p.funcs[i].examples.push(example);
-                    }
-                    Clause::Effects { .. } | Clause::Errors { .. } => {}
-                }
+            // C015 fixes the names of these two, so the other item must give way.
+            let fix = match self.names.get(p.name.name.as_str()) {
+                _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
+                Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, self.ast.line_of(span.start)),
+                None => "remove this parameter".to_string(),
+            };
+            let id = self.add_local(&p.name, ty, false, hold, &fix);
+            // With the right word it can perhaps change, so the C021 comes alone.
+            // Only this can put a C021 on a whole parameter before the bodies.
+            if self.reports.iter().any(|r| r.code == "C021" && r.at == p.span) {
+                self.c009.insert(id);
             }
-            self.part = Part::Body;
-            let body = self.block(&f.body);
-            self.p.funcs[i].body = body;
-            self.p.funcs[i].locals = std::mem::take(&mut self.locals);
+        }
+        for clause in &f.clauses {
+            match clause {
+                Clause::Requires { debug, expr, span } => {
+                    let expr = self.contract(*expr, Part::Requires);
+                    self.p.funcs[i].requires.push(Contract { expr, debug: *debug, span: *span });
+                }
+                Clause::Ensures { debug, expr, span } => {
+                    let expr = self.contract(*expr, Part::Ensures);
+                    self.p.funcs[i].ensures.push(Contract { expr, debug: *debug, span: *span });
+                }
+                // It has its own types, so it runs once and not for each copy.
+                Clause::Example { .. } if i >= self.p.declared as usize => {}
+                Clause::Example { expr, fails, span } => {
+                    // An example has no parameter values and no types, only its own.
+                    let params = std::mem::take(&mut self.scope);
+                    let types = std::mem::take(&mut self.type_params);
+                    let example = self.example(*expr, fails.as_ref(), *span);
+                    self.scope = params;
+                    self.type_params = types;
+                    self.p.funcs[i].examples.push(example);
+                }
+                Clause::Effects { .. } | Clause::Errors { .. } => {}
+            }
+        }
+        self.part = Part::Body;
+        let body = self.block(&f.body);
+        self.p.funcs[i].body = body;
+        self.p.funcs[i].locals = std::mem::take(&mut self.locals);
+        if self.copies_of_functions.is_second_round {
+            self.blame_call(i as u32);
         }
         self.func_name = None;
     }
@@ -1283,6 +1355,7 @@ impl<'a> Checker<'a> {
             }
             // Only a pattern can declare a name inside `ensures`.
             None if name == "result" && self.part == Part::Ensures => Some("`result` is the returned value in `ensures`, so a pattern cannot use this name".to_string()),
+            None if self.is_type_param(name) => Some(format!("`{name}` is a type parameter of this function")),
             None => self.taken(name),
         }
     }
@@ -1749,7 +1822,7 @@ impl<'a> Checker<'a> {
         let (sym, variants) = match self.type_sym(&path.ty.name) {
             Some(Sym::Enum(e)) => (Sym::Enum(e), &self.p.enums[e as usize].variants),
             Some(Sym::Generic(g)) if !self.generics[g as usize].is_struct => (Sym::Generic(g), &self.generics[g as usize].variants),
-            None if !TYPE_NAMES.contains(&path.ty.name.as_str()) && !FUNC_NAMES.contains(&path.ty.name.as_str()) && !self.is_local(&path.ty.name) => {
+            None if !TYPE_NAMES.contains(&path.ty.name.as_str()) && !FUNC_NAMES.contains(&path.ty.name.as_str()) && !self.is_local(&path.ty.name) && !self.is_type_param(&path.ty.name) => {
                 self.unknown_type(&path.ty.name, path.ty.span);
                 return None;
             }
@@ -1968,7 +2041,7 @@ impl<'a> Checker<'a> {
         self.source_of(self.span(id))
     }
 
-    fn source_of(&self, span: Span) -> String {
+    pub(crate) fn source_of(&self, span: Span) -> String {
         one_line(self.ast.text.get(span.start as usize..span.end as usize).unwrap_or(""))
     }
 
@@ -2053,6 +2126,15 @@ impl<'a> Checker<'a> {
         let is_array_for_list = self.between_array_and_list(id, got, want, false).is_some();
         if is_array_for_list || self.inside_option(want) == Some(got) || self.inside_option(got) == Some(want) {
             self.p.exprs[e as usize].ty = UNKNOWN;
+        }
+    }
+
+    /// `expect_kept` for an argument. `looks` is for a `read` parameter, which needs only a
+    /// part of an array and no copy.
+    pub(crate) fn expect_argument(&mut self, id: typed::ExprId, e: typed::ExprId, got: TyId, want: TyId, looks: bool) {
+        match self.between_array_and_list(id, got, want, true).filter(|_| looks && got != UNKNOWN) {
+            Some(fix) => self.expect_with(id, got, want, Some(fix)),
+            None => self.expect_kept(id, e, got, want),
         }
     }
 
@@ -2176,7 +2258,10 @@ impl<'a> Checker<'a> {
             (INT | FLOAT | BOOL, TEXT, _) => Some(format!("write `to_text({})`", self.source(id))),
             _ if self.inside_option(want) == Some(got) => Some(self.wrapped(id, got, false)),
             _ if self.inside_option(got) == Some(want) => Some(self.unwrapped(id, want)),
-            (_, BOOL, _) if self.inside_option(got).is_some() => Some(format!("write `{} != Option.None`", self.source(id))),
+            (_, BOOL, _) if self.inside_option(got).is_some() => Some(match self.type_param_in(got) {
+                Some(_) => format!("write `{}`", self.none_or_not(id, false)),
+                None => format!("write `{} != Option.None`", self.source(id)),
+            }),
             _ => self.between_array_and_list(id, got, want, false),
         }
     }
@@ -2291,6 +2376,11 @@ impl<'a> Checker<'a> {
         is_argument.then_some("parameter")
     }
 
+    /// Whether the `Option` `id` is `None`, or the opposite, without a comparison.
+    fn none_or_not(&self, id: typed::ExprId, is_none: bool) -> String {
+        format!("match {} {{ Option.None => {is_none}, _ => {} }}", self.source(id), !is_none)
+    }
+
     /// `Option.None`, or a name for it in other languages, that no type can help.
     fn is_none(&self, id: typed::ExprId) -> bool {
         match &self.ast.exprs[id as usize].kind {
@@ -2356,7 +2446,7 @@ impl<'a> Checker<'a> {
                     self.report("C012", "a contract cannot change a value".to_string(), at, Some(format!("write `copy({})`", self.source(*x))));
                     return self.hole(ty, at, vec![e]);
                 }
-                self.add(TExprKind::Take(e), ty, at)
+                if self.is_plain_copy(ty) { e } else { self.add(TExprKind::Take(e), ty, at) }
             }
             ExprKind::Edit(x) => self.edit(*x, at, want),
             // `foreign_output` reports it and never asks for its value.
@@ -2645,6 +2735,8 @@ impl<'a> Checker<'a> {
         } else if self.part == Part::Example && func.params.iter().any(|p| p.name == n) {
             let message = format!("an `example` cannot read the parameter `{n}`");
             self.unknown(format!("{key} example"), message, at, Some("write a value, because an example chooses its own inputs".to_string()));
+        } else if self.is_type_param(n) {
+            self.report("C003", format!("`{n}` is a type, not a value"), at, None);
         } else if TYPE_NAMES.contains(&n) {
             let fix = (n == "Option").then(|| OPTION_FORMS.to_string());
             self.report("C003", format!("`{n}` is a type, not a value"), at, fix);
@@ -2747,7 +2839,10 @@ impl<'a> Checker<'a> {
         for t in types {
             self.resolve(*t);
         }
-        if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_))) = sym.filter(|_| name.name != "Option") {
+        if self.is_type_param(&name.name) {
+            let message = format!("`{}` can be any type, so no literal makes a value of it", name.name);
+            self.report("C003", message, name.span, Some("take the value as a parameter".to_string()));
+        } else if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_))) = sym.filter(|_| name.name != "Option") {
             self.report("C003", format!("`{}` is not a struct", name.name), name.span, self.form_of(&name.name, sym));
         } else if self.taken(&name.name).is_some() || self.is_local(&name.name) {
             let fix = (name.name == "Option").then(|| OPTION_FORMS.to_string());
@@ -2867,7 +2962,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             match (known, &mut infer) {
-                (None, Some((known, _))) => self.infer_from(init.value, value, def, known),
+                (None, Some((known, _))) => self.infer_from(init.value, value, def, known, false),
                 (known, _) => self.expect_kept(init.value, value, ty, known.unwrap_or(UNKNOWN)),
             }
             out.push(FieldValue { field: i as u32, value });
@@ -2895,7 +2990,11 @@ impl<'a> Checker<'a> {
         let result = match op {
             UnOp::Not if self.inside_option(ty).is_some_and(|inner| inner != BOOL) => {
                 let message = format!("expected `Bool`, found `{}`", self.p.type_name(ty));
-                self.report("C003", message, self.span(operand), Some(format!("write `({} != Option.None)`", self.source(operand))));
+                let is_some = match self.type_param_in(ty) {
+                    Some(_) => self.none_or_not(operand, false),
+                    None => format!("({} != Option.None)", self.source(operand)),
+                };
+                self.report("C003", message, self.span(operand), Some(format!("write `{is_some}`")));
                 BOOL
             }
             UnOp::Not => {
@@ -2933,6 +3032,17 @@ impl<'a> Checker<'a> {
         }
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let compares = equality || matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        for ty in [lt, rt] {
+            if let (true, Some(param)) = (compares, self.type_param_in(ty)) {
+                let fix = match (self.is_none(lhs), self.is_none(rhs)) {
+                    (true, false) if equality => format!("write `{}`", self.none_or_not(rhs, op == BinOp::Eq)),
+                    (false, true) if equality => format!("write `{}`", self.none_or_not(lhs, op == BinOp::Eq)),
+                    _ => format!("`{param}` can be any type: let the caller compare and pass the result as a `Bool`, or write the function for one type"),
+                };
+                self.report("C003", format!("`{}` does not work on `{}`", op.symbol(), self.p.type_name(ty)), at, Some(fix));
+                return self.add(kind, UNKNOWN, at);
+            }
+        }
         for (byte, other) in [(lhs, rhs), (rhs, lhs)] {
             if let (true, ExprKind::Char(c)) = (compares, &self.ast.exprs[other as usize].kind) {
                 self.byte_and_character(byte, *c, at);
@@ -2993,12 +3103,25 @@ impl<'a> Checker<'a> {
             let message = format!("unknown function `{name}`");
             return self.foreign_output(Refused { code: "C002", message, call: at, mark: callee.span }, name, args);
         }
-        let wants: Vec<TyId> = match self.sym(name) {
-            Some(Sym::Func(f)) if self.p.funcs[f as usize].params.len() == args.len() => self.p.funcs[f as usize].params.iter().map(|p| p.ty).collect(),
-            // Nobody knows which argument is meant for which parameter.
-            _ => vec![UNKNOWN; args.len()],
+        let func = match self.sym(name) {
+            Some(Sym::Func(f)) if self.p.funcs[f as usize].params.len() == args.len() => Some(f),
+            _ => None,
         };
-        let values: Vec<(typed::ExprId, TyId)> = args.iter().zip(wants).map(|(a, want)| self.value(*a, Some(want))).collect();
+        // The copy that the call needs, and its result.
+        let mut copy = None;
+        let values: Vec<(typed::ExprId, TyId)> = match func {
+            Some(f) if self.has_type_params(f) => {
+                let (values, found) = self.call_with_types(f, args, at, want);
+                copy = found;
+                values
+            }
+            Some(f) => {
+                let wants: Vec<TyId> = self.p.funcs[f as usize].params.iter().map(|p| p.ty).collect();
+                args.iter().zip(wants).map(|(a, want)| self.value(*a, Some(want))).collect()
+            }
+            // Nobody knows which argument is meant for which parameter.
+            None => args.iter().map(|a| self.value(*a, Some(UNKNOWN))).collect(),
+        };
         let Some(Sym::Func(f)) = self.sym(name) else {
             match self.sym(name) {
                 Some(sym) if self.is_struct(sym) => {
@@ -3031,8 +3154,15 @@ impl<'a> Checker<'a> {
             }
             return self.hole(UNKNOWN, at, values.into_iter().map(|(e, _)| e).collect());
         };
+        let has_type_params = self.has_type_params(f);
+        let (callee, ret) = match copy {
+            Some(copy) => copy,
+            // The types in the signature have no meaning here.
+            None if has_type_params => (f, UNKNOWN),
+            None => (f, self.p.funcs[f as usize].ret),
+        };
         let func = &self.p.funcs[f as usize];
-        let (ret, params) = (func.ret, func.params.clone());
+        let params = func.params.clone();
         let (prints, fails) = (func.uses_console, !func.errors.is_empty());
         if params.len() != values.len() {
             let mode = |l: &Local| match l.hold {
@@ -3044,13 +3174,9 @@ impl<'a> Checker<'a> {
             let shape = params.iter().map(|p| format!("{}{}: {}", mode(p), p.name, self.p.type_name(p.ty))).collect::<Vec<_>>().join(", ");
             let message = format!("`{name}` takes {}, found {}", plural(params.len(), "argument"), values.len());
             self.report("C003", message, at, Some(format!("the signature is `{name}({shape})`")));
-        } else {
+        } else if !has_type_params {
             for ((arg, (e, got)), p) in args.iter().zip(&values).zip(&params) {
-                let looks = p.hold == Hold::Look && *got != UNKNOWN;
-                match self.between_array_and_list(*arg, *got, p.ty, true).filter(|_| looks) {
-                    Some(fix) => self.expect_with(*arg, *got, p.ty, Some(fix)),
-                    None => self.expect_kept(*arg, *e, *got, p.ty),
-                }
+                self.expect_argument(*arg, *e, *got, p.ty, p.hold == Hold::Look);
             }
         }
         let problem = match self.part {
@@ -3071,6 +3197,10 @@ impl<'a> Checker<'a> {
                 return self.hole(if ret == UNIT { UNKNOWN } else { ret }, at, values.into_iter().map(|(e, _)| e).collect());
             }
         }
-        self.add(TExprKind::Call { func: f, args: values.into_iter().map(|(e, _)| e).collect() }, ret, at)
+        let args = values.into_iter().map(|(e, _)| e).collect();
+        if has_type_params && copy.is_none() {
+            return self.hole(UNKNOWN, at, args);
+        }
+        self.add(TExprKind::Call { func: callee, args }, ret, at)
     }
 }

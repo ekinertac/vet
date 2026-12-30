@@ -994,7 +994,11 @@ fn for_over_a_number_shows_the_range() {
 #[test]
 fn forms_outside_this_grammar_are_c001() {
     for text in [
-        "fn f<T>(a: T) { }",
+        "fn f<>(a: Int) { }",
+        "fn f<A,>(a: A) { }",
+        "fn f<List<A>>(a: A) { }",
+        "fn f<A(a: A) { }",
+        "fn <A>(a: A) { }",
         "struct S<> { a: Int }",
         "struct S<A,> { a: A }",
         "struct S<List<A>> { a: A }",
@@ -1026,7 +1030,8 @@ const NEW_FORMS: &str = "struct S { rows: List<List<Int>>, name: Option<Text> } 
     fn f(edit out: List<Int>, take key: Text, read s: S, n: Int) -> Option<Int> example f(edit list [1], \"a\", edit -5, edit ['b']) == Option<Int>.None { \
     var a = list<Int> []; let b = list [1, 'c', '\\n', '\\'']; g(edit out, take key, take s.name, copy(b[1..n + 1])); \
     for c in key[0..2] { match c { 'a' => { } _ => { } } } \
-    match key { \"let\\r\" => { return Option<Int>.Some { value: 1 }; } _ => { } } return Option.None; }";
+    match key { \"let\\r\" => { return Option<Int>.Some { value: 1 }; } _ => { } } return Option.None; } \
+    pub fn g<K, V>(take k: K, read v: List<V>) -> Pair<K, V> requires len(v) > 0 { return g(take k, v); }";
 
 /// Every beginning of a program, and every program with one token removed or doubled:
 /// no panic, no endless loop, and each refusal has a report.

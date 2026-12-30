@@ -758,19 +758,32 @@ impl<'a> Parser<'a> {
                 if self.at_word("impl") {
                     r.fix = Some("Vet has no `impl`: write each function at the top level, with the value as a parameter".to_string());
                 }
+                if ["func", "function", "def"].iter().any(|word| self.at_word(word)) && self.is_name(1) {
+                    r.fix = Some("write `fn`".to_string());
+                }
+                // `template<typename T>` of C++ and its brackets, which hold no `{`.
+                if self.at_word("template") && self.peek_at(1) == Some(&T::Lt) {
+                    let end = self.toks[self.pos..].iter().position(|t| matches!(t.kind, T::Gt | T::LBrace));
+                    if let Some(end) = end.filter(|end| self.peek_at(*end) == Some(&T::Gt)) {
+                        let all = self.text_of(&self.toks[self.pos..=self.pos + end]);
+                        r.fix = Some(format!("remove `{all}`, and write the type parameters after the name, as in `fn name<T>(..)`"));
+                    }
+                }
                 Err(r)
             }
         }
     }
 
-    /// `<A, B>` after the name of a struct or an enum, or nothing.
+    /// `<A, B>` after the name of a struct, an enum or a function, or nothing.
     fn type_params(&mut self) -> R<Vec<Ident>> {
         let start = self.pos;
         let mut out = Vec::new();
-        if let Some((names, end)) = self.types_in_brackets(0) {
-            let at = Span { start: self.start(), end: self.toks[start + end - 1].span.end };
-            let fix = format!("write `<{names}>`");
-            return Err(c001("type parameters stand between `<` and `>`".to_string(), at, Some(fix)));
+        // `[T]`, and `[K comparable, V any]` of Go.
+        if self.at(&T::LBracket) {
+            if let Some(names) = self.names_of_params(start) {
+                let fix = format!("write `<{}>`", names.join(", "));
+                return Err(c001("type parameters stand between `<` and `>`".to_string(), self.here(), Some(fix)));
+            }
         }
         if self.eat(&T::Lt) {
             if self.at(&T::Gt) {
@@ -780,7 +793,8 @@ impl<'a> Parser<'a> {
             }
             loop {
                 out.push(self.ident()?);
-                if self.at(&T::Colon) || self.at(&T::Eq) {
+                // `<T: Ord>`, `<T = Int>`, `<T extends Foo>` and `<typename T>`.
+                if matches!(self.peek(), Some(T::Colon | T::Eq | T::Ident(_))) {
                     let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
                     return Err(c001("a type parameter is only a name".to_string(), self.here(), fix));
                 }
@@ -795,28 +809,42 @@ impl<'a> Parser<'a> {
             }
             self.expect(&T::Gt)?;
         }
-        if self.at_word("where") {
-            let conditions = self.text_of(self.up_to_block(0));
-            let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
-            return Err(c001("Vet has no `where`".to_string(), self.here(), fix));
-        }
+        self.no_where()?;
         Ok(out)
     }
 
-    /// The names in `<T: Copy, U = Int>`, whose `<` is the token `open` of the file.
+    /// `where T: Ord` of Rust, in front of the `{` or of a clause.
+    fn no_where(&self) -> R<()> {
+        if !self.at_word("where") {
+            return Ok(());
+        }
+        let is_clause = |t: &Token| matches!(t.kind, T::Effects | T::Errors | T::Requires | T::Ensures | T::Example | T::Debug);
+        let conditions = self.text_of(self.up_to_block(0).split(is_clause).next().unwrap_or(&[]));
+        let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
+        Err(c001("Vet has no `where`".to_string(), self.here(), fix))
+    }
+
+    /// The names in `<T: Copy, U = Int>` or `[T any]`, whose first bracket is the token
+    /// `open` of the file. `None` also for `<const N: usize>`: a number is no type.
     fn names_of_params(&self, open: usize) -> Option<Vec<&str>> {
         let mut names = vec![];
         let mut level = 0;
-        for t in self.toks[open..].windows(2) {
-            match (&t[0].kind, &t[1].kind) {
-                (T::LBrace | T::Semi, _) => return None,
-                (T::Lt | T::LParen | T::LBracket, _) => level += 1,
-                (T::Gt, _) if level == 1 => return Some(names),
-                (T::Gt | T::RParen | T::RBracket, _) => level -= 1,
+        for (n, t) in self.toks[open..].iter().enumerate() {
+            match t.kind {
+                T::LBrace | T::Semi => return None,
+                T::Lt | T::LParen | T::LBracket => level += 1,
+                T::Gt | T::RBracket if level == 1 => return Some(names).filter(|n| !n.is_empty()),
+                T::Gt | T::RParen | T::RBracket => level -= 1,
                 _ => {}
             }
-            if let (T::Lt | T::Comma, T::Ident(name), 1) = (&t[0].kind, &t[1].kind, level) {
-                names.push(name.as_str());
+            if level != 1 || !matches!(t.kind, T::Lt | T::LBracket | T::Comma) {
+                continue;
+            }
+            match (&self.toks.get(open + n + 1)?.kind, self.toks.get(open + n + 2).map(|t| &t.kind)) {
+                (T::Ident(word), Some(T::Ident(_))) if word == "const" => return None,
+                (T::Ident(word), Some(T::Ident(name))) if word == "typename" || word == "class" => names.push(name.as_str()),
+                (T::Ident(name), _) => names.push(name.as_str()),
+                _ => {}
             }
         }
         None
@@ -852,6 +880,7 @@ impl<'a> Parser<'a> {
         let is_pub = self.eat(&T::Pub);
         self.expect(&T::Fn)?;
         let name = self.ident()?;
+        let type_params = self.type_params()?;
         let header = self.params_and_result();
         // `main` has only one form, so the report shows it and not a step on the way to it.
         let (params, ret) = header.map_err(|mut r| {
@@ -862,7 +891,7 @@ impl<'a> Parser<'a> {
         })?;
         let clauses = self.clauses()?;
         let body = self.block()?;
-        Ok(FnDecl { is_pub, name, params, ret, clauses, body, span: self.span_from(start) })
+        Ok(FnDecl { is_pub, name, type_params, params, ret, clauses, body, span: self.span_from(start) })
     }
 
     fn params_and_result(&mut self) -> R<(Vec<Param>, Option<TypeId>)> {
@@ -900,6 +929,7 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         let mut last: Option<(u8, &str)> = None;
         loop {
+            self.no_where()?;
             let cstart = self.start();
             let kw_span = self.here();
             let debug = self.eat(&T::Debug);
@@ -2120,6 +2150,14 @@ impl<'a> Parser<'a> {
             let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
             return Err(c001("`List` is a type, not a value".to_string(), span, Some(fix)));
         }
+        // `f[Int](1)` of Go. No value of a Vet program can be called.
+        if self.at(&T::LBracket) && matches!(self.peek_at(1), Some(T::Ident(ty)) if is_upper(ty)) {
+            if let Some((_, end)) = self.types_in_brackets(0).filter(|(_, end)| self.peek_at(*end) == Some(&T::LParen)) {
+                let types = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
+                let fix = format!("remove `{}`: the types follow from the arguments", self.text(types));
+                return Err(c001("a call does not name types".to_string(), types, Some(fix)));
+            }
+        }
         if self.at(&T::LBracket) && self.is_generic(&name) {
             if let Some((types, end)) = self.types_in_brackets(0) {
                 let is_variant = self.peek_at(end) == Some(&T::Dot) && matches!(self.peek_at(end + 1), Some(T::Ident(v)) if is_upper(v));
@@ -2666,7 +2704,7 @@ pub fn dump(ast: &Ast) -> String {
             Item::Fn(f) => {
                 let params = f.params.iter().map(|p| param_str(ast, p)).collect::<Vec<_>>().join(" ");
                 let ret = f.ret.map_or(String::new(), |t| format!(" -> {}", ty_str(ast, t)));
-                out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name));
+                out.push_str(&format!("(fn {}{} ({params}){ret}\n", if f.is_pub { "pub " } else { "" }, f.name.name.clone() + &type_params_str(&f.type_params)));
                 for c in &f.clauses {
                     let line = match c {
                         Clause::Effects { names: n, .. } => format!("(effects {})", names(n)),

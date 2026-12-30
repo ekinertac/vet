@@ -1775,6 +1775,335 @@ fn each_copy_has_its_own_name_in_c() {
     }
 }
 
+// ---------------------------------------------------------------- generic functions
+
+/// Follows `GENERICS`.
+const GENERIC_TOOLS: &str = "\
+fn exchange<T>(edit a: T, edit b: T) {
+  let kept = take a;
+  a = take b;
+  b = take kept;
+}
+
+fn id<T>(take x: T) -> T {
+  return x;
+}
+
+fn gone<T>(take x: T) -> Int {
+  return 1;
+}
+
+fn renewed<T>(edit x: T, take next: T) -> T {
+  let was = take x;
+  x = take next;
+  return was;
+}
+
+fn twice<T>(read x: T) -> List<T> {
+  return list [copy(x), copy(x)];
+}
+
+fn first_or<T>(read items: List<T>, take other: T) -> T {
+  if len(items) > 0 {
+    return copy(items[0]);
+  }
+  return other;
+}
+
+fn turned_list<T>(take items: List<T>) -> List<T> {
+  var rest = take items;
+  var out = list<T> [];
+  while len(rest) > 0 {
+    match pop(edit rest) {
+      Option.Some { value } => {
+        push(edit out, take value);
+      }
+      Option.None => {
+      }
+    }
+  }
+  return out;
+}
+
+fn pair_of<A, B>(take a: A, take b: B) -> Pair<A, B> {
+  return Pair { a: take a, b: take b };
+}
+
+fn flipped<A, B>(take p: Pair<A, B>) -> Pair<B, A> {
+  return pair_of(take p.b, take p.a);
+}
+
+";
+
+fn generics(name: &str, functions: &str, body: &str) -> String {
+    prints(name, &format!("{GENERICS}{GENERIC_TOOLS}{functions}"), body)
+}
+
+#[test]
+fn exchange_values() {
+    let out = generics(
+        "exchange",
+        "",
+        "  var a = 1;\n  var b = 2;\n  exchange(edit a, edit b);\n  print(a);\n  print(b);\n  var s = make_text(10);\n  var t = make_text(20);\n  exchange(edit s, edit t);\n  print(s);\n  print(t);\n  \
+         var xs = list [make_text(1), make_text(2)];\n  exchange(edit xs[0], edit s);\n  print(xs[0]);\n  print(s);\n  var p = named(3);\n  exchange(edit p.b, edit t);\n  print(p.b);\n  print(t);\n  \
+         var x = 1.5;\n  var y = 2.5;\n  exchange(edit x, edit y);\n  print(x);",
+    );
+    assert_eq!(out, "2\n1\n20\n10\n20\n1\n10\n33\n2.5\n");
+}
+
+#[test]
+fn generic_function_with_int_text_and_struct() {
+    let out = generics(
+        "generic-types",
+        "",
+        "  print(id(5));\n  print(id(make_text(6)));\n  print(id(id(named(7))).b);\n  print(id(numbers(8)).b);\n  for t in twice(make_text(9)) {\n    print(t);\n  }\n  \
+         print(len(twice(5)));\n  print(twice(named(2))[1].b);\n  print(first_or(list [3, 4], 5));\n  print(first_or(list<Int> [], 5));\n  print(first_or(list<Text> [], make_text(5)));",
+    );
+    assert_eq!(out, "5\n6\n77\n9\n9\n9\n2\n22\n3\n5\n5\n");
+}
+
+/// The names of the type parameters of two functions have nothing to do with each other.
+#[test]
+fn generic_calls_generic() {
+    let functions = "fn even<T>(n: Int, take x: T) -> T {\n  if n <= 0 {\n    return x;\n  }\n  return odd(n - 1, take x);\n}\nfn odd<T>(n: Int, take x: T) -> T {\n  if n <= 0 {\n    return x;\n  }\n  return even(n - 1, take x);\n}\n\
+                     fn cross<A, B>(take a: A, take b: B, n: Int) -> Int {\n  if n == 0 {\n    return 0;\n  }\n  return 1 + cross(take b, take a, n - 1);\n}\n";
+    let out = generics(
+        "generic-calls",
+        functions,
+        "  let p = flipped(pair_of(1, make_text(2)));\n  print(p.a);\n  print(p.b);\n  let q = flipped(flipped(pair_of(true, 2.5)));\n  print(q.a);\n  print(q.b);\n  \
+         print(even(5, 1));\n  print(even(4, make_text(3)));\n  print(cross(1, make_text(1), 3));",
+    );
+    assert_eq!(out, "2\n1\ntrue\n2.5\n1\n3\n3\n");
+}
+
+#[test]
+fn generic_function_over_a_list() {
+    let functions = "fn count_all<T>(read items: List<T>) -> Int {\n  var n = 0;\n  for x in items {\n    n = n + 1;\n  }\n  return n;\n}\nfn extend<T>(edit to: List<T>, read items: List<T>) {\n  for x in items {\n    push(edit to, copy(x));\n  }\n}\n";
+    let out = generics(
+        "generic-lists",
+        functions,
+        "  for x in turned_list(list [1, 2, 3]) {\n    print(x);\n  }\n  for x in turned_list(list [make_text(4), make_text(5)]) {\n    print(x);\n  }\n  \
+         let xs = list [named(1), named(2), named(3)];\n  print(count_all(xs));\n  print(count_all(xs[1..3]));\n  let a = [1, 2, 3, 4];\n  print(count_all(a[0..4]));\n  \
+         var to = list [make_text(1)];\n  extend(edit to, list [\"x\", \"y\"]);\n  print(len(to));\n  print(to[2]);\n  var ns = list<Int> [];\n  let more = list [8, 9];\n  extend(edit ns, more);\n  print(ns[1]);",
+    );
+    assert_eq!(out, "3\n2\n1\n5\n4\n3\n2\n4\n3\ny\n9\n");
+}
+
+/// Each copy of a function is one of its own in C, also next to functions whose names look
+/// like the name of a copy, and the same program gives the same text each time.
+#[test]
+fn names_with_many_copies_are_safe_in_c() {
+    let functions = "fn g1_id(n: Int) -> Int {\n  return n + 100;\n}\nfn v_id(n: Int) -> Int {\n  return n + 200;\n}\nfn never<T>(take x: T) {\n}\n";
+    let body = "  print(id(1));\n  print(id(make_text(2)));\n  print(id(numbers(3)).a);\n  print(id(Pair { a: 4, b: true }).a);\n  print(id([5, 6])[0]);\n  print(id([6, 7, 8])[0]);\n  print(id(list [7])[0]);\n  print(id(list [numbers(8)])[0].a);\n  print(g1_id(1));\n  print(v_id(1));\n  print(id(9));";
+    assert_eq!(generics("generic-names", functions, body), "1\n2\n3\n4\n5\n6\n7\n8\n101\n201\n9\n");
+    let code = format!("{TOOLS}{GENERICS}{GENERIC_TOOLS}{functions}{}", main_with(body));
+    let src = Source::new("t.vet", &code);
+    let c = emit_c(&program(&src), &src);
+    let mut names: Vec<&str> = c.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.starts_with('g') && w.ends_with("_id") && *w != "g1_id").collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 8, "{names:?}");
+    for _ in 0..5 {
+        assert!(emit_c(&program(&src), &src) == c, "another text for the same program");
+    }
+}
+
+/// Rows H1c, H1e, H2b, H5b, H5c, H6c, H7b, H8, H10b, H10c, N1, N3, N4, N5, N6 and N8 of the
+/// plan, each in a function that does not know whether its `T` is owned.
+#[test]
+fn plain_and_owned_t_run_the_same() {
+    let functions = "\
+fn h1c<T>(edit x: T, take y: T) -> T {
+  return renewed(edit x, renewed(edit x, take y));
+}
+fn h1e<T>(edit xs: List<T>) {
+  push(edit xs, copy(xs[0]));
+}
+fn h2b<T>(take xs: List<T>) -> Int {
+  return len(xs) + gone(take xs);
+}
+fn h5b<T>(take xs: List<T>) -> Pair<T, Int> {
+  return Pair { a: copy(xs[0]), b: gone(take xs) };
+}
+fn h5c<T>(edit board: [T; 3], take next: T) {
+  board = [copy(board[1]), renewed(edit board[0], take next), copy(board[2])];
+}
+fn h6c<T>(edit p: Pair<T, Int>, take next: T) {
+  p.a = renewed(edit p.a, take next);
+}
+fn h7b<T>(take p: Pair<T, Int>, take next: T) -> Pair<T, Int> {
+  var q = take p;
+  let old = take q.a;
+  q.a = take next;
+  q.b = q.b + gone(take old);
+  return q;
+}
+fn h8<T>(take x: T, n: Int, k: Int) -> Int {
+  var i = 0;
+  var sum = 0;
+  while i < n {
+    if i == k {
+      sum = gone(take x);
+      break;
+    }
+    i = i + 1;
+  }
+  return i + sum;
+}
+fn both_gone<A, B>(take a: A, take b: B) -> Int {
+  return 1;
+}
+fn h10b<T>(read x: T) -> Int
+  errors E
+{
+  var i = 0;
+  while i < 5 {
+    i = i + both_gone(copy(x), risky(i)?);
+  }
+  return i;
+}
+fn h10c<T>(read x: T) -> T {
+  for y in twice(x) {
+    return copy(y);
+  }
+  return copy(x);
+}
+fn copy_for<T>(take t: Text, read x: T) -> T {
+  return copy(x);
+}
+fn n1<T>(edit board: [T; 3], read x: T, n: Int)
+  errors E
+{
+  board = [copy(x), copy_for(risky(n)?, x), copy(x)];
+}
+fn n3<T>(take x: Option<T>, take other: T) -> T {
+  return match take x {
+    Option.Some { value } => take value,
+    Option.None => take other,
+  };
+}
+fn n4<T>(take p: Pair<T, T>, read y: T) -> Pair<T, T> {
+  var s = take p;
+  s = Pair { a: take s.a, b: copy(y) };
+  return s;
+}
+fn n5<T>(take first: T, read next: T, stop: Int) -> Int {
+  var t = take first;
+  var n = 0;
+  while gone(take t) > 0 {
+    if n == stop {
+      break;
+    }
+    t = copy(next);
+    n = n + 1;
+  }
+  return n;
+}
+fn n6<T>(take first: T, read next: T, stop: Int) -> Int {
+  var t = take first;
+  var n = 0;
+  while gone(take t) > 0 {
+    t = copy(next);
+    if n == stop {
+      break;
+    }
+    n = n + 1;
+  }
+  return n;
+}
+fn n8<T>(take xs: List<T>, n: Int) -> List<T> {
+  for x in xs {
+    if n > 0 {
+      return xs;
+    }
+  }
+  return list [];
+}
+fn to_itself<T>(take x: T) -> T {
+  var y = take x;
+  y = take y;
+  return y;
+}
+";
+    let rows = "\
+  var x = #1;
+  print(h1c(edit x, #2));
+  print(x);
+  var xs = list [#5];
+  h1e(edit xs);
+  print(len(xs));
+  print(xs[1]);
+  print(h2b(list [#1, #2]));
+  let made = h5b(list [#6, #7]);
+  print(made.a);
+  print(made.b);
+  var board = [#1, #2, #3];
+  h5c(edit board, #4);
+  print(board[0]);
+  print(board[1]);
+  print(board[2]);
+  var p = Pair { a: #8, b: 1 };
+  h6c(edit p, #9);
+  print(p.a);
+  let q = h7b(Pair { a: #1, b: 10 }, #2);
+  print(q.a);
+  print(q.b);
+  print(h8(#1, 3, 1));
+  print(h8(#1, 3, 7));
+  print(h10b(#1) catch {
+    E.Stop { at } => at,
+  });
+  print(h10c(#3));
+  n1(edit board, #9, 5) catch {
+    E.Stop { at } => print(at),
+  };
+  print(board[0]);
+  n1(edit board, #9, 1) catch {
+    E.Stop { at } => print(at),
+  };
+  print(board[0]);
+  print(n3(Option.Some { value: #4 }, #5));
+  print(n3(Option<TYPE>.None, #5));
+  let r = n4(Pair { a: #1, b: #2 }, #3);
+  print(r.a);
+  print(r.b);
+  print(n5(#1, #2, 2));
+  print(n6(#1, #2, 2));
+  print(len(n8(list [#1, #2], 1)));
+  print(len(n8(list [#1, #2], 0)));
+  print(to_itself(#7));
+";
+    let with = |ty: &str| {
+        let make = |digit: char| if ty == "Int" { digit.to_string() } else { format!("make_text({digit})") };
+        let mut parts = rows.split('#');
+        let first = parts.next().expect("a start").to_string();
+        let rest = parts.map(|part| make(part.chars().next().expect("a digit")) + &part[1..]);
+        rest.fold(first, |all, part| all + &part).replace("TYPE", ty)
+    };
+    let functions = format!("{functions}fn with_int()\n  effects Console\n{{\n{}}}\nfn with_text()\n  effects Console\n{{\n{}}}\n", with("Int"), with("Text"));
+    let out = generics("generic-rows", &functions, "  with_int();\n  print(\"--\");\n  with_text();");
+    let (int, text) = out.split_once("--\n").expect("two parts");
+    assert_eq!(int, "2\n1\n2\n5\n3\n6\n1\n2\n1\n3\n8\n2\n11\n2\n3\n3\n3\n5\n2\n9\n4\n5\n1\n3\n2\n2\n2\n0\n7\n");
+    assert_eq!(int, text);
+}
+
+/// A report has the plain name of the function, and the values as they are.
+#[test]
+fn a_bug_in_a_copy_has_the_plain_name() {
+    let functions = "pub fn nth<T>(read items: List<T>, i: Int) -> T\n  requires i < len(items)\n{\n  return copy(items[i]);\n}\n";
+    let whole = |body: &str| format!("{TOOLS}{GENERICS}{functions}{}", main_with(body));
+    let err = report("generic-contract", &whole("  print(nth(list [7], 0));\n  print(nth(list [make_text(7)], 1));"));
+    assert!(err.starts_with("error R012: contract broken: i < len(items)\n") && err.contains("  value     i = 1\n"), "{err}");
+    let err = report("generic-index", &whole("  print(nth(list [make_text(7)], 0 - 1));"));
+    assert!(err.starts_with("error R003") && err.contains("  at        t.nth, line ") && err.contains("  value     i = -1\n"), "{err}");
+    let dir = folder("generic-deep");
+    std::fs::write(dir.join("t.vet"), format!("fn deep<T>(read x: T, n: Int) -> Int {{\n  return deep(x, n + 1) + 1;\n}}\n{}", main_with("  print(deep(\"a\", 1));"))).expect("writable");
+    if !sanitized() {
+        let (_, err, code) = end(&vet(&dir, &["run", "t.vet"]));
+        assert!(code == 101 && err.starts_with("error R006") && err.contains("  at        t.deep, line 2"), "{err}");
+    }
+}
+
 /// Only a native program can get R008: the interpreter stops at its step limit.
 #[test]
 fn no_memory_is_r008() {

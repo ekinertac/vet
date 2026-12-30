@@ -1,9 +1,10 @@
 // Types with type parameters, such as `struct Pair<A, B>`: which types a value gives to
 // `A` and `B`, and the copy of the declaration that each use with other types gets.
 //
-// Called by: `types.rs`, which declares the types and checks their sizes, and
-// `builtins.rs` for the `Option` of `pop`. This is a part of the type checker that has its
-// own file. Depends on: `typed.rs` (`Ty::Param`, `CopyOf`).
+// Called by: `types.rs`, which declares the types and checks their sizes, `copies.rs` for
+// the calls of functions with type parameters, and `builtins.rs` for the `Option` of `pop`.
+// This is a part of the type checker that has its own file. Depends on: `typed.rs`
+// (`Ty::Param`, `CopyOf`).
 //
 // Constraints:
 // - A declaration (`Generic`) is no type. Only its copies are in `Program::structs` and
@@ -31,8 +32,9 @@ use crate::types::Checker;
 /// The number of `Option<T> { None, Some { value: T } }`. `None` comes first, because the
 /// first variant is the simplest value for `vet check`.
 pub(crate) const OPTION: u32 = 0;
-/// The most copies in one program. No normal program comes near it.
-const MAX_COPIES: usize = 10_000;
+/// The most copies of types in one program, and the most of functions. No normal program
+/// comes near it.
+pub(crate) const MAX_COPIES: usize = 10_000;
 /// The most characters of the types in the name of a copy. Each level can double them.
 /// `Checker::report` leaves out a fix with a name that was cut.
 pub(crate) const MAX_NAME: usize = 200;
@@ -91,14 +93,15 @@ pub(crate) fn matches(p: &Program, wanted: TyId, found: TyId, known: &mut Vec<Op
 }
 
 impl Checker<'_> {
-    /// The type of the parameter with this name and place.
-    pub(crate) fn param_type(&mut self, name: &str, place: u32) -> TyId {
-        let param = TypeParam { name: name.to_string(), place };
+    /// The type of the parameter with this name and place. One of a function counts as
+    /// owned, because the body must be right for each type.
+    pub(crate) fn param_type(&mut self, name: &str, place: u32, of_function: bool) -> TyId {
+        let param = TypeParam { name: name.to_string(), place, of_function };
         // shortcut: a search, fine under ~1k names of parameters.
         if let Some(i) = self.p.params.iter().position(|p| *p == param) {
             return self.param_types[i];
         }
-        let ty = self.new_type(Ty::Param(self.p.params.len() as u32), false, true);
+        let ty = self.new_type(Ty::Param(self.p.params.len() as u32), of_function, true);
         self.p.params.push(param);
         self.param_types.push(ty);
         ty
@@ -107,7 +110,7 @@ impl Checker<'_> {
     /// The fields of a variant as declared, or of a struct with the variant 0.
     fn template(&mut self, generic: u32, variant: u32) -> Vec<FieldDef> {
         if generic == OPTION && self.generics[0].variants[1].fields[0].ty == UNKNOWN {
-            self.generics[0].variants[1].fields[0].ty = self.param_type("T", 0);
+            self.generics[0].variants[1].fields[0].ty = self.param_type("T", 0, false);
         }
         self.generics[generic as usize].variants[variant as usize].fields.clone()
     }
@@ -290,9 +293,9 @@ impl Checker<'_> {
         }
     }
 
-    /// Lets the value `e` of a field with the type `wanted` fix types in `known`, or reports
-    /// that it does not fit.
-    pub(crate) fn infer_from(&mut self, id: ExprId, e: ExprId, wanted: TyId, known: &mut Vec<Option<TyId>>) {
+    /// Lets the value `e` of a field or a parameter with the type `wanted` fix types in
+    /// `known`, or reports that it does not fit. `looks` as in `expect_argument`.
+    pub(crate) fn infer_from(&mut self, id: ExprId, e: ExprId, wanted: TyId, known: &mut Vec<Option<TyId>>, looks: bool) {
         let got = self.value_ty(e);
         let before = known.clone();
         if got == UNKNOWN || matches(&self.p, wanted, got, known) {
@@ -307,7 +310,7 @@ impl Checker<'_> {
         if let Some((inner, found)) = inside {
             if matches(&self.p, inner, found, known) {
                 if let Some(ty) = self.substitute(wanted, known, self.span(id)) {
-                    return self.expect_kept(id, e, got, ty);
+                    return self.expect_argument(id, e, got, ty, looks);
                 }
             }
         }

@@ -218,7 +218,7 @@ fn limits(p: &Program) -> Vec<Vec<i64>> {
 
 impl Literals {
     pub fn new(p: &Program) -> Literals {
-        let mut own = vec![Pool::default(); p.funcs.len()];
+        let mut own = vec![Pool::default(); p.declared as usize];
         let mut add = |span: Span, n: Option<i64>, f: Option<f64>| {
             if let Some(func) = function_at(p, span) {
                 own[func as usize].ints.extend(n);
@@ -253,8 +253,10 @@ impl Literals {
         let limits = limits(p);
         for e in &p.exprs {
             let (TExprKind::Call { func: called, .. }, Some(func)) = (&e.kind, function_at(p, e.span)) else { continue };
+            // A copy for other types has the contracts of its declared function.
+            let declared = function_at(p, p.funcs[*called as usize].span).unwrap_or(*called);
             if has_owned_input(p, func) {
-                own[func as usize].ints.extend(&limits[*called as usize]);
+                own[func as usize].ints.extend(&limits[declared as usize]);
             }
         }
         own.iter_mut().for_each(Pool::sort);
@@ -272,10 +274,10 @@ impl Literals {
     }
 }
 
-/// The function whose source holds this place. Functions are in source order,
+/// The function whose source holds this place. The declared functions are in source order,
 /// and only functions hold expressions, so the last name before the place is it.
 pub fn function_at(p: &Program, span: Span) -> Option<u32> {
-    p.funcs.partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
+    p.funcs[..p.declared as usize].partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
 }
 
 // ---------------------------------------------------------------- drawing

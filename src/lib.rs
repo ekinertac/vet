@@ -9,6 +9,7 @@ pub mod parser;
 
 mod advice;
 mod builtins;
+mod copies;
 mod foreign;
 mod infer;
 mod own;

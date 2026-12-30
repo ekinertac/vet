@@ -237,6 +237,90 @@ fn generic_types_are_generated_and_shrink() {
     }
 }
 
+/// One function, one report, also when the program needs three copies of it. The report is
+/// the same as that of a program that uses one.
+#[test]
+fn a_bug_in_a_generic_function_is_reported_once() {
+    let f = "pub fn pick<T>(read items: List<T>, i: Int) -> T {\n  return copy(items[i]);\n}\n";
+    let calls = |body: &str| format!("{f}fn calls() -> Int {{\n{body}  return 1;\n}}\n");
+    let one = check("generic-bug-1", &calls("  let a = pick(list [1, 2], 0);\n"));
+    let three = check("generic-bug-3", &calls("  let a = pick(list [1, 2], 0);\n  let b = pick(list [\"a\"], 0);\n  let c = pick(list [list [1]], 0);\n"));
+    let none = check("generic-bug-0", &calls(""));
+    assert_eq!(one.out, three.out);
+    assert_eq!(one.out, none.out);
+    assert_has(&three, 1, &["  at        t.pick, line 2: items[i]\n", "  blame     pick\n", "  value     items = list []\n", "  types     checked with `T = Int`\n", "vet check t.pick --replay "]);
+    assert_eq!((count(&three, "error R003"), count(&three, "  types ")), (1, 1), "{}", three.out);
+    // The bug of a function without type parameters says nothing about types.
+    let r = check("generic-bug-caller", &format!("fn id<T>(take x: T) -> T {{\n  return x;\n}}\npub fn bad(n: Int) -> Int {{\n  return id(10 / n);\n}}\n"));
+    assert_has(&r, 1, &["error R002", "  blame     bad\n"]);
+    assert!(!r.out.contains("  types "), "{}", r.out);
+    // Two parameters, as JSON.
+    let r = check_with("generic-bug-json", "fn f<K, V>(read k: K, read v: V, n: Int) -> Int {\n  return 10 / n;\n}\n", &["t.vet", "--json"]);
+    assert_has(&r, 1, &["\"types\":\"checked with `K = Int`, `V = Int`\"", "\"blame\":\"f\""]);
+}
+
+/// A contract that a caller breaks is the bug of the caller.
+#[test]
+fn a_contract_of_a_generic_function_blames_the_caller() {
+    let nth = "fn nth<T>(read items: List<T>, i: Int) -> T\n  requires i >= 0\n  requires i < len(items)\n{\n  return copy(items[i]);\n}\n";
+    let r = check("generic-requires", &format!("{nth}pub fn second(read words: List<Text>) -> Text {{\n  return nth(words, 1);\n}}\n"));
+    assert_has(&r, 1, &["error R012: contract broken: i < len(items)", "  at        t.second, line 8: nth(words, 1)\n", "  blame     caller\n", "  value     words = list []\n"]);
+    assert_eq!((count(&r, "error R"), count(&r, "  types ")), (1, 0), "{}", r.out);
+    // The caller is generic too, and calls with other types than its own.
+    let r = check("generic-caller", &format!("{nth}pub fn second<A>(read items: List<A>) -> List<A> {{\n  return nth(list [copy(items)], 1);\n}}\n"));
+    assert_has(&r, 1, &["error R012", "  at        t.second, line 8: nth(", "  types     checked with `A = Int`\n"]);
+    assert_eq!(count(&r, "error R"), 1, "{}", r.out);
+}
+
+#[test]
+fn the_last_line_names_int() {
+    let r = check("generic-last", "fn f<T>(read x: T) -> Int {\n  return 1;\n}\nfn g(n: Int) -> Int {\n  return f(n) + f(\"a\") + f(1.5);\n}\n");
+    assert_has(&r, 0, &["checked 2 functions with ", ": no problems (generic functions with `T = Int`)\n"]);
+    let r = check("generic-last-2", "fn f<T>(read x: T) -> Int {\n  return 1;\n}\nfn g<K, V>(read k: K, read v: V) -> Int {\n  return 1;\n}\nfn h<T>(read x: T) -> Int {\n  return 1;\n}\n");
+    assert_has(&r, 0, &["checked 3 functions with ", ": no problems (generic functions with `Int` for each type parameter)\n"]);
+    let r = check("generic-last-0", "fn g(n: Int) -> Int {\n  return 1;\n}\n");
+    assert_has(&r, 0, &["checked 1 function with 250 inputs: no problems\n"]);
+    // Only the functions that this run checks count.
+    let dir = folder("generic-last-one", "fn f<T>(read x: T) -> Int {\n  return 1;\n}\nfn g(n: Int) -> Int {\n  return f(n);\n}\n");
+    assert_has(&vet(&dir, &["check", "t.g"]), 0, &["checked 1 function with 250 inputs: no problems\n"]);
+    assert_has(&vet(&dir, &["check", "t.f", "--examples-only"]), 0, &["checked 1 function with 0 examples and no generated inputs: no problems (generic functions with `T = Int`)\n"]);
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
+/// An example has its own types: they follow from its values, as in each other call. A
+/// broken one has one report, also when the function has three copies.
+#[test]
+fn example_of_a_generic_function_runs_once() {
+    let f = |ones: &str| {
+        format!("fn first<T>(read items: List<T>, take other: T) -> T\n  example first(list [5, 6], 1) == 5\n  example first(list [\"a\"], \"b\") == \"{ones}\"\n  example first(list<Float> [], 2.5) == 2.5\n{{\n  if len(items) > 0 {{\n    return copy(items[0]);\n  }}\n  return other;\n}}\n\
+                 fn calls() -> Int {{\n  let a = first(list [1], 2);\n  let b = first(list [\"x\"], \"y\");\n  let c = first(list [true], false);\n  return a;\n}}\n")
+    };
+    let r = check("generic-example", &f("a"));
+    assert_has(&r, 0, &["checked 2 functions with ", ": no problems (generic functions with `T = Int`)\n"]);
+    let r = check_with("generic-example-count", &f("a"), &["t.vet", "--examples-only"]);
+    assert_has(&r, 0, &["checked 2 functions with 3 examples and no generated inputs"]);
+    let r = check("generic-example-broken", &f("c"));
+    assert_has(&r, 1, &["error R014: example broken: first(list [\"a\"], \"b\") == \"c\"", "  at        t.first, line 3"]);
+    assert_eq!((count(&r, "error R"), count(&r, "  types ")), (1, 0), "{}", r.out);
+}
+
+#[test]
+fn replay_of_a_generic_function() {
+    let text = "fn f<A, B>(read a: List<A>, take b: B) -> List<B> {\n  if len(a) == 2 {\n    return list [copy(b)][1..3];\n  }\n  return list [take b];\n}\nfn calls() -> Int {\n  return len(f(list [\"a\"], 1.5)) + len(f(list [1.5], \"a\"));\n}\n".replace("return list [copy(b)][1..3]", "let none = copy(list [copy(b)][2]);\n    return list []");
+    let dir = folder("generic-replay", &text);
+    let r = vet(&dir, &["check", "t.vet"]);
+    let has = ["error R003", "  value     a = list [0, 0]\n", "  types     checked with `A = Int`, `B = Int`\n"];
+    assert_has(&r, 1, &has);
+    let args = replay_args(&r.out);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_has(&vet(&dir, &args), 1, &has);
+    // Another call with other types changes nothing about the token.
+    std::fs::write(dir.join("t.vet"), text.replace("len(f(list [1.5], \"a\"))", "len(f(list [true], 2))")).expect("writable");
+    assert_has(&vet(&dir, &args), 1, &has);
+    assert_has(&vet(&dir, &["check", "t.f"]), 1, &has);
+    std::fs::remove_dir_all(&dir).expect("removable");
+}
+
 /// Advice about a parameter that the call takes: before the call it is still there.
 #[test]
 fn a_fix_names_a_text_without_take() {

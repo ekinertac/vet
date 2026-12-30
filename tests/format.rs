@@ -322,6 +322,22 @@ fn generic_types_parse_and_format() {
     assert_eq!(fmt_checked("struct Pair<A, // first\n B> { a: A, b: B }"), "// first\nstruct Pair<A, B> {\n  a: A,\n  b: B,\n}\n");
 }
 
+#[test]
+fn generic_functions_parse_and_format() {
+    let text = "fn exchange<T>(edit a: T, edit b: T) {}\n\npub fn first<Key, Value>(read all: List<Pair<Key, Value>>, take other: Value) -> Value\n  requires len(all) > 0\n{\n  return other;\n}\n";
+    assert_eq!(fmt_checked(text), text);
+    let tree = dump(&parsed(text));
+    assert!(tree.contains("(fn exchange<T> (") && tree.contains("(fn pub first<Key, Value> ("), "{tree}");
+    assert_eq!(fmt_checked("fn f < A,B > (read a:A,read b : B){}"), "fn f<A, B>(read a: A, read b: B) {}\n");
+    // The names count for the width of the header.
+    let long = "fn combine<FirstType, SecondType>(read first: List<FirstType>, read second: List<SecondType>) {}\n";
+    let broken = "fn combine<FirstType, SecondType>(\n  read first: List<FirstType>,\n  read second: List<SecondType>,\n) {}\n";
+    assert_eq!(fmt_checked(&long.replace("combine", "combine_with_all_of_them")), broken.replace("combine", "combine_with_all_of_them"));
+    // Comments go the way of those in another header.
+    assert_eq!(fmt_checked("fn f<A, // first\n B>(read a: A, read b: B) { }"), "// first\nfn f<A, B>(read a: A, read b: B) {}\n");
+    assert_eq!(fmt_checked("fn f<A, // first\n B>() // last\n errors E { }"), "// first\nfn f<A, B>() // last\n  errors E\n{}\n");
+}
+
 /// One more token at every place, or one token instead of another. Most results do not
 /// parse. The others are forms that nobody wrote down here: each must keep its meaning
 /// in the formatter, and the type checker must not panic.

@@ -1395,6 +1395,335 @@ fn error_has_no_type_parameters() {
     assert_eq!((r.len(), r[0].code, r[0].message.as_str()), (1, "C001", "an `error` has no type parameters"));
 }
 
+// ---------------------------------------------------------------- generic functions
+
+/// Calls with several types, so that a report cannot come once for each of them.
+const CALLS: &str = "fn calls() {\n  f(1);\n  f(\"a\");\n  f(1.5);\n  f(list [1]);\n}\n";
+
+/// Rows of a program, its only report, and the program after the fix, which must compile.
+/// The report is on line 1.
+fn function_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
+    for (wrong, code, message, fix, right) in rows {
+        let text = |program: &str| format!("{}\n{PAIR}", program.replace('\n', " "));
+        let src = Source::new("t.vet", &text(wrong));
+        let r = parse(&src).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""), src.line_col(r.at.start).0)).collect::<Vec<_>>(), [(*code, *message, *fix, 1)], "{wrong}");
+        ok(&text(right));
+    }
+}
+
+/// O1 for a `T`. The reports are the same without a call, and with calls that use `Int`.
+#[test]
+fn t_is_owned_in_the_body() {
+    let x = "`x` has the type `T`, which can be an owned type, so it is not copied here";
+    let take = "write `take x` to give it away, or `copy(x)`";
+    for (body, message, fix, right) in [
+        ("fn f<T>(take x: T) { let a = x; }", x, take, "fn f<T>(take x: T) { let a = take x; }"),
+        ("fn f<T>(read x: T) { let a = x; }", x, "write `copy(x)`", "fn f<T>(read x: T) { let a = copy(x); }"),
+        ("fn f<T>(read x: T) -> T { return x; }", x, "write `copy(x)`", "fn f<T>(read x: T) -> T { return copy(x); }"),
+        ("fn f<T>(take x: T) { let a = Pair { a: x, b: 1 }; }", x, take, "fn f<T>(take x: T) { let a = Pair { a: take x, b: 1 }; }"),
+        ("fn f<T>(take x: T) { f(x); }", x, take, "fn f<T>(take x: T) { f(take x); }"),
+        ("fn f<T>(read x: T) { let p = Pair { a: copy(x), b: 1 }; let q = p; }", "`p` has the type `Pair<T, Int>`, which can be an owned type, so it is not copied here", "write `take p` to give it away, or `copy(p)`", "fn f<T>(read x: T) { let p = Pair { a: copy(x), b: 1 }; let q = take p; }"),
+        // Always owned, so this one does not depend on `T`.
+        ("fn f<T>(read x: T) { let p = list [copy(x)]; let q = p; }", "`p` is owned, so it is not copied here", "write `take p` to give it away, or `copy(p)`", "fn f<T>(read x: T) { let p = list [copy(x)]; let q = copy(p); }"),
+        ("fn f<T>(read x: T) { let p = Pair { a: copy(x), b: \"\" }; let q = p; }", "`p` is owned, so it is not copied here", "write `take p` to give it away, or `copy(p)`", "fn f<T>(read x: T) { let p = Pair { a: copy(x), b: \"\" }; let q = copy(p); }"),
+    ] {
+        for calls in ["", CALLS, "fn calls() {\n  f(1);\n}\n"] {
+            function_fixes(&[(&format!("{body} {calls}"), "C016", message, fix, &format!("{right} {calls}"))]);
+        }
+    }
+    let left = "fn f<T>(read left: List<T>, edit out: List<T>) { for i in 0..len(left) { push(edit out, #); } } fn g() { var a = list [1]; f(list [2], edit a); }";
+    function_fixes(&[(&left.replace('#', "left[i]"), "C016", "`left[i]` has the type `T`, which can be an owned type, so it is not copied here", "write `copy(left[i])`", &left.replace('#', "copy(left[i])"))]);
+    function_fixes(&[
+        ("fn f<T>(x: T) { } fn g() { f(1); }", "C021", "`x` has the type `T`, which can be an owned type, so it needs a mode", "write `read x: ..` to look, `edit` to change it, or `take` to own it", "fn f<T>(read x: T) { } fn g() { f(1); }"),
+        ("fn f<T>(x: Option<T>) { } fn g() { f(Option.Some { value: 1 }); }", "C021", "`x` has the type `Option<T>`, which can be an owned type, so it needs a mode", "write `read x: ..` to look, `edit` to change it, or `take` to own it", "fn f<T>(read x: Option<T>) { }"),
+        ("fn f<T>(x: List<T>) { }", "C021", "the owned parameter `x` needs a mode", "write `read x: ..` to look, `edit` to change it, or `take` to own it", "fn f<T>(read x: List<T>) { }"),
+        ("fn f<T>(take x: T) { let a = take x; let b = take x; } fn g() { f(1); }", "C017", "`x` was taken on line 1", "write `copy(x)` on line 1", "fn f<T>(take x: T) { let a = copy(x); let b = take x; }"),
+        ("fn f<T>(edit x: T) { let a = take x; } fn g() { var n = 1; f(edit n); }", "C017", "`x` has no value at the end of `f`", "write `copy(x)` on line 1, or give `x` a new value first", "fn f<T>(edit x: T) { let a = copy(x); }"),
+    ]);
+}
+
+/// The caller knows its type, so there the words follow from it and not from `T`.
+#[test]
+fn a_call_uses_the_words_of_its_own_type() {
+    let around = |s: &str| format!("fn f(n: Int, take t: Text) {{ var m = n; var u = take t; {s} }} fn eat<T>(take x: T) {{ }} fn look<T>(read x: T) {{ }} fn change<T>(edit x: T) {{ }}");
+    for right in ["eat(n); look(n); change(edit m);", "eat(take u);", "eat(copy(u)); look(u); change(edit u);", "eat(\"a\"); eat(5); look(list [1]);"] {
+        ok(&around(right));
+    }
+    for (wrong, code, message, fix, right) in [
+        ("eat(take n);", "C021", "`n` is plain, so it is copied", "remove `take`", "eat(n);"),
+        ("eat(copy(n));", "C021", "`n` is plain, so it is copied", "remove `copy`", "eat(n);"),
+        ("eat(edit m);", "C021", "`eat` does not change `m`", "remove `edit`", "eat(m);"),
+        ("eat(edit u);", "C021", "`eat` takes `u`, and does not change it for the caller", "write `take u` to give it away, or `copy(u)`", "eat(take u);"),
+        ("look(take n);", "C021", "`n` is plain, so it is copied", "remove `take`", "look(n);"),
+        ("look(take u);", "C021", "`look` only looks at `u`, so `take` would throw it away", "remove `take`", "look(u);"),
+        ("eat(u);", "C016", "`u` is owned, so it is not copied here", "write `take u` to give it away, or `copy(u)`", "eat(take u);"),
+        ("change(m);", "C021", "`change` changes `m`", "write `edit m`", "change(edit m);"),
+        ("eat();", "C003", "`eat` takes 1 argument, found 0", "the signature is `eat(take x: T)`", "eat(1);"),
+    ] {
+        function_fixes(&[(&around(wrong), code, message, fix, &around(right))]);
+    }
+}
+
+/// T2 for a call: the arguments decide from the left to the right.
+#[test]
+fn arguments_give_the_types() {
+    let tools = "fn id<T>(take x: T) -> T {\n  return x;\n}\nfn both<T>(take a: T, take b: T) -> List<T> {\n  return list [take a, take b];\n}\nfn pair<A, B>(take a: A, take b: B) -> Pair<A, B> {\n  return Pair { a: take a, b: take b };\n}\n\
+                 fn first<T>(read xs: List<T>) -> Option<T> {\n  return Option.Some { value: copy(xs[0]) };\n}\nfn whole<T>(read x: Option<T>, read y: T) -> Pair<Option<T>, List<T>> {\n  return Pair { a: copy(x), b: list [copy(y)] };\n}\n";
+    for (value, ty) in [
+        ("id(1)", "Int"),
+        ("id(id(\"a\"))", "Text"),
+        ("id(id(pair(1, true)))", "Pair<Int, Bool>"),
+        ("both(1, 2)", "List<Int>"),
+        ("both(list [1], list [])", "List<List<Int>>"),
+        ("both(Option.Some { value: 1 }, Option.None)", "List<Option<Int>>"),
+        ("pair(pair(1, \"a\"), list [2.5])", "Pair<Pair<Int, Text>, List<Float>>"),
+        ("first(list [1, 2])", "Option<Int>"),
+        ("first(list [Pair { a: 1, b: 2 }])", "Option<Pair<Int, Int>>"),
+        ("whole(Option.Some { value: 1 }, 2)", "Pair<Option<Int>, List<Int>>"),
+        ("whole(first(list [\"a\"]), \"b\")", "Pair<Option<Text>, List<Text>>"),
+        ("id([1, 2, 3])", "[Int; 3]"),
+    ] {
+        assert_eq!(type_of("x", &format!("fn f() {{\n  let x = {value};\n}}\n{tools}")), ty, "{value}");
+    }
+    // The position of the call helps where the arguments alone have no type.
+    ok(&format!("{PAIR}{tools}fn f() -> List<Int> {{\n  return id(list []);\n}}\nfn g() -> Pair<Option<Int>, List<Text>> {{\n  return pair(Option.None, list []);\n}}\nfn h(take xs: List<Text>) {{\n}}\nfn i() {{\n  h(id(list []));\n  var x = 1.5;\n  x = id(2.5);\n}}\n"));
+    // The same names in both functions, in another order.
+    ok(&format!("{PAIR}{tools}fn turned<A, B>(take a: A, take b: B) -> Pair<B, A> {{\n  return pair(take b, take a);\n}}\nfn again<B, A>(take a: A, take b: B, n: Int) -> Pair<A, B> {{\n  if n > 0 {{\n    return again(take a, take b, n - 1);\n  }}\n  return turned(take b, take a);\n}}\nfn f() -> Pair<Int, Text> {{\n  return again(1, \"a\", 3);\n}}\n"));
+    ok("fn f<A, B>(take a: A, take b: B, n: Int) {\n  if n > 0 {\n    f(take b, take a, n - 1);\n  }\n}\nfn g() {\n  f(1, \"a\", 3);\n}\n");
+}
+
+/// C003 for a second type, and C019 where nothing gives a type.
+#[test]
+fn one_type_for_one_name() {
+    let around = |s: &str| format!("fn f(n: Int, x: Float, take t: Text, o: Option<Int>) {{ {s} }} fn both<T>(take a: T, take b: T) {{ }} fn put<T>(edit to: List<T>, take x: T) {{ }} fn look<T>(read xs: List<T>) {{ }} fn maybe<T>(read x: Option<T>) {{ }} fn pairs<A, B>(take a: A, take p: Pair<A, B>) {{ }} fn id<T>(take x: T) -> T {{ return x; }}");
+    let int = "an earlier argument makes `T` = `Int`";
+    for (wrong, code, message, fix, right) in [
+        ("both(n, take t);", "C003", format!("expected `Int`, found `Text`: {int}"), "", "both(n, n);"),
+        // A character is a number, so `'a'` would compile and mean something else.
+        ("both(n, \"a\");", "C003", format!("expected `Int`, found `Text`: {int}"), "", "both(n, 2);"),
+        ("both(x, n);", "C003", "expected `Float`, found `Int`: an earlier argument makes `T` = `Float`".to_string(), "write `to_float(n)`", "both(x, to_float(n));"),
+        ("both(o, n);", "C003", "expected `Option<Int>`, found `Int`: an earlier argument makes `T` = `Option<Int>`".to_string(), "write `Option.Some { value: n }`", "both(o, Option.Some { value: n });"),
+        ("var xs = list [1]; put(edit xs, take t);", "C003", format!("expected `Int`, found `Text`: {int}"), "", "var xs = list [1]; put(edit xs, 2);"),
+        ("pairs(n, Pair { a: take t, b: 1 });", "C003", "expected `Pair<Int, B>`, found `Pair<Text, Int>`: an earlier argument makes `A` = `Int`".to_string(), "", "pairs(n, Pair { a: 1, b: 1 });"),
+        ("look(n);", "C003", "expected `List<T>`, found `Int`".to_string(), "", "look(list [n]);"),
+        ("look([1, 2]);", "C003", "expected `List<Int>`, found `[Int; 2]`".to_string(), "write `list [1, 2]`", "look(list [1, 2]);"),
+        ("let a = [1, 2]; look(a);", "C003", "expected `List<Int>`, found `[Int; 2]`".to_string(), "write `a[0..len(a)]`", "let a = [1, 2]; look(a[0..len(a)]);"),
+        ("maybe(n);", "C003", "expected `Option<Int>`, found `Int`".to_string(), "write `Option.Some { value: n }`", "maybe(Option.Some { value: n });"),
+        ("look(list []);", "C019", "the element type of this list is not known".to_string(), "write `list<Int> []` with the right type", "look(list<Int> []);"),
+        ("both(list [], list [1]);", "C019", "the element type of this list is not known".to_string(), "write `list<Int> []` with the right type", "both(list<Int> [], list [1]);"),
+        ("maybe(Option.None);", "C019", NO_TYPE.to_string(), WITH_TYPE, "maybe(Option<Int>.None);"),
+        ("let a = id(Option.None);", "C019", NO_TYPE.to_string(), WITH_TYPE, "let a = id(Option<Int>.None);"),
+        ("var m = 1; m = id(\"a\");", "C003", "expected `Int`, found `Text`".to_string(), "", "var m = 1; m = id(2);"),
+        ("both(missing, 1);", "C002", "unknown name `missing`".to_string(), "", "both(2, 1);"),
+        ("look(missing);", "C002", "unknown name `missing`".to_string(), "", "look(list [1]);"),
+    ] {
+        function_fixes(&[(&around(wrong), code, &message, fix, &around(right))]);
+    }
+}
+
+/// T1, and names that another thing has.
+#[test]
+fn each_type_parameter_is_in_a_parameter() {
+    function_fixes(&[
+        ("fn f<T>(n: Int) { }", "C019", "no parameter of `f` uses the type parameter `T`", "remove `<T>`, or use `T` as the type of a parameter", "fn f(n: Int) { }"),
+        ("fn f<T>() { } fn g() { f(); }", "C019", "no parameter of `f` uses the type parameter `T`", "remove `<T>`, or use `T` as the type of a parameter", "fn f<T>(read x: T) { }"),
+        ("fn f<A, T, B>(read a: A, read b: List<[B; 2]>) { }", "C019", "no parameter of `f` uses the type parameter `T`", "write `<A, B>`, or use `T` as the type of a parameter", "fn f<A, B>(read a: A, read b: List<[B; 2]>) { }"),
+        // Without `<T>` these would need another type too, so the fix has no code.
+        ("fn f<T>() -> List<T> { return list []; } fn g() -> List<Int> { return f(); }", "C019", "no parameter of `f` uses the type parameter `T`", "a call never names types, so `T` must follow from an argument: use `T` as the type of a parameter, or write the right type for each `T` and remove `<T>`", "fn f() -> List<Int> { return list []; } fn g() -> List<Int> { return f(); }"),
+        ("fn f<T>(n: Int) { let xs = list<T> []; }", "C019", "no parameter of `f` uses the type parameter `T`", "a call never names types, so `T` must follow from an argument: use `T` as the type of a parameter, or write the right type for each `T` and remove `<T>`", "fn f(n: Int) { let xs = list<Int> []; }"),
+        ("fn f<T, T>(read x: T) { }", "C010", "the type parameter `T` appears twice", "choose another name", "fn f<T, U>(read x: T, read y: U) { }"),
+        ("fn f<Int>(read x: Int) { }", "C010", "`Int` is the name of a built-in type", "choose another name", "fn f<T>(read x: T) { }"),
+        ("fn f<T>(read x: List) { } fn g() { f(list [1]); }", "C003", "`List` needs one type, found 0", "write `List<T>` with the right type", "fn f<T>(read x: List<T>) { } fn g() { f(list [1]); }"),
+        ("fn f<T>(read x: T) { } fn g(read x: T) { }", "C002", "unknown type `T`", "", "fn f<T>(read x: T) { } fn g<T>(read x: T) { }"),
+        ("fn f<T>(read x: T<Int>) { }", "C003", "`T` takes no types", "write `T`", "fn f<T>(read x: T) { }"),
+        ("fn f<T>(read x: T) { let y = T; }", "C003", "`T` is a type, not a value", "", "fn f<T>(read x: T) { let y = copy(x); }"),
+        ("fn f<T>(read x: T) { let y = T { a: 1 }; }", "C003", "`T` can be any type, so no literal makes a value of it", "take the value as a parameter", "fn f<T>(read x: T) { }"),
+    ]);
+    let r = one(&format!("{PAIR}fn f<Pair>(read x: Pair) {{ }}\n"), "C010", 3);
+    assert_eq!(r.message, "the name `Pair` is already used on line 1");
+    ok("fn f<T>(read x: T) {\n  let y = list<T> [];\n  let z = Option<T>.None;\n}\n");
+}
+
+#[test]
+fn main_has_no_type_parameters() {
+    function_fixes(&[
+        ("fn main<T>() { }", "C015", "`main` cannot have type parameters", "remove `<T>`", "fn main() { }"),
+        ("pub fn main<A, B>(read args: List<Text>) -> Int { return 0; }", "C015", "`main` cannot have type parameters", "remove `<A, B>`", "pub fn main(read args: List<Text>) -> Int { return 0; }"),
+    ]);
+    assert_eq!(codes("fn main<T>(read x: T) {\n}\n"), [("C015", 1), ("C015", 1)]);
+}
+
+/// A `T` can be any type, so only the caller can print or compare it.
+#[test]
+fn print_of_t_is_c003() {
+    let print = "`T` can be any type: let the caller make the text and pass it as another parameter, such as `read shown: Text`";
+    let compare = "`T` can be any type: let the caller compare and pass the result as a `Bool`, or write the function for one type";
+    let around = |s: &str| format!("fn f<T>(read x: T, read y: T, read o: Option<T>, read xs: List<T>, n: Int) effects Console {{ {s} print(n); }} fn g() effects Console {{ f(1, 2, Option.None, list [], 3); }}");
+    let takes = |name: &str, what: &str, ty: &str| format!("`{name}` takes {what}, not `{ty}`");
+    let printable = "an `Int`, a `Float`, a `Bool` or a text";
+    for (wrong, message, fix) in [
+        ("print(x);", takes("print", printable, "T"), print),
+        ("write(x);", takes("write", printable, "T"), print),
+        ("print_error(x);", takes("print_error", printable, "T"), print),
+        ("let s = to_text(x);", takes("to_text", "an `Int`, a `Float` or a `Bool`", "T"), print),
+        ("print(xs[0]);", takes("print", printable, "T"), print),
+        ("print(len(x));", takes("len", "an array, a list or a text", "T"), ""),
+        ("let b = x == y;", "`==` does not work on `T`".to_string(), compare),
+        ("let b = x != y;", "`!=` does not work on `T`".to_string(), compare),
+        ("let b = x == 1;", "`==` does not work on `T`".to_string(), compare),
+        ("let b = 1 == x;", "`==` does not work on `T`".to_string(), compare),
+        ("let b = xs == xs;", "`==` does not work on `List<T>`".to_string(), compare),
+        ("let b = o == o;", "`==` does not work on `Option<T>`".to_string(), compare),
+        ("let b = x < y;", "`<` does not work on `T`".to_string(), compare),
+        ("let b = x + y;", "`+` works on `Int` and `Float`, not on `T`".to_string(), ""),
+        ("match x { _ => { } }", "`match` works on `Int`, `Bool`, texts, enums and errors, not on `T`".to_string(), ""),
+        ("let b = x.a;", "`T` has no fields".to_string(), ""),
+        ("for a in x { }", "`for` goes over a list, a text or a range such as `0..10`, not over `T`".to_string(), ""),
+        ("let b = [x; 3];", "an owned value cannot be repeated".to_string(), "write each element"),
+    ] {
+        function_fixes(&[(&around(wrong), "C003", &message, fix, &around(""))]);
+    }
+    // `!= Option.None` needs a type with `==`, so a `match` tells whether there is a value.
+    let is_some = "write `match o { Option.None => false, _ => true }`";
+    for (wrong, message, fix, right) in [
+        ("if o { }", "expected `Bool`, found `Option<T>`", is_some, "if match o { Option.None => false, _ => true } { }"),
+        ("let b = !o;", "expected `Bool`, found `Option<T>`", is_some, "let b = !match o { Option.None => false, _ => true };"),
+        ("let b = o == Option.None;", "`==` does not work on `Option<T>`", "write `match o { Option.None => true, _ => false }`", "let b = match o { Option.None => true, _ => false };"),
+        ("let b = o != Option.None;", "`!=` does not work on `Option<T>`", is_some, "let b = match o { Option.None => false, _ => true };"),
+    ] {
+        function_fixes(&[(&around(wrong), "C003", message, fix, &around(right))]);
+    }
+}
+
+/// T5: never a hang, on whatever way the types grow. Each call that makes a type larger and
+/// leads back to itself has a report, also when nobody calls the function.
+#[test]
+fn endless_types_are_c013() {
+    let start = std::time::Instant::now();
+    let main = "fn main() {\n  f(1);\n}\n";
+    for (functions, name, lines) in [
+        ("fn f<T>(take x: T) {\n  f(Pair { a: take x, b: 1 });\n}\n", "f", &[2][..]),
+        ("fn f<T>(take x: T) {\n  f(Pair { a: copy(x), b: 1 });\n  f(Pair { a: copy(x), b: 1.5 });\n}\n", "f", &[2, 3]),
+        ("fn f<T>(take x: T) {\n  f(list [take x]);\n}\n", "f", &[2]),
+        ("fn f<T>(take x: T) {\n  f(Option.Some { value: take x });\n}\n", "f", &[2]),
+        ("fn f<T>(take x: T) {\n  f([copy(x), take x]);\n}\n", "f", &[2]),
+        ("fn f<T>(take x: T) {\n  g(take x);\n}\nfn g<T>(take x: T) {\n  f(Pair { a: 1, b: take x });\n}\n", "g", &[5]),
+        ("fn f<T>(take x: T) {\n  g(take x);\n}\nfn g<U>(take x: U) {\n  h(1, take x);\n}\nfn h<A, B>(take a: A, take b: B) {\n  f(Pair { a: take a, b: take b });\n}\n", "h", &[8]),
+        ("fn f<T>(take x: T) {\n  let y = wrap(take x);\n}\nfn wrap<T>(take x: T) -> List<T> {\n  let more = wrap(list [copy(x)]);\n  return list [take x];\n}\n", "wrap", &[5]),
+        // Only one of two parameters grows, and only every second time.
+        ("fn f<A, B>(take a: A, take b: B) {\n  f(list [take b], take a);\n}\nfn g() {\n  f(1, 2);\n}\n", "f", &[2]),
+    ] {
+        for main in [main, ""] {
+            if main.is_empty() || !functions.contains("<A, B>(take a: A, take b: B) {\n  f(list") {
+                let r = errs(&format!("{functions}{main}{PAIR}"));
+                let src = Source::new("t.vet", functions);
+                assert!(r.iter().all(|r| (r.code, r.message.as_str(), r.func.as_deref()) == ("C013", "this call needs endless many types", Some(name))), "{r:#?}");
+                assert_eq!(r[0].fix.as_deref(), Some("give this call values of the types that its own function has, or use a loop"));
+                assert_eq!(r.iter().map(|r| src.line_col(r.at.start).0).collect::<Vec<_>>(), lines, "{functions}");
+            }
+        }
+    }
+    // The types come back, or do not come from the parameter, so there is an end.
+    ok("fn f<A, B>(take a: A, take b: B, n: Int) {\n  if n > 0 {\n    f(take b, 1, n - 1);\n    f(list [1], list [2], n - 1);\n  }\n}\nfn main() {\n  f(\"a\", true, 5);\n}\n");
+    // Larger on a way that no copy goes twice.
+    ok("fn f<T>(take x: T, n: Int) {\n  if n > 0 {\n    f(copy(x), n - 1);\n  }\n  g(list [take x]);\n}\nfn g<T>(take x: T) {\n}\nfn main() {\n  f(\"a\", 5);\n}\n");
+    assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// A type that is too large only for the types of one call.
+#[test]
+fn a_large_type_in_a_copy_has_its_report_at_the_call() {
+    let program = "fn f<T>(read x: T) {\n  let a = list<[T; 1000]> [];\n}\nfn g(x: [Int; 200], y: [Bool; 2]) {\n  f(1);\n  f(y);\n  #\n}\n";
+    ok(&program.replace('#', ""));
+    let r = one(&program.replace('#', "f(x);"), "C013", 7);
+    assert_eq!(r.message, "`f` cannot have `T` = `[Int; 200]`: `[[Int; 200]; 1000]` is larger than 1 MiB, the limit for one type");
+    assert_eq!((r.func.as_deref(), r.fix.as_deref()), (Some("g"), Some("use at most 655 elements of `[Int; 200]`")));
+    // In the signature.
+    let r = one("fn f<T>(read x: List<[T; 1000]>) {\n}\nfn g(read x: List<[[Int; 200]; 1000]>) {\n}\n", "C013", 3);
+    assert_eq!(r.message, "`[[Int; 200]; 1000]` is larger than 1 MiB, the limit for one type");
+    let r = one("fn f<T>(read x: T) -> List<[T; 1000]> {\n  return list [];\n}\nfn g(x: [Int; 200]) {\n  let y = f(x);\n}\n", "C013", 5);
+    assert!(r.message.starts_with("`f` cannot have `T` = `[Int; 200]`: "), "{}", r.message);
+    // Somebody chose the type in `h`, and not in the functions between.
+    let between = "fn a<T>(read x: T) {\n  b(list [copy(x)]);\n}\nfn b<T>(read x: T) {\n  f(x);\n}\nfn f<T>(read x: List<T>) {\n  let more = list<[T; 1000]> [];\n}\nfn h(x: [Int; 200]) {\n  a(1);\n  a(x);\n}\n".replace("b<T>(read x: T)", "b<T>(read x: List<T>)");
+    let r = one(&between, "C013", 12);
+    assert_eq!(r.message, "`a` cannot have `T` = `[Int; 200]`: `[[Int; 200]; 1000]` is larger than 1 MiB, the limit for one type");
+    assert_eq!(r.func.as_deref(), Some("h"));
+    // `vet check` runs each function with `Int`, so this type must be possible.
+    let r = one("fn f<T>(read x: [T; 200000]) {\n}\n", "C013", 1);
+    assert_eq!(r.message, "`f` cannot have `T` = `Int`: `[Int; 200000]` is larger than 1 MiB, the limit for one type");
+}
+
+/// A number of copies that ends, but doubles with each function.
+#[test]
+fn copies_have_a_limit() {
+    let start = std::time::Instant::now();
+    let mut text = "fn f0<T>(read x: T) {\n}\n".to_string();
+    for i in 1..=20 {
+        text.push_str(&format!("fn f{i}<T>(read x: T) {{\n  f{0}(list [copy(x)]);\n  f{0}([copy(x)]);\n}}\n", i - 1));
+    }
+    let r = errs(&text);
+    assert_eq!((r.len(), r[0].code, r[0].message.as_str()), (1, "C013", "the program needs more than 10000 copies of its functions with type parameters"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+/// What agents write from Rust, Go, C++, Java and TypeScript.
+#[test]
+fn generic_functions_of_other_languages_have_right_fixes() {
+    let only_name = "a type parameter is only a name";
+    let f = "fn f<T>(read x: T) { }";
+    function_fixes(&[
+        ("fn f<T: Ord>(read x: T) { }", "C001", only_name, "write `<T>`", f),
+        ("fn f<T: Copy + Ord, U>(read x: T, read y: U) { }", "C001", only_name, "write `<T, U>`", "fn f<T, U>(read x: T, read y: U) { }"),
+        ("fn f<T extends Foo>(read x: T) { }", "C001", only_name, "write `<T>`", f),
+        ("fn f<T extends Foo<Int>, U>(read x: T, read y: U) { }", "C001", only_name, "write `<T, U>`", "fn f<T, U>(read x: T, read y: U) { }"),
+        ("fn f<T = Int>(read x: T) { }", "C001", only_name, "write `<T>`", f),
+        ("fn f<typename T>(read x: T) { }", "C001", only_name, "write `<T>`", f),
+        ("fn f[T](read x: T) { }", "C001", "type parameters stand between `<` and `>`", "write `<T>`", f),
+        ("fn f[T any](read x: T) { }", "C001", "type parameters stand between `<` and `>`", "write `<T>`", f),
+        ("fn f[K comparable, V any](read x: K, read y: V) { }", "C001", "type parameters stand between `<` and `>`", "write `<K, V>`", "fn f<K, V>(read x: K, read y: V) { }"),
+        ("fn f<>(n: Int) { }", "C001", "`<>` needs at least one type parameter", "remove `<>`", "fn f(n: Int) { }"),
+        ("fn f<T,>(read x: T) { }", "C001", "no `,` stands before the `>` of type parameters", "write `<T>`", f),
+        // A number is no type, so nothing right is known.
+        ("fn f<const N: usize>(read x: [Int; N]) { }", "C001", only_name, "", "fn f(x: [Int; 3]) { }"),
+        ("template<typename T> fn f(read x: T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `template`", "remove `template<typename T>`, and write the type parameters after the name, as in `fn name<T>(..)`", f),
+        ("func f[T any](x T) { }", "C001", "expected `fn`, `struct`, `enum` or `error`, found `func`", "write `fn`", f),
+        ("fn f<T>(read x: T) where T: Ord { }", "C001", "Vet has no `where`", "remove `where T: Ord`", f),
+        ("fn f<T>(read x: T, n: Int) -> Int where T: Ord requires n > 0 { return n; }", "C001", "Vet has no `where`", "remove `where T: Ord`", "fn f<T>(read x: T, n: Int) -> Int requires n > 0 { return n; }"),
+        ("fn f<T>(read x: T, n: Int) requires n > 0 where T: Ord { }", "C001", "Vet has no `where`", "remove `where T: Ord`", "fn f<T>(read x: T, n: Int) requires n > 0 { }"),
+        ("fn f<T>(read x: T) { } fn g() { f::<Int>(1); }", "C001", "Vet has no `::`", "remove `::<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
+        ("fn f<T>(read x: T) { } fn g() { f<Int>(1); }", "C001", "a call does not name types", "remove `<Int>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
+        ("fn f<T>(read x: T) { } fn g() { let a = f<List<Int>>(list [1]); }", "C001", "a call does not name types", "remove `<List<Int>>`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(list [1]); }"),
+        ("fn f<T>(read x: T) { } fn g() { f[Int](1); }", "C001", "a call does not name types", "remove `[Int]`: the types follow from the arguments", "fn f<T>(read x: T) { } fn g() { f(1); }"),
+    ]);
+}
+
+/// A function that nobody calls has all its reports, each once.
+#[test]
+fn a_generic_function_without_a_call_is_checked() {
+    let calls = "fn g() -> Int {\n  return f(1, 2) + f(\"a\", 2) + f(1.5, 2);\n}\n";
+    let program = "error E {\n  A,\n}\nfn f<T>(read x: T, n: Int) -> Int {\n  let b = x;\n  if n > 1 {\n    fail E.A;\n  }\n}\n";
+    for (program, found) in [
+        (program.to_string(), vec![("C011", 4), ("C016", 5), ("C005", 7)]),
+        // Ownership waits until all names are known.
+        (program.replace("= x", "= y"), vec![("C011", 4), ("C002", 5), ("C005", 7)]),
+    ] {
+        let mut got = codes(&program);
+        got.sort_by_key(|c| c.1);
+        assert_eq!(got, found);
+        assert_eq!(codes(&format!("{program}{calls}")), codes(&program));
+    }
+}
+
+/// An example has its own types, so `T` has no meaning there.
+#[test]
+fn an_example_has_no_type_parameters() {
+    let f = |arg: &str| format!("fn f<T>(read xs: List<T>, read x: T) -> Int example f({arg}, 1) == 0 {{ return len(xs); }}");
+    function_fixes(&[(&f("list<T> []"), "C002", "unknown type `T`", "an example chooses its own types: write one, such as `Int`", &f("list<Int> []"))]);
+    function_fixes(&[(&f("[1, 2]"), "C003", "expected `List<Int>`, found `[Int; 2]`", "write `list [1, 2]`", &f("list [1, 2]"))]);
+    function_fixes(&[(&f("xs"), "C002", "an `example` cannot read the parameter `xs`", "write a value, because an example chooses its own inputs", &f("list [1]"))]);
+}
+
 // ---------------------------------------------------------------- Option
 
 const NO_TYPE: &str = "the type of `Option.None` is not known here";

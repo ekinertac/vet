@@ -946,7 +946,10 @@ impl Owner<'_> {
             None if self.part == Part::Body && place_of(self.p, id).is_some_and(|place| self.can_take(&place)) => format!("write `take {text}` to give it away, or `copy({text})`"),
             None => format!("write `copy({text})`"),
         };
-        self.report("C016", format!("`{text}` is owned, so it is not copied here"), at, fix);
+        // All calls can use a plain type, so the text says why this one counts as owned.
+        let ty = self.p.exprs[id as usize].ty;
+        let why = if self.p.can_be_owned(ty) { format!("has the type `{}`, which can be an owned type", self.p.type_name(ty)) } else { "is owned".to_string() };
+        self.report("C016", format!("`{text}` {why}, so it is not copied here"), at, fix);
     }
 
     /// The value of a `return` or `fail`, whose name is `word`. A whole variable of the
@@ -1190,7 +1193,11 @@ impl Owner<'_> {
             }
             match (how, hold) {
                 (Use::Wrong, Hold::Edit) => self.needs_edit(a, name),
-                (Use::Wrong, _) if matches!(self.p.exprs[a as usize].kind, TExprKind::Edit { .. }) => self.needs_no_edit(a, name, *hold == Hold::Own && self.p.is_owned(*ty)),
+                // The parameter can have the type `T`, and then the value decides.
+                (Use::Wrong, _) if matches!(self.p.exprs[a as usize].kind, TExprKind::Edit { .. }) => {
+                    let takes = *hold == Hold::Own && self.p.is_owned(*ty) && self.p.is_owned(self.p.exprs[a as usize].ty);
+                    self.needs_no_edit(a, name, takes);
+                }
                 (Use::Wrong | Use::Look, _) => self.look(a, name),
                 (Use::Keep, _) => self.give(a),
                 (Use::Edit, _) => self.walk(a),
