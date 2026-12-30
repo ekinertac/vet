@@ -217,7 +217,7 @@ pub fn main()
 
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
-- After `let kept = take name;`, an `edit` parameter needs a new value, `name = "";`, before each `return`, `fail` and `?` (C017).
+- After `let kept = take name;`, an `edit` parameter needs a new value before each `return`, `fail` and `?` (C017).
 - While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
 
@@ -252,8 +252,7 @@ fn sorted<T>(read items: List<T>) -> List<T>
 
 - A call names no types: `first_or(words, "none")`. The arguments give them, so a parameter must use each type parameter.
 - In the body, `T` is always owned, also for an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
-- The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`. There are no other abilities.
-- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
+- The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`.- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
 - An `example` uses real types. The generated inputs of `vet check` have `Int` for each type parameter.
 
 ## Expressions
