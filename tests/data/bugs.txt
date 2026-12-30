@@ -147,7 +147,7 @@ error R001: overflow: the result of total * i does not fit in an Int
   fix       `requires` on line 4 allows `n = 21`, but the result does not fit in an Int: correct the calculation, or correct that `requires`
   replay    vet check 08_factorial.orderings --replay r1_75ba2a79d2
 == 09_savings.vet: exit code 1
-note N001: 8 of 250 inputs did not finish in 100000 steps
+note N001: 9 of 250 inputs did not finish in 100000 steps
   at        09_savings.balance_after, line 3: balance_after
   value     start = 6
   value     rate_percent = 0

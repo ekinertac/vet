@@ -2211,7 +2211,8 @@ fn the_experiment_changes_only_one_field() {
 }
 
 /// A program without a new form keeps its inputs, reports and replay tokens, byte for
-/// byte. `tests/data/bugs.txt` is from the compiler before `Option` existed. Write it
+/// byte. `tests/data/bugs.txt` is from the compiler before `Option` existed, and one number
+/// in it changed when the inputs stopped to use the literals of the whole program. Write it
 /// again only for a change that is meant to change these reports:
 /// `VET_SAVE=1 cargo test --test check same_output`.
 #[test]
@@ -2524,6 +2525,12 @@ fn a_limit_in_a_called_contract_is_an_input() {
     // The limit as a number, not as a text.
     let r = check("called-number", &format!("{tools}fn f(read unused: Text, n: Int) -> Int {{\n  if n < 0 {{\n    return 0;\n  }}\n  return close(n % 1000000001);\n}}\n"));
     assert_has(&r, 1, &["error R012", "  value     n = 1000000000\n"]);
+    // Also for a function with only numbers, and with the many numbers of another function
+    // that it calls.
+    let other: String = (1..200).map(|n| format!("    {} => {},\n", n * 101, n * 3001)).collect();
+    let other = format!("fn tax(kind: Int) -> Int {{\n  return match kind {{\n{other}    _ => 0,\n  }};\n}}\n");
+    let r = check("called-plain", &format!("{other}fn grade(points: Int) -> Int\n  requires points != 48611\n{{\n  return points;\n}}\nfn f(n: Int) -> Int {{\n  return grade(n) - tax(n);\n}}\n"));
+    assert_has(&r, 1, &["error R012", "  value     n = 48611\n"]);
     // One refused number, and many other numbers in the program.
     let other: String = (1..60).map(|n| format!("    {} => {},\n", n * 101, n * 3001)).collect();
     let other = format!("fn tax(kind: Int) -> Int {{\n  return match kind {{\n{other}    _ => 0,\n  }};\n}}\n");

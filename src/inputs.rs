@@ -12,9 +12,17 @@
 // - A token is input from outside. `decode` never trusts a count: it asks for one
 //   value after the other, as many as the types need, and `LONGEST` limits texts and
 //   lists. So a few bytes cannot make it use all memory.
-// - A function without a text or a list in its parameters keeps its inputs, so that its
-//   reports and tokens stay the same between versions. `Inputs::lengths` is empty for it,
-//   and only that decides (`Inputs::number`). Everything new must ask the same.
+// - The inputs of a function depend only on the seed, its name, its source, the source of the
+//   functions that it calls itself, the types and constants named there, and the arguments
+//   that it got while the examples ran. `vet check` is going to remember the result of a
+//   function (issue 2), and then a change anywhere else must leave its inputs as they were.
+//   So nothing here may ask for more of the program, not even how many functions it has. A
+//   text that only a caller names is not among the inputs: an `example` gives it. See
+//   `Literals` and `tests/remember.rs`.
+// - A function without a text or a list in its parameters keeps its inputs between versions,
+//   so that its reports stay the same. They changed once, when the literals of the whole
+//   program went. `Inputs::lengths` is empty for it, and only that decides
+//   (`Inputs::number`). Everything new must ask the same.
 // - A list has at most 12 elements, seldom 101, and a list inside it at most 4. Lists of
 //   lists would still grow without end, so an input with `MOST_VALUES` values gets only
 //   empty lists after that. Copies count too.
@@ -31,6 +39,7 @@
 // - The functions here recurse over types, which have at most 200 levels.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use crate::lexer::Span;
 use crate::typed::*;
@@ -124,6 +133,11 @@ struct Pool {
 }
 
 impl Pool {
+    fn add(&mut self, other: &Pool) {
+        self.ints.extend(&other.ints);
+        self.floats.extend(&other.floats);
+    }
+
     fn sort(&mut self) {
         self.ints.sort_unstable();
         self.ints.dedup();
@@ -140,6 +154,16 @@ struct Words {
 }
 
 impl Words {
+    fn add(&mut self, other: &Words) {
+        self.texts.extend_from_slice(&other.texts);
+        self.chars.extend(&other.chars);
+    }
+
+    /// They name a digit such as '0', so the code probably reads numbers from texts.
+    fn read_digits(&self) -> bool {
+        self.chars.iter().any(char::is_ascii_digit)
+    }
+
     fn sort(&mut self) {
         self.texts.sort_unstable();
         self.texts.dedup();
@@ -148,15 +172,16 @@ impl Words {
     }
 }
 
-/// The literals of a program. A rare case usually has its number or its text in the
-/// source, and most of all in the function under test.
+/// The literals for the inputs of each declared function. A rare case usually has its number
+/// or its text in the source, and most of all in the function under test.
+///
+/// `own` also has the numbers in the contracts of the functions that it calls itself. `near`
+/// has all literals of the function and of those functions, and never more: see the header.
 pub struct Literals {
-    all: Pool,
     own: Vec<Pool>,
-    all_words: Words,
+    near: Vec<Pool>,
     own_words: Vec<Words>,
-    /// The program names a digit such as '0', so it probably reads numbers from texts.
-    reads_digits: bool,
+    near_words: Vec<Words>,
 }
 
 /// The most bytes of a text literal that is used as an input. A longer one is a message.
@@ -243,35 +268,40 @@ impl Literals {
                 arms.iter().flat_map(|a| a.pat.sides()).for_each(|p| add(p.span, pattern(p), None));
             }
         }
-        let mut all = Pool::default();
-        for pool in &mut own {
-            pool.sort();
-            all.ints.extend(&pool.ints);
-            all.floats.extend(&pool.floats);
-        }
-        all.sort();
-        let limits = limits(p);
-        for e in &p.exprs {
-            let (TExprKind::Call { func: called, .. }, Some(func)) = (&e.kind, p.function_at(e.span)) else { continue };
-            // A copy for other types has the contracts of its declared function.
-            let declared = p.function_at(p.funcs[*called as usize].span).unwrap_or(*called);
-            if has_owned_input(p, func) {
-                own[func as usize].ints.extend(&limits[declared as usize]);
-            }
-        }
         own.iter_mut().for_each(Pool::sort);
-
         let mut own_words = words(p);
-        let mut all_words = Words::default();
-        for words in &mut own_words {
-            words.sort();
-            all_words.texts.extend_from_slice(&words.texts);
-            all_words.chars.extend(&words.chars);
+        own_words.iter_mut().for_each(Words::sort);
+
+        let mut near = own.clone();
+        let mut near_words = own_words.clone();
+        let limits = limits(p);
+        let called = called(p);
+        for (func, called) in called.iter().enumerate() {
+            for called in called.iter().map(|c| *c as usize) {
+                near[func].add(&own[called]);
+                near_words[func].add(&own_words[called]);
+            }
+            near[func].sort();
+            near_words[func].sort();
         }
-        all_words.sort();
-        let reads_digits = all_words.chars.iter().any(char::is_ascii_digit);
-        Literals { all, own, all_words, own_words, reads_digits }
+        // Only after `near` is complete, or the numbers would come from two calls away.
+        for (func, called) in called.iter().enumerate() {
+            called.iter().for_each(|c| own[func].ints.extend(&limits[*c as usize]));
+            own[func].sort();
+        }
+        Literals { own, near, own_words, near_words }
     }
+}
+
+/// The declared functions that each one calls itself, also in its contracts and examples.
+fn called(p: &Program) -> Vec<BTreeSet<u32>> {
+    let mut called = vec![BTreeSet::new(); p.declared as usize];
+    for e in &p.exprs {
+        let (TExprKind::Call { func, .. }, Some(by)) = (&e.kind, p.function_at(e.span)) else { continue };
+        // A copy for other types has the source of its declared function.
+        called[by as usize].extend(p.function_at(p.funcs[*func as usize].span));
+    }
+    called
 }
 
 // ---------------------------------------------------------------- drawing
@@ -279,8 +309,13 @@ impl Literals {
 /// One random value of a type, with the literals of the whole program.
 pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let literals = Literals::new(p);
+    let (mut pool, mut words) = (Pool::default(), Words::default());
+    literals.own.iter().for_each(|own| pool.add(own));
+    literals.own_words.iter().for_each(|own| words.add(own));
+    pool.sort();
+    words.sort();
     let turns = [rng.below(1 << 32) as usize; 3];
-    let mut inputs = Inputs::with(p, &literals, &literals.all, &literals.all_words, &[], Rng::new(rng.next()));
+    let mut inputs = Inputs::with(p, (&pool, &words), (&pool, &words), &[], Rng::new(rng.next()));
     inputs.turns = turns;
     inputs.value(ty, range)
 }
@@ -288,12 +323,11 @@ pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
 /// The source of all inputs of one function.
 pub struct Inputs<'a> {
     p: &'a Program,
+    /// See `Literals`.
     own: &'a Pool,
-    all: &'a Pool,
+    near: &'a Pool,
     own_words: &'a Words,
-    all_words: &'a Words,
-    /// `Literals::reads_digits`.
-    reads_digits: bool,
+    near_words: &'a Words,
     /// Arguments that calls of the function got while the examples ran, and the number of the
     /// next one to use.
     examples: &'a [Vec<Value>],
@@ -352,17 +386,17 @@ fn ints_of<'v>(v: &'v mut Value, out: &mut Vec<&'v mut i64>) {
 impl<'a> Inputs<'a> {
     /// `examples` holds arguments of the function that came from examples of the program.
     pub fn new(p: &'a Program, literals: &'a Literals, func: u32, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
-        Inputs::with(p, literals, &literals.own[func as usize], &literals.own_words[func as usize], examples, rng)
+        let func = func as usize;
+        Inputs::with(p, (&literals.own[func], &literals.own_words[func]), (&literals.near[func], &literals.near_words[func]), examples, rng)
     }
 
-    fn with(p: &'a Program, literals: &'a Literals, own: &'a Pool, own_words: &'a Words, examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
+    fn with(p: &'a Program, own: (&'a Pool, &'a Words), near: (&'a Pool, &'a Words), examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
         Inputs {
             p,
-            own,
-            all: &literals.all,
-            own_words,
-            all_words: &literals.all_words,
-            reads_digits: literals.reads_digits,
+            own: own.0,
+            near: near.0,
+            own_words: own.1,
+            near_words: near.1,
             examples,
             turn: 0,
             turns: [0; 3],
@@ -547,11 +581,11 @@ impl<'a> Inputs<'a> {
             _ => 6,
         };
         let characters: &[char] = match self.rng.below(24) {
-            0..=7 if !self.all_words.texts.is_empty() => return self.literal_text(),
+            0..=7 if !self.near_words.texts.is_empty() => return self.literal_text(),
             8..=11 if !self.texts.is_empty() => return self.related_text(),
-            12 | 13 if self.reads_digits => return self.digits(range),
+            12 | 13 if self.near_words.read_digits() => return self.digits(range),
             // The function itself reads the number.
-            14 | 15 if self.own_words.chars.iter().any(char::is_ascii_digit) => return self.digits(range),
+            14 | 15 if self.own_words.read_digits() => return self.digits(range),
             16 => {
                 let one = self.character();
                 return (0..self.rng.below(most)).map(|_| one).collect();
@@ -567,9 +601,9 @@ impl<'a> Inputs<'a> {
         (0..self.rng.below(most)).map(|_| self.character()).collect()
     }
 
-    /// Half of them stand in the source of the function, or else of the program.
+    /// Half of them stand in the source of the function, or of one that it calls.
     fn character(&mut self) -> char {
-        let named = [self.own_words, self.all_words].into_iter().map(|w| &w.chars).filter(|c| !c.is_empty());
+        let named = [self.own_words, self.near_words].into_iter().map(|w| &w.chars).filter(|c| !c.is_empty());
         let named: Vec<&Vec<char>> = named.collect();
         if named.is_empty() || self.rng.below(2) == 0 {
             return self.rng.pick(&COMMON);
@@ -580,7 +614,7 @@ impl<'a> Inputs<'a> {
 
     fn literal(&mut self) -> &'a str {
         let own = &self.own_words.texts;
-        let from = if own.is_empty() || self.rng.below(3) == 0 { &self.all_words.texts } else { own };
+        let from = if own.is_empty() || self.rng.below(3) == 0 { &self.near_words.texts } else { own };
         &from[self.rng.below(from.len() as u64) as usize]
     }
 
@@ -825,9 +859,9 @@ impl<'a> Inputs<'a> {
                 let (a, b) = (self.rng.pick(&own), self.rng.pick(&own));
                 Some(self.rng.between(a.min(b), a.max(b)))
             }
-            2 if !self.all.ints.is_empty() => {
+            2 if !self.near.ints.is_empty() => {
                 let offset = self.rng.between(-10, 10);
-                self.rng.pick(&self.all.ints).checked_add(offset)
+                self.rng.pick(&self.near.ints).checked_add(offset)
             }
             _ if !own.is_empty() => self.next_literal(&own, range),
             _ => None,
@@ -851,7 +885,7 @@ impl<'a> Inputs<'a> {
             // Short decimals, so that a report is easy to read.
             (_, 2 | 3) => self.rng.between(-100, 100) as f64 / 10.0,
             (_, 4 | 5) => {
-                let pool = if self.own.floats.is_empty() { &self.all.floats } else { &self.own.floats };
+                let pool = if self.own.floats.is_empty() { &self.near.floats } else { &self.own.floats };
                 if pool.is_empty() {
                     return self.rng.between(-1000, 1000) as f64 / 8.0;
                 }

@@ -11,9 +11,8 @@
 // Constraints:
 // - Only the declared functions run here (`Program::declared`), one with type parameters
 //   with `Int` for each. Its other copies run only when an input or an example calls them.
-// - The number of threads never changes the result. The inputs of a function depend only on
-//   the seed, its name, and the literals and examples of the program, and the results are
-//   joined in source order. So nothing here may share a state between functions that can
+// - The number of threads never changes the result. The header of `inputs.rs` says on what the
+//   inputs of a function depend, and the results are joined in source order. So nothing here may share a state between functions that can
 //   change. All examples run before the first generated input, because functions with a text
 //   or a list get variants of the arguments that calls got in them.
 // - A bug is a code and a source position. Many inputs and many callers can reach
@@ -136,9 +135,7 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     // needs them all too. Else it would get other inputs than in a check of the whole file.
     let needs_all = !opts.examples_only && funcs.clone().any(|f| has_owned_input(p, f));
     let watched = if needs_all { 0..p.declared } else { funcs.clone() };
-    // Each function has the same share, so the number of threads does not matter.
-    let share = MOST_COLLECTED / watched.len().max(1) as u64;
-    let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32, share));
+    let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32));
     let (mut found, mut seen) = (vec![], vec![]);
     for (func, (reports, calls)) in watched.clone().zip(results) {
         if funcs.contains(&func) {
@@ -148,8 +145,7 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
     }
     let mut inputs = 0;
     if !opts.examples_only {
-        let calls = calls_of(p, watched.start, seen);
-        let results = parallel::map(opts.jobs, functions, |i| {
+        let calls = calls_of(p, watched.start, seen);        let results = parallel::map(opts.jobs, functions, |i| {
             let func = funcs.start + i as u32;
             let mut found = vec![];
             let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
@@ -177,10 +173,11 @@ fn types_of(funcs: &[Func]) -> Option<String> {
 /// The most arguments from examples that one function gets as inputs.
 const MOST_CALLS: usize = 24;
 
-/// The size of all arguments that the examples of a program can collect, in values and bytes
-/// of texts: less than 100 MB, also if all are short texts. All examples run before
-/// `MOST_CALLS` can drop any.
-const MOST_COLLECTED: u64 = 1_000_000;
+/// The size of all arguments that the examples of one function can collect, in values and
+/// bytes of texts: at most about 2 MB of memory. All examples run before `MOST_CALLS` can drop any.
+/// Not a share of a limit for the program: then a new function would change the inputs of
+/// others.
+const MOST_COLLECTED: u64 = 20_000;
 
 /// The different arguments that each function got while the examples ran: first those from its
 /// own examples, which show the function best. `seen` has one entry for each function from
@@ -272,9 +269,9 @@ impl Checker<'_> {
     // ------------------------------------------------------------ examples
 
     /// Runs the examples of one function. Also returns the arguments that all functions got,
-    /// up to a size of `share`.
-    fn examples(&self, func: u32, share: u64) -> (Vec<Found>, Vec<(u32, Vec<Value>)>) {
-        let (mut found, mut seen) = (vec![], Seen::new(share));
+    /// up to a size of `MOST_COLLECTED`.
+    fn examples(&self, func: u32) -> (Vec<Found>, Vec<(u32, Vec<Value>)>) {
+        let (mut found, mut seen) = (vec![], Seen::new(MOST_COLLECTED));
         for (i, example) in self.func(func).examples.iter().enumerate() {
             let text = example_text(self.p, example);
             let report = match watch_example(self.p, func, i as u32, &LIMITS, &mut String::new(), &mut seen) {
