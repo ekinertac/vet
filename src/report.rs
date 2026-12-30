@@ -3,9 +3,12 @@
 //
 // Called by: every stage that returns an error, `verify.rs` for runtime bugs, and
 // the CLI that prints.
-// Depends on: `lexer.rs` for `Span` and `Source`.
+// Depends on: `lexer.rs` for `Span` and `Source`, `typed.rs` for the functions of a place.
 //
 // Constraints:
+// - No report holds the number of a line. A place is a `Span` or, inside a message or a fix, a
+//   `line_mark`, and only printing makes a line of it. So a report that `vet check` remembers
+//   stays right when lines are added above its function (`Kept`).
 // - `func` is the bare function name; text output prints `target`, so the reader
 //   can copy it into a command.
 // - Text output has no trailing blank line; each report ends with one `\n`.
@@ -14,6 +17,8 @@
 // - No JSON library: the crate has no outside dependencies.
 
 use crate::lexer::{Source, Span};
+use crate::typed::Program;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -76,7 +81,89 @@ pub struct Report {
     pub replay: Option<String>,
 }
 
+/// Stands for the number of the line at this place, in a message or a fix. Printing puts the
+/// number there. It is the place between two `\r`: a `\r` without a `\n` is an error in Vet,
+/// so no name or piece of source in a report can look like this.
+pub fn line_mark(at: u32) -> String {
+    format!("\r{at}\r")
+}
+
+/// The text with something else for each mark, given its place.
+fn with_marks(text: &str, new: &mut dyn FnMut(u32) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, behind)) = rest.split_once('\r') {
+        out.push_str(before);
+        let mark = behind.split_once('\r').and_then(|(at, rest)| Some((at.parse().ok()?, rest)));
+        match mark {
+            Some((at, behind)) => {
+                out.push_str(&new(at));
+                rest = behind;
+            }
+            None => {
+                out.push('\r');
+                rest = behind;
+            }
+        }
+    }
+    out + rest
+}
+
+/// A report whose places are functions and distances from their names, so it stays right when
+/// the source above them changes. `verify.rs` makes one of each report that a run gives, and
+/// the text gets its numbers of lines only when `to_text` or `to_json` prints it.
+pub struct Kept {
+    /// Each place in it is a distance, also in the marks.
+    report: Report,
+    /// The function of each place, in the order of `Report::move_places`.
+    funcs: Vec<String>,
+}
+
+impl Kept {
+    /// Each place of the report must be in a function, as the place of every run is.
+    pub fn new(mut report: Report, p: &Program) -> Kept {
+        let mut funcs = vec![];
+        report.move_places(&mut |at| {
+            let func = &p.funcs[p.function_at(Span { start: at, end: at }).expect("a place in a function") as usize];
+            funcs.push(func.name.clone());
+            at - func.span.start
+        });
+        Kept { report, funcs }
+    }
+
+    /// The report for a source where the functions start at `starts`. `None` if one is gone.
+    pub fn report(self, starts: &HashMap<&str, u32>) -> Option<Report> {
+        let starts: Vec<u32> = self.funcs.iter().map(|f| starts.get(f.as_str()).copied()).collect::<Option<_>>()?;
+        let (mut report, mut starts) = (self.report, starts.into_iter());
+        report.move_places(&mut |at| at + starts.next().expect("one for each place"));
+        Some(report)
+    }
+}
+
 impl Report {
+    /// Gives each place to `new`: `at`, `created`, and the marks in the message and the fix.
+    fn move_places(&mut self, new: &mut dyn FnMut(u32) -> u32) {
+        let mut move_span = |span: &mut Span| {
+            let start = new(span.start);
+            *span = Span { start, end: start + (span.end - span.start) };
+        };
+        move_span(&mut self.at);
+        if let Some(Created::At { span, .. }) = &mut self.created {
+            move_span(span);
+        }
+        for text in [Some(&mut self.message), self.fix.as_mut()].into_iter().flatten() {
+            *text = with_marks(text, &mut |at| line_mark(new(at)));
+        }
+    }
+
+    /// The message and the fix as they are printed. Only tests read them without printing.
+    pub fn with_lines(mut self, src: &Source) -> Report {
+        for text in [Some(&mut self.message), self.fix.as_mut()].into_iter().flatten() {
+            *text = lines(text, src);
+        }
+        self
+    }
+
     /// A compile error: only a code, a message, a place and maybe a fix.
     pub fn error(code: &'static str, message: String, at: Span, fix: Option<String>) -> Report {
         Report {
@@ -106,6 +193,11 @@ pub fn target(file: &str, func: Option<&str>) -> String {
         Some(f) => format!("{path}.{f}"),
         None => path.to_string(),
     }
+}
+
+/// The text with the number of the line for each mark.
+fn lines(text: &str, src: &Source) -> String {
+    with_marks(text, &mut |at| src.line_col(at).0.to_string())
 }
 
 fn place(src: &Source, func: Option<&str>) -> String {
@@ -164,7 +256,7 @@ pub(crate) fn visible(text: &str) -> String {
 }
 
 pub fn to_text(report: &Report, src: &Source) -> String {
-    let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, report.message);
+    let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, lines(&report.message, src));
     let place_at = place(src, report.func.as_deref());
     let (line, _) = src.line_col(report.at.start);
     // Only the first line of the span: a multi-line call would break the layout.
@@ -205,7 +297,8 @@ pub fn to_text(report: &Report, src: &Source) -> String {
             out.push_str(&format!("  expected  {expected}\n"));
         }
     }
-    for (label, field) in [("blame", &report.blame), ("fix", &report.fix), ("replay", &report.replay)] {
+    let fix = report.fix.as_ref().map(|fix| lines(fix, src));
+    for (label, field) in [("blame", &report.blame), ("fix", &fix), ("replay", &report.replay)] {
         if let Some(v) = field {
             out.push_str(&format!("  {label:<10}{v}\n"));
         }
@@ -261,7 +354,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"types\":{},\"created\":{},\"output\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
         json_str(report.code),
         json_str(report.severity.word()),
-        json_str(&report.message),
+        json_str(&lines(&report.message, src)),
         json_str(&src.name),
         line,
         column,
@@ -271,7 +364,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         created,
         if output.is_empty() { "null".to_string() } else { format!("[{}]", output.join(",")) },
         json_opt(&report.blame),
-        json_opt(&report.fix),
+        json_opt(&report.fix.as_ref().map(|fix| lines(fix, src))),
         json_opt(&report.replay),
     )
 }

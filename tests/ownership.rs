@@ -76,8 +76,10 @@ fn risky(n: Int) -> Text
 
 fn check(text: &str) -> Vec<Report> {
     let text = format!("{text}{HELPERS}");
-    let ast = parse(&Source::new("t.vet", &text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
-    check_types(&ast).err().unwrap_or_default()
+    let src = Source::new("t.vet", &text);
+    let ast = parse(&src).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
+    // With the texts that a user sees.
+    check_types(&ast).err().unwrap_or_default().into_iter().map(|r| r.with_lines(&src)).collect()
 }
 
 fn ok(text: &str) {

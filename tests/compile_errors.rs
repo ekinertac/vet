@@ -44,8 +44,14 @@ pub fn main()
 ";
 
 fn check(text: &str) -> Result<Program, Vec<Report>> {
-    let ast = parse(&Source::new("t.vet", text)).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
-    check_types(&ast)
+    let src = Source::new("t.vet", text);
+    let ast = parse(&src).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{text}"));
+    check_types(&ast).map_err(|r| with_lines(r, &src))
+}
+
+/// The reports with the texts that a user sees.
+fn with_lines(reports: Vec<Report>, src: &Source) -> Vec<Report> {
+    reports.into_iter().map(|r| r.with_lines(src)).collect()
 }
 
 /// A program without errors. It must not hold any trace of a mistake.
@@ -1039,8 +1045,8 @@ fn type_of(name: &str, functions: &str) -> String {
 fn generic_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
     let around = |s: &str| format!("{PAIR}struct Point {{ x: Int }}\nfn use(p: Pair<Int, Int>) {{\n}}\nfn f(n: Int, take t: Text, p: Pair<Int, Bool>) {{\n{s}\n}}\n");
     for (wrong, code, message, fix, right) in rows {
-        let text = around(wrong);
-        let r = parse(&Source::new("t.vet", &text)).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        let src = Source::new("t.vet", &around(wrong));
+        let r = with_lines(parse(&src).and_then(|ast| check_types(&ast)).expect_err(wrong), &src);
         assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [(*code, *message, *fix)], "{wrong}");
         ok(&around(right));
     }
@@ -1391,7 +1397,7 @@ fn function_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
     for (wrong, code, message, fix, right) in rows {
         let text = |program: &str| format!("{}\n{PAIR}", program.replace('\n', " "));
         let src = Source::new("t.vet", &text(wrong));
-        let r = parse(&src).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        let r = with_lines(parse(&src).and_then(|ast| check_types(&ast)).expect_err(wrong), &src);
         assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""), src.line_col(r.at.start).0)).collect::<Vec<_>>(), [(*code, *message, *fix, 1)], "{wrong}");
         ok(&text(right));
     }
@@ -2082,8 +2088,8 @@ fn option_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
         )
     };
     for (wrong, code, message, fix, right) in rows {
-        let text = around(wrong);
-        let r = parse(&Source::new("t.vet", &text)).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        let src = Source::new("t.vet", &around(wrong));
+        let r = with_lines(parse(&src).and_then(|ast| check_types(&ast)).expect_err(wrong), &src);
         assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [(*code, *message, *fix)], "{wrong}");
         ok(&around(right));
     }

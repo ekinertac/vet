@@ -41,10 +41,10 @@ use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
-use crate::lexer::{line_of, one_line, Span};
+use crate::lexer::{one_line, Span};
 use crate::own::changes;
 use crate::parallel;
-use crate::report::{target, OutputLine, Report, Severity, Stream};
+use crate::report::{line_mark, target, Kept, OutputLine, Report, Severity, Stream};
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
@@ -155,7 +155,7 @@ pub fn verify(p: &Program, opts: &CheckOptions) -> Result<Checked, String> {
         inputs = results.iter().map(|(_, ran)| ran).sum();
         found.extend(results.into_iter().flat_map(|(found, _)| found));
     }
-    Ok(Checked { reports: merge(found), functions, examples, inputs, types, gone: None })
+    Ok(Checked { reports: merge(p, found), functions, examples, inputs, types, gone: None })
 }
 
 /// `T = Int` for the type parameters of these declared functions. `None` if they have none.
@@ -195,9 +195,11 @@ fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<V
     calls
 }
 
-/// A report and the run that made it.
+/// A report and the run that made it. What the runs of one function found does not hold a
+/// place in the file, so `vet check` can remember it (issue 2).
 struct Found {
-    report: Report,
+    report: Kept,
+    severity: Severity,
     func: u32,
     from_example: bool,
     /// The bug is in the source of `func` itself.
@@ -209,16 +211,22 @@ impl Found {
     /// An example is a call that the writer wants to work, so no new `requires`
     /// can answer it. Then the function that holds the bug, then source order.
     fn rank(&self) -> (bool, bool, bool, u32) {
-        (self.report.severity != Severity::Error, !self.from_example, !self.is_own, self.func)
+        (self.severity != Severity::Error, !self.from_example, !self.is_own, self.func)
     }
 }
 
 /// One report for each bug, in source order.
-fn merge(mut found: Vec<Found>) -> Vec<Report> {
+fn merge(p: &Program, found: Vec<Found>) -> Vec<Report> {
+    let starts = p.function_starts();
+    let placed = |f: Found| {
+        let rank = f.rank();
+        (f.report.report(&starts).expect("each function ran in this program"), rank)
+    };
+    let mut found: Vec<(Report, _)> = found.into_iter().map(placed).collect();
     let key = |r: &Report| (r.at.start, r.at.end, r.code);
-    found.sort_by(|a, b| key(&a.report).cmp(&key(&b.report)).then(a.rank().cmp(&b.rank())));
-    found.dedup_by(|b, a| key(&a.report) == key(&b.report));
-    found.into_iter().map(|f| f.report).collect()
+    found.sort_by(|(a, a_rank), (b, b_rank)| key(a).cmp(&key(b)).then(a_rank.cmp(b_rank)));
+    found.dedup_by(|(b, _), (a, _)| key(a) == key(b));
+    found.into_iter().map(|(report, _)| report).collect()
 }
 
 /// The same bug: code and position. One call can break two rules of a function,
@@ -263,7 +271,7 @@ impl Checker<'_> {
 
     fn found(&self, report: Report, func: u32, from_example: bool) -> Found {
         let is_own = self.p.function_at(report.at) == Some(func);
-        Found { report, func, from_example, is_own }
+        Found { severity: report.severity, report: Kept::new(report, self.p), func, from_example, is_own }
     }
 
     // ------------------------------------------------------------ examples
@@ -566,7 +574,6 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
     let disagree = |found: &[ExprId], but: &str, correct: &str| {
         let lines = limiting_lines(p, func, &causes, report.at);
         let (last, first) = lines.split_last()?;
-        let first: Vec<String> = first.iter().map(u32::to_string).collect();
         let value = |name: String| report.values.iter().find(|(n, _)| *n == name).map(|(n, v)| format!("`{n} = {v}`"));
         let direct = found.iter().all(|e| is_constant(p, *e) || from_params(p, func, *e));
         // The values of R012 have the names of the called function.
@@ -1340,12 +1347,13 @@ fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
 }
 
 /// The lines of each `requires` that was true before `at` and uses one of these
-/// parameters.
-fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec<u32> {
+/// parameters, as marks.
+fn limiting_lines(p: &Program, func: &Func, params: &[LocalId], at: Span) -> Vec<String> {
     let shared = |rule: ExprId| params.iter().any(|l| uses_local(p, rule, *l));
-    let mut lines: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| line_of(&p.text, c.span.start)).collect();
-    lines.dedup();
-    lines
+    let mut starts: Vec<u32> = func.requires.iter().filter(|c| c.span.end <= at.start && shared(c.expr)).map(|c| c.span.start).collect();
+    // One for each line.
+    starts.dedup_by(|b, a| !p.text[*a as usize..*b as usize].contains('\n'));
+    starts.into_iter().map(line_mark).collect()
 }
 
 /// Whether the variable is a parameter that keeps the value from the caller. An `edit`

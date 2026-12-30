@@ -54,7 +54,7 @@ use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
-use crate::report::Report;
+use crate::report::{line_mark, Report};
 use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
 use std::borrow::Cow;
@@ -465,7 +465,7 @@ impl<'a> Checker<'a> {
             Some(format!("`{name}` is the name of a built-in function"))
         } else {
             let (_, span) = self.names.get(name)?;
-            Some(format!("the name `{name}` is already used on line {}", self.ast.line_of(span.start)))
+            Some(format!("the name `{name}` is already used on line {}", line_mark(span.start)))
         }
     }
 
@@ -1359,7 +1359,7 @@ impl<'a> Checker<'a> {
             // C015 fixes the names of these two, so the other item must give way.
             let fix = match self.names.get(p.name.name.as_str()) {
                 _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
-                Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, self.ast.line_of(span.start)),
+                Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, line_mark(span.start)),
                 None => "remove this parameter".to_string(),
             };
             let id = self.add_local(&p.name, ty, false, hold, &fix);
@@ -1522,7 +1522,7 @@ impl<'a> Checker<'a> {
     fn used(&self, name: &str) -> Option<String> {
         match self.lookup(name) {
             Some(l) => {
-                let line = self.ast.line_of(self.locals[l as usize].span.start);
+                let line = line_mark(self.locals[l as usize].span.start);
                 Some(format!("the name `{name}` is already used on line {line}"))
             }
             // Only a pattern can declare a name inside `ensures`.
@@ -1959,7 +1959,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let name = local.name.clone();
-        let line = self.ast.line_of(local.span.start);
+        let line = line_mark(local.span.start);
         if let Some(fix) = self.change_of_element(l, at) {
             return self.report("C009", format!("`{name}` is set by a loop or a pattern, so it cannot change"), at, Some(fix));
         }
@@ -2011,7 +2011,7 @@ impl<'a> Checker<'a> {
             // The name of an outer loop gets the same fix after this one.
             String::new()
         } else if self.is_let(root) {
-            format!("write `var {}` on line {}, ", of.name, self.ast.line_of(of.span.start))
+            format!("write `var {}` on line {}, ", of.name, line_mark(of.span.start))
         } else if of.hold == Hold::Own || !self.p.is_owned(of.ty) {
             // As for a change of the parameter itself. A copy of the element would lose the
             // change, because the function can still give the list back.

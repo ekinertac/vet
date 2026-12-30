@@ -64,8 +64,8 @@
 use crate::advice;
 use crate::ast::BinOp;
 use crate::builtins::builtin_name;
-use crate::lexer::{line_of, one_line, Span};
-use crate::report::Report;
+use crate::lexer::{one_line, Span};
+use crate::report::{line_mark, Report};
 use crate::rules::{children, has_hole, parts, uses_local};
 use crate::typed::*;
 use std::collections::{BTreeMap, HashSet};
@@ -435,10 +435,6 @@ impl Owner<'_> {
         self.local(l).name.clone()
     }
 
-    fn line(&self, at: Span) -> u32 {
-        line_of(&self.p.text, at.start)
-    }
-
     fn source(&self, span: Span) -> String {
         one_line(&self.p.text[span.start as usize..span.end as usize])
     }
@@ -512,7 +508,7 @@ impl Owner<'_> {
         }
         let name = self.path_text(path);
         let again = if self.local(path.local).can_change() { format!(", or give `{name}` a new value first") } else { String::new() };
-        let fix = fix.unwrap_or_else(|| format!("write `copy({name})` on line {}{again}", self.line(taken)));
+        let fix = fix.unwrap_or_else(|| format!("write `copy({name})` on line {}{again}", line_mark(taken.start)));
         self.report("C017", message, at, fix);
     }
 
@@ -705,11 +701,11 @@ impl Owner<'_> {
     /// body. Returns what it must free.
     fn back(&mut self, jump: Option<Span>) -> Vec<OwnPath> {
         // Often the body does give a new value, but behind the `continue`.
-        let way = jump.map_or(String::new(), |at| format!(", and the `continue` on line {} starts the next round without a new value", self.line(at)));
+        let way = jump.map_or(String::new(), |at| format!(", and the `continue` on line {} starts the next round without a new value", line_mark(at.start)));
         let entry = self.loops.last().expect("a loop is open").entry.clone();
         for (path, taken) in self.state.gone.clone() {
             if !entry.gone.keys().any(|g| g.holds(&path)) {
-                let message = format!("`{}` may be gone: an earlier round of this loop takes it on line {}{way}", self.path_text(&path), self.line(taken));
+                let message = format!("`{}` may be gone: an earlier round of this loop takes it on line {}{way}", self.path_text(&path), line_mark(taken.start));
                 self.gone(&path, taken, taken, message, None);
             }
         }
@@ -799,7 +795,7 @@ impl Owner<'_> {
         let Some(r) = self.readings.iter().find(|r| overlaps(&r.place, place)) else { return false };
         let (changed, read) = (self.place_text(place), self.place_text(&r.place));
         let what = if changed == read { "it".to_string() } else { format!("`{read}`") };
-        let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, self.line(r.at));
+        let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, line_mark(r.at.start));
         // An array with plain elements has no `copy`, because a `let` copies it.
         let is_plain = !self.p.is_owned(self.p.place_ty(&self.p.funcs[self.func].locals, &r.place));
         // `match take x` leaves `x` without a value, so it is a C017 if something uses
@@ -1140,7 +1136,7 @@ impl Owner<'_> {
         }
         let path = path_of(place);
         let Some((gone, taken)) = self.state.gone.iter().find(|(g, _)| g.holds(&path) || path.holds(g)).map(|(g, taken)| (g.clone(), *taken)) else { return false };
-        let mut message = format!("`{}` was taken on line {}", self.path_text(&gone), self.line(taken));
+        let mut message = format!("`{}` was taken on line {}", self.path_text(&gone), line_mark(taken.start));
         if !gone.holds(&path) {
             message = format!("`{}` is not whole: {message}", self.path_text(&path));
         }
@@ -1174,7 +1170,7 @@ impl Owner<'_> {
                 let of = self.readings.iter().find(|r| r.names.contains(&l)).filter(|r| self.can_take(&r.place));
                 let more = of.map_or(String::new(), |r| {
                     let of = self.place_text(&r.place);
-                    format!(", or `match take {of}` on line {} if nothing uses `{of}` after it", self.line(r.at))
+                    format!(", or `match take {of}` on line {} if nothing uses `{of}` after it", line_mark(r.at.start))
                 });
                 ("looks into another value, so it cannot be given away", more)
             };

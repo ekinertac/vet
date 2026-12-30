@@ -623,6 +623,11 @@ impl Program {
         self.funcs[..self.declared as usize].partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
     }
 
+    /// Where the name of each declared function stands. Its places in a `Kept` count from there.
+    pub fn function_starts(&self) -> HashMap<&str, u32> {
+        self.funcs[..self.declared as usize].iter().map(|f| (f.name.as_str(), f.span.start)).collect()
+    }
+
     /// The expressions of the function at this place, in the order of the tree. To search all
     /// expressions for each bug took a third of the time of `vet check` for 100,000 lines.
     pub fn exprs_near(&self, at: Span) -> impl Iterator<Item = (ExprId, &TExpr)> {

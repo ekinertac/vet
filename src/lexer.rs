@@ -42,12 +42,6 @@ pub struct Source {
     line_starts: Vec<u32>,
 }
 
-/// 1-based line of a byte offset. It counts from the start each time, so the
-/// formatter, which asks for every token, uses the table of `Ast::line_of`.
-pub fn line_of(text: &str, offset: u32) -> u32 {
-    text.as_bytes()[..offset as usize].iter().filter(|b| **b == b'\n').count() as u32 + 1
-}
-
 /// A piece of source that starts and ends with whole tokens, on one line and without
 /// comments, for a report.
 pub(crate) fn one_line(text: &str) -> String {

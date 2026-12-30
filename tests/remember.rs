@@ -1,13 +1,14 @@
 // Tests for what `vet check` needs before it can remember the result of a function: each
-// function knows its own part of the tree, so nothing searches the whole program, and its
-// inputs do not depend on the rest of the program.
+// function knows its own part of the tree, so nothing searches the whole program, its inputs
+// do not depend on the rest of the program, and a report keeps places instead of lines.
 //
 // Related: src/typed.rs (`Func::exprs`), src/verify.rs, src/inputs.rs, src/report.rs.
 
 use std::path::Path;
 use vet::inputs::{Inputs, Literals, Range, Rng};
-use vet::lexer::Source;
+use vet::lexer::{Source, Span};
 use vet::parser::parse;
+use vet::report::{line_mark, to_json, to_text, Kept, Report};
 use vet::typed::{Func, Program, TExprKind, TStmtKind};
 use vet::types::check_types;
 use vet::verify::{verify, CheckOptions};
@@ -115,13 +116,74 @@ fn more_functions_leave_the_arguments_from_examples() {
     let examples: String = (0..12).map(|n| format!("  example f(\"{n}{long}\") == {}\n", 450 + n.to_string().len())).collect();
     let text = format!("fn f(read t: Text) -> Int\n{examples}{{\n  if len(t) > 400 && byte_at(t, 0) == '1' && byte_at(t, 1) == '1' && len(t) != 452 {{\n    return 1 / 0;\n  }}\n  return len(t);\n}}\n");
     let more: String = (0..2000).map(|n| format!("fn g{n}() {{\n}}\n")).collect();
-    let reports = |text: &str| {
-        let opts = CheckOptions { file: "t.vet".to_string(), seed: 0, only: None, replay: None, examples_only: false, jobs: 1 };
-        verify(&program(text), &opts).expect("right options").reports.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>()
-    };
-    let alone = reports(&text);
+    let alone = checked(&program(&text));
     assert_eq!(alone.len(), 1, "{alone:?}");
-    assert_eq!(alone, reports(&format!("{text}{more}")));
+    assert_eq!(alone, checked(&program(&format!("{text}{more}"))));
+}
+
+// ---------------------------------------------------------------- the places of a report
+
+fn checked(p: &Program) -> Vec<Report> {
+    let opts = CheckOptions { file: "t.vet".to_string(), seed: 0, only: None, replay: None, examples_only: false, jobs: 1 };
+    verify(p, &opts).expect("right options").reports
+}
+
+/// Other code above each function: more lines, and a new function at the start.
+fn moved(p: &Program, text: &str) -> String {
+    let mut out = "// new\n\nfn zz_new() {\n}\n".to_string();
+    let mut from = 0;
+    for f in &p.funcs[..p.declared as usize] {
+        let line = text[..f.span.start as usize].rfind('\n').map_or(0, |i| i + 1);
+        out += &text[from..line];
+        out += "// one\n// two\n\n";
+        from = line;
+    }
+    out + &text[from..]
+}
+
+/// `vet check` can remember a report only if lines above its functions do not matter. So a
+/// kept report of the old text, printed for the new text, is the report of a new check.
+#[test]
+fn a_kept_report_moves_with_its_functions() {
+    let two_rules = "fn f(a: Int, b: Int) -> Int\n  requires a >= 0\n  requires b >= 0 && b < 5\n{\n  return a / b;\n}\n";
+    let in_a_call = "fn g(n: Int) -> Int {\n  return 10 / n;\n}\nfn f() -> Int {\n  let zero = 0;\n  return g(zero);\n}\n";
+    let (mut count, mut lines) = (0, 0);
+    for (name, text) in all_programs().into_iter().chain([("two rules".to_string(), two_rules.to_string()), ("in a call".to_string(), in_a_call.to_string())]) {
+        let old = program(&text);
+        let new_text = moved(&old, &text);
+        let new = program(&new_text);
+        let src = Source::new("t.vet", &new_text);
+        let starts = new.function_starts();
+        let kept: Vec<Report> = checked(&old).into_iter().map(|r| Kept::new(r, &old).report(&starts).expect("the functions are there")).collect();
+        let fresh = checked(&new);
+        for print in [to_text, to_json] {
+            let all = |reports: &[Report]| reports.iter().map(|r| print(r, &src)).collect::<String>();
+            assert_eq!(all(&kept), all(&fresh), "{name}");
+            lines += all(&kept).matches("`requires` on line").count();
+        }
+        count += kept.len();
+    }
+    assert!(count > 60 && lines > 30, "{count} {lines}");
+}
+
+/// A function that is gone has no place any more.
+#[test]
+fn a_kept_report_of_a_removed_function_is_nothing() {
+    let p = program("fn f(n: Int) -> Int {\n  return 1 / n;\n}\n");
+    let report = checked(&p).remove(0);
+    assert_eq!(Kept::new(report, &p).report(&program("fn g() {\n}\n").function_starts()), None);
+}
+
+/// Only a mark is a line. A `\r` of the source is always before a `\n`, so it is none.
+#[test]
+fn only_a_mark_becomes_a_line() {
+    let src = Source::new("t.vet", "fn f() {\r\n}\r\n");
+    let report = |message: String| Report::error("C001", message, Span { start: 0, end: 2 }, None);
+    let first = |message: String| to_text(&report(message), &src).lines().next().expect("a line").to_string();
+    assert_eq!(first(format!("on line {} and {}.", line_mark(3), line_mark(10))), "error C001: on line 1 and 2.");
+    assert_eq!(first("a\r7".to_string()), "error C001: a\\u{d}7");
+    assert_eq!(first("a\r7x\r".to_string()), "error C001: a\\u{d}7x\\u{d}");
+    assert_eq!(first(format!("\r\r{}", line_mark(10))), "error C001: \\u{d}\\u{d}2");
 }
 
 // ---------------------------------------------------------------- the part of a function
