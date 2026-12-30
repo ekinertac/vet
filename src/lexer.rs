@@ -19,7 +19,9 @@
 //   is an `Int` in Vet. The token does not keep how it was written.
 // - `list` is a keyword: `list [0]` would else look like an element of a local `list`.
 //   `read`, `edit` and `take` are names, and the parser knows them by their place.
-// - This file is ported to Vet next, so new code here has no closures and no macros.
+// - `compiler/lexer.vet` is the port of this file to Vet, and `tests/port_lexer.rs` compares
+//   the two. So a change of `lex` or of a report needs the same change there, and new code
+//   here has no closures and no macros.
 // - An error stops the lexer, but the tokens before it stay. The parser uses them to
 //   report the errors that come first in the file.
 
