@@ -201,7 +201,9 @@ fn right_form(wants: Vec<Want>, all: &str, near: &Near, end: usize) -> Wrong {
         ONE_LINE.to_string()
     };
     let fix = match (missing, capital) {
-        (Some(name), _) => elsewhere(name),
+        (Some(name), _) if lines.is_empty() => elsewhere(name),
+        // The line names other files too, and those are here.
+        (Some(name), _) => format!("write {}, and {}", lines.join(" and "), elsewhere(name)),
         (_, Some(fix)) => fix,
         _ => {
             let mut fix = format!("write {}", lines.join(" and "));

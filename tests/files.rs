@@ -153,7 +153,7 @@ fn forms_of_other_languages_have_a_line_that_works() {
         ("use super::common::ids;", "ids.next_id(n % 9)", one, "write `use ../common/ids;`", "ids.next_id(n % 9)"),
         ("use crate::lexer::MAX;", "MAX", one, "write `use lexer;`, and then `lexer.MAX`", "lexer.MAX"),
         ("use lexer::{MAX};", "MAX", one, "write `use lexer;`, and then `lexer.MAX`", "lexer.MAX"),
-        ("use crate::{lexer, old};", "lexer.MAX", one, "write `use old;` if a file `old.vet` is next to this one, or remove this line: Vet has no libraries", ""),
+        ("use crate::{lexer, old};", "lexer.MAX", one, "write `use lexer;`, and write `use old;` if a file `old.vet` is next to this one, or remove this line: Vet has no libraries", ""),
         ("pub use lexer;", "lexer.MAX", passes, "write `use lexer;`: each file names what it uses itself", "lexer.MAX"),
         ("pub mod lexer;", "lexer.MAX", passes, "write `use lexer;`: each file names what it uses itself", "lexer.MAX"),
         ("use std::collections::HashMap;", "n", one, "write `use NAME;`, with the path from this file, or remove this line if it names no file of this program", ""),
@@ -339,6 +339,7 @@ fn a_use_line_is_needed_and_its_name_is_free() {
     let f = "fn f() -> Int {\n  return 1;\n}\n";
     let got = only("unused", &with_main(&main_of("use lexer;\n", f)), "app/main.vet");
     assert_eq!([&got[0], &got[1], &got[2], &got[3]], ["C008", "this file never uses a name of `lexer`", "app/main, line 1: use lexer;", "remove `use lexer;`"]);
+    accepted("unused-right", &with_main(f), "app/main.vet");
     // The report about the wrong name explains the line, so there is no second one.
     let got = only("unused-wrong", &with_main(&main_of("use lexer;\n", "fn f() -> Int {\n  return MAX;\n}\n")), "app/main.vet");
     assert_eq!(got[0], "C002");
@@ -367,6 +368,7 @@ fn a_use_line_is_needed_and_its_name_is_free() {
     accepted("two-right", &with_main(&main_of(&format!("use lexer;\n{}\n", code_in(&got[3])[0]), g)), "app/main.vet");
     let got = only("twice", &with_main(&main_of("use lexer;\nuse lexer;\n", "fn g() -> Int {\n  return lexer.MAX;\n}\n")), "app/main.vet");
     assert_eq!([&got[0], &got[1], &got[3]], ["C010", "`use lexer;` appears twice", "remove this line"]);
+    accepted("twice-right", &with_main(&main_of("use lexer;\n", "fn g() -> Int {\n  return lexer.MAX;\n}\n")), "app/main.vet");
 }
 
 /// `main` belongs to the program that starts, so nobody calls the one of another file.
@@ -405,6 +407,8 @@ fn a_file_that_is_not_there() {
     files.push(("app/Upper.vet", "pub fn one() -> Int {\n  return 1;\n}\n"));
     let got = only("capital", &files, "app/main.vet");
     assert_eq!([&got[0], &got[3]], ["C022", "rename the file `Upper.vet` to `upper.vet`"]);
+    files.last_mut().expect("a file").0 = "app/upper.vet";
+    accepted("capital-right", &files, "app/main.vet");
     // A folder is no file.
     let got = only("a-folder", &with_main("use text;\n\nfn f() -> Int {\n  return text.one();\n}\n"), "app/main.vet");
     assert_eq!(got[0], "C022");
@@ -672,7 +676,7 @@ fn the_ledger_works() {
     let dir = place("ledger", &files);
     assert_eq!(end(&vet(&dir, &[&["fmt", "--check"], &names[..]].concat())), (String::new(), String::new(), 0));
     let (out, err, code) = end(&vet(&dir, &["check", "main.vet"]));
-    assert!(code == 0 && err.is_empty() && out.starts_with("checked 17 functions in 5 files with ") && out.contains(" inputs: no problems"), "{out}");
+    assert!(code == 0 && err.is_empty() && out.starts_with("checked 19 functions in 5 files with ") && out.contains(" inputs: no problems"), "{out}");
     for name in names {
         let (out, _, code) = end(&vet(&dir, &["check", name]));
         assert!(code == 0 && out.contains(" inputs: no problems"), "{name}: {out}");
@@ -684,9 +688,11 @@ fn the_ledger_works() {
     let long: String = (0..2000).map(|i| format!("{} {}.{:02} name{}\n", if i % 3 == 0 { "+" } else { "-" }, i, i % 100, i % 40)).collect();
     let a_text = |t: &str| Value::Text(Chars::new(t.to_string()), NOWHERE);
     for (args, input, want, code) in [
-        (&[][..], "", "total 0.00\n", 0),
-        (&[], "+ 100 job\n- 12.50 food\n# June\n\n- 7.55 food", "job 100.00\nfood -20.05\ntotal 79.95\n", 0),
-        (&["-e"], "+ 1.05 é\n- 1.05 é\n- 0.07 a b\n", "a b -0.07\ntotal -0.07\n", 0),
+        (&[][..], "", "in 0.00\nout 0.00\ntotal 0.00\n", 0),
+        (&[], "+ 100 job\n- 12.50 food\n# June\n\n- 7.55 food", "job 100.00\nfood -20.05\nin 100.00\nout 20.05\ntotal 79.95\n", 0),
+        (&["-e"], "+ 1.05 é\n- 1.05 é\n- 0.07 a b\n", "a b -0.07\nin 1.05\nout 1.12\ntotal -0.07\n", 0),
+        // Each name and both sums can reach the limit.
+        (&[], "+ 1000000000 a\n- 1000000000 b\n", "a 1000000000.00\nb -1000000000.00\nin 1000000000.00\nout 1000000000.00\ntotal 0.00\n", 0),
         (&["-x"], "", "", 1),
         (&[], "+ 1 a\n+ 1.5 b\n", "", 1),
         (&[], "+ 1000000000 a\n+ 0.01 b\n", "", 1),
