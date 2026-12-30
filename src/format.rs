@@ -684,7 +684,7 @@ impl<'a> Fmt<'a> {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Name(_) => {}
             ExprKind::Char(_) | ExprKind::TypedName { .. } => {}
-            ExprKind::Take(x) | ExprKind::Edit(x) => self.arm_gaps(*x, out),
+            ExprKind::Take(x) | ExprKind::Edit(x) | ExprKind::Named { value: x, .. } => self.arm_gaps(*x, out),
             ExprKind::List { items, .. } => {
                 for x in items {
                     self.arm_gaps(*x, out);
@@ -790,6 +790,7 @@ impl<'a> Fmt<'a> {
             ExprKind::Field { base, name } => format!("{}.{}", self.operand(*base, 8, ns)?, name.name),
             ExprKind::Index { base, index } => format!("{}[{}]", self.operand(*base, 8, ns)?, self.flat(*index, false)?),
             ExprKind::Call { callee, args } => format!("{}({})", callee.name, list(args)?),
+            ExprKind::Named { name, value } => format!("{}={}", name.name, self.flat(*value, false)?),
             ExprKind::Try(x) => format!("{}?", self.operand(*x, 7, ns)?),
             ExprKind::Catch { call, arms } if arms.is_empty() => format!("{} catch {{}}", self.operand(*call, 7, ns)?),
             ExprKind::Match { scrutinee, arms } if arms.is_empty() => format!("match {} {{}}", self.flat(*scrutinee, true)?),
@@ -864,6 +865,11 @@ impl<'a> Fmt<'a> {
                 let mut out = String::from("edit ");
                 out.push_str(&self.render(*x, ind, col + 5, tail, ns));
                 out
+            }
+            ExprKind::Named { name, value } => {
+                let start = format!("{}=", name.name);
+                let value = self.render(*value, ind, col + width(&start), tail, ns);
+                start + &value
             }
             ExprKind::List { elem, items } if !items.is_empty() => {
                 let mut texts = Vec::new();

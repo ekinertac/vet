@@ -362,6 +362,9 @@ pub enum ExprKind {
     /// `edit x`. Stands only as an argument of a call. The operand is any expression,
     /// because an example can write `edit [1, 2]`; the type checker looks at it.
     Edit(ExprId),
+    /// `end=""` of Python. Stands only as an argument of `print`. The type checker always
+    /// refuses it, and it is here because its fix needs types.
+    Named { name: Ident, value: ExprId },
     /// `[a, b, c]`, never empty.
     Array(Vec<ExprId>),
     /// `list [a, b]` or `list<Int> []`. `elem` is the type between `<` and `>`.

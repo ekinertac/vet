@@ -2215,6 +2215,8 @@ impl<'a> Checker<'a> {
                 self.add(TExprKind::Take(e), ty, at)
             }
             ExprKind::Edit(x) => self.edit(*x, at, want),
+            // `foreign_output` reports it and never asks for its value.
+            ExprKind::Named { .. } => self.hole(UNKNOWN, at, vec![]),
             ExprKind::List { elem, items } => {
                 // The written type decides, so each element is compared with it.
                 let written = elem.map(|t| self.resolve(t));

@@ -1,8 +1,10 @@
 // The advice for a call of an output function of another language, such as `eprintln!`,
-// `printf` or `console.error`, and for a `print` with several values.
+// `printf` or `console.error`, and for a `print` with several values or with the named
+// arguments of Python.
 //
 // Called by: `types.rs` and `builtins.rs` with each such call. `parser.rs` asks `form`
-// whether a name with a `!` or a `.` is one of them, and then keeps the call in the tree.
+// whether a name with a `!` or a `.` is one of them, and then keeps the call in the tree. It
+// also keeps `end=""` in a `print`.
 // Depends on: `Checker` of `types.rs`, `text_lit` of `format.rs` and `is_seen` of `advice.rs`.
 //
 // How it works: the arguments become a list of `Piece`s, which is what the call prints, and
@@ -15,6 +17,7 @@
 // - `write` and `print` take each value, so several pieces need no variable. The standard
 //   error has only `print_error`, so there the pieces are first joined into one text. So are
 //   the values that can print or fail: all of them come before the first part of the line.
+// - This is no translator. If the code is not surely right, the fix is in words.
 
 use crate::advice::is_seen;
 use crate::ast::{BinOp, ExprId, ExprKind, StmtKind};
@@ -118,6 +121,33 @@ impl Checker<'_> {
             form.to_error = to_error;
             args.remove(if form.stream == Some(Place::First) { 0 } else { args.len() - 1 });
         }
+        let mut inside = vec![];
+        let mut space = if name.contains("write") { "" } else { " " }.to_string();
+        // What stands in the place of the line end.
+        let mut end = None;
+        let mut is_sure = true;
+        let (named, args): (Vec<ExprId>, Vec<ExprId>) = args.into_iter().partition(|e| matches!(self.ast.exprs[*e as usize].kind, ExprKind::Named { .. }));
+        for argument in &named {
+            let ExprKind::Named { name, value } = &self.ast.exprs[*argument as usize].kind else { continue };
+            let source = self.source(*value);
+            match (name.name.as_str(), &self.ast.exprs[*value as usize].kind) {
+                // `None` stands for the usual value.
+                ("flush", _) => {}
+                (_, ExprKind::Name(n)) if n == "None" => {}
+                ("end", _) => end = Some(*value),
+                ("sep", ExprKind::Text(t)) => space = t.clone(),
+                ("sep", ExprKind::Char(c)) => space = char::from_u32(*c).map_or(String::new(), String::from),
+                ("file", _) if stream(&source).is_some() => form.to_error = stream(&source) == Some(true),
+                ("sep", _) => is_sure = false,
+                _ => {
+                    // A file, which Vet does not have, or a name that Python does not have.
+                    inside.extend(self.values_of_mistake(args.iter().copied()));
+                    self.report(refused.code, refused.message, refused.mark, None);
+                    return self.hole(UNKNOWN, refused.call, inside);
+                }
+            }
+        }
+        form.ends_line &= end.is_none();
         let first = match args.first().map(|e| &self.ast.exprs[*e as usize].kind) {
             Some(ExprKind::Text(t)) => Some(t.clone()),
             _ => None,
@@ -128,27 +158,37 @@ impl Checker<'_> {
                 form.style = Style::Braces;
             }
         }
-        let mut inside = vec![];
-        // `print(c)` of Vet prints the number of a character, so the same is meant here. In
-        // `printf`, only `%c` makes a character.
-        let is_number = crate::builtins::builtin(name).is_some() || form.style == Style::Percent;
-        let values: Vec<Vec<Piece>> = args.iter().map(|a| self.pieces_of(*a, is_number, &mut inside)).collect();
-        let has_places = matches!(form.style, Style::Braces | Style::Percent);
-        let (pieces, lost) = match first {
-            Some(text) if has_places => {
-                let Some(filled) = self.filled(&text, form.style, values) else {
-                    let last = if form.to_error { "join all parts into one text with `append`, and give it to `print_error(..)`" } else { "write each part with its own `write(..)`, and the last one with `print(..)`" };
-                    self.report(refused.code, refused.message, refused.mark, Some(last.to_string()));
-                    return self.hole(UNKNOWN, refused.call, inside);
-                };
-                filled
+        // In `printf`, a character is a number, and only `%c` shows it as a character. `%s` is
+        // a mistake there, and means the character.
+        let is_c = form.style == Style::Percent;
+        let places = first.as_ref().filter(|_| is_c).and_then(|text| holes(text, Style::Percent)).unwrap_or_default();
+        let is_code = |i: usize| i > 0 && places.get(i - 1).is_some_and(|h| !"cs".contains(h.kind));
+        // The console of Node knows these places, but not the other ones of `printf`.
+        if let (true, Some(text), true) = (name.starts_with("console."), &first, args.len() > 1) {
+            if ["%s", "%d", "%i"].iter().any(|place| text.contains(place)) {
+                form.style = Style::Percent;
+                is_sure &= holes(text, Style::Percent).is_some_and(|all| all.iter().all(|h| h.end - h.start == 2 && "sdi".contains(h.kind)));
             }
+        }
+        // `print(c)` of Vet prints the number of a character, so the same is meant here.
+        let is_number = is_c || crate::builtins::builtin(name).is_some() && named.is_empty();
+        let mut values: Vec<Vec<Piece>> = vec![];
+        for (i, arg) in args.iter().enumerate() {
+            values.push(match self.ast.exprs[*arg as usize].kind {
+                ExprKind::Char(_) if is_code(i) => vec![Piece::Value { source: self.source(*arg), ty: INT }],
+                _ => self.pieces_of(*arg, is_number, &mut inside),
+            });
+        }
+        let end = end.map_or(vec![], |e| self.pieces_of(e, false, &mut inside));
+        let has_places = matches!(form.style, Style::Braces | Style::Percent);
+        let filled = match first {
+            _ if !is_sure => None,
+            Some(text) if has_places => self.filled(&text, form.style, values),
             _ => {
-                let space = if name.contains("write") { "" } else { " " };
                 let mut all = vec![];
                 for (i, value) in values.into_iter().enumerate() {
                     if i > 0 {
-                        all.push(Piece::Text(space.to_string()));
+                        all.push(Piece::Text(space.clone()));
                     }
                     for piece in value {
                         all.push(match piece {
@@ -157,9 +197,19 @@ impl Checker<'_> {
                         });
                     }
                 }
-                (all, None)
+                Some((all, None))
             }
         };
+        let Some((mut pieces, lost)) = filled else {
+            let words = match (form.to_error, form.ends_line) {
+                (true, _) => "join all parts into one text with `append`, and give it to `print_error(..)`",
+                (false, true) => "write each part with its own `write(..)`, and the last one with `print(..)`",
+                (false, false) => "write each part with its own `write(..)`",
+            };
+            self.report(refused.code, refused.message, refused.mark, Some(words.to_string()));
+            return self.hole(UNKNOWN, refused.call, inside);
+        };
+        pieces.extend(end);
         self.output_report(refused, form, pieces, lost, inside)
     }
 
@@ -294,7 +344,7 @@ impl Checker<'_> {
         let (e, ty) = self.value(arg, Some(UNKNOWN));
         inside.push(e);
         let source = self.source(arg);
-        vec![if !is_number &&self.is_character_in_a_loop(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
+        vec![if !is_number && self.is_character_in_a_loop(arg) { Piece::Character(source) } else { Piece::Value { source, ty } }]
     }
 
     /// `str(x)` of Python and `String(x)` of JavaScript. `write` and `print` need no text.
@@ -344,7 +394,10 @@ impl Checker<'_> {
             let value = values.get_mut(index)?.take()?;
             for piece in value {
                 pieces.push(match piece {
-                    Piece::Value { source, ty } if hole.is_character && ty != TEXT => Piece::Character(source),
+                    // Other languages show something else for these, such as 1 for `true`.
+                    Piece::Text(_) | Piece::Character(_) if "di".contains(hole.kind) => return None,
+                    Piece::Value { ty, .. } if "di".contains(hole.kind) && !matches!(ty, INT | UNKNOWN) => return None,
+                    Piece::Value { source, ty } if hole.kind == 'c' && ty != TEXT => Piece::Character(source),
                     other => other,
                 });
             }
@@ -363,7 +416,8 @@ struct Hole {
     end: usize,
     /// The name or the number between the braces.
     name: String,
-    is_character: bool,
+    /// The letter after the `%`, or a space for braces.
+    kind: char,
     is_lossy: bool,
 }
 
@@ -388,11 +442,11 @@ fn holes(format: &str, style: Style) -> Option<Vec<Hole>> {
             let size = rest.find(|c: char| c.is_ascii_alphabetic() && !"hlLzjt".contains(c))?;
             let kind = rest[size..].chars().next()?;
             let is_plain = rest[..size].chars().all(|c| c.is_ascii_alphabetic());
-            Hole { start, end: start + 1 + size + 1, name: String::new(), is_character: kind == 'c', is_lossy: !is_plain || !"dicsuv".contains(kind) }
+            Hole { start, end: start + 1 + size + 1, name: String::new(), kind, is_lossy: !is_plain || !"dicsuv".contains(kind) }
         } else {
             let size = rest.find('}')?;
             let (name, format) = rest[..size].split_once(':').unwrap_or((&rest[..size], ""));
-            Hole { start, end: start + 1 + size + 1, name: name.trim().to_string(), is_character: false, is_lossy: !format.is_empty() }
+            Hole { start, end: start + 1 + size + 1, name: name.trim().to_string(), kind: ' ', is_lossy: !format.is_empty() }
         };
         at = hole.end;
         out.push(hole);

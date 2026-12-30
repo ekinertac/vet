@@ -158,7 +158,7 @@ fn fake_write(name: &str, code: &str, body: &str, is_terminal: bool) -> PathBuf 
 /// Puts `|` after what each call writes.
 const MARKED: &str = "  ssize_t n = write(fd, from, size);\n  if (n > 0) write(fd, \"|\", 1);\n  return n;";
 
-/// A prompt or the points of a progress line have no line end, and a person must see them.
+/// The points of a progress line have no line end, and a person must see them.
 #[test]
 fn a_terminal_gets_each_write_at_once() {
     let code = main_with("  write(\"name? \");\n  write(1);\n  write(true);\n  print_error(\"wrong\");\n  write(\".\");\n  print(2);");
@@ -282,6 +282,8 @@ fn foreign_calls_get_a_fix_with_the_same_output() {
         ("printf(\"a\\n\");", "a\n", ""),
         ("printf(\"%d %s %%\\n\", x, t);", "7 5 %\n", ""),
         ("printf(\"%ld\", x);", "7", ""),
+        ("printf(\"%d\\n\", 'a');", "97\n", ""),
+        ("printf(\"%c%s\\n\", 'a', 'b');", "ab\n", ""),
         ("printf(\"<%c>\\n\", c);", "<A>\n", ""),
         ("fprintf(stderr, \"%s: %d\\n\", t, x);", "", "5: 7\n"),
         ("fprintf(stdout, \"%d\", x);", "7", ""),
@@ -390,13 +392,77 @@ fn own_functions_and_other_mistakes() {
     assert_eq!(one(&main_with("  wrte(1);")).fix.as_deref(), Some("did you mean `write`?"));
 }
 
+/// The texts are those of Python 3.
 #[test]
 fn named_arguments_of_python() {
-    let parsed = |call: &str| parse(&Source::new("t.vet", &main_with(call))).expect_err("C001").remove(0);
-    let end = parsed("  print(1, end=\"\");");
-    assert_eq!((end.code, end.message.as_str()), ("C001", "Vet has no named arguments"));
-    assert_eq!(end.fix.as_deref(), Some("remove `end`, and call `write` instead of `print`: it adds no line end"));
-    let file = parsed("  print(1, file=sys.stderr);");
-    assert_eq!(file.fix.as_deref(), Some("remove `file`, and call `print_error` instead of `print`"));
-    assert_eq!(parsed("  print(1, sep=\"\");").fix, None);
+    for (call, out, err) in [
+        ("print(x, end=\"\");", "7", ""),
+        ("print(\"a\", end=\" \");", "a ", ""),
+        ("print(\"a\", end=' ');", "a ", ""),
+        ("print(\"a\", end=\"\\n\\n\");", "a\n\n", ""),
+        ("print(\"a\", end=None);", "a\n", ""),
+        ("print(\"a\", end=t);", "a5", ""),
+        ("print(end=\"\");", "", ""),
+        ("print(\"a\", x, sep=\", \");", "a, 7\n", ""),
+        ("print(\"a\", x, sep=\"\", end=\"!\\n\");", "a7!\n", ""),
+        ("print(x, flush=True);", "7\n", ""),
+        ("print(x, file=sys.stdout);", "7\n", ""),
+        ("print(x, file=sys.stderr);", "", "7\n"),
+        ("print(\"a\", x, file=sys.stderr);", "", "a 7\n"),
+    ] {
+        let (fix, got_out, got_err) = applied("", call, "");
+        assert_eq!((got_out.as_str(), got_err.as_str()), (out, err), "{call}: {fix}");
+    }
+    let r = one(&main_with("  print(1, end=\"\");"));
+    assert_eq!((r.code, r.message.as_str()), ("C001", "Vet has no named arguments"));
+    // No code is surely right: a file, and a separator that would stand in several places.
+    assert_eq!(one(&main_with("  let f = 1;\n  print(1, file=f);")).fix, None);
+    assert_eq!(one(&main_with("  print(1, ende=\"\");")).fix, None);
+    let words = one(&main_with("  let s = \"-\";\n  print(1, 2, sep=s);")).fix;
+    assert_eq!(words.as_deref(), Some("write each part with its own `write(..)`, and the last one with `print(..)`"));
+    // The formatter must not lose an argument.
+    let source = Source::new("t.vet", &main_with("  print(1, sep=\", \", end=\"\", file=sys.stderr);"));
+    assert_eq!(vet::format::format(&parse(&source).expect("it parses")), source.text);
+}
+
+#[test]
+fn several_values_with_an_end_keep_their_spaces() {
+    assert_eq!(applied("", "print(\"a\", x, end=\"\");", "").1, "a 7");
+}
+
+#[test]
+fn a_character_with_an_end_stays_a_character() {
+    assert_eq!(applied("  for ch in \"hey\" {\n    ", "print(ch, end=\"\");", "\n  }").1, "hey");
+}
+
+/// The order of the named arguments does not matter.
+#[test]
+fn an_end_and_the_standard_error() {
+    for call in ["print(x, end=\"\", file=sys.stderr);", "print(x, file=sys.stderr, end=\"\");"] {
+        let (fix, out, err) = applied("", call, "");
+        assert_eq!((out.as_str(), err.as_str()), ("", "7\n"), "{call}: {fix}");
+        assert!(fix.contains("which also ends the line"), "{fix}");
+    }
+}
+
+/// The texts are those of Node.
+#[test]
+fn the_console_of_node_has_formats() {
+    for (call, out, err) in [
+        ("console.log(\"%d items\", x);", "7 items\n", ""),
+        ("console.log(\"%i of %d: %s\", x, c, t);", "7 of 65: 5\n", ""),
+        ("console.error(\"%s failed\", t);", "", "5 failed\n"),
+        // No place for a value.
+        ("console.log(\"100%\", x);", "100% 7\n", ""),
+        ("console.log(\"%d items\");", "%d items\n", ""),
+    ] {
+        let (fix, got_out, got_err) = applied("", call, "");
+        assert_eq!((got_out.as_str(), got_err.as_str()), (out, err), "{call}: {fix}");
+    }
+    // More or fewer values than places, a sign that Node reads in another way, and a value
+    // that is no whole number: words, because the code could be wrong.
+    for call in ["console.log(\"%d items\", x, y)", "console.log(\"%d %d\", x)", "console.log(\"5% done %s\", x, t)", "console.log(\"%d\", t)", "console.log(\"%i\", y)"] {
+        let fix = one(&main_with(&format!("{LOCALS}  {call};"))).fix.expect("a fix");
+        assert!(fix.starts_with("write each part with its own"), "{call}: {fix}");
+    }
 }

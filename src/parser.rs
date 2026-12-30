@@ -2145,30 +2145,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `print(x, end="")` and `print(x, file=sys.stderr)` of Python. `callee` is the function
-    /// that is called.
-    fn no_named_argument(&self, callee: &str) -> R<()> {
-        let (Some(T::Ident(name)), Some(T::Eq)) = (self.peek(), self.peek_at(1)) else { return Ok(()) };
-        if callee != "print" {
-            return Ok(());
-        }
-        let is_empty = matches!(self.peek_at(2), Some(T::Text(t)) if t.is_empty());
-        let is_error = self.up_to_end_of_argument(2).ends_with("stderr");
-        let fix = match name.as_str() {
-            "end" if is_empty => Some("remove `end`, and call `write` instead of `print`: it adds no line end"),
-            "file" if is_error => Some("remove `file`, and call `print_error` instead of `print`"),
-            _ => None,
-        };
-        Err(c001("Vet has no named arguments".to_string(), self.here(), fix.map(str::to_string)))
-    }
-
-    /// The source from the token `n` to before the next `,` or `)`.
-    fn up_to_end_of_argument(&self, n: usize) -> &str {
-        let mut end = n;
-        while !matches!(self.peek_at(end), None | Some(T::Comma | T::RParen)) {
-            end += 1;
-        }
-        self.text_of(&self.toks[self.pos + n..self.pos + end])
+    /// `end=""` in a `print` of Python. It stays in the tree as `println!` does.
+    fn named_argument(&mut self) -> R<ExprId> {
+        let name = self.ident()?;
+        self.expect(&T::Eq)?;
+        let value = self.expr()?;
+        let span = self.span_from(name.span.start);
+        self.mk(ExprKind::Named { name, value }, span, &[value])
     }
 
     fn postfix(&mut self) -> R<ExprId> {
@@ -2192,8 +2175,8 @@ impl<'a> Parser<'a> {
                     };
                     self.pos += 1;
                     let args = self.delimited(&T::RParen, |p| {
-                        p.no_named_argument(&callee.name)?;
-                        p.argument()
+                        let is_named = callee.name == "print" && matches!(p.peek(), Some(T::Ident(_))) && p.peek_at(1) == Some(&T::Eq);
+                        if is_named { p.named_argument() } else { p.argument() }
                     })?;
                     self.no_types_as_values(&args)?;
                     let span = self.span_from(start);
@@ -2420,6 +2403,7 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::TypedName { name, args } => name.name.clone() + &args_str(ast, args),
         ExprKind::Take(x) => format!("(take {})", e(*x)),
         ExprKind::Edit(x) => format!("(edit {})", e(*x)),
+        ExprKind::Named { name, value } => format!("(named {} {})", name.name, e(*value)),
         ExprKind::Array(items) => format!("(array{})", list(items)),
         ExprKind::List { elem, items } => {
             let elem = elem.map_or(String::new(), |t| format!("<{}>", ty_str(ast, t)));

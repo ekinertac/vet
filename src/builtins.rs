@@ -65,6 +65,11 @@ impl Checker<'_> {
     pub(crate) fn builtin_call(&mut self, func: Builtin, name: &str, args: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
         let (_, _, mut ret, takes) = *TABLE.iter().find(|row| row.1 == func).expect("each function has a row");
         let wanted = func.holds().len();
+        let is_named = |e: &&typed::ExprId| matches!(self.ast.exprs[**e as usize].kind, ExprKind::Named { .. });
+        if let Some(named) = args.iter().find(is_named) {
+            let refused = Refused { code: "C001", message: "Vet has no named arguments".to_string(), call: at, mark: self.span(*named) };
+            return self.foreign_output(refused, name, args);
+        }
         if args.len() != wanted {
             if let Builtin::Print(_) = func {
                 let message = format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len());
