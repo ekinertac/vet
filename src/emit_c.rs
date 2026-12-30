@@ -973,33 +973,64 @@ impl<'a> Emitter<'a> {
     /// The functions that can call themselves, directly or through others. With the
     /// call that leads back, if there is only one in the function.
     fn recursive_calls(&self) -> Vec<(u32, Option<Span>)> {
+        let group = self.call_groups();
+        // For each function, how many of its calls lead back to it, and the first one.
+        let mut back: Vec<(u32, Option<Span>)> = vec![(0, None); self.p.funcs.len()];
+        for (from, _, span) in self.calls.iter().filter(|(from, to, _)| group[*from as usize] == group[*to as usize]) {
+            let (count, first) = &mut back[*from as usize];
+            *count += 1;
+            first.get_or_insert(*span);
+        }
+        (0..).zip(back).filter(|(_, (count, _))| *count > 0).map(|(f, (count, first))| (f, first.filter(|_| count == 1))).collect()
+    }
+
+    /// A number for each function. Two have the same one if each can reach the other through
+    /// calls. This is Tarjan's algorithm, with a stack of its own, because a chain of calls can
+    /// be as long as the program.
+    fn call_groups(&self) -> Vec<u32> {
+        const NONE: u32 = u32::MAX;
         let count = self.p.funcs.len();
         let mut callees: Vec<Vec<u32>> = vec![vec![]; count];
         for (from, to, _) in &self.calls {
             callees[*from as usize].push(*to);
         }
-        // From every called function, everything that it reaches, itself included.
-        let reach = |start: u32| {
-            let mut seen = vec![false; count];
-            let mut rest = vec![start];
-            while let Some(f) = rest.pop() {
-                if !std::mem::replace(&mut seen[f as usize], true) {
-                    rest.extend(&callees[f as usize]);
+        // `order` is when the walk came to a function, and `low` the earliest one that it can
+        // reach among those without a group.
+        let (mut order, mut low, mut group) = (vec![NONE; count], vec![0; count], vec![NONE; count]);
+        let mut next = 0;
+        let mut waiting: Vec<u32> = vec![];
+        for start in 0..count as u32 {
+            // A function and how many of its calls are done.
+            let mut open: Vec<(u32, usize)> = if order[start as usize] == NONE { vec![(start, 0)] } else { vec![] };
+            while let Some((f, done)) = open.pop() {
+                let i = f as usize;
+                if done == 0 {
+                    (order[i], low[i]) = (next, next);
+                    next += 1;
+                    waiting.push(f);
+                } else {
+                    // Back from the call before.
+                    let to = callees[i][done - 1] as usize;
+                    if group[to] == NONE {
+                        low[i] = low[i].min(low[to]);
+                    }
+                }
+                if let Some(to) = callees[i].get(done) {
+                    open.push((f, done + 1));
+                    if order[*to as usize] == NONE {
+                        open.push((*to, 0));
+                    }
+                } else if low[i] == order[i] {
+                    while let Some(member) = waiting.pop() {
+                        group[member as usize] = f;
+                        if member == f {
+                            break;
+                        }
+                    }
                 }
             }
-            seen
-        };
-        let mut found: Vec<(u32, Option<Span>)> = vec![];
-        for f in 0..count as u32 {
-            let from_here = reach(f);
-            // shortcut: a walk for each call, O(calls × program); fine for some
-            // thousand functions. Strongly connected parts would need one walk.
-            let mut back = self.calls.iter().filter(|(from, to, _)| *from == f && from_here[*to as usize] && (*to == f || reach(*to)[f as usize]));
-            if let Some((_, _, span)) = back.next() {
-                found.push((f, back.next().is_none().then_some(*span)));
-            }
         }
-        found
+        group
     }
 
     // ------------------------------------------------------------ statements
