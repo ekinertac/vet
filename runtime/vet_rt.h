@@ -45,6 +45,8 @@
 
 #define VET_INLINE static inline __attribute__((always_inline))
 #define VET_STOP static __attribute__((cold, noinline, noreturn))
+// For a way that is rare but not the end: see `vet_grow_text`.
+#define VET_APART __attribute__((noinline))
 
 // ---------------------------------------------------------------- output
 
@@ -482,10 +484,17 @@ static void *vet_grow(void *a, int64_t len, int64_t cap, int64_t next, size_t si
 
 // A Text with its owner. `cap` 0 means that nothing must be freed: the bytes are a
 // literal in the program file, or the text is empty.
+//
+// The order of the fields is for speed, and the lists have it too. A `push` writes `len`, and the
+// next one reads it at once. Clang likes to read two neighbours with one instruction, and then an
+// Apple M4 waits until the write of `len` is complete. The test for growth reads `len` and
+// `cap`, so these two are not neighbours. `a` is read only after the test. This is true only
+// together with `vet_grow_text`: with growth inside the caller, all three are read at once, and
+// this order was slower than the old one. `bench/kernels/README.md` has the numbers.
 typedef struct {
+  int64_t cap;
   uint8_t *a;
   int64_t len;
-  int64_t cap;
 } vet_text;
 
 VET_INLINE vet_str vet_look(vet_text t) {
@@ -494,18 +503,28 @@ VET_INLINE vet_str vet_look(vet_text t) {
 
 // Nothing writes to a text with `cap` 0, so the cast is safe.
 VET_INLINE vet_text vet_literal(const uint8_t *text, int64_t len) {
-  return (vet_text){(uint8_t *)text, len, 0};
+  return (vet_text){.cap = 0, .a = (uint8_t *)text, .len = len};
 }
 
 static vet_text vet_copy_text(vet_str s, const vet_site *site) {
-  if (s.size == 0) return (vet_text){vet_empty, 0, 0};
+  if (s.size == 0) return (vet_text){.cap = 0, .a = vet_empty, .len = 0};
   uint8_t *a = vet_alloc(s.size, site);
   memcpy(a, s.text, s.size);
-  return (vet_text){a, (int64_t)s.size, (int64_t)s.size};
+  return (vet_text){.cap = (int64_t)s.size, .a = a, .len = (int64_t)s.size};
 }
 
 VET_INLINE void vet_free_text(vet_text t) {
   if (t.cap != 0) vet_free(t.a);
+}
+
+// `t` with room for `need` bytes. Never inlined: the calls inside would make each function with an
+// `append` or a `push` save more registers, also when nothing grows. By value, because a pointer
+// would keep a text of one function in memory during a whole loop: such a loop took 60% longer.
+static VET_APART vet_text vet_grow_text(vet_text t, int64_t need, const vet_site *site) {
+  int64_t next = vet_next_cap(t.cap, need);
+  t.a = vet_grow(t.a, t.len, t.cap, next, 1, site);
+  t.cap = next;
+  return t;
 }
 
 // `append`. The checker makes sure that `more` is no part of `t`. An empty `more` gets no
@@ -514,11 +533,7 @@ static void vet_append(vet_text *restrict t, vet_str more, const vet_site *site)
   if (more.size == 0) return;
   int64_t need;
   if (__builtin_add_overflow(t->len, (int64_t)more.size, &need)) need = INT64_MAX;
-  if (need > t->cap) {
-    int64_t next = vet_next_cap(t->cap, need);
-    t->a = vet_grow(t->a, t->len, t->cap, next, 1, site);
-    t->cap = next;
-  }
+  if (VET_RARE(need > t->cap)) *t = vet_grow_text(*t, need, site);
   memcpy(t->a + t->len, more.text, more.size);
   t->len = need;
 }
@@ -858,13 +873,9 @@ static vet_text vet_read_input(const vet_site *wrong, const vet_site *memory) {
     off_t rest = file.st_size - lseek(0, 0, SEEK_CUR);
     if (rest >= cap && rest < INT64_MAX) cap = (int64_t)rest + 1;
   }
-  vet_text input = {vet_alloc((size_t)cap, memory), 0, cap};
+  vet_text input = {.cap = cap, .a = vet_alloc((size_t)cap, memory), .len = 0};
   for (;;) {
-    if (input.len == input.cap) {
-      int64_t next = vet_next_cap(input.cap, input.cap);
-      input.a = vet_grow(input.a, input.len, input.cap, next, 1, memory);
-      input.cap = next;
-    }
+    if (input.len == input.cap) input = vet_grow_text(input, input.cap, memory);
     size_t room = (size_t)(input.cap - input.len);
     ssize_t n = read(0, input.a + input.len, room < VET_MOST_READ ? room : VET_MOST_READ);
     if (n > 0) {

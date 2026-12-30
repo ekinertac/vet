@@ -20,6 +20,7 @@
 mod common;
 
 use common::*;
+use vet::emit_c::emit_c;
 use vet::interp::{call, call_counted, Limits, Outcome};
 use vet::lexer::Source;
 use vet::report::Created;
@@ -2020,6 +2021,48 @@ fn lists_grow_from_each_size() {
          var all = 0;\n    while len(xs) > 0 {\n      all = all + remove(edit xs, len(xs) / 2);\n    }\n    if all != n * (n - 1) / 2 {\n      bad = bad + 1;\n    }\n  }\n  print(bad);",
     );
     assert_eq!(out, "0\n");
+}
+
+/// A list and a text grow in one function and are used in another, or stay in one function. In C
+/// growth takes the whole value and gives it back, so none of its parts may be lost on the way.
+#[test]
+fn growth_keeps_the_whole_value() {
+    let functions = "\
+struct Pages {
+  names: List<Text>,
+  line: Text,
+}
+
+fn add(edit pages: Pages, edit marks: List<Int>, depth: Int) {
+  if depth > 0 {
+    add(edit pages, edit marks, depth - 1);
+    add(edit pages, edit marks, depth - 1);
+  }
+  push(edit pages.names, to_text(len(pages.names)));
+  insert(edit marks, len(marks) / 2, len(marks));
+  push(edit pages.line, 'é');
+  append(edit pages.line, pages.names[len(pages.names) - 1]);
+}
+
+";
+    let out = prints(
+        "growth",
+        functions,
+        "  var pages = Pages { names: list [], line: \"\" };\n  var marks = list [7];\n  add(edit pages, edit marks, 6);\n  var all = 0;\n  for name in pages.names {\n    all = all * 3 % 1000003 + len(name);\n  }\n  for mark in marks {\n    all = all * 3 % 1000003 + mark;\n  }\n  \
+         print(all);\n  print(len(pages.names));\n  print(pages.names[126]);\n  print(len(marks));\n  print(marks[63]);\n  print(pages.line[0..12]);\n  print(len(pages.line));\n  var alone = list<Int> [];\n  var word = \"\";\n  for i in 0..1000 {\n    push(edit alone, i * i);\n    push(edit word, 'a');\n  }\n  print(alone[999]);\n  print(len(word));",
+    );
+    assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), ["127", "126", "128", "127", "é0é1é2é3", "525", "998001", "1000"]);
+}
+
+/// Each function with a `push` would save more registers if the calls for growth were in it.
+/// That made a program that builds trees 8% slower, and nothing but the C text shows it.
+#[test]
+fn growth_is_a_function_of_its_own() {
+    let src = Source::new("t.vet", "fn main() {\n  var xs = list [1];\n  push(edit xs, 2);\n  insert(edit xs, 0, 3);\n}\n");
+    let c = emit_c(&program(&src), &src);
+    let (_, code) = c.split_once("static VET_APART L").expect("the function for growth");
+    assert_eq!(code.matches("vet_grow(").count(), 1, "{code}");
+    assert_eq!(code.matches("*l = grow").count(), 2, "{code}");
 }
 
 /// The operations of a list that need memory. Only a native program can get R008.

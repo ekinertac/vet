@@ -141,7 +141,7 @@ impl Emitter<'_> {
             None => self.line(&format!("{} out = {x};", self.type_name(ty))),
             Some(elem) => {
                 self.line(&format!("if (x.len == 0) return {};", self.empty_list(ty)));
-                self.line(&format!("{} out = {{vet_alloc((size_t)x.len * sizeof *x.a, site), x.len, x.len}};", self.type_name(ty)));
+                self.line(&format!("{} out = {{.cap = x.len, .a = vet_alloc((size_t)x.len * sizeof *x.a, site), .len = x.len}};", self.type_name(ty)));
                 if !self.p.is_owned(elem) {
                     self.line("memcpy(out.a, x.a, (size_t)x.len * sizeof *x.a);");
                 }
@@ -193,22 +193,31 @@ impl Emitter<'_> {
 
     /// Without memory, so nothing must be freed.
     fn empty_list(&self, ty: TyId) -> String {
-        format!("({}){{(void *)vet_empty, 0, 0}}", self.type_name(ty))
+        format!("({}){{.cap = 0, .a = (void *)vet_empty, .len = 0}}", self.type_name(ty))
     }
 
-    /// `pushN`, `insertN` and `removeN`. The new element comes by value: it can be read from
-    /// this list, and more memory moves all elements.
+    /// `growN`, `pushN`, `insertN` and `removeN`. The new element comes by value: it can be read
+    /// from this list, and more memory moves all elements. The runtime explains the form of
+    /// `growN` at `vet_grow_text`.
     pub(crate) fn list_functions(&mut self, ty: TyId, elem: TyId) {
         let (list, item) = (self.type_name(ty), self.type_name(elem));
+        self.open(&format!("static VET_APART {list} grow{ty}({list} l, const vet_site *memory) {{"));
+        self.line("int64_t next = vet_next_cap(l.cap, l.len + 1);");
+        self.line("l.a = vet_grow(l.a, l.len, l.cap, next, sizeof *l.a, memory);");
+        self.line("l.cap = next;");
+        self.line("return l;");
+        self.close("}");
+        // A list with `cap` 0 is empty.
+        let grow = format!("if (VET_RARE(l->len == l->cap)) *l = grow{ty}(*l, memory);");
         self.open(&format!("static void insert{ty}({list} *restrict l, int64_t i, {item} x, const vet_text_site *site, const vet_site *memory) {{"));
         self.line("if (VET_RARE((uint64_t)i > (uint64_t)l->len)) vet_bug_insert(i, l->len, site);");
-        self.grow();
+        self.line(&grow);
         self.line("memmove(l->a + i + 1, l->a + i, (size_t)(l->len - i) * sizeof *l->a);");
         self.line("l->a[i] = x;");
         self.line("l->len += 1;");
         self.close("}");
         self.open(&format!("static void push{ty}({list} *restrict l, {item} x, const vet_site *memory) {{"));
-        self.grow();
+        self.line(&grow);
         self.line("l->a[l->len] = x;");
         self.line("l->len += 1;");
         self.close("}");
@@ -218,15 +227,6 @@ impl Emitter<'_> {
         self.line("l->len -= 1;");
         self.line("memmove(l->a + i, l->a + i + 1, (size_t)(l->len - i) * sizeof *l->a);");
         self.line("return out;");
-        self.close("}");
-    }
-
-    /// Makes room for one more element. A list with `cap` 0 is empty.
-    fn grow(&mut self) {
-        self.open("if (l->len == l->cap) {");
-        self.line("int64_t next = vet_next_cap(l->cap, l->len + 1);");
-        self.line("l->a = vet_grow(l->a, l->len, l->cap, next, sizeof *l->a, memory);");
-        self.line("l->cap = next;");
         self.close("}");
     }
 
@@ -240,7 +240,7 @@ impl Emitter<'_> {
         let site = self.memory_site(at);
         let (count, elem) = (items.len(), self.p.list_elem(ty).expect("the type of a list"));
         let item = self.type_name(elem);
-        let list = self.owned_temp(ty, &format!("{{vet_alloc({count} * sizeof({item}), {site}), 0, {count}}}"));
+        let list = self.owned_temp(ty, &format!("{{.cap = {count}, .a = vet_alloc({count} * sizeof({item}), {site}), .len = 0}}"));
         if let Some(numbers) = self.constants(items) {
             let table = self.table(|name| format!("{item} {name}[{count}]"), &format!("{{{numbers}}}"));
             self.line(&format!("memcpy({list}.a, {table}, sizeof {table});"));

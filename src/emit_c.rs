@@ -52,7 +52,7 @@
 //                 the element, in a loop over a list
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
-//                 `free5` and `copy5` if it is owned, `push7`, `insert7` and `remove7` for
+//                 `free5` and `copy5` if it is owned, `grow7`, `push7`, `insert7` and `remove7` for
 //                 a list
 //
 // Constraints:
@@ -342,7 +342,8 @@ impl<'a> Emitter<'a> {
             Ty::List { elem } => {
                 self.define(elem, done, out);
                 let _ = writeln!(out, "typedef struct {{\n  {} *a;\n  int64_t len;\n}} V{elem};", self.type_name(elem));
-                format!("  {} *a;\n  int64_t len;\n  int64_t cap;\n", self.type_name(elem))
+                // In the order of `vet_text`, which the runtime explains.
+                format!("  int64_t cap;\n  {} *a;\n  int64_t len;\n", self.type_name(elem))
             }
             Ty::Struct(s) => fields(&p.structs[s as usize].fields, "  ", done, out),
             Ty::Enum(e) | Ty::Error(e) => {
