@@ -10,11 +10,12 @@
 # - Each program runs once to warm up, and this run also gives the output to compare.
 # - Then both programs run RUNS times. The one that starts changes each time, so a
 #   slow moment of the machine does not always hit the same one.
-# - A ratio is Vet divided by Rust: below 1.00 Vet is faster. There are three: of the median
-#   wall time, of the lowest cycles and of the median cycles. The target must hold for the
-#   first two. The lowest cycles are the most stable number on a computer that also does
-#   other work, and the wall time is what a person waits for. It has about one
-#   millisecond for the start of `time` in it, on both sides.
+# - A ratio is Vet divided by Rust: below 1.00 Vet is faster. There are four: of the median
+#   wall time and user time, and of the lowest and median cycles. The target must hold for
+#   the wall time and the lowest cycles. The lowest cycles are the most stable number on a
+#   computer that also does other work, and the wall time is what a person waits for. It has
+#   about one millisecond for the start of `time` in it, on both sides. The user time leaves
+#   out the work of the system, such as giving memory, which is the same for both languages.
 # - `spread` is the longest wall time divided by the shortest. A pair with a large spread is
 #   measured again, at most twice, and the last measurement counts. Each measurement
 #   is printed, so a bad one is not hidden.
@@ -23,7 +24,9 @@
 # Exit code: 0 also if a ratio is over its target. 1 if a build fails, a build has a
 # warning, a program fails or the outputs differ.
 
+import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -43,39 +46,48 @@ OUT = ROOT / "target" / "bench"
 
 def command(args):
     """Runs a build step. A warning is a failure too, so stderr must be empty."""
-    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    try:
+        done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit(f"cannot find `{args[0]}`: install it and make sure that it is in PATH")
     if done.returncode != 0 or done.stderr:
         sys.exit(f"failed: {' '.join(map(str, args))}\n{done.stderr}")
     return done.stdout
 
 
-def build(name):
+def compiler():
+    """Builds the compiler of Vet. Cargo tells where it is, because settings can move it."""
+    built = command(["cargo", "build", "--release", "--quiet", "--bin", "vet", "--message-format=json"])
+    return next(m["executable"] for m in map(json.loads, built.splitlines()) if m.get("executable"))
+
+
+def build(vet_compiler, name):
     vet, rust = OUT / f"{name}-vet", OUT / f"{name}-rust"
-    command([ROOT / "target/release/vet", "build", f"bench/{name}.vet", "-o", vet])
+    command([vet_compiler, "build", f"bench/{name}.vet", "-o", vet])
     command(["rustc", *RUST_FLAGS, "-o", rust, f"bench/{name}.rs"])
     return vet, rust
 
 
 def run(program):
-    """Wall time in seconds and millions of cycles of one run."""
-    start = time.perf_counter()
+    """Wall time and user time in seconds, and millions of cycles, of one run."""
+    before, start = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime, time.perf_counter()
     done = subprocess.run(["/usr/bin/time", "-l", program], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     wall = time.perf_counter() - start
+    user = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
     cycles = [line.split()[0] for line in done.stderr.splitlines() if line.endswith("cycles elapsed")]
     if done.returncode != 0 or not cycles:
         sys.exit(f"failed: {program}\n{done.stderr}")
-    return wall, int(cycles[0]) / 1e6
+    return wall, user, int(cycles[0]) / 1e6
 
 
 def measure(pair):
-    """The wall times and the cycles, each as a list for Vet and one for Rust."""
-    wall, cycles = ([], []), ([], [])
+    """The wall times, user times and cycles, each as a list for Vet and one for Rust."""
+    found = ([], []), ([], []), ([], [])
     for i in range(RUNS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
-            w, c = run(pair[side])
-            wall[side].append(w)
-            cycles[side].append(c)
-    return wall, cycles
+            for lists, value in zip(found, run(pair[side])):
+                lists[side].append(value)
+    return found
 
 
 def columns(values, digits):
@@ -88,13 +100,15 @@ def main():
     names = sys.argv[1:] or list(TARGETS)
     if any(n not in TARGETS for n in names):
         sys.exit(f"usage: run.py [NAME...], with names from: {' '.join(TARGETS)}")
+    if sys.platform != "darwin":
+        sys.exit("run.py needs macOS, because only its `/usr/bin/time -l` counts cycles")
     begin = time.perf_counter()
     OUT.mkdir(parents=True, exist_ok=True)
-    command(["cargo", "build", "--release", "--quiet"])
-    pairs = {n: build(n) for n in names}
+    vet_compiler = compiler()
+    pairs = {n: build(vet_compiler, n) for n in names}
 
-    print(f"{'':10}{'median wall, s':^25}{'lowest cycles, M':^25}{'median cycles, M':^25}{'spread':^14}")
-    print(f"{'program':10}" + f"{'Vet':>9}{'Rust':>9}{'ratio':>7}" * 3 + f"{'Vet':>7}{'Rust':>7}{'load':>7}")
+    print(f"{'':10}{'median wall, s':^25}{'median user, s':^25}{'lowest cycles, M':^25}{'median cycles, M':^25}{'spread':^14}")
+    print(f"{'program':10}" + f"{'Vet':>9}{'Rust':>9}{'ratio':>7}" * 4 + f"{'Vet':>7}{'Rust':>7}{'load':>7}")
     over = []
     for name, pair in pairs.items():
         vet, rust = (command([p]) for p in pair)
@@ -102,12 +116,13 @@ def main():
             sys.exit(f"{name}: the outputs differ\nVet:\n{vet}Rust:\n{rust}")
         for attempt in range(3):
             load = os.getloadavg()[0]
-            wall, cycles = measure(pair)
+            wall, user, cycles = measure(pair)
             w, lowest = [median(t) for t in wall], [min(c) for c in cycles]
             spread = [max(t) / min(t) for t in wall]
             noisy = max(spread) > NOISY
             print(
-                f"{name:10}{columns(w, 3)}{columns(lowest, 1)}{columns([median(c) for c in cycles], 1)}"
+                f"{name:10}{columns(w, 3)}{columns([median(u) for u in user], 3)}"
+                f"{columns(lowest, 1)}{columns([median(c) for c in cycles], 1)}"
                 f"{spread[0]:7.2f}{spread[1]:7.2f}{load:7.1f}{'  noisy' if noisy else ''}",
                 flush=True,
             )
