@@ -13,7 +13,7 @@
 // - Messages here are for a person. The command line prints them after `vet: ` and
 //   exits with 2, because the program of the user is not at fault.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,13 +45,26 @@ pub fn build(c: &str, out: &Path) -> Result<(), String> {
 
 /// `build` with these extra flags in place of `VET_CFLAGS`.
 pub fn build_with(c: &str, out: &Path, flags: &str) -> Result<(), String> {
-    let mut clang = Command::new("clang");
+    let mut clang = clang("clang");
     clang.args(FLAGS).args(["-x", "c", "-", "-o"]).arg(out).args(flags.split_whitespace());
     // Only Linux keeps `sqrt` outside the C library.
     if cfg!(target_os = "linux") {
         clang.args(["-lm", "-pthread", "-ldl"]);
     }
     run_clang(clang, c, &format!("Clang could not build {}", out.display())).map(|_| ())
+}
+
+/// Clang for this computer. A variable such as `IPHONEOS_DEPLOYMENT_TARGET`, which a build of an
+/// app sets, would make it write code for another system. The one of macOS only chooses the
+/// oldest version.
+pub(crate) fn clang(command: impl AsRef<OsStr>) -> Command {
+    let mut clang = Command::new(command);
+    for (name, _) in std::env::vars_os() {
+        if name != "MACOSX_DEPLOYMENT_TARGET" && name.as_encoded_bytes().ends_with(b"_DEPLOYMENT_TARGET") {
+            clang.env_remove(name);
+        }
+    }
+    clang
 }
 
 /// Starts Clang with this text as its input. Returns what it wrote to stdout. `problem` is the

@@ -22,13 +22,12 @@
 use crate::cache::{key, Cache};
 use crate::lexer::Source;
 use crate::load;
-use crate::native::{run_clang, run_from, TempFolder, NO_CLANG};
+use crate::native::{self, run_clang, run_from, TempFolder, NO_CLANG};
 use crate::parallel;
 use crate::parts::{parts, runtime_part};
 use crate::typed::Program;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const FLAGS: [&str; 8] = [
     "-std=c11",
@@ -43,8 +42,15 @@ const FLAGS: [&str; 8] = [
     "-c",
 ];
 
-/// Clang reads these. One of them can even add flags.
-const VARIABLES: [&str; 7] = ["DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "CPATH", "C_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS"];
+/// Clang reads these. Some of them can even add flags. `native::clang` removes the ones that
+/// choose another system.
+const VARIABLES: [&str; 10] = [
+    "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "CPATH", "C_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+    "CCC_OVERRIDE_OPTIONS", "RC_DEBUG_OPTIONS",
+];
+
+/// Where `xcode-select` keeps its choice, as a link.
+const CHOICE: &str = "/var/db/xcode_select_link";
 
 /// The program that `vet run` starts with `args`. Returns only a message, when that failed.
 pub fn run(p: Program, src: &Source, args: &[OsString]) -> String {
@@ -97,18 +103,12 @@ impl Clang {
     fn find(cache: &Cache) -> Result<Clang, String> {
         let paths = std::env::var_os("PATH").unwrap_or_default();
         let command = std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()).map(|p| p.join("clang")).find(|p| p.is_file()).ok_or(NO_CLANG)?;
-        let mut id = format!("{}\n", state(&command));
-        for name in VARIABLES {
-            id += &format!("{name}={:?}\n", std::env::var_os(name));
-        }
-        // The `clang` of macOS only starts another one, which `xcode-select` chooses. It
-        // needs 5 ms to find it.
-        id += &format!("{:?}\n", std::fs::read_link("/var/db/xcode_select_link"));
+        let mut id = clang_state(&command, Path::new(CHOICE));
         let asked = key(&[b"clang version", id.as_bytes()]);
         let version = match cache.get(&asked) {
             Some(version) => version,
             None => {
-                let out = Command::new(&command).arg("--version").output().map_err(|e| format!("cannot start Clang: {e}"))?;
+                let out = native::clang(&command).arg("--version").output().map_err(|e| format!("cannot start Clang: {e}"))?;
                 if out.status.success() {
                     cache.put(&asked, &out.stdout);
                 }
@@ -117,9 +117,14 @@ impl Clang {
         };
         let version = String::from_utf8_lossy(&version).into_owned();
         let real = version.lines().find_map(|l| l.strip_prefix("InstalledDir: ")).map(|dir| Path::new(dir).join("clang"));
+        // An update of Xcode, or of the Clang behind a script with the name `clang`, changes only
+        // the real one.
+        id += &format!("{:?}\n{version}", real.as_deref().map(state));
+        // A file with settings adds flags.
+        for settings in version.lines().filter_map(|l| l.strip_prefix("Configuration file: ")) {
+            id += &format!("{}\n", state(Path::new(settings)));
+        }
         let fast = real.filter(|real| command == Path::new("/usr/bin/clang") && real.is_file()).unwrap_or_else(|| command.clone());
-        // An update of Xcode changes only the real one.
-        id += &format!("{}\n{version}", state(&fast));
         Ok(Clang { command, fast, id })
     }
 
@@ -128,7 +133,7 @@ impl Clang {
         if let Some(object) = cache.get(&key) {
             return Ok(object);
         }
-        let mut clang = Command::new(command);
+        let mut clang = native::clang(command);
         clang.args(FLAGS).arg(level).args(flags.split_whitespace()).args(["-x", "c", "-", "-o", "-"]);
         let object = run_clang(clang, c, "Clang could not build a part of the program")?;
         cache.put(&key, &object);
@@ -141,6 +146,16 @@ pub fn object_key(version: &str, clang: &str, flags: &str, c: &str) -> String {
     key(&[b"object", version.as_bytes(), clang.as_bytes(), flags.as_bytes(), c.as_bytes()])
 }
 
+/// Everything that can choose another Clang or change what it does, without a start of Clang.
+/// The `clang` of macOS only starts another one, and `choice` is a link to that.
+pub fn clang_state(command: &Path, choice: &Path) -> String {
+    let mut out = format!("{}\n{:?}\n", state(command), std::fs::read_link(choice));
+    for name in VARIABLES {
+        out += &format!("{name}={:?}\n", std::env::var_os(name));
+    }
+    out
+}
+
 /// The path of a program and what changes when it is replaced.
 fn state(program: &Path) -> String {
     let data = program.metadata().ok();
@@ -150,7 +165,7 @@ fn state(program: &Path) -> String {
 /// Joins the parts into the program `out`. `more` is C code that it gets too.
 fn link(objects: &[Vec<u8>], out: &Path, more: &str) -> Result<(), String> {
     let folder = TempFolder::new().map_err(|e| format!("cannot make a temporary folder: {e}"))?;
-    let mut clang = Command::new("clang");
+    let mut clang = native::clang("clang");
     for (i, object) in objects.iter().enumerate() {
         let path = folder.0.join(format!("{i}.o"));
         std::fs::write(&path, object).map_err(|e| format!("cannot write {}: {e}", path.display()))?;

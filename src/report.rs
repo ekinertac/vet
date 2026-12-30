@@ -237,8 +237,8 @@ fn is_hidden(c: char) -> bool {
 /// The text with each hidden character as a number. A literal or comment in the source can
 /// hold them, and two texts that differ must not look equal. Line ends and tabs stay.
 pub(crate) fn visible(text: &str) -> String {
-    // Nearly every text. The control characters above 0x7F begin with the byte C2.
-    if !text.bytes().any(|b| b < b' ' && b != b'\n' && b != b'\t' || b == 0x7f || b == 0xc2) {
+    // Nearly every text, and a large program has a hundred thousand of them.
+    if text.bytes().all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\t')) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());

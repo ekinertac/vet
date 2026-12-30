@@ -135,14 +135,14 @@ fn header() -> String {
             }
             continue;
         };
-        let end = shared.find(" {").or_else(|| shared.find(" = ")).unwrap_or(shared.len());
+        let end = [" {", " = "].iter().filter_map(|from| shared.find(from)).min().unwrap_or(shared.len());
         // These two have types from headers of the system, and only the runtime calls them.
         if !shared.contains("ucontext_t") && !shared.contains("siginfo_t") {
             let _ = writeln!(out, "extern {};", shared[..end].trim_end_matches(';'));
         }
-        // The body of a function. A short one is on the same line.
+        // The body of a function or the rows of a table. A short one is on the same line.
         if line.ends_with('{') {
-            while lines.next().is_some_and(|l| l != "}") {}
+            while lines.next().is_some_and(|l| !l.starts_with('}')) {}
         }
     }
     out + PRINTS
