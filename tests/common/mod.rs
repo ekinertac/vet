@@ -2,7 +2,7 @@
 // return and report exactly what the interpreter does.
 //
 // Used by: `tests/native.rs`, `tests/lists.rs`, `tests/ownership.rs`,
-// `tests/main_input.rs` and `tests/output.rs`.
+// `tests/main_input.rs` and `tests/output.rs`. `tests/compile_errors.rs` uses `with_lines`.
 // Depends on: the `vet` binary, Clang, `sh`, and the stages of the compiler.
 //
 // - `build` makes a program that `ends` and `sh` run, for tests of its arguments, its input
@@ -29,7 +29,7 @@ use vet::interp::{call_counted, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::native::build_with;
 use vet::parser::parse;
-use vet::report::to_text;
+use vet::report::{lines, to_text, Report};
 use vet::stack::on_big_stack;
 use vet::typed::{ExprId, Program, TExpr, TExprKind, TEXT};
 use vet::types::check_types;
@@ -243,4 +243,12 @@ pub fn report(name: &str, code: &str) -> String {
     let (_, err) = assert_same(name, code);
     assert!(err.starts_with("error R"), "{name} has no bug: {err}");
     err
+}
+
+/// The report with the texts that a user sees: the numbers of lines and not their marks.
+pub fn with_lines(mut report: Report, src: &Source) -> Report {
+    for text in [Some(&mut report.message), report.fix.as_mut()].into_iter().flatten() {
+        *text = lines(text, src);
+    }
+    report
 }

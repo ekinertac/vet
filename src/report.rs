@@ -112,6 +112,7 @@ fn with_marks(text: &str, new: &mut dyn FnMut(u32) -> String) -> String {
 /// A report whose places are functions and distances from their names, so it stays right when
 /// the source above them changes. `verify.rs` makes one of each report that a run gives, and
 /// the text gets its numbers of lines only when `to_text` or `to_json` prints it.
+#[derive(Debug)]
 pub struct Kept {
     /// Each place in it is a distance, also in the marks.
     report: Report,
@@ -156,14 +157,6 @@ impl Report {
         }
     }
 
-    /// The message and the fix as they are printed. Only tests read them without printing.
-    pub fn with_lines(mut self, src: &Source) -> Report {
-        for text in [Some(&mut self.message), self.fix.as_mut()].into_iter().flatten() {
-            *text = lines(text, src);
-        }
-        self
-    }
-
     /// A compile error: only a code, a message, a place and maybe a fix.
     pub fn error(code: &'static str, message: String, at: Span, fix: Option<String>) -> Report {
         Report {
@@ -196,7 +189,7 @@ pub fn target(file: &str, func: Option<&str>) -> String {
 }
 
 /// The text with the number of the line for each mark.
-fn lines(text: &str, src: &Source) -> String {
+pub fn lines(text: &str, src: &Source) -> String {
     with_marks(text, &mut |at| src.line_col(at).0.to_string())
 }
 

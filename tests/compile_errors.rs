@@ -4,6 +4,8 @@
 // with changed tokens, which must never stop the checker.
 // Calls `vet::types::check_types`; depends on the parser and `vet::typed`.
 
+mod common;
+
 use vet::inputs::Rng;
 use vet::lexer::Source;
 use vet::parser::parse;
@@ -51,7 +53,7 @@ fn check(text: &str) -> Result<Program, Vec<Report>> {
 
 /// The reports with the texts that a user sees.
 fn with_lines(reports: Vec<Report>, src: &Source) -> Vec<Report> {
-    reports.into_iter().map(|r| r.with_lines(src)).collect()
+    reports.into_iter().map(|r| common::with_lines(r, src)).collect()
 }
 
 /// A program without errors. It must not hold any trace of a mistake.
