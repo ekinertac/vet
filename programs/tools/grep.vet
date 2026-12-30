@@ -55,17 +55,11 @@ fn is_pattern(read text: Text) -> Bool
   example is_pattern("a+b") == false
 {
   for letter in text {
-    let special = match letter {
-      '.' => true,
-      '[' => true,
-      '*' => true,
-      '^' => true,
-      '$' => true,
-      '\\' => true,
-      _ => false,
-    };
-    if special {
-      return true;
+    match letter {
+      '.' | '[' | '*' | '^' | '$' | '\\' => {
+        return true;
+      }
+      _ => {}
     }
   }
   return false;
@@ -138,22 +132,19 @@ fn parse(read args: List<Text>) -> Command
       }
     }
   }
-  match take wanted {
-    Option.None => {
-      fail UsageError.NoText;
-    }
-    Option.Some { value } => {
-      for letter in value {
-        if letter == '\n' {
-          fail UsageError.SeveralTexts;
-        }
-      }
-      if !options.fixed && is_pattern(value) {
-        fail UsageError.Pattern;
-      }
-      return Command { options: options, wanted: take value };
+  let text = match take wanted {
+    Option.Some { value } => take value,
+    Option.None => fail UsageError.NoText,
+  };
+  for letter in text {
+    if letter == '\n' {
+      fail UsageError.SeveralTexts;
     }
   }
+  if !options.fixed && is_pattern(text) {
+    fail UsageError.Pattern;
+  }
+  return Command { options: options, wanted: take text };
 }
 
 // The position of the next newline, or the end of the text.

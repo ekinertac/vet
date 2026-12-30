@@ -150,13 +150,10 @@ fn is_blank(c: Int) -> Bool
   example is_blank(9) && is_blank(13) && !is_blank(8) && !is_blank(14)
   example is_blank(8192) && is_blank(8202) && !is_blank(8191) && !is_blank(8203)
 {
-  return c >= 9 && c <= 13 || c == ' ' || c == 133 || c == 160 || c == 5760
-    || c >= 8192 && c <= 8202
-    || c == 8232
-    || c == 8233
-    || c == 8239
-    || c == 8287
-    || c == 12288;
+  return match c {
+    ' ' | 133 | 160 | 5760 | 8232 | 8233 | 8239 | 8287 | 12288 => true,
+    _ => c >= 9 && c <= 13 || c >= 8192 && c <= 8202,
+  };
 }
 
 // Whether a character has this number. The numbers in the middle are for UTF-16 only.
@@ -492,14 +489,10 @@ fn char_of_text(read source: Text, start: Int, at: Int) -> Int
   example char_of_text("\"é", 0, 1) == 'é'
   example char_of_text("\"a\n", 0, 2) fails LexError.Stop
 {
-  match char_in_line(source, at)? {
-    Option.Some { value } => {
-      return value;
-    }
-    Option.None => {
-      fail LexError.Stop { problem: open_text(start, at) };
-    }
-  }
+  return match char_in_line(source, at)? {
+    Option.Some { value } => value,
+    Option.None => fail LexError.Stop { problem: open_text(start, at) },
+  };
 }
 
 // The character that an escape in a text stands for. `escape` is the character after the
@@ -510,25 +503,15 @@ fn escaped_in_text(escape: Int, start: Int, end: Int) -> Int
   example escaped_in_text('n', 1, 3) == '\n'
   example escaped_in_text('\'', 1, 3) fails LexError.Stop
 {
-  match escape {
-    'n' => {
-      return '\n';
-    }
-    't' => {
-      return '\t';
-    }
-    'r' => {
-      return '\r';
-    }
-    '"' => {
-      return '"';
-    }
-    '\\' => {
-      return '\\';
-    }
-    _ => {}
-  }
-  fail LexError.Stop { problem: problem(with_char("unknown escape `\\", escape, "`"), start, end) };
+  return match escape {
+    'n' => '\n',
+    't' => '\t',
+    'r' => '\r',
+    '"' | '\\' => escape,
+    _ => fail LexError.Stop {
+      problem: problem(with_char("unknown escape `\\", escape, "`"), start, end),
+    },
+  };
 }
 
 // The text whose opening `"` is at `start`. The contract does not ask for this `"`, because
@@ -552,16 +535,13 @@ fn text_token(read source: Text, start: Int) -> Token
     } else if c != '\\' {
       push(edit value, c);
     } else {
-      match char_at(source, at) {
-        Option.None => {
-          fail LexError.Stop { problem: open_text(start, at) };
-        }
-        Option.Some { value: escape } => {
-          let end = at + width(escape);
-          push(edit value, escaped_in_text(escape, at - 1, end)?);
-          at = end;
-        }
-      }
+      let escape = match char_at(source, at) {
+        Option.Some { value: found } => found,
+        Option.None => fail LexError.Stop { problem: open_text(start, at) },
+      };
+      let end = at + width(escape);
+      push(edit value, escaped_in_text(escape, at - 1, end)?);
+      at = end;
     }
   }
   return Token { kind: Kind.Text { value: take value }, start: start, end: at };
@@ -603,14 +583,10 @@ fn char_of_literal(read source: Text, start: Int, at: Int) -> Int
   example char_of_literal("'é", 0, 1) == 'é'
   example char_of_literal("'a\n", 0, 2) fails LexError.Stop
 {
-  match char_in_line(source, at)? {
-    Option.Some { value } => {
-      return value;
-    }
-    Option.None => {
-      fail LexError.Stop { problem: open_char(source, start, at) };
-    }
-  }
+  return match char_in_line(source, at)? {
+    Option.Some { value } => value,
+    Option.None => fail LexError.Stop { problem: open_char(source, start, at) },
+  };
 }
 
 // The number of `\n` and the other escapes. `escape` is the character after the `\`.
@@ -620,31 +596,19 @@ fn escaped(escape: Int, start: Int, end: Int) -> Int
   example escaped('n', 1, 3) == '\n'
   example escaped('0', 1, 3) fails LexError.Stop
 {
-  match escape {
-    'n' => {
-      return '\n';
-    }
-    't' => {
-      return '\t';
-    }
-    'r' => {
-      return '\r';
-    }
-    '\\' => {
-      return '\\';
-    }
-    '\'' => {
-      return '\'';
-    }
-    _ => {}
-  }
-  var fix = "the escapes of a character are `\\n`, `\\t`, `\\r`, `\\\\` and `\\'`";
-  // Only a text needs this one.
-  if escape == '"' {
-    fix = "write `'\"'`";
-  }
-  fail LexError.Stop {
-    problem: problem_with(with_char("unknown escape `\\", escape, "`"), start, end, take fix),
+  let fix = match escape {
+    // Only a text needs this one.
+    '"' => "write `'\"'`",
+    _ => "the escapes of a character are `\\n`, `\\t`, `\\r`, `\\\\` and `\\'`",
+  };
+  return match escape {
+    'n' => '\n',
+    't' => '\t',
+    'r' => '\r',
+    '\\' | '\'' => escape,
+    _ => fail LexError.Stop {
+      problem: problem_with(with_char("unknown escape `\\", escape, "`"), start, end, take fix),
+    },
   };
 }
 
@@ -713,13 +677,8 @@ fn char_token(read source: Text, start: Int) -> Token
 
 // ---------------------------------------------------------------- fixes for `&` and `|`
 
-fn no_reference() -> Text {
-  return "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
-}
-
-fn no_part_reference() -> Text {
-  return "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
-}
+const NO_REFERENCE = "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
+const NO_PART_REFERENCE = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
 
 // Whether a value can end with this token, so that an operator can follow.
 fn ends_value(read kind: Kind) -> Bool
@@ -727,17 +686,8 @@ fn ends_value(read kind: Kind) -> Bool
   example !ends_value(Kind.LParen)
 {
   return match kind {
-    Kind.Ident => true,
-    Kind.Int => true,
-    Kind.Float => true,
-    Kind.Text => true,
-    Kind.Char => true,
-    Kind.True => true,
-    Kind.False => true,
-    Kind.RParen => true,
-    Kind.RBracket => true,
-    Kind.RBrace => true,
-    Kind.Question => true,
+    Kind.Ident | Kind.Int | Kind.Float | Kind.Text | Kind.Char | Kind.True | Kind.False => true,
+    Kind.RParen | Kind.RBracket | Kind.RBrace | Kind.Question => true,
     _ => false,
   };
 }
@@ -846,10 +796,7 @@ fn part_bracket(read text: Text) -> Option<Int>
       '(' => {
         open = open + 1;
       }
-      ']' => {
-        open = open - 1;
-      }
-      ')' => {
+      ']' | ')' => {
         open = open - 1;
       }
       _ => {}
@@ -883,7 +830,7 @@ fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -
   let what = first_part(rest);
   let count = len(before);
   if what == "" || !is_in_parentheses(before) {
-    return no_reference();
+    return NO_REFERENCE;
   }
   let last = copy(before[count - 1].kind);
   if last == Kind.LParen || last == Kind.Comma {
@@ -897,7 +844,7 @@ fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -
       "`",
     );
   }
-  return no_reference();
+  return NO_REFERENCE;
 }
 
 // What to write in place of `for x in &xs` and `for x in &mut xs`. `rest` is the text
@@ -909,14 +856,14 @@ fn loop_reference_fix(read rest: Text) -> Text
 {
   if !has_at(rest, 0, "mut ") {
     if is_part(loop_items(rest)) {
-      return no_part_reference();
+      return NO_PART_REFERENCE;
     }
     return "remove the `&`: a loop only looks at its value";
   }
   let items = loop_items(rest[4..len(rest)]);
   // The index form would make the value of a call again in each round.
   if items == "" || contains(items, "(") {
-    return no_reference();
+    return NO_REFERENCE;
   }
   // The lexer knows no names, but `grid[i]` shows that `i` is used.
   let index = match contains(items, "[i]") {
@@ -940,7 +887,7 @@ fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int)
   example operator_fix('&', "a & b", lex("a ").tokens, 3)
     == (Option.Some { value: "for two conditions write `&&`; Vet has no operators on bits" })
   example operator_fix('&', "g(&xs[1..3])", lex("g(").tokens, 3)
-    == (Option.Some { value: no_part_reference() })
+    == (Option.Some { value: NO_PART_REFERENCE })
 {
   let is_operator = len(before) > 0 && ends_value(before[len(before) - 1].kind);
   if c == '#' && has_at(source, after, "define ") {
@@ -956,7 +903,7 @@ fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int)
   } else if has_at(source, after, "mut ") {
     return Option.Some { value: reference_fix(source, before, source[after + 4..len(source)]) };
   } else if is_part(first_part(source[after..len(source)])) {
-    return Option.Some { value: no_part_reference() };
+    return Option.Some { value: NO_PART_REFERENCE };
   }
   return Option.Some {
     value: "remove the `&`: Vet has no references, and a call never copies a text or a list",

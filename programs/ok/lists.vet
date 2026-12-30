@@ -29,14 +29,10 @@ struct Tree {
 fn pop_one(edit stack: List<Int>) -> Int
   errors MachineError
 {
-  match pop(edit stack) {
-    Option.Some { value } => {
-      return value;
-    }
-    Option.None => {
-      fail MachineError.Empty;
-    }
-  }
+  return match pop(edit stack) {
+    Option.Some { value } => value,
+    Option.None => fail MachineError.Empty,
+  };
 }
 
 // The two calls of `pop_one` are over before `push` gets the stack.

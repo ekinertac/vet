@@ -28,6 +28,8 @@
 //
 // Example: vet run cut.vet -d : -f 1,7 < /etc/passwd
 
+const LARGEST = 1000000000;
+
 struct Range {
   from: Int,
   to: Int,
@@ -84,7 +86,7 @@ fn max(a: Int, b: Int) -> Int
 fn is_sorted(read ranges: List<Range>) -> Bool {
   var before = -1;
   for range in ranges {
-    if range.from <= before + 1 || range.to < range.from || range.to > 1000000000 {
+    if range.from <= before + 1 || range.to < range.from || range.to > LARGEST {
       return false;
     }
     before = range.to;
@@ -95,7 +97,7 @@ fn is_sorted(read ranges: List<Range>) -> Bool {
 // Joins the new range with those that it touches.
 fn add_range(edit ranges: List<Range>, from: Int, to: Int)
   requires is_sorted(ranges)
-  requires from >= 1 && to <= 1000000000
+  requires from >= 1 && to <= LARGEST
   ensures is_sorted(ranges)
   example add_range(edit list [Range { from: 1, to: 2 }, Range { from: 8, to: 9 }], 3, 6)
 {
@@ -125,16 +127,16 @@ fn is_digit(byte: Int) -> Bool {
 fn read_number(read text: Text, edit at: Int) -> Int
   requires at >= 0 && at <= len(text)
   ensures at >= 0 && at <= len(text)
-  ensures result >= 0 && result <= 1000000000
+  ensures result >= 0 && result <= LARGEST
   ensures at > old(at) || result == 0
   example read_number("a42-", edit 1) == 42
-  example read_number("99999999999999999999", edit 0) == 1000000000
+  example read_number("99999999999999999999", edit 0) == LARGEST
 {
   var number = 0;
   while at < len(text) && is_digit(byte_at(text, at)) {
     number = number * 10 + byte_at(text, at) - '0';
-    if number > 1000000000 {
-      number = 1000000000;
+    if number > LARGEST {
+      number = LARGEST;
     }
     at = at + 1;
   }
@@ -217,16 +219,14 @@ fn add_list(edit selection: Selection, read items: Text)
 // Adds the open range. This is possible only when all lists are known.
 fn close(edit selection: Selection)
   requires is_sorted(selection.ranges)
-  requires selection.open_from >= 0 && selection.open_from <= 1000000000
+  requires selection.open_from >= 0 && selection.open_from <= LARGEST
   ensures is_sorted(selection.ranges)
-  example close(
-    edit Selection { ranges: list [], last: 1000000000, open_from: 1000000000, up_to: 0 },
-  )
+  example close(edit Selection { ranges: list [], last: LARGEST, open_from: LARGEST, up_to: 0 })
 {
   if selection.open_from > 0 {
     // The real tool forgets the numbers behind the open range, but not those of -3.
     selection.last = max(selection.open_from, selection.up_to);
-    add_range(edit selection.ranges, selection.open_from + 1, 1000000000);
+    add_range(edit selection.ranges, selection.open_from + 1, LARGEST);
   }
 }
 

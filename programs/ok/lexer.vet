@@ -106,8 +106,7 @@ fn next_token(read source: Text, start: Int) -> Token
   } else if is_word(byte) {
     let end = word_end(source, start);
     let kind = match source[start..end] {
-      "fn" => Kind.Keyword,
-      "let" => Kind.Keyword,
+      "fn" | "let" => Kind.Keyword,
       _ => Kind.Name,
     };
     return Token { kind: kind, start: start, end: end };
