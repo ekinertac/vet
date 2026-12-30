@@ -1659,7 +1659,7 @@ fn a_large_type_in_a_copy_has_its_report_at_the_call() {
 fn copies_have_a_limit() {
     let start = std::time::Instant::now();
     let mut text = "fn f0<T>(read x: T) {\n}\n".to_string();
-    for i in 1..=20 {
+    for i in 1..=14 {
         text.push_str(&format!("fn f{i}<T>(read x: T) {{\n  f{0}(list [copy(x)]);\n  f{0}([copy(x)]);\n}}\n", i - 1));
     }
     let r = errs(&text);

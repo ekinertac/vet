@@ -261,7 +261,7 @@ impl<'a> Checker<'a> {
         for p in &mut params {
             let ty = self.substitute(p.ty, &known, at).unwrap_or(UNKNOWN);
             p.ty = self.sized(ty, at);
-            // As a plain parameter without a word.
+            // The later stages get what somebody would write for this type.
             if p.hold == Hold::Look && !self.p.is_owned(p.ty) {
                 p.hold = Hold::Own;
             }

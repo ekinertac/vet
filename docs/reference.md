@@ -145,7 +145,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 }
 ```
 
-- Only a `struct` or an `enum` has type parameters, never a function or an `error`. Each is only a name, and a field uses it.
+- Each type parameter is only a name, and a field uses it. An `error` has none. Functions: see below.
 - A value gets its types from its position, or else from its fields, from the first field to the last: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`, `Pair<Int, Bool> { first: 1, second: true }`. A pattern has none: `Reply.Found { value }`.
 - `Pair<Int, Text>` is owned (next section), `Pair<Int, Int>` is not.
 
@@ -221,6 +221,31 @@ pub fn main()
 - An `edit` parameter needs a value at each `return`, `fail` and `?`: after `take name`, assign a new one first (C017).
 - While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
+
+## Functions with type parameters
+
+```vet
+fn exchange<T>(edit a: T, edit b: T) {
+  let kept = take a;
+  a = take b;
+  b = take kept;
+}
+
+fn first_or<T>(read items: List<T>, take other: T) -> T
+  example first_or(list [4, 5], 0) == 4
+  example first_or(list<Text> [], "none") == "none"
+{
+  if len(items) == 0 {
+    return other;
+  }
+  return copy(items[0]);
+}
+```
+
+- A call names no types: `first_or(words, "none")`. The arguments give them, from left to right, so a parameter must use each type parameter.
+- In the body, `T` is always owned, also when each caller gives an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
+- The body can move, copy and drop a `T`, but not compare or print it. Let the caller do that, or write the function for one type.
+- An `example` uses real types. The generated inputs of `vet check` have `Int` for each type parameter.
 
 ## Expressions
 
@@ -381,13 +406,13 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | C010 | Name already used, or case repeated |
 | C011 | A path has no `return` |
 | C012 | Contract prints, can fail or changes a value. Call another function. |
-| C013 | Type contains itself, is too large or too deep |
+| C013 | Type contains itself, is too large or too deep, or grows with each call |
 | C014 | Clause in the wrong order |
 | C015 | Bad or missing `main` |
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
 | C018 | A value is taken or edited while something else uses it |
-| C019 | The type of a value such as `Option.None` or `list []` is not known, or no field uses a type parameter |
+| C019 | The type of a value such as `Option.None` or `list []` is not known, or no field or parameter uses a type parameter |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |

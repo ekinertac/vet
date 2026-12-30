@@ -3446,7 +3446,8 @@ fn show_packs_and(read some: List<Pack>, n: Int) -> Int
 ";
 
 /// Functions for types with type parameters, after `LOOP_TOOLS`. A tray has at least two
-/// items.
+/// items. `trade_all` makes the copies of `traded` that the programs call. `traded` reads
+/// `next` after it changed `x`, and takes `other` on one way only.
 const GENERIC_TOOLS: &str = "\
 struct Pair<A, B> {
   first: A,
@@ -3559,6 +3560,29 @@ fn stack_duo(edit t: Tray<Pair<Text, Int>>, take p: Pair<Text, Int>) -> Int {
 fn top_of(take t: Tray<Pair<Text, Int>>) -> Pair<Text, Int> {
   return take t.top;
 }
+fn traded<T>(edit x: T, read next: T, take other: T, n: Int) -> T {
+  let was = take x;
+  if n % 2 == 0 {
+    x = take other;
+  } else {
+    x = copy(was);
+  }
+  if n % 3 == 0 {
+    x = copy(next);
+  }
+  return was;
+}
+fn trade_all(n: Int) -> Int {
+  var number = n;
+  traded(edit number, 1, 2, n);
+  var word = to_text(n);
+  traded(edit word, \"b\", \"c\", n);
+  var big = make_big(n);
+  traded(edit big, big, big, n);
+  var duo = make_duo(n);
+  traded(edit duo, make_duo(1), make_duo(2), n);
+  return number;
+}
 ";
 
 /// The start of each random program.
@@ -3651,7 +3675,10 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 57] = [
+const SHAPES: [&str; 60] = [
+    "a function with type parameters that gets an Int",
+    "a function with type parameters that gets a plain struct",
+    "a function with type parameters that gets an owned type",
     "a type with parameters that gets its types from its fields",
     "a type with parameters that gets its types from its position",
     "a type with parameters that has its types between `<` and `>`",
@@ -3872,6 +3899,8 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
         for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT, WORDS, BIGS, PACKS, SHOP, DUO, SPAN, SIDE, TRAY] {
             assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
         }
+        // Also a copy has no `read` for a plain type, as if somebody wrote it for that type.
+        assert!(tools.funcs.iter().flat_map(|f| &f.params).all(|p| p.hold != Hold::Look || tools.is_owned(p.ty)));
         let sig = |f: &Func| Sig {
             name: f.name.clone(),
             params: f.params.iter().map(|p| (p.ty, p.hold)).collect(),
@@ -3879,7 +3908,13 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
             fails: !f.errors.is_empty(),
             prints: f.uses_console,
         };
-        tools.funcs.iter().map(sig).collect()
+        // `call_inside` prefers early functions. At the end, where the program has them, the
+        // copies would be rare, and at the start they would be in most programs.
+        let (copies, declared): (Vec<&Func>, Vec<&Func>) = tools.funcs.iter().partition(|f| !f.type_args.is_empty());
+        let types: BTreeSet<&[TyId]> = copies.iter().map(|f| f.type_args.as_slice()).collect();
+        assert_eq!(types, [&[INT][..], &[TEXT], &[BIG], &[DUO]].into());
+        let (early, late) = declared.split_at(declared.len() / 2);
+        early.iter().chain(&copies).chain(late).map(|f| sig(f)).collect()
     });
     let mut w = Writer {
         rng: Rng::new(rng.next()),
@@ -4173,7 +4208,14 @@ impl Writer {
         self.held.truncate(held);
         self.waiting = waiting;
         self.has_type = has_type;
-        let call =format!("{}({})", sig.name, args.join(", "));
+        if sig.name == "traded" {
+            self.shapes.insert(match ty {
+                INT => "a function with type parameters that gets an Int",
+                BIG => "a function with type parameters that gets a plain struct",
+                _ => "a function with type parameters that gets an owned type",
+            });
+        }
+        let call = format!("{}({})", sig.name, args.join(", "));
         Some(if sig.fails { self.handled(call, ty, depth) } else { call })
     }
 
