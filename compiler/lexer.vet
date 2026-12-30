@@ -855,6 +855,15 @@ fn part_bracket(read text: Text) -> Option<Int>
   return Option.None;
 }
 
+// Whether the source has the part from `start` to `end`.
+fn has_part(read source: Text, start: Int, end: Int) -> Bool
+  example has_part("né", 1, 3)
+  example !has_part("né", 1, 2)
+  example !has_part("né", 3, 1)
+{
+  return start <= end && is_border(source, start) && is_border(source, end);
+}
+
 // What to write in place of `&mut`. `rest` is the text after it.
 fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -> Text
   example reference_fix("g(", lex("g(").tokens, "a)") == "write `edit a`"
@@ -869,7 +878,8 @@ fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -
   if last == Kind.LParen || last == Kind.Comma {
     return joined("write `edit ", what, "`");
   }
-  if count >= 2 && last == Kind.Colon && before[count - 2].kind == Kind.Ident {
+  if count >= 2 && last == Kind.Colon && before[count - 2].kind == Kind.Ident
+    && has_part(source, before[count - 2].start, before[count - 2].end) {
     return joined(
       joined("write `edit ", source[before[count - 2].start..before[count - 2].end], ": "),
       what,
