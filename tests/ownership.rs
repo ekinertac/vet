@@ -2714,10 +2714,10 @@ const TEXTS: Group = Group {
         (TEXT, 2, 0, |w, _| Some(format!("to_text({})", w.give(INT, 0)))),
         (TEXT, 6, 0, |w, _| w.take(TEXT)),
         (TEXT, 2, 0, |w, depth| Some(w.copy(TEXT, depth))),
-        (TEXT, 1, 0, |_, _| Some("\"ab\"".to_string())),
+        (TEXT, 1, 0, |w, _| Some(w.pick(&["\"ab\"", "WORD"]).to_string())),
         (TEXT, 6, 1, |w, depth| w.call(TEXT, depth, false)),
         (TEXT, 1, 1, |w, depth| Some(w.match_value(TEXT, depth))),
-        (INT, 2, 0, |w, _| Some(w.rng.below(5).to_string())),
+        (INT, 2, 0, |w, _| Some(w.pick(&["0", "1", "2", "3", "4", "TWO"]).to_string())),
         (INT, 3, 0, |w, _| w.name_of(INT)),
         (INT, 2, 0, |w, depth| Some(format!("len({})", w.look(TEXT, depth.saturating_sub(1))))),
         (INT, 6, 1, |w, depth| w.call(INT, depth, false)),
@@ -2730,7 +2730,7 @@ const TEXTS: Group = Group {
     ],
     looks: &[
         (TEXT, 6, 0, |w, _| w.name_of(TEXT)),
-        (TEXT, 1, 0, |_, _| Some("\"abc\"".to_string())),
+        (TEXT, 1, 0, |w, _| Some(w.pick(&["\"abc\"", "WORD"]).to_string())),
         (TEXT, 1, 0, |w, _| Some(format!("to_text({})", w.give(INT, 0)))),
         (TEXT, 3, 1, |w, depth| w.call(TEXT, depth, false)),
         (TEXT, 1, 1, |w, depth| Some(w.match_value(TEXT, depth))),
@@ -4072,6 +4072,9 @@ fn all_tools() -> String {
 /// Functions that each random program can call. Their texts own memory, and `show`,
 /// `mixed` and `longer` read the bytes: only then a text that ended too early is seen.
 const TOOLS: &str = "\
+const TWO = FOUR / 2;
+const FOUR = 7 - 3;
+const WORD = \"ab\";
 error E {
   Stop { at: Int },
   Full,
@@ -4154,12 +4157,15 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 71] = [
+const SHAPES: [&str; 74] = [
     "a part of a list that a function changes",
     "a part of an array that a function changes",
     "a `swap`",
     "a list of one value many times",
     "a loop over an array",
+    "a failing case",
+    "a failing case while another value waits",
+    "a case with several variants",
     "a function with `where`",
     "a plain old value",
     "an old value of what the function changes",
@@ -4761,7 +4767,12 @@ impl Writer {
             arms.push_str(&format!("E.Named {{ name }} => {value}, "));
             ways.push(std::mem::replace(&mut self.ways, before));
         }
-        arms.push_str(&format!("_ => {},", self.case(ty, depth)));
+        let last = match self.failing() {
+            Some(fail) => fail,
+            None => self.case(ty, depth),
+        };
+        let pattern = if ways.len() == 1 && self.one_in(2) { "E.Stop | E.Full | E.Named" } else { "_" };
+        arms.push_str(&format!("{pattern} => {last},"));
         ways.push(self.ways.clone());
         self.meet(&ways);
         format!("{call} catch {{ {arms} }}")
@@ -4771,6 +4782,23 @@ impl Writer {
     fn case(&mut self, ty: TyId, depth: u32) -> String {
         let below = depth.saturating_sub(1);
         if ty == UNIT { format!("drop_it({})", self.give(TEXT, below)) } else { self.give(ty, below) }
+    }
+
+    /// A `fail` as the value of a case, sometimes. It leaves from the middle of an
+    /// expression, as a `?` does.
+    fn failing(&mut self) -> Option<String> {
+        let owes = self.ways.gone.iter().any(|g| self.vars[g.0].is_edit);
+        if !self.can_fail || owes || !self.one_in(4) {
+            return None;
+        }
+        self.fails = true;
+        self.shapes.insert("a failing case");
+        if self.waiting + self.building > 0 {
+            self.shapes.insert("a failing case while another value waits");
+        }
+        let error = if self.forms.fields && self.one_in(2) { self.literal("E.Named", &[("name", TEXT)], 1) } else { self.pick(&["E.Full", "E.Stop { at: TWO }"]).to_string() };
+        self.ways = Ways::dead();
+        Some(format!("fail {error}"))
     }
 
     /// Several ways through an expression end here.
@@ -4786,9 +4814,17 @@ impl Writer {
         let before = self.ways.clone();
         let first = self.give(ty, depth - 1);
         let after = std::mem::replace(&mut self.ways, before);
-        let other = self.give(ty, depth - 1);
+        let other = match self.failing() {
+            Some(fail) => fail,
+            None => self.give(ty, depth - 1),
+        };
         self.meet(&[after, self.ways.clone()]);
-        format!("match ({on}) {{ 1 => {first}, _ => {other}, }}")
+        let numbers = self.pick(&["1", "1 | 3", "TWO | 0", "FOUR | 1 | -2"]);
+        // Which case fails must not matter for the type.
+        if other.starts_with("fail ") && self.one_in(2) {
+            return format!("match ({on}) {{ 0 | 5 => {other}, _ => {first}, }}");
+        }
+        format!("match ({on}) {{ {numbers} => {first}, _ => {other}, }}")
     }
 
     fn operator(&mut self, ty: TyId, signs: &[&str], depth: u32) -> String {
@@ -5856,11 +5892,19 @@ impl Writer {
             self.shapes.insert("a `match` that looks into a variable");
         }
         let before = self.ways.clone();
-        let (mut cases, mut ways) = (vec![], vec![]);
+        let (mut cases, mut ways, mut skipped) = (vec![], vec![], vec![]);
         for (variant, names) in variants.iter().copied() {
             // `_` then stands for this one too.
             if !names.is_empty() && variants.last().is_some_and(|v| v.0 == "_") && self.one_in(5) {
+                skipped.push(variant);
                 continue;
+            }
+            // The last one can also name what is left.
+            let several = if ty == STATE { "State.Empty" } else if ty == SIDE { "Either.Left" } else { "Option.None" };
+            let several = skipped.iter().copied().chain([several]).collect::<Vec<_>>().join(" | ");
+            let variant = if variant == "_" && self.one_in(2) { several.as_str() } else { variant };
+            if variant.contains(" | ") {
+                self.shapes.insert("a case with several variants");
             }
             if owns && variant == "Option.Some" {
                 self.shapes.insert("a case that owns the value of an `Option`");
@@ -5908,7 +5952,15 @@ impl Writer {
             let body = write(self);
             ways.push(self.ways.clone());
             let text = self.pick(texts);
-            cases.push((if at == 3 { text.to_string() } else { format!("\"{text}\"") }, body));
+            cases.push((
+                match at {
+                    3 => text.to_string(),
+                    1 if text != "ab" => format!("\"{text}\" | WORD"),
+                    0 if text != "2" => format!("\"{text}\" | \"2\""),
+                    _ => format!("\"{text}\""),
+                },
+                body,
+            ));
         }
         (on, cases, ways)
     }
