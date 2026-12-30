@@ -5,6 +5,8 @@ what it receives, so the tests can also check what a real model would read. The 
 the sandbox run programs that try to do harm.
 
 Run: python3 agents/test_run.py   (needs macOS, `rustc` and `target/release/vet`)
+Faster: `python3 agents/run_tests.py` runs this file and `test_bugs.py` with 4 tests at once.
+`cargo test` runs a quick part of the checks of the Vet files, in `tests/agents.rs`.
 Depends on: `agents/run.py`, `agents/tasks/`, `agents/solutions/`.
 """
 
@@ -37,7 +39,9 @@ if flags == ["--version"]:
     sys.exit()
 system = flags[flags.index("--system-prompt") + 1]
 model = flags[flags.index("--model") + 1]
-language = next(k for k, v in {"python": "in Python 3.", "rust": "in Rust.", "vet": "in Vet."}.items() if v in system)
+first = system.splitlines()[0]
+# Only the first line: the Vet reference at the end says "as in Rust" too.
+language = next(k for k, v in {"python": "in Python 3.", "rust": "in Rust.", "vet": "in Vet."}.items() if v in first)
 def out(event):
     print(json.dumps(event), flush=True)
 for n, line in enumerate(sys.stdin):
@@ -327,7 +331,8 @@ class Sandbox(unittest.TestCase):
         return result
 
     def test_no_write_outside(self):
-        target = run.ROOT / ".scratchpad" / "sandbox-escape"
+        # A folder that exists in every checkout. A missing folder would give another error.
+        target = run.ROOT / "agents" / "sandbox-escape"
         other = Path(tempfile.gettempdir()).resolve() / "sandbox-escape"
         for path in (target, other):
             self.addCleanup(path.unlink, missing_ok=True)

@@ -6,6 +6,8 @@ The tests of the grading change these solutions: a change that keeps them correc
 become a failure, and a change that breaks one must be a failure of the right cases only.
 
 Run: python3 agents/test_bugs.py   (needs macOS, `rustc` and `target/release/vet`)
+Faster: `python3 agents/run_tests.py` runs this file and `test_run.py` with 4 tests at once.
+`cargo test` runs a quick part of the checks of the Vet files, in `tests/agents.rs`.
 Depends on: `agents/bugs.py`, `agents/grade.py`, `agents/run.py`, `agents/fixtures/`.
 """
 
@@ -38,7 +40,9 @@ if flags == ["--version"]:
 system = flags[flags.index("--system-prompt") + 1]
 model = flags[flags.index("--model") + 1]
 marks = {"python": "in Python 3.", "rust": "in Rust.", "vet-examples": "--examples-only main.vet`", "vet": "in Vet."}
-group = next(k for k, v in marks.items() if v in system)
+# Without the Vet reference: it says "as in Rust" too, and would look like the Rust group.
+head = system.partition("\n\nVet is a new language.")[0]
+group = next(k for k, v in marks.items() if v in head)
 def out(event):
     print(json.dumps(event), flush=True)
 for n, line in enumerate(sys.stdin):
@@ -387,7 +391,8 @@ class Grading(unittest.TestCase):
         self.assertEqual(self.failed("python", changed("python", "basket.used += 1\n    return basket", "basket.used += 1\n    return Basket(tuple(basket.lines), basket.used)")), [])
         vet = [
             # `out` is a local of the solution, so a function with this name is an error in Vet.
-            "\n".join(f"fn {n}() -> Int {{\n  return 1;\n}}" for n in names if n != "out"),
+            # `push` and `write` are built-in functions (C010): no program can define them.
+            "\n".join(f"fn {n}() -> Int {{\n  return 1;\n}}" for n in names if n not in ("out", "push", "write")),
             'fn main()\n  effects Console\n{\n  print("main // \\" main"); // main\n}\nfn other()\n  effects Console\n{\n  main();\n}',
             "struct Driver {\n  main: Int,\n}\nenum Shape {\n  Food,\n}\nerror Bad {\n  Food,\n}",
             "// the last line is a comment",

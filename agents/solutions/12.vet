@@ -33,7 +33,8 @@ fn things() -> [[Thing; 3]; 6] {
 fn search(group: Int, sum: Thing, is_full: Bool, best: Best) -> Best
   requires group >= 0 && group <= 6
   requires sum.weight >= 0 && sum.volume >= 0
-  requires sum.value >= 0 && sum.value <= 1000
+  // Each group adds at most 24, so this bound still holds for the next call.
+  requires sum.value >= 0 && sum.value <= 1000 - 24 * (6 - group)
 {
   if sum.weight > 24 || sum.volume > 20 {
     return best;
