@@ -130,7 +130,7 @@ error R012: contract broken: count > 0
 
 - `C` codes are compile errors and `R` codes are runtime bugs. A code never changes its meaning.
 - `created` shows the operation that produced the value. Only the interpreter records it.
-- `types`, after the values, stands only in a report about a function with type parameters: "checked with `T = Int`".
+- `types`, after the values, stands only in a report about a function with type parameters: "checked with `T = Int`". In JSON it is `null` for all others.
 - `fix` appears only when the compiler has a specific suggestion.
 - `--json` prints the same fields as JSON.
 - A release build reports the code, location, contract and values. It has no `created` or `replay` line.

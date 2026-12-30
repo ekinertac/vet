@@ -48,7 +48,7 @@ use std::cell::Cell;
 
 use crate::ast::*;
 use crate::foreign::form;
-use crate::lexer::{lex, Source, Span, Token, TokenKind as T};
+use crate::lexer::{lex, one_line, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
 
 const MAX_DEPTH: u32 = 200;
@@ -819,7 +819,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let is_clause = |t: &Token| matches!(t.kind, T::Effects | T::Errors | T::Requires | T::Ensures | T::Example | T::Debug);
-        let conditions = self.text_of(self.up_to_block(0).split(is_clause).next().unwrap_or(&[]));
+        let conditions = one_line(self.text_of(self.up_to_block(0).split(is_clause).next().unwrap_or(&[])));
         let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
         Err(c001("Vet has no `where`".to_string(), self.here(), fix))
     }

@@ -89,7 +89,11 @@ impl<'a> Checker<'a> {
             if let Some(message) = self.taken_for_param(&p.name) {
                 is_refused = true;
                 self.report("C010", message, p.span, Some("choose another name".to_string()));
-            } else if !is_main && !f.params.iter().any(|x| self.names_type(x.ty, &p.name)) {
+                // Nobody knows which of the two a place with this name means.
+                self.type_params.push((&p.name, UNKNOWN));
+                continue;
+            }
+            if !is_main && !f.params.iter().any(|x| self.names_type(x.ty, &p.name)) {
                 is_refused = true;
                 if !f.params.iter().any(|x| self.needs_types(x.ty)) {
                     self.no_parameter_uses(f, &p.name, p.span);
@@ -172,7 +176,7 @@ impl<'a> Checker<'a> {
             let values = self.values_of_mistake(args.iter().copied());
             return (values.into_iter().map(|e| (e, UNKNOWN)).collect(), None);
         }
-        let hidden = want.filter(|ty| *ty == UNKNOWN);
+        let mut hidden = want.filter(|ty| *ty == UNKNOWN);
         // What the position wants gives a type to a value such as `list []`. It decides
         // nothing, because the arguments do.
         let mut hint = vec![None; signature.count];
@@ -181,12 +185,22 @@ impl<'a> Checker<'a> {
         }
         let mut known = vec![None; signature.count];
         let mut values = vec![];
-        for (arg, p) in args.iter().zip(&signature.params) {
+        for (n, (arg, p)) in args.iter().zip(&signature.params).enumerate() {
+            if *self.open.get(p.ty as usize).unwrap_or(&false) {
+                let earlier = signature.params[..n].iter().position(|before| before.ty == p.ty);
+                self.typed_by = Some(earlier.map(|i| args[i]));
+            } else {
+                self.typed_by = None;
+            }
             let whole = self.substitute(p.ty, &known, at);
             let guess: Vec<Option<TyId>> = known.iter().zip(&hint).map(|(known, hint)| known.or(*hint)).collect();
             let wish = whole.or_else(|| self.substitute(p.ty, &guess, at)).or(hidden);
             let (e, got) = self.value(*arg, wish);
             values.push((e, got));
+            // This one could fix the type of a later `list []`, so that has no report.
+            if got == UNKNOWN {
+                hidden = Some(UNKNOWN);
+            }
             let (reports, before) = (self.reports.len(), known.clone());
             let looks = p.hold == Hold::Look;
             match whole {
@@ -194,9 +208,10 @@ impl<'a> Checker<'a> {
                 None => self.infer_from(*arg, e, p.ty, &mut known, looks),
             }
             if self.reports.len() > reports {
-                self.name_earlier_types(p.ty, &before, (got, whole) == (TEXT, Some(INT)));
+                self.name_earlier_types(p.ty, &before);
             }
         }
+        self.typed_by = None;
         let Some(types) = known.into_iter().collect::<Option<Vec<TyId>>>().filter(|types| !types.contains(&UNKNOWN)) else { return (values, None) };
         self.note_steps(f, &types, at);
         let known: Vec<Option<TyId>> = types.iter().map(|ty| Some(*ty)).collect();
@@ -213,18 +228,13 @@ impl<'a> Checker<'a> {
 
     /// Says in the last report, which is about an argument, which types in the type `wanted`
     /// of its parameter the arguments before it have fixed.
-    fn name_earlier_types(&mut self, wanted: TyId, known: &[Option<TyId>], is_text_for_int: bool) {
+    fn name_earlier_types(&mut self, wanted: TyId, known: &[Option<TyId>]) {
         let names: Vec<String> = self.p.params_in(wanted).into_iter().filter_map(|i| {
             let ty = known[self.p.params[i as usize].place as usize]?;
             Some(format!("`{}` = `{}`", self.p.params[i as usize].name, self.p.type_name(ty)))
         }).collect();
         let Some(r) = self.reports.last_mut().filter(|_| !names.is_empty()) else { return };
         r.message.push_str(&format!(": an earlier argument makes {}", names.join(", ")));
-        // Nobody declared an `Int` here, so `'a'` for `"a"` would compile and be a number
-        // that nobody means.
-        if is_text_for_int {
-            r.fix = None;
-        }
     }
 
     // ------------------------------------------------------------ copies
@@ -341,7 +351,7 @@ impl<'a> Checker<'a> {
             return;
         }
         for (from, (_, param)) in self.type_params.iter().enumerate() {
-            let Ty::Param(i) = self.p.types[*param as usize] else { continue };
+            let Some(Ty::Param(i)) = self.p.types.get(*param as usize).copied() else { continue };
             for (to, ty) in types.iter().enumerate() {
                 if self.open[*ty as usize] && self.p.params_in(*ty).contains(&i) {
                     let from = (self.func as u32, from as u32);

@@ -71,8 +71,6 @@ const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"]
 /// The fix for C019, as in `infer.rs`. The right type is not known, so the text says that
 /// it is an example.
 const NONE_WITH_TYPE: &str = "write `Option<Int>.None` with the right type";
-/// The same for a list without elements.
-const LIST_WITH_TYPE: &str = "write `list<Int> []` with the right type";
 const OPTION_FORMS: &str = "write `Option.None` or `Option.Some { value: .. }`";
 const OR_OPTION: &str = "if this can be missing, give it the type `Option<";
 
@@ -185,6 +183,9 @@ pub(crate) struct Checker<'a> {
     bytes: HashMap<LocalId, typed::ExprId>,
     /// What each name of a `for` over a value goes over, and its type. Only for reports.
     over: HashMap<LocalId, (typed::ExprId, TyId)>,
+    /// Only for reports. `Some` while an earlier value gave the type that the expression
+    /// must have, as in `[1, 2.5]`: then nobody declared this type. Inside, that value.
+    pub(crate) typed_by: Option<Option<typed::ExprId>>,
     loops: u32,
 }
 
@@ -231,6 +232,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         c009: HashSet::new(),
         bytes: HashMap::new(),
         over: HashMap::new(),
+        typed_by: None,
         loops: 0,
     };
     c.copies_of_functions.is_second_round = is_second_round;
@@ -739,7 +741,7 @@ impl<'a> Checker<'a> {
         }
         if len > MAX_SIZE {
             let name = format!("[{}; {len}]", self.p.type_name(elem));
-            self.too_large(&name, Some(elem), at);
+            self.too_large(&name, true, Some(elem), at);
             return UNKNOWN;
         }
         let key = (elem, len as u32);
@@ -753,13 +755,34 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------ sizes
 
-    fn too_large(&mut self, name: &str, elem: Option<TyId>, at: Span) {
+    /// `elem` is the type of the elements if the type is an array.
+    fn too_large(&mut self, name: &str, has_array: bool, elem: Option<TyId>, at: Span) {
+        // The first round accepted the text, so one type is one mistake, in how many copies
+        // it ever stands.
+        if self.copies_of_functions.is_second_round && !self.once(&format!("large {name}")) {
+            return;
+        }
         let fits = elem.and_then(|e| self.layout(e)).map_or(0, |l| MAX_SIZE / l.size);
         let fix = match elem {
             Some(e) if fits > 0 => format!("use at most {fits} elements of `{}`", self.p.type_name(e)),
+            _ if !has_array => "use fewer types inside each other, or keep the values in a list".to_string(),
             _ => "use shorter arrays".to_string(),
         };
         self.report("C013", format!("`{name}` is larger than 1 MiB, the limit for one type"), at, Some(fix));
+    }
+
+    /// Whether an array takes space in `ty`. A type in `seen` was asked before: without
+    /// it, the work could double with each level.
+    fn holds_array(&self, ty: TyId, seen: &mut HashSet<TyId>) -> bool {
+        match self.p.types.get(ty as usize) {
+            Some(Ty::Array { .. }) => true,
+            Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_)) => seen.insert(ty) && self.declares_array(Decl::Type(ty), seen),
+            _ => false,
+        }
+    }
+
+    fn declares_array(&self, decl: Decl, seen: &mut HashSet<TyId>) -> bool {
+        self.fields_of(decl).into_iter().flatten().any(|f| self.holds_array(f.ty, seen))
     }
 
     fn too_deep(&mut self, at: Span) {
@@ -806,7 +829,7 @@ impl<'a> Checker<'a> {
                 Ty::Array { elem, .. } => Some(elem),
                 _ => None,
             };
-            self.too_large(&self.p.type_name(large), elem, at);
+            self.too_large(&self.p.type_name(large), self.holds_array(large, &mut HashSet::new()), elem, at);
             return UNKNOWN;
         }
         ty
@@ -898,7 +921,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if layout.size > MAX_SIZE {
-            self.too_large(&name, None, span);
+            self.too_large(&name, self.declares_array(decl, &mut HashSet::new()), None, span);
             return None;
         }
         Some(layout)
@@ -2236,6 +2259,18 @@ impl<'a> Checker<'a> {
     /// one character into its number.
     pub(crate) fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         match (got, want, &self.ast.exprs[id as usize].kind) {
+            // `to_int(2.5)` and `'a'` would compile, but nobody asked for an `Int`: only an
+            // earlier value has this type.
+            (FLOAT | TEXT, INT, _) if self.typed_by.is_some() => {
+                let by = self.typed_by.flatten().filter(|_| got == FLOAT)?;
+                let number = |e: typed::ExprId| matches!(self.ast.exprs[e as usize].kind, ExprKind::Int(_));
+                let is_literal = match self.ast.exprs[by as usize].kind {
+                    ExprKind::Unary { op: UnOp::Neg, operand } => number(operand),
+                    _ => number(by),
+                };
+                let text = self.source(by);
+                is_literal.then(|| format!("write `{text}.0` instead of the earlier `{text}`"))
+            }
             // The function must change a place of the right type.
             (_, _, ExprKind::Edit(_)) => None,
             (TEXT, INT, ExprKind::Text(t)) => one_char(t).map(|c| format!("write `{}`", char_lit(c as u32))),
@@ -2392,7 +2427,7 @@ impl<'a> Checker<'a> {
     /// The fix for `null` in a position that wants `want`.
     pub(crate) fn none_for(&self, want: Option<TyId>) -> Option<String> {
         match want {
-            None => Some(NONE_WITH_TYPE.to_string()),
+            None => Some(NONE_WITH_TYPE.replace("Int", self.example_type())),
             Some(UNIT) => None,
             Some(ty) if ty == UNKNOWN || self.inside_option(ty).is_some() => Some("write `Option.None`".to_string()),
             Some(ty) => Some(format!("{OR_OPTION}{}>` and write `Option.None`", self.p.type_name(ty))),
@@ -2428,6 +2463,22 @@ impl<'a> Checker<'a> {
     /// type, `Some(UNKNOWN)` if a mistake hides the type. It only helps `Option.None` and
     /// `Option.Some`, and the caller still compares the types.
     fn expr(&mut self, id: typed::ExprId, want: Option<TyId>) -> typed::ExprId {
+        // Only these pass the type that they must have to a value inside. The parameters of
+        // a call, for example, have declared types.
+        let passes = matches!(self.ast.exprs[id as usize].kind, ExprKind::List { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } | ExprKind::StructLit { .. } | ExprKind::Match { .. });
+        let by = self.typed_by.filter(|_| passes);
+        self.with_type_by(by, |c| c.expr_inside(id, want))
+    }
+
+    /// Runs `check` with another `typed_by`.
+    pub(crate) fn with_type_by<R>(&mut self, by: Option<Option<typed::ExprId>>, check: impl FnOnce(&mut Self) -> R) -> R {
+        let before = std::mem::replace(&mut self.typed_by, by);
+        let result = check(self);
+        self.typed_by = before;
+        result
+    }
+
+    fn expr_inside(&mut self, id: typed::ExprId, want: Option<TyId>) -> typed::ExprId {
         let ast = self.ast;
         let at = self.span(id);
         match &ast.exprs[id as usize].kind {
@@ -2454,11 +2505,15 @@ impl<'a> Checker<'a> {
             ExprKind::List { elem, items } => {
                 // The written type decides, so each element is compared with it.
                 let written = elem.map(|t| self.resolve(t));
-                let (inside, found) = self.elements(items, written.or(self.want_of_elements(want)));
+                if written.is_some() {
+                    self.typed_by = None;
+                }
+                let (inside, found, by) = self.elements(items, written.or(self.want_of_elements(want)));
                 let elem = match written.unwrap_or(found) {
                     UNKNOWN if items.is_empty() && written.is_none() => match self.want_of_elements(want) {
                         None => {
-                            self.report("C019", "the element type of this list is not known".to_string(), at, Some(LIST_WITH_TYPE.to_string()));
+                            let fix = format!("write `list<{}> []` with the right type", self.example_type());
+                            self.report("C019", "the element type of this list is not known".to_string(), at, Some(fix));
                             UNKNOWN
                         }
                         Some(elem) => elem,
@@ -2473,9 +2528,8 @@ impl<'a> Checker<'a> {
                     self.report("C003", format!("each element must be a `{}`, not an array", self.p.type_name(list)), at, fix);
                     return self.hole(UNKNOWN, at, inside);
                 }
-                for (item, e) in items.iter().zip(&inside) {
-                    self.expect_kept(*item, *e, self.value_ty(*e), elem);
-                }
+                let by = by.filter(|_| written.is_none());
+                self.with_type_by(by, |c| c.expect_elements(items, &inside, elem));
                 if elem == UNKNOWN {
                     return self.hole(UNKNOWN, at, inside);
                 }
@@ -2506,10 +2560,8 @@ impl<'a> Checker<'a> {
             // The parser puts it only before a `.`, and `Field` handles it there.
             ExprKind::TypedName { name, .. } => self.name(&name.name, at, want),
             ExprKind::Array(items) => {
-                let (inside, elem) = self.elements(items, self.want_of_elements(want));
-                for (item, e) in items.iter().zip(&inside) {
-                    self.expect_kept(*item, *e, self.value_ty(*e), elem);
-                }
+                let (inside, elem, by) = self.elements(items, self.want_of_elements(want));
+                self.with_type_by(by, |c| c.expect_elements(items, &inside, elem));
                 let ty = self.array(elem, items.len() as u64, at);
                 let ty = self.sized(ty, at);
                 self.add(TExprKind::Array(inside), ty, at)
@@ -2604,22 +2656,41 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The elements of a literal, and the type of the first one that has a type.
-    fn elements(&mut self, items: &[typed::ExprId], mut wish: Option<TyId>) -> (Vec<typed::ExprId>, TyId) {
+    /// The elements of a literal, the type of the first one that has a type, and `typed_by`
+    /// for the comparison with it.
+    fn elements(&mut self, items: &[typed::ExprId], mut wish: Option<TyId>) -> (Vec<typed::ExprId>, TyId, Option<Option<typed::ExprId>>) {
         let mut out = vec![];
         let mut elem = UNKNOWN;
+        let mut by = self.typed_by;
         for item in items {
             let (e, ty) = self.value(*item, wish);
             out.push(e);
+            if elem == UNKNOWN {
+                elem = ty;
+                // Another type than the wanted one: this element decided it.
+                if wish != Some(ty) {
+                    by = Some(Some(*item));
+                }
+            }
             // The first element that has a type gives it to the later ones.
             if matches!(wish, None | Some(UNKNOWN)) {
                 wish = Some(ty);
-            }
-            if elem == UNKNOWN {
-                elem = ty;
+                self.typed_by = by;
             }
         }
-        (out, elem)
+        (out, elem, by)
+    }
+
+    fn expect_elements(&mut self, items: &[typed::ExprId], inside: &[typed::ExprId], elem: TyId) {
+        for (item, e) in items.iter().zip(inside) {
+            self.expect_kept(*item, *e, self.value_ty(*e), elem);
+        }
+    }
+
+    /// A type for an example in a fix: the type parameter of this function, because a value
+    /// in a body with one usually needs it.
+    pub(crate) fn example_type(&self) -> &'a str {
+        self.type_params.first().map_or("Int", |(name, _)| *name)
     }
 
     /// The type of an expression that `value` has checked.
@@ -2680,6 +2751,9 @@ impl<'a> Checker<'a> {
             if must.is_none() && ty == UNKNOWN {
                 // With an `Option` too much or too few, this case is wrong and not the later ones.
                 ty = want.filter(|w| self.inside_option(*w) == Some(got) || self.inside_option(got) == Some(*w)).unwrap_or(got);
+                if want != Some(ty) {
+                    self.typed_by = Some(Some(a.value));
+                }
             }
             if matches!(want, None | Some(UNKNOWN)) {
                 want = Some(ty);
@@ -2917,7 +2991,9 @@ impl<'a> Checker<'a> {
     /// A value of the struct or enum `ty`, whose fields must be those of the variant.
     pub(crate) fn literal(&mut self, ty: TyId, variant: u32, name: &str, inits: &[FieldInit], at: Span) -> typed::ExprId {
         let fields = self.fields_of(Decl::Type(ty))[variant as usize].to_vec();
-        match self.field_values(name, &fields, inits, at, None) {
+        // Without type parameters, the declaration gives the types of the fields.
+        let by = self.typed_by.filter(|_| self.p.copy_of(ty).is_some());
+        match self.with_type_by(by, |c| c.field_values(name, &fields, inits, at, None)) {
             Ok(fields) => self.made(ty, variant, fields, at),
             Err(inside) => self.hole(ty, at, inside),
         }
@@ -2939,6 +3015,8 @@ impl<'a> Checker<'a> {
     /// wants.
     pub(crate) fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span, mut infer: Option<(&mut Vec<Option<TyId>>, Option<TyId>)>) -> Result<Vec<FieldValue>, Vec<typed::ExprId>> {
         let mut out: Vec<FieldValue> = vec![];
+        // The untyped values of `out`.
+        let mut deciders: Vec<typed::ExprId> = vec![];
         let mut all = vec![];
         let mut wrong_name = false;
         for init in inits {
@@ -2949,7 +3027,14 @@ impl<'a> Checker<'a> {
                 Some((known, _)) => self.substitute(def, known, init.span),
                 None => Some(def),
             };
-            let hidden = infer.as_ref().and_then(|(_, want)| want.filter(|t| *t == UNKNOWN));
+            // A value with a mistake could fix the type of a later `list []` too.
+            let is_hidden = |want: &Option<TyId>| *want == Some(UNKNOWN) || all.iter().any(|e| self.value_ty(*e) == UNKNOWN);
+            let hidden = infer.as_ref().filter(|(_, want)| is_hidden(want)).map(|_| UNKNOWN);
+            // An earlier field gave the types for the parameters in `def`.
+            if infer.is_some() {
+                let earlier = out.iter().zip(&deciders).find(|(f, _)| defs[f.field as usize].ty == def).map(|(_, value)| *value);
+                self.typed_by = self.open.get(def as usize).is_some_and(|open| *open).then_some(earlier);
+            }
             let (value, ty) = self.value(init.value, known.or(hidden));
             all.push(value);
             let Some(i) = field else {
@@ -2966,6 +3051,7 @@ impl<'a> Checker<'a> {
                 (known, _) => self.expect_kept(init.value, value, ty, known.unwrap_or(UNKNOWN)),
             }
             out.push(FieldValue { field: i as u32, value });
+            deciders.push(init.value);
         }
         let missing: Vec<FieldDef> = defs.iter().enumerate().filter(|(i, _)| !out.iter().any(|f| f.field == *i as u32)).map(|(_, f)| f.clone()).collect();
         // A misspelled field is also missing; that is one mistake.

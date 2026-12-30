@@ -277,8 +277,8 @@ impl Checker<'_> {
     fn type_not_known(&mut self, generic: u32, name: &str, at: Span, known: &[Option<TyId>], want: Option<TyId>) {
         match want {
             None => {
-                // The right type is not known, so the text says that `Int` is an example.
-                let types: Vec<String> = known.iter().map(|t| t.map_or("Int".to_string(), |t| self.p.type_name(t))).collect();
+                // The right type is not known, so the text says that this one is an example.
+                let types: Vec<String> = known.iter().map(|t| t.map_or(self.example_type().to_string(),|t| self.p.type_name(t))).collect();
                 let (ty, variant) = name.split_once('.').map_or((name, String::new()), |(ty, v)| (ty, format!(".{v}")));
                 let word = if types.len() == 1 { "type" } else { "types" };
                 let fix = format!("write `{ty}<{}>{variant}` with the right {word}", types.join(", "));

@@ -1522,6 +1522,96 @@ fn one_type_for_one_name() {
     }
 }
 
+/// An earlier value and no declaration gave the `Int`. So `to_int(2.5)` and `'a'` would
+/// compile and calculate with a number that nobody asked for.
+#[test]
+fn an_earlier_value_is_no_reason_to_round() {
+    let around = |s: &str| {
+        format!("struct Two<T> {{ a: T, b: T, n: Int }} struct Plain {{ n: Int }} fn pick<T>(take a: T, take b: T, first: Bool) -> T {{ if first {{ return a; }} return b; }} fn int(n: Int) -> Int {{ return n; }} fn f(n: Int, x: Float, ok: Bool) {{ {s} }}")
+    };
+    let found = "expected `Int`, found `Float`";
+    let one = "write `1.0` instead of the earlier `1`";
+    for (wrong, message, fix, right) in [
+        ("let a = pick(1, 2.5, false);", "expected `Int`, found `Float`: an earlier argument makes `T` = `Int`", one, "let a = pick(1.0, 2.5, false);"),
+        ("let a = pick(-1, 2.0, false);", "expected `Int`, found `Float`: an earlier argument makes `T` = `Int`", "write `-1.0` instead of the earlier `-1`", "let a = pick(-1.0, 2.0, false);"),
+        ("let a = pick(n, x, false);", "expected `Int`, found `Float`: an earlier argument makes `T` = `Int`", "", "let a = pick(to_float(n), x, false);"),
+        ("let a = pick(list [1], list [2.5], ok);", "expected `List<Int>`, found `List<Float>`: an earlier argument makes `T` = `List<Int>`", "","let a = pick(list [1.0], list [2.5], ok);"),
+        ("let a = [1, 2.5];", found, one, "let a = [1.0, 2.5];"),
+        ("let a = [1, -x];", found, one, "let a = [1.0, -x];"),
+        ("let a = list [1, 2.5];", found, one, "let a = list [1.0, 2.5];"),
+        ("let a = [[1], [2.5]];", "expected `[Int; 1]`, found `[Float; 1]`", "","let a = [[1.0], [2.5]];"),
+        ("let a = [1, \"a\"];", "expected `Int`, found `Text`", "", "let a = [\"1\", \"a\"];"),
+        ("let a = Two { a: 1, b: 2.5, n: 3 };", found, one, "let a = Two { a: 1.0, b: 2.5, n: 3 };"),
+        ("let a = Two { n: 3, a: n, b: 2.5 };", found, "", "let a = Two { n: 3, a: to_float(n), b: 2.5 };"),
+        ("let a = [Two { a: 1, b: 2, n: 3 }, Two { a: 2.5, b: 2, n: 3 }];", found, "", "let a = [Two { a: 1.0, b: 2.0, n: 3 }, Two { a: 2.5, b: 2.0, n: 3 }];"),
+        ("let a = match ok { true => 1, false => 2.5 };", found, one, "let a = match ok { true => 1.0, false => 2.5 };"),
+        // The other direction loses nothing.
+        ("let a = [2.5, 1];", "expected `Float`, found `Int`", "write `1.0`", "let a = [2.5, 1.0];"),
+        ("let a = pick(x, n, ok);", "expected `Float`, found `Int`: an earlier argument makes `T` = `Float`", "write `to_float(n)`", "let a = pick(x, to_float(n), ok);"),
+        // Here somebody declared the `Int`.
+        ("let a = [1, int(2.5)];", found, "write `to_int(2.5)`", "let a = [1, int(to_int(2.5))];"),
+        ("let a = pick(1, int(x), ok);", found, "write `to_int(x)`", "let a = pick(1, int(to_int(x)), ok);"),
+        ("let a = [Plain { n: 1 }, Plain { n: 2.5 }];", found, "write `to_int(2.5)`", "let a = [Plain { n: 1 }, Plain { n: to_int(2.5) }];"),
+        ("let a = list<Int> [1, 2.5];", found, "write `to_int(2.5)`", "let a = list<Int> [1, to_int(2.5)];"),
+        ("let a = Two { a: 1, b: 2, n: 2.5 };", found, "write `to_int(2.5)`", "let a = Two { a: 1, b: 2, n: to_int(2.5) };"),
+        ("let a = [1, [2, 3][x]];", found, "write `to_int(x)`", "let a = [1, [2, 3][to_int(x)]];"),
+        ("var a = 1; a = 2.5;", found, "write `to_int(2.5)`", "var a = 1; a = to_int(2.5);"),
+    ] {
+        function_fixes(&[(&around(wrong), "C003", message, fix, &around(right))]);
+    }
+    // The position wants numbers of the type `Float`, so the first one is wrong.
+    let takes = |s: &str| format!("fn takes(a: [Float; 2]) {{ }} fn f() {{ takes({s}); }}");
+    let r = parse(&Source::new("t.vet", &takes("[1, 2.5]"))).and_then(|ast| check_types(&ast)).expect_err("a mistake");
+    assert_eq!(r.iter().filter_map(|r| r.fix.as_deref()).collect::<Vec<_>>(), [one], "{r:#?}");
+    ok(&takes("[1.0, 2.5]"));
+}
+
+/// The position gives no type, and in a body with a `T` the value usually needs it.
+#[test]
+fn an_empty_value_in_a_generic_body_names_the_parameter() {
+    let list = "the element type of this list is not known";
+    function_fixes(&[
+        ("fn f<T>(read x: T) -> List<T> { var out = list []; push(edit out, copy(x)); return out; }", "C019", list, "write `list<T> []` with the right type", "fn f<T>(read x: T) -> List<T> { var out = list<T> []; push(edit out, copy(x)); return out; }"),
+        ("fn f<Key, V>(read x: Key, read y: V) { let a = list []; }", "C019", list, "write `list<Key> []` with the right type", "fn f<Key, V>(read x: Key, read y: V) { let a = list<Key> []; }"),
+        ("fn f<T>(read x: T) { let a = Option.None; }", "C019", NO_TYPE, "write `Option<T>.None` with the right type", "fn f<T>(read x: T) { let a = Option<T>.None; }"),
+        ("fn g<T>(read x: T) { } fn f(n: Int) { let a = list []; }", "C019", list, "write `list<Int> []` with the right type", "fn g<T>(read x: T) { } fn f(n: Int) { let a = list<Int> []; }"),
+    ]);
+}
+
+/// The other arguments of a call with a mistake are still checked, but nobody knows which
+/// type they need.
+#[test]
+fn arguments_of_a_wrong_call() {
+    let two = |call: &str| format!("fn two<T>(read a: T, read b: List<T>) {{ }} fn f(n: Int) {{ {call} }}");
+    function_fixes(&[
+        (&two("two(Option.None);"), "C003", "`two` takes 2 arguments, found 1", "the signature is `two(read a: T, read b: List<T>)`", &two("two(n, list [1]);")),
+        (&two("two(n, list [], list []);"), "C003", "`two` takes 2 arguments, found 3", "the signature is `two(read a: T, read b: List<T>)`", &two("two(n, list []);")),
+        (&two("two(missing, list []);"), "C002", "unknown name `missing`", "", &two("two(n, list []);")),
+        (&two("let p = Pair { a: missing, b: list [] };"), "C002", "unknown name `missing`", "", &two("let p = Pair { a: n, b: list<Int> [] };")),
+    ]);
+    // The mistake is in the function, so its calls have no report for `list []`.
+    function_fixes(&[(
+        "fn f<T>(read x: List<Int>) { } fn g() { f(list []); }", "C019", "no parameter of `f` uses the type parameter `T`",
+        "remove `<T>`, or use `T` as the type of a parameter", "fn f(read x: List<Int>) { } fn g() { f(list []); }",
+    )]);
+    let wrong = two("two(missing, list [1 + true]);");
+    let r = parse(&Source::new("t.vet", &wrong)).and_then(|ast| check_types(&ast)).expect_err("two mistakes");
+    assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C002", "C003"], "{r:#?}");
+}
+
+#[test]
+fn a_local_cannot_have_the_name_of_a_type_parameter() {
+    let message = "`T` is a type parameter of this function";
+    let other = "choose another name";
+    function_fixes(&[
+        ("fn f<T>(read x: T) { let T = 5; }", "C010", message, other, "fn f<T>(read x: T) { let t = 5; }"),
+        ("fn f<T>(read x: T, T: Int) { }", "C010", message, other, "fn f<T>(read x: T, t: Int) { }"),
+        ("fn f<T>(read x: T) { for T in 0..3 { } }", "C010", message, other, "fn f<T>(read x: T) { for t in 0..3 { } }"),
+    ]);
+    // In another function `T` is a free name.
+    ok("fn f<T>(read x: T) { } fn g() { let T = 5; }");
+}
+
 /// T1, and names that another thing has.
 #[test]
 fn each_type_parameter_is_in_a_parameter() {
@@ -1534,6 +1624,9 @@ fn each_type_parameter_is_in_a_parameter() {
         ("fn f<T>(n: Int) { let xs = list<T> []; }", "C019", "no parameter of `f` uses the type parameter `T`", "a call never names types, so `T` must follow from an argument: use `T` as the type of a parameter, or write the right type for each `T` and remove `<T>`", "fn f(n: Int) { let xs = list<Int> []; }"),
         ("fn f<T, T>(read x: T) { }", "C010", "the type parameter `T` appears twice", "choose another name", "fn f<T, U>(read x: T, read y: U) { }"),
         ("fn f<Int>(read x: Int) { }", "C010", "`Int` is the name of a built-in type", "choose another name", "fn f<T>(read x: T) { }"),
+        // The name has two meanings, so no place that uses it has a report of its own.
+        ("fn f<Int>(read a: Int) -> Int { let b = 1 + a; return 5; }", "C010", "`Int` is the name of a built-in type", "choose another name", "fn f<T>(read a: T) -> Int { let b = 1; return 5; }"),
+        ("fn f<g>(read a: g) { } fn g() { f(1); }", "C010", "the name `g` is already used on line 1", "choose another name", "fn f<T>(read a: T) { } fn g() { f(1); }"),
         ("fn f<T>(read x: List) { } fn g() { f(list [1]); }", "C003", "`List` needs one type, found 0", "write `List<T>` with the right type", "fn f<T>(read x: List<T>) { } fn g() { f(list [1]); }"),
         ("fn f<T>(read x: T) { } fn g(read x: T) { }", "C002", "unknown type `T`", "", "fn f<T>(read x: T) { } fn g<T>(read x: T) { }"),
         ("fn f<T>(read x: T<Int>) { }", "C003", "`T` takes no types", "write `T`", "fn f<T>(read x: T) { }"),
@@ -1654,6 +1747,27 @@ fn a_large_type_in_a_copy_has_its_report_at_the_call() {
     // `vet check` runs each function with `Int`, so this type must be possible.
     let r = one("fn f<T>(read x: [T; 200000]) {\n}\n", "C013", 1);
     assert_eq!(r.message, "`f` cannot have `T` = `Int`: `[Int; 200000]` is larger than 1 MiB, the limit for one type");
+    // One type is one mistake, in how many functions and calls it ever stands.
+    let r = one("fn f<T>(read x: [T; 200000]) {\n  g(x);\n}\nfn g<T>(read x: [T; 200000]) {\n  f(x);\n}\nfn h(read x: List<Int>) {\n}\n", "C013", 1);
+    assert_eq!(r.fix.as_deref(), Some("use at most 131072 elements of `Int`"));
+    // Without an array, none can be shorter.
+    let pairs = |levels: u32, value: &str| format!("fn f0<T>(read x: T) {{\n}}\n{}fn main() {{\n  f{levels}({value});\n}}\n{PAIR}", (1..=levels).map(|i| format!("fn f{i}<T>(read x: T) {{\n  f{}(Pair {{ a: copy(x), b: copy(x) }});\n}}\n", i - 1)).collect::<String>());
+    ok(&pairs(17, "1"));
+    for (levels, value, fix) in [(18, "1", "use fewer types inside each other, or keep the values in a list"), (17, "[1, 2]", "use shorter arrays")] {
+        let r = one(&pairs(levels, value), "C013", 55);
+        assert_eq!(r.fix.as_deref(), Some(fix), "{}", r.message);
+    }
+}
+
+/// The fix is one line, however the writer broke the condition.
+#[test]
+fn a_where_on_its_own_line() {
+    for text in ["fn f<T>(read x: T)\n  where T: Ord\n{\n}\n", "fn f<T>(read x: T)\nwhere\n    T: Ord, // to compare\n{\n}\n"] {
+        let r = parse(&Source::new("t.vet", text)).expect_err(text);
+        let fix = r[0].fix.as_deref().expect("a fix");
+        assert!(fix.starts_with("remove `where T: Ord") && !fix.contains('\n') && !fix.contains("//"), "{fix}");
+        assert_eq!(r.len(), 1);
+    }
 }
 
 /// A number of copies that ends, but doubles with each function.

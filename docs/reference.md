@@ -240,6 +240,14 @@ fn first_or<T>(read items: List<T>, take other: T) -> T
   }
   return copy(items[0]);
 }
+
+fn reversed<T>(read items: List<T>) -> List<T> {
+  var out = list<T> [];
+  for i in 0..len(items) {
+    push(edit out, copy(items[len(items) - 1 - i]));
+  }
+  return out;
+}
 ```
 
 - A call names no types: `first_or(words, "none")`. The arguments give them, from left to right, so a parameter must use each type parameter.
