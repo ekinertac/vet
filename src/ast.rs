@@ -20,8 +20,9 @@
 //   `Name` is a variable (field access) or a type (enum or error variant), so it
 //   resolves this. The exception is a struct literal: `Name { .. }` and
 //   `Name.Variant { .. }` are `StructLit` with a path of one or two names,
-//   because the braces settle what they are. With types, `Option<Int>.None` is a
-//   `Field` whose base is a `TypedName`, which stands nowhere else.
+//   because the braces settle what they are. Both keep the types of
+//   `Name<Int> { .. }`. Without braces, `Option<Int>.None` is a `Field` whose base is a
+//   `TypedName`, which stands nowhere else.
 // - Calls are by plain name only: `Call { callee, .. }`. There are no methods. An output
 //   function of another language keeps its whole name, such as `println!` or
 //   `console.error`, because its fix needs types. No function can have such a name, so the
@@ -90,6 +91,9 @@ impl Item {
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub name: Ident,
+    /// The `A` and `B` of `struct Pair<A, B>`. Empty without `<..>`: the parser refuses
+    /// `struct Pair<>`.
+    pub type_params: Vec<Ident>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -104,6 +108,8 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: Ident,
+    /// As in `StructDecl`. Always empty for an `error`.
+    pub type_params: Vec<Ident>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }

@@ -9,8 +9,8 @@
 // Constraints:
 // - `read`, `edit` and `take` are names. They mean something else only before a name:
 //   the first two tokens of a parameter, of an argument (`edit`) or of a value (`take`).
-// - `Name <` starts types only if the matching `>` stands before a `.`. Before a `(`
-//   it is C001 if the names between can only be types. Everything else is a
+// - `Name <` starts types only if the matching `>` stands before a `.` or a `{`, which can
+//   follow no comparison. Before a `(` it is C001 if the names between can only be types. Everything else is a
 //   comparison, so no program without types changes its meaning.
 // - The tree has no parentheses, and the formatter writes only the needed ones. So no
 //   decision about names may depend on parentheses (`no_types_as_values`, and `edit`
@@ -404,6 +404,19 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let at = Span { start: self.here().start, end: self.toks[self.pos + 1].span.end };
+        // `Pair::<Int, Bool>` of Rust.
+        let before = self.pos.checked_sub(1).map(|n| &self.toks[n].kind);
+        let types_end = if self.peek_at(2) == Some(&T::Lt) { self.type_args_end(2, 1) } else { None };
+        if let (Some(T::Ident(name)), Some(end), NamePlace::Type | NamePlace::Value) = (before, types_end, place) {
+            let types = self.text_of(&self.toks[self.pos + 2..self.pos + end]);
+            let fix = match self.peek_at(end) {
+                _ if matches!(place, NamePlace::Type) => format!("write `{name}{types}`"),
+                Some(T::LParen) => format!("remove `::{types}`: the types follow from the arguments"),
+                _ if self.is_double(end, &T::Colon) => self.variant_with_types(name, types, end),
+                _ => format!("write `{name}{types}`"),
+            };
+            return Err(c001("Vet has no `::`".to_string(), at, Some(fix)));
+        }
         // The names around each `::`. No name can stand before a `::` at the start.
         let mut names = vec![];
         let mut n = 0;
@@ -700,24 +713,31 @@ impl<'a> Parser<'a> {
             Some(T::Struct) => {
                 self.pos += 1;
                 let name = self.ident()?;
+                let type_params = self.type_params()?;
                 self.expect(&T::LBrace)?;
                 let fields = self.delimited(&T::RBrace, |p| p.field_decl())?;
                 if fields.is_empty() {
                     return Err(c001("a struct needs at least one field".to_string(), self.span_from(start), None));
                 }
-                Ok(Item::Struct(StructDecl { name, fields, span: self.span_from(start) }))
+                Ok(Item::Struct(StructDecl { name, type_params, fields, span: self.span_from(start) }))
             }
             Some(T::Enum) | Some(T::Error) => {
                 let is_error = self.at(&T::Error);
                 self.pos += 1;
                 let name = self.ident()?;
+                if is_error && self.at(&T::Lt) {
+                    let types = self.text_of(self.up_to_block(0));
+                    let fix = if types.is_empty() { None } else { Some(format!("remove `{types}`, and give each field a type such as `Int` or `Text`")) };
+                    return Err(c001("an `error` has no type parameters".to_string(), self.here(), fix));
+                }
+                let type_params = self.type_params()?;
                 self.expect(&T::LBrace)?;
                 let variants = self.delimited(&T::RBrace, |p| p.variant_decl())?;
                 if variants.is_empty() {
                     let what = if is_error { "error" } else { "enum" };
                     return Err(c001(format!("an {what} needs at least one variant"), self.span_from(start), None));
                 }
-                let decl = EnumDecl { name, variants, span: self.span_from(start) };
+                let decl = EnumDecl { name, type_params, variants, span: self.span_from(start) };
                 Ok(if is_error { Item::Error(decl) } else { Item::Enum(decl) })
             }
             Some(T::Fn) | Some(T::Pub) => self.fn_decl().map(Item::Fn),
@@ -726,9 +746,61 @@ impl<'a> Parser<'a> {
                 if self.at_word("use") || self.at_word("import") {
                     r.fix = Some("remove this line: Vet has no modules".to_string());
                 }
+                if self.at_word("impl") {
+                    r.fix = Some("Vet has no `impl`: write each function at the top level, with the value as a parameter".to_string());
+                }
                 Err(r)
             }
         }
+    }
+
+    /// `<A, B>` after the name of a struct or an enum, or nothing.
+    fn type_params(&mut self) -> R<Vec<Ident>> {
+        let start = self.pos;
+        let mut out = Vec::new();
+        if self.eat(&T::Lt) {
+            if self.at(&T::Gt) {
+                self.pos += 1;
+                let at = self.span_from(self.toks[start].span.start);
+                return Err(c001("`<>` needs at least one type parameter".to_string(), at, Some("remove `<>`".to_string())));
+            }
+            loop {
+                out.push(self.ident()?);
+                if self.at(&T::Colon) || self.at(&T::Eq) {
+                    let fix = self.names_of_params(start).map(|names| format!("write `<{}>`", names.join(", ")));
+                    return Err(c001("a type parameter is only a name".to_string(), self.here(), fix));
+                }
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+            }
+            self.expect(&T::Gt)?;
+        }
+        if self.at_word("where") {
+            let conditions = self.text_of(self.up_to_block(0));
+            let fix = if conditions.is_empty() { None } else { Some(format!("remove `{conditions}`")) };
+            return Err(c001("Vet has no `where`".to_string(), self.here(), fix));
+        }
+        Ok(out)
+    }
+
+    /// The names in `<T: Copy, U = Int>`, whose `<` is the token `open` of the file.
+    fn names_of_params(&self, open: usize) -> Option<Vec<&str>> {
+        let mut names = vec![];
+        let mut level = 0;
+        for t in self.toks[open..].windows(2) {
+            match (&t[0].kind, &t[1].kind) {
+                (T::LBrace | T::Semi, _) => return None,
+                (T::Lt | T::LParen | T::LBracket, _) => level += 1,
+                (T::Gt, _) if level == 1 => return Some(names),
+                (T::Gt | T::RParen | T::RBracket, _) => level -= 1,
+                _ => {}
+            }
+            if let (T::Lt | T::Comma, T::Ident(name), 1) = (&t[0].kind, &t[1].kind, level) {
+                names.push(name.as_str());
+            }
+        }
+        None
     }
 
     fn field_decl(&mut self) -> R<FieldDecl> {
@@ -876,6 +948,14 @@ impl<'a> Parser<'a> {
     fn variant_path(&mut self) -> R<VariantPath> {
         let start = self.start();
         let ty = self.ident_at(NamePlace::Value)?;
+        if let Some(end) = self.at(&T::Lt).then(|| self.type_args_end(0, 1)).flatten() {
+            let behind = end + if self.is_double(end, &T::Colon) { 2 } else { 1 };
+            if let (Some(T::Dot | T::Colon), Some(T::Ident(variant))) = (self.peek_at(end), self.peek_at(behind)) {
+                let at = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
+                let fix = format!("write `{}.{variant}`", ty.name);
+                return Err(c001("no types stand here: they follow from the value".to_string(), at, Some(fix)));
+            }
+        }
         self.expect(&T::Dot)?;
         let variant = self.ident()?;
         Ok(VariantPath { ty, variant, span: self.span_from(start) })
@@ -917,6 +997,9 @@ impl<'a> Parser<'a> {
                     return Err(r);
                 }
             };
+            if p.at(&T::LBracket) {
+                return Err(p.no_brackets_after_type(start));
+            }
             if p.at(&T::Question) {
                 let fix = format!("write `Option<{}>`", p.text(p.span_from(start)));
                 return Err(c001("Vet has no `?` after a type".to_string(), p.here(), Some(fix)));
@@ -924,6 +1007,37 @@ impl<'a> Parser<'a> {
             p.ast.types.push(Type { kind, span: p.span_from(start) });
             Ok(p.ast.types.len() as u32 - 1)
         })
+    }
+
+    /// The report for `Pair[Int]`, `Int[]` and `Int[3]`, at the `[` behind a type that begins
+    /// at `start`.
+    fn no_brackets_after_type(&self, start: u32) -> Box<Report> {
+        let ty = self.text(self.span_from(start));
+        let types = self.types_in_brackets(0).filter(|_| !ty.ends_with(['>', ']']));
+        let (end, right) = match (self.peek_at(1), self.peek_at(2), types) {
+            (Some(T::RBracket), ..) => (2, format!("List<{ty}>")),
+            (Some(T::Int(n)), Some(T::RBracket), _) => (3, format!("[{ty}; {n}]")),
+            (.., Some((types, end))) => (end, format!("{ty}<{types}>")),
+            _ => return c001("no `[` can follow a type".to_string(), self.here(), None),
+        };
+        let at = Span { start, end: self.toks[self.pos + end - 1].span.end };
+        c001(format!("Vet has no type of the form `{}`", self.text(at)), at, Some(format!("write `{right}`")))
+    }
+
+    /// The text of the types between the `[` at `n` and its `]`, and the place behind.
+    fn types_in_brackets(&self, n: usize) -> Option<(&str, usize)> {
+        if self.peek_at(n) != Some(&T::LBracket) {
+            return None;
+        }
+        let mut end = n;
+        loop {
+            end = self.type_end(end + 1, 1)?;
+            match self.peek_at(end)? {
+                T::Comma => {}
+                T::RBracket => return Some((self.text_of(&self.toks[self.pos + n + 1..self.pos + end]), end + 1)),
+                _ => return None,
+            }
+        }
     }
 
     /// `<A, B>`, at least one type and no comma at the end.
@@ -1358,7 +1472,7 @@ impl<'a> Parser<'a> {
     /// so this reads the tokens.
     fn fields_of(&self, ty: &str, variant: &str) -> Option<Vec<&str>> {
         let is_name = |t: &Token, name: &str| matches!(&t.kind, T::Ident(n) if n == name);
-        let start = self.toks.windows(3).position(|t| matches!(t[0].kind, T::Enum | T::Error) && is_name(&t[1], ty) && t[2].kind == T::LBrace)?;
+        let start = self.toks.windows(3).position(|t| matches!(t[0].kind, T::Enum | T::Error) && is_name(&t[1], ty) && matches!(t[2].kind, T::LBrace | T::Lt))?;
         let mut fields = vec![];
         let mut open = 0;
         let mut is_inside = false;
@@ -1549,11 +1663,12 @@ impl<'a> Parser<'a> {
     }
 
     /// `Name` or `Name.Variant` as a list of names, for a struct literal, with the
-    /// types of `Name<..>.Variant`.
+    /// types of `Name<..>`.
     fn path_of(&self, e: ExprId) -> Option<(Vec<Ident>, Vec<TypeId>)> {
         let ex = &self.ast.exprs[e as usize];
         match &ex.kind {
             ExprKind::Name(n) => Some((vec![Ident { name: n.clone(), span: ex.span }], Vec::new())),
+            ExprKind::TypedName { name, args } => Some((vec![name.clone()], args.clone())),
             ExprKind::Field { base, name } => match &self.ast.exprs[*base as usize] {
                 Expr { kind: ExprKind::Name(n), span } => Some((vec![Ident { name: n.clone(), span: *span }, name.clone()], Vec::new())),
                 Expr { kind: ExprKind::TypedName { name: ty, args }, .. } => Some((vec![ty.clone(), name.clone()], args.clone())),
@@ -1943,7 +2058,7 @@ impl<'a> Parser<'a> {
         Ok(c001("Vet has no macros".to_string(), self.span_from(start), Some(fix)))
     }
 
-    /// A name, or a name with types such as `Option<Int>` before a `.`.
+    /// A name, or a name with types such as `Option<Int>` before a `.` or a `{`.
     fn name(&mut self, name: String) -> R<ExprId> {
         let span = self.here();
         if self.in_example && name == "edit" {
@@ -1978,6 +2093,16 @@ impl<'a> Parser<'a> {
             let fix = if items.is_empty() { EMPTY_LIST.to_string() } else { format!("write `list [{}]`", items.join(", ")) };
             return Err(c001("`List` is a type, not a value".to_string(), span, Some(fix)));
         }
+        if self.at(&T::LBracket) && self.is_generic(&name) {
+            if let Some((types, end)) = self.types_in_brackets(0) {
+                let is_variant = self.peek_at(end) == Some(&T::Dot) && matches!(self.peek_at(end + 1), Some(T::Ident(v)) if is_upper(v));
+                if self.peek_at(end) == Some(&T::LBrace) || is_variant {
+                    let at = Span { start: span.start, end: self.toks[self.pos + end - 1].span.end };
+                    let fix = format!("write `{name}<{types}>`");
+                    return Err(c001("the types of a type stand between `<` and `>`".to_string(), at, Some(fix)));
+                }
+            }
+        }
         if self.at(&T::Lt) {
             if let Some(end) = self.type_args_end(0, 1) {
                 let types = Span { start: self.start(), end: self.toks[self.pos + end - 1].span.end };
@@ -1999,23 +2124,17 @@ impl<'a> Parser<'a> {
                         return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(format!("write `list{} []`", self.text(types)))));
                     }
                     Some(T::Colon) if self.is_double(end, &T::Colon) => {
-                        self.pos += end;
-                        let at = Span { start: self.start(), end: self.toks[self.pos + 1].span.end };
-                        let types = self.text(types);
-                        let fix = match self.peek_at(2) {
-                            _ if name == "List" || name == "Vec" => format!("write `list{types} []`"),
-                            Some(T::Ident(v)) if is_upper(v) && self.peek_at(3) == Some(&T::LParen) => match self.in_parentheses(3) {
-                                Some((value, _)) if name == "Option" && v == "Some" => self.some_of(&format!("{name}{types}"), value),
-                                _ => format!("write `{name}{types}.{v} {{ .. }}` with the name of each field"),
-                            },
-                            Some(T::Ident(v)) if is_upper(v) => format!("write `{name}{types}.{v}`"),
-                            _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
-                        };
+                        let at = Span { start: self.toks[self.pos + end].span.start, end: self.toks[self.pos + end + 1].span.end };
+                        let fix = self.variant_with_types(&name, self.text(types), end);
                         return Err(c001("Vet has no `::`".to_string(), at, Some(fix)));
                     }
-                    Some(T::Dot) => {
+                    // `a < B > {` is no comparison, so `{` needs no care here.
+                    Some(T::Dot | T::LBrace) => {
                         let args = self.type_args()?;
                         let all = self.span_from(span.start);
+                        if self.no_struct && self.at(&T::LBrace) && !self.at_fields() {
+                            return Err(c001(format!("`{}` is a type, not a value", self.text(all)), all, None));
+                        }
                         return self.mk(ExprKind::TypedName { name: Ident { name, span }, args }, all, &[]);
                     }
                     Some(T::LParen) if self.is_call_with_types(end) => {
@@ -2027,6 +2146,24 @@ impl<'a> Parser<'a> {
             }
         }
         self.mk(ExprKind::Name(name), span, &[])
+    }
+
+    /// Whether the program declares a struct or an enum `name` with type parameters.
+    fn is_generic(&self, name: &str) -> bool {
+        name == "Option" || is_upper(name) && self.toks.windows(3).any(|t| matches!(t[0].kind, T::Struct | T::Enum) && matches!(&t[1].kind, T::Ident(n) if n == name) && t[2].kind == T::Lt)
+    }
+
+    /// The fix for `Name<..>::Variant`, whose `::` stands at `n`. `types` has its `<` and `>`.
+    fn variant_with_types(&self, name: &str, types: &str, n: usize) -> String {
+        match self.peek_at(n + 2) {
+            _ if name == "List" || name == "Vec" => format!("write `list{types} []`"),
+            Some(T::Ident(v)) if is_upper(v) && self.peek_at(n + 3) == Some(&T::LParen) => match self.in_parentheses(n + 3) {
+                Some((value, _)) if name == "Option" && v == "Some" => self.some_of(&format!("{name}{types}"), value),
+                _ => format!("write `{name}{types}.{v} {{ .. }}` with the name of each field"),
+            },
+            Some(T::Ident(v)) if is_upper(v) => format!("write `{name}{types}.{v}`"),
+            _ => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
+        }
     }
 
     /// The report for a call of something that is no name, at the `(`. Agents know
@@ -2411,7 +2548,8 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         }
         ExprKind::Repeat { elem, len } => format!("(repeat {} {})", e(*elem), len),
         ExprKind::StructLit { path, args, fields } => {
-            let path = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(&format!("{}.", args_str(ast, args)));
+            let variant = path.get(1).map_or(String::new(), |v| format!(".{}", v.name));
+            let path = format!("{}{}{variant}", path[0].name, args_str(ast, args));
             let fields: String = fields.iter().map(|f| format!(" ({} {})", f.name.name, e(f.value))).collect();
             format!("(lit {path}{fields})")
         }
@@ -2478,7 +2616,13 @@ fn enum_str(ast: &Ast, keyword: &str, d: &EnumDecl) -> String {
             }
         })
         .collect();
-    format!("({keyword} {}{variants})\n", d.name.name)
+    format!("({keyword} {}{}{variants})\n", d.name.name, type_params_str(&d.type_params))
+}
+
+/// `<A, B>`, or nothing.
+fn type_params_str(params: &[Ident]) -> String {
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    if names.is_empty() { String::new() } else { format!("<{}>", names.join(", ")) }
 }
 
 /// The tree as nested text without spans or comments, for tests.
@@ -2488,7 +2632,7 @@ pub fn dump(ast: &Ast) -> String {
         match item {
             Item::Struct(s) => {
                 let fields: String = s.fields.iter().map(|f| format!(" {}", field_str(ast, f))).collect();
-                out.push_str(&format!("(struct {}{fields})\n", s.name.name));
+                out.push_str(&format!("(struct {}{}{fields})\n", s.name.name, type_params_str(&s.type_params)));
             }
             Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
             Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),

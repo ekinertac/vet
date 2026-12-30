@@ -296,7 +296,7 @@ impl<'a> Inputs<'a> {
                 Value::Enum { variant, fields: self.fields(&variants[variant as usize].fields, range) }
             }
             Ty::Text => text(self.text()),
-            Ty::Unit => unreachable!("no parameter has this type"),
+            Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         }
     }
 
@@ -480,6 +480,7 @@ fn zero(p: &Program, ty: TyId) -> Value {
         Ty::Enum(e) | Ty::Error(e) => Value::Enum { variant: 0, fields: fields(&p.enums[e as usize].variants[0].fields) },
         Ty::Text => text(String::new()),
         Ty::Unit => Value::Unit,
+        Ty::Param(_) => unreachable!("no parameter has this type"),
     }
 }
 
@@ -1082,7 +1083,7 @@ impl Reader<'_> {
             }
             Ty::Text if self.zero()? => text(String::new()),
             Ty::Text => text(self.text()?),
-            Ty::Unit => unreachable!("no parameter has this type"),
+            Ty::Unit | Ty::Param(_) =>unreachable!("no parameter has this type"),
         })
     }
 

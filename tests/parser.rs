@@ -428,7 +428,7 @@ fn double_colon_names_the_form_with_a_point() {
     assert_eq!(r[0].1.as_deref(), Some("write `Shape.Circle { .. }` with the name of each field"));
     // No point makes these right.
     let other = "write a variant as `Type.Variant`, and call a function by its plain name";
-    for item in ["fn f() { let a = i64::MAX; }", "fn f() { let a = Int::MAX; }", "fn f() { let c = Color::new(1); }", "fn f() { math::go(1); }", "fn f() { let a = g::<Int>(1); }"] {
+    for item in ["fn f() { let a = i64::MAX; }", "fn f() { let a = Int::MAX; }", "fn f() { let c = Color::new(1); }", "fn f() { math::go(1); }"] {
         assert_eq!(messages(item), [("Vet has no `::`".to_string(), Some(other.to_string()))], "{item}");
     }
     // The other meaning of `{ name :` stays.
@@ -995,7 +995,10 @@ fn for_over_a_number_shows_the_range() {
 fn forms_outside_this_grammar_are_c001() {
     for text in [
         "fn f<T>(a: T) { }",
-        "struct S<T> { a: T }",
+        "struct S<> { a: Int }",
+        "struct S<A,> { a: A }",
+        "struct S<List<A>> { a: A }",
+        "error E<T> { A { value: T } }",
         "fn f(edit a: [Int]) { }",
         "fn f() { let a = list [0; n]; }",
         "fn f() where T: Order { }",

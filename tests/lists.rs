@@ -1666,6 +1666,80 @@ fn a_report_shows_an_option() {
     assert!(err.contains("  value     name = Option.Some { value: \"5\" }\n  value     age = Option.None\n"), "{err}");
 }
 
+// ---------------------------------------------------------------- generic types
+
+/// `Pair<Int, Text>` is owned and `Pair<Int, Int>` is not.
+const GENERICS: &str = "\
+struct Pair<A, B> {
+  a: A,
+  b: B,
+}
+
+enum Either<A, B> {
+  Nothing,
+  Left { value: A },
+  Right { value: B, more: List<A> },
+}
+
+fn numbers(n: Int) -> Pair<Int, Int> {
+  return Pair { a: n, b: n + 1 };
+}
+
+fn named(n: Int) -> Pair<Int, Text> {
+  return Pair { a: n, b: to_text(n * 11) };
+}
+
+fn turned(take p: Pair<Int, Text>) -> Pair<Text, Int> {
+  let n = p.a;
+  return Pair { a: take p.b, b: n };
+}
+
+fn show_pair(read p: Pair<Int, Text>) -> Int {
+  return p.a * 100 + len(p.b);
+}
+
+fn either(n: Int) -> Either<Text, Int> {
+  return match n {
+    0 => Either.Nothing,
+    1 => Either.Left { value: to_text(n) },
+    _ => Either.Right { value: n, more: list [to_text(n), to_text(n * 10)] },
+  };
+}
+
+fn shown(read e: Either<Text, Int>) -> Text {
+  return match e {
+    Either.Nothing => \"-\",
+    Either.Left { value } => copy(value),
+    Either.Right { more, value: n } => copy(more[n - 2]),
+  };
+}
+
+";
+
+#[test]
+fn pair_of_two_types() {
+    let out = prints(
+        "generic-pair",
+        GENERICS,
+        "  let a = numbers(1);\n  let b = a;\n  print(a == b);\n  print(a.a + b.b);\n  var c = named(2);\n  let d = copy(c);\n  print(c == d);\n  c.a = 7;\n  print(c == d);\n  print(show_pair(c));\n  \
+         append(edit c.b, \"+\");\n  let t = turned(take c);\n  print(t.a);\n  print(t.b);\n  let all = list [named(3), take d, Pair { a: 4, b: make_text(5) }];\n  for p in all {\n    print(p.b);\n  }\n  \
+         let deep = Pair { a: Pair { a: 1.5, b: true }, b: list [Pair { a: \"x\", b: all[0].a }] };\n  print(deep.a.a);\n  print(deep.b[0].b);\n  \
+         let row = [Pair { a: 'a', b: 1 }; 3];\n  print(row[2].a);\n  var last = Pair<Int, Option<Text>> { a: 1, b: Option.None };\n  last.b = Option.Some { value: make_text(77) };\n  print(match take last.b { Option.Some { value } => take value, Option.None => \"no\" });\n  let copied = copy(all);\n  print(copied == all);",
+    );
+    assert_eq!(out, "true\n3\ntrue\nfalse\n702\n22+\n7\n33\n22\n5\n1.5\n3\n97\n77\ntrue\n");
+}
+
+#[test]
+fn generic_enum_with_payload() {
+    let out = prints(
+        "generic-enum",
+        GENERICS,
+        "  for n in 0..4 {\n    let e = either(n);\n    print(shown(e));\n    let f = copy(e);\n    print(e == f);\n    match take e {\n      Either.Right { more } => {\n        for m in more {\n          print(m);\n        }\n      }\n      Either.Left { value: x } => {\n        print(eat(take x));\n      }\n      _ => {\n      }\n    }\n  }\n  \
+         let plain = Either<Int, Bool>.Left { value: 5 };\n  print(plain == Either<Int, Bool>.Nothing);\n  var e = either(1);\n  e = Either.Right { value: 2, more: list [] };\n  print(e == Either.Nothing);\n  print(match plain { Either.Left { value } => value, _ => 0 });",
+    );
+    assert_eq!(out, "-\ntrue\n1\ntrue\n1\n2\ntrue\n2\n20\n30\ntrue\n3\n30\nfalse\nfalse\n5\n");
+}
+
 /// Only a native program can get R008: the interpreter stops at its step limit.
 #[test]
 fn no_memory_is_r008() {

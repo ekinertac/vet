@@ -1040,6 +1040,103 @@ fn only_generic_types_take_types() {
     one("fn f(a: Pear<Int>) {\n}\n", "C002", 1);
 }
 
+// ---------------------------------------------------------------- generic types
+
+const PAIR: &str = "struct Pair<A, B> { a: A, b: B }\nenum Either<A, B> { Left { value: A }, Right { value: B }, Neither }\n";
+
+/// The type of the local `name` in the first function of a program with `PAIR`.
+fn type_of(name: &str, functions: &str) -> String {
+    let p = ok(&format!("{PAIR}{functions}"));
+    let local = p.funcs[0].locals.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no `{name}` in\n{functions}"));
+    p.type_name(local.ty)
+}
+
+/// Rows of a statement in a function, its only report, and the statement after the fix,
+/// which must compile.
+fn generic_fixes(rows: &[(&str, &str, &str, &str, &str)]) {
+    let around = |s: &str| format!("{PAIR}struct Point {{ x: Int }}\nfn use(p: Pair<Int, Int>) {{\n}}\nfn f(n: Int, take t: Text, p: Pair<Int, Bool>) {{\n{s}\n}}\n");
+    for (wrong, code, message, fix, right) in rows {
+        let text = around(wrong);
+        let r = parse(&Source::new("t.vet", &text)).and_then(|ast| check_types(&ast)).expect_err(wrong);
+        assert_eq!(r.iter().map(|r| (r.code, r.message.as_str(), r.fix.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [(*code, *message, *fix)], "{wrong}");
+        ok(&around(right));
+    }
+}
+
+#[test]
+fn pair_infers_its_types_from_its_fields() {
+    let in_f = |s: &str| format!("fn f(n: Int, take t: Text) {{\n  {s}\n}}\n");
+    for (value, ty) in [
+        ("Pair { a: n, b: 1.5 }", "Pair<Int, Float>"),
+        ("Pair { b: n, a: take t }", "Pair<Text, Int>"),
+        ("Pair { a: Pair { a: 1, b: true }, b: [n; 2] }", "Pair<Pair<Int, Bool>, [Int; 2]>"),
+        ("Pair { a: list [n], b: Option.Some { value: n } }", "Pair<List<Int>, Option<Int>>"),
+        ("Either<Int, Text>.Left { value: 1 }", "Either<Int, Text>"),
+    ] {
+        assert_eq!(type_of("x", &in_f(&format!("let x = {value};"))), ty, "{value}");
+    }
+    // The position comes first, then the fields from the left to the right.
+    ok(&format!("{PAIR}fn f() -> Pair<Option<Int>, List<Text>> {{\n  return Pair {{ a: Option.None, b: list [] }};\n}}\n"));
+    ok(&format!("{PAIR}fn f(n: Int) -> Either<Int, Text> {{\n  if n > 1 {{\n    return Either.Neither;\n  }}\n  return Either.Left {{ value: 1 }};\n}}\n"));
+    let same = "struct Same<T> { a: T, b: T, more: List<T> }\n";
+    ok(&format!("{same}fn f() {{\n  let x = Same {{ a: Option<Int>.None, b: Option.None, more: list [] }};\n}}\n"));
+    // A second type for the same `T`.
+    let r = one(&format!("{same}fn f() {{\n  let x = Same {{ a: 1, b: \"\",\n    more: list [2] }};\n}}\n"), "C003", 3);
+    assert_eq!(r.message, "expected `Int`, found `Text`");
+}
+
+#[test]
+fn pair_with_types() {
+    assert_eq!(type_of("x", "fn f() {\n  let x = Pair<Int, Bool> { a: 1, b: true };\n}\n"), "Pair<Int, Bool>");
+    generic_fixes(&[
+        ("  let x = Pair<Int, Bool> { a: 1, b: 2.0 };", "C003", "expected `Bool`, found `Float`", "", "  let x = Pair<Int, Bool> { a: 1, b: 2.0 > 1.0 };"),
+        ("  use(Pair { a: 1, b: 2.0 });", "C003", "expected `Int`, found `Float`", "write `2`", "  use(Pair { a: 1, b: 2 });"),
+        ("  let x = Pair<Int> { a: 1, b: 2 };", "C003", "`Pair` needs 2 types, found 1", "write `Pair<Int, Int>` with the right types", "  let x = Pair<Int, Int> { a: 1, b: 2 };"),
+        ("  let x = Point<Int> { x: 1 };", "C003", "`Point` takes no types", "remove `<Int>`", "  let x = Point { x: 1 };"),
+    ]);
+}
+
+#[test]
+fn unused_type_parameter() {
+    for (wrong, line) in [("struct S<T,\n  U> { a: T }\n", 2), ("enum E<T> { A { n: Int }, B }\n", 1)] {
+        let r = one(wrong, "C019", line);
+        let name = if line == 2 { "U" } else { "T" };
+        assert_eq!((r.message, r.fix), (format!("no field uses the type parameter `{name}`"), Some(format!("remove `{name}`, or use it as the type of a field"))));
+    }
+    // One mistake gives one report, also when the type is used.
+    one("struct S<T, U> { a: T }\nfn f(s: S<Int, Text>) -> Int {\n  let x = S { a: 1 };\n  return x.a;\n}\n", "C019", 1);
+    ok("struct S<T, U> { a: List<[T; 2]>, b: Option<U> }\n");
+}
+
+/// Never a hang and never a stack overflow, on whatever way the type comes back.
+#[test]
+fn endless_type_is_c013() {
+    let fix = "keep the values in a list and store an `Int` index here";
+    for (types, path) in [
+        ("struct A<T> { next: Option<A<Option<T>>> }", "`A` contains itself: A -> A"),
+        ("struct A<T> { value: T, next: A<T> }", "`A` contains itself: A -> A"),
+        ("struct A<T> { b: B<List<T>> } struct B<T> { a: Option<A<T>> }", "`A` contains itself: A -> B -> A"),
+        ("struct A<T> { all: List<A<[T; 2]>> }", "`A` contains itself: A -> A"),
+        ("enum A<T> { End { value: T }, More { a: Box<A<T>> } } struct Box<T> { x: T }", "`A` contains itself: A -> A"),
+        ("struct S { a: Box<S> } struct Box<T> { x: T }", "`S` contains itself: S -> S"),
+        ("struct Box<T> { x: T, s: S } struct S { a: Box<Int> }", "`Box` contains itself: Box -> S -> Box"),
+    ] {
+        // The report stays the only one when the type is used.
+        let name = path.split('`').nth(1).unwrap();
+        let ty = if name == "S" { "S".to_string() } else { format!("{name}<Int>") };
+        for used in [String::new(), format!("struct Other {{ x: Option<{ty}> }}\nfn f(a: {ty}, read b: List<{ty}>) -> Int {{\n  let d = a;\n  return len(b);\n}}\n")] {
+            let r = one(&format!("{types}\n{used}"), "C013", 1);
+            assert_eq!((r.message.as_str(), r.fix.as_deref()), (path, Some(fix)), "{types}");
+        }
+    }
+}
+
+#[test]
+fn error_has_no_type_parameters() {
+    let r = parse(&Source::new("t.vet", "error E<T> { A { value: T } }")).expect_err("no parse");
+    assert_eq!((r.len(), r[0].code, r[0].message.as_str()), (1, "C001", "an `error` has no type parameters"));
+}
+
 // ---------------------------------------------------------------- Option
 
 const NO_TYPE: &str = "the type of `Option.None` is not known here";

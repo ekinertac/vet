@@ -271,6 +271,57 @@ fn new_forms_are_canonical() {
     assert!(out.contains("for x in (R { a: 1 }).a {}") && out.contains("match (Option<Int>.Some { value: 1 }) {"), "{out}");
 }
 
+const GENERIC_TYPES: &str = "\
+struct Pair<A, B> {
+  a: A,
+  b: B,
+}
+
+enum Either<A, B> {
+  Left { value: A },
+  Right { value: List<Pair<A, B>> },
+}
+
+fn use(read p: Pair<Int, List<Text>>, n: Int) -> Pair<Int, Bool>
+  example use((Pair<Int, List<Text>> { a: 1, b: list [] }), 2) == (Pair<Int, Bool> { a: 1, b: true })
+{
+  let e = Either<Int, [Text; 2]>.Left { value: 1 };
+  if n < 1 && n > (2 + n) * 2 {
+    return Pair<Int, Bool> { a: 1, b: true };
+  }
+  if e == (Pair<Int, Bool> { a: n, b: true }) {
+    return Pair { a: 1, b: n < n };
+  }
+}
+";
+
+#[test]
+fn generic_types_parse_and_format() {
+    let expected = GENERIC_TYPES.replace("use((Pair<Int, List<Text>> { a: 1, b: list [] }), 2)", "use(Pair<Int, List<Text>> { a: 1, b: list [] }, 2)");
+    assert_eq!(fmt_checked(GENERIC_TYPES), expected);
+    let tree = dump(&parsed(GENERIC_TYPES));
+    for part in [
+        "(struct Pair<A, B> (a A) (b B))",
+        "(enum Either<A, B> (Left (value A)) (Right (value List<Pair<A, B>>)))",
+        "(lit Pair<Int, Bool> (a 1) (b true))",
+        "(lit Either<Int, [Text; 2]>.Left (value 1))",
+        "(lit Pair (a 1) (b (< n n)))",
+    ] {
+        assert!(tree.contains(part), "{part} is not in\n{tree}");
+    }
+    for (input, expected) in [
+        ("Pair < Int,Bool > {a : 1,b:true}", "Pair<Int, Bool> { a: 1, b: true }"),
+        ("Box<Pair<Int, [Int;2]>>{a: 1}", "Box<Pair<Int, [Int; 2]>> { a: 1 }"),
+        ("Box<Int> { a: 1 }.a", "Box<Int> { a: 1 }.a"),
+        ("match (Box<Int> { a: 1 }).a { _ => 1 }", "match (Box<Int> { a: 1 }).a {\n    _ => 1,\n  }"),
+    ] {
+        let out = fmt_checked(&format!("fn f() {{ let x = {input}; }}"));
+        assert!(out.contains(&format!("let x = {expected};")), "{input}:\n{out}");
+    }
+    // A comment between the types goes the way of the one after a name.
+    assert_eq!(fmt_checked("struct Pair<A, // first\n B> { a: A, b: B }"), "// first\nstruct Pair<A, B> {\n  a: A,\n  b: B,\n}\n");
+}
+
 /// One more token at every place, or one token instead of another. Most results do not
 /// parse. The others are forms that nobody wrote down here: each must keep its meaning
 /// in the formatter, and the type checker must not panic.

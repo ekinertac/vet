@@ -8,8 +8,12 @@
 //
 // Constraints:
 // - Everything lives in the `Vec`s of `Program` and is named by index. Equal
-//   types have equal `TyId`s, so types are compared by number. `Option<T>` is a normal
-//   enum here, one for each `T` that the program uses (`EnumDef::args`).
+//   types have equal `TyId`s, so types are compared by number. A type with type
+//   parameters, such as `Option<T>`, has no entry of its own: each use with other types
+//   is a normal struct or enum here (`args`), a copy of the declaration.
+// - Only the fields in declarations with type parameters have `Ty::Param`, or a type that
+//   holds one. No local, field or value of the program does. Such a type stays in `types`
+//   with the size 0, and the C emitter skips it.
 // - A `Program` that `check_types` returns as `Ok` never contains a `Hole` node
 //   or the type `UNKNOWN`. They exist only while a program with errors is
 //   checked; then `check_types` returns the reports and not the program.
@@ -68,12 +72,25 @@ pub enum Ty {
     Enum(u32),
     /// Index into `Program::enums`, for a definition with `is_error`.
     Error(u32),
+    /// Index into `Program::params`.
+    Param(u32),
+}
+
+/// A name such as `T` in a declaration. Two declarations with the same name in the same
+/// place share it, because their types never meet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeParam {
+    pub name: String,
+    /// 1 for the `B` of `Pair<A, B>`.
+    pub place: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub types: Vec<Ty>,
-    /// The bytes of a value of each type in a native program, by `TyId`.
+    pub params: Vec<TypeParam>,
+    /// The bytes of a value of each type in a native program, by `TyId`. 0 for `UNIT` and
+    /// for a type that holds a `Ty::Param`: no value has them.
     pub sizes: Vec<u64>,
     /// Whether a value of the type has memory of its own, by `TyId`. See `is_owned`.
     pub owned: Vec<bool>,
@@ -89,17 +106,30 @@ pub struct Program {
     pub text: String,
 }
 
+/// Where a struct or an enum comes from when it is a copy of a declaration with type
+/// parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CopyOf {
+    /// The number of the declaration. See `infer.rs`.
+    pub generic: u32,
+    /// One type for each parameter. Never holds `UNKNOWN`.
+    pub args: Vec<TyId>,
+}
+
+/// A declared struct, or one copy of it for the types in `copy_of`. Copies come after all
+/// declared ones.
 #[derive(Clone, Debug)]
 pub struct StructDef {
+    /// With the types: `Pair<Int, Text>`.
     pub name: String,
     /// Span of the name.
     pub span: Span,
     pub ty: TyId,
+    pub copy_of: Option<CopyOf>,
     pub fields: Vec<FieldDef>,
 }
 
-/// A declared enum or error, or one copy of a generic enum for the types in `args`.
-/// Copies come after all declared ones.
+/// A declared enum or error, or a copy as for `StructDef`.
 #[derive(Clone, Debug)]
 pub struct EnumDef {
     /// With the types: `Option<Int>`.
@@ -109,16 +139,26 @@ pub struct EnumDef {
     pub span: Span,
     pub ty: TyId,
     pub is_error: bool,
-    /// Empty for an enum without type parameters. Never holds `UNKNOWN`.
-    pub args: Vec<TyId>,
+    pub copy_of: Option<CopyOf>,
     pub variants: Vec<VariantDef>,
+}
+
+impl StructDef {
+    /// The name without types, as a report writes a value.
+    pub fn plain_name(&self) -> &str {
+        without_types(&self.name)
+    }
 }
 
 impl EnumDef {
     /// The name without types, as in `Option.None`: values and patterns have none.
     pub fn plain_name(&self) -> &str {
-        self.name.split('<').next().unwrap_or(&self.name)
+        without_types(&self.name)
     }
+}
+
+fn without_types(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name)
 }
 
 #[derive(Clone, Debug)]
@@ -491,8 +531,17 @@ impl Program {
         }
     }
 
-    /// Whether a value of this type can have a list inside. Only a list lets a type contain
-    /// itself, so this ends.
+    /// The declaration with type parameters that this type is a copy of, and its types.
+    pub fn copy_of(&self, ty: TyId) -> Option<&CopyOf> {
+        match *self.types.get(ty as usize)? {
+            Ty::Struct(s) => self.structs[s as usize].copy_of.as_ref(),
+            Ty::Enum(e) => self.enums[e as usize].copy_of.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this type can have a list inside. No type contains itself, so
+    /// this ends.
     pub fn holds_list(&self, ty: TyId) -> bool {
         let any = |fields: &[FieldDef]| fields.iter().any(|f| self.holds_list(f.ty));
         match self.types[ty as usize] {
@@ -523,6 +572,7 @@ impl Program {
             Some(Ty::List { elem }) => format!("List<{}>", self.type_name(*elem)),
             Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
             Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
+            Some(Ty::Param(i)) => self.params[*i as usize].name.clone(),
         }
     }
 }

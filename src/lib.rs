@@ -10,6 +10,7 @@ pub mod parser;
 mod advice;
 mod builtins;
 mod foreign;
+mod infer;
 mod own;
 pub mod rules;
 pub mod typed;

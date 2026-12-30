@@ -6,7 +6,7 @@
 //
 // Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
-// (names and calls of the built-in functions), `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS` and the texts
+// (names and calls of the built-in functions), `infer.rs` (types with type parameters),`foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS` and the texts
 // of fixes for patterns and for `main`), and two passes
 // that it runs on the result: `rules.rs` for C004 to C008 and C011, and `own.rs` for who
 // owns each value.
@@ -22,16 +22,19 @@
 //   `print_error` would otherwise also get a C003, because they give no `Bool`.
 // - Types, functions and built-in names share one namespace, and a local cannot
 //   have the name of any of them. So `Name.x` never has two meanings.
-// - Types go one way: `expr` gets the type that its position wants, and only
-//   `Option.None` and `Option.Some` read it. `None` is a position that wants nothing
-//   (C019 for `Option.None`), and `UNKNOWN` one whose type a mistake hides (silence).
-//   `list []` reads it in the same way.
+// - Types go one way: `expr` gets the type that its position wants, and only the values of
+//   types with type parameters read it, such as `Option.None` and `Pair { .. }`. `None` is
+//   a position that wants nothing (C019 for `Option.None`), and `UNKNOWN` one whose type a
+//   mistake hides (silence). `list []` reads it in the same way.
 //   The wish never decides what is right: `expect` does that, after the value is known.
-// - `Option<Int>` is a copy of a generic enum (`enum_copy`), made when it is first used, and
-//   so is each `List<Int>` (`list_of`). So a program without them keeps the numbers of its
-//   types. Copies and lists have no entry in `layouts` and no place in the search for types
-//   that contain themselves: both look through them, as through arrays. A list has a
-//   fixed size, so its elements get a check of their own (`sized`).
+// - `Option<Int>` and `Pair<Int, Text>` are copies of a declaration (`copy_of` in
+//   `infer.rs`), made when they are first used, and so is each `List<Int>` (`list_of`). So
+//   a program without them keeps the numbers of its types.
+// - The search for types that contain themselves goes over declarations and not over
+//   copies, because a type such as `A<A<A<..>>>` could go on without an end. It looks
+//   through arrays and lists, and into the types between `<` and `>`: each parameter stands
+//   in some field, so these are parts too.
+// - A list has a fixed size, so `Layout::largest` tells what its elements need.
 // - Recursion follows the syntax tree, whose height the parser limits. The walk
 //   over type declarations has no such limit, so it uses its own stack.
 
@@ -39,6 +42,7 @@ use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
 use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
+use crate::infer::{Generic, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS};
@@ -62,11 +66,8 @@ const NEW_TEXT: &str = "a text changes only as a whole: build the new one with `
 
 const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
 
-/// The number of the generic enum `Option<T> { None, Some { value: T } }`. `None` comes
-/// first, because the first variant is the simplest value for `vet check`.
-const OPTION: u32 = 0;
-const OPTION_VARIANTS: [&str; 2] = ["None", "Some"];
-/// The fix for C019. The right type is not known, so the text says that it is an example.
+/// The fix for C019, as in `infer.rs`. The right type is not known, so the text says that
+/// it is an example.
 const NONE_WITH_TYPE: &str = "write `Option<Int>.None` with the right type";
 /// The same for a list without elements.
 const LIST_WITH_TYPE: &str = "write `list<Int> []` with the right type";
@@ -79,6 +80,16 @@ enum Sym {
     Struct(u32),
     /// An enum or an error.
     Enum(u32),
+    /// A struct or an enum with type parameters: an index into `Checker::generics`.
+    Generic(u32),
+}
+
+/// A declared struct, enum or error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Decl {
+    Type(TyId),
+    /// With type parameters.
+    Generic(u32),
 }
 
 /// Which part of a function an expression belongs to.
@@ -102,19 +113,23 @@ struct Seen {
 }
 
 /// What the limits for one type (C013) need to know. Sizes are in bytes, laid
-/// out as a C compiler does it.
+/// out as a C compiler does it, and never above `HUGE`.
 #[derive(Clone, Copy)]
-struct Layout {
+pub(crate) struct Layout {
     size: u64,
     align: u64,
     levels: u32,
+    /// The size of the largest type in this one, also behind a list.
+    largest: u64,
 }
 
+/// Far more than `MAX_SIZE`, and so small that no sum of sizes overflows: a type can hold
+/// two of the one before it, and the check comes only where it is used.
+const HUGE: u64 = 1 << 40;
+
 impl Layout {
-    /// The whole enum, when `self` is its largest variant: the 4-byte number of the
-    /// variant comes before it.
-    fn after_number(self) -> Layout {
-        Layout { size: self.align.saturating_add(self.size).next_multiple_of(self.align), ..self }
+    fn new(size: u64, align: u64) -> Layout {
+        Layout { size, align, levels: 1, largest: size }
     }
 }
 
@@ -126,12 +141,23 @@ pub(crate) struct Checker<'a> {
     arrays: HashMap<(TyId, u32), TyId>,
     /// The list type for each type of elements.
     lists: HashMap<TyId, TyId>,
-    /// The copies of generic enums, by enum and types.
-    copies: HashMap<(u32, Vec<TyId>), TyId>,
+    /// The declarations with type parameters. The first one is `Option`.
+    pub(crate) generics: Vec<Generic>,
+    pub(crate) copies: HashMap<CopyOf, TyId>,
+    /// The type of each entry of `Program::params`.
+    pub(crate) param_types: Vec<TyId>,
+    /// Whether a type holds a `Ty::Param`, by `TyId`.
+    pub(crate) open: Vec<bool>,
+    /// The names of parameters in the declaration whose fields are read now.
+    type_params: Vec<(&'a str, TyId)>,
+    /// In source order.
+    decls: Vec<Decl>,
+    /// The fields of all declarations are known.
+    pub(crate) has_fields: bool,
     names: HashMap<&'a str, (Sym, Span)>,
-    /// Each declared struct, enum and error, by `TyId`. `None` means that the type is
-    /// refused and was reported.
-    layouts: HashMap<TyId, Option<Layout>>,
+    /// Each declared struct, enum and error and each copy, by `TyId`. `None` means that
+    /// the type is refused and was reported.
+    pub(crate) layouts: HashMap<TyId, Option<Layout>>,
     /// Unknown names that already have a report, so each gets only one.
     unknown: HashSet<String>,
 
@@ -170,7 +196,13 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
         reports: vec![],
         arrays: HashMap::new(),
         lists: HashMap::new(),
+        generics: vec![Generic::option()],
         copies: HashMap::new(),
+        param_types: vec![],
+        open: vec![false; 5],
+        type_params: vec![],
+        decls: vec![],
+        has_fields: false,
         names: HashMap::new(),
         layouts: HashMap::new(),
         unknown: HashSet::new(),
@@ -193,15 +225,16 @@ pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
     c.check_layouts();
     c.declare_signatures();
     c.check_functions();
-    c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).map_or(0, |l| l.size)).collect();
+    c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).filter(|_| !c.open[ty as usize]).map_or(0, |l| l.size)).collect();
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
-    let Checker { mut p, mut reports, .. } = c;
+    let Checker { mut p, mut reports, open, .. } = c;
     reports.extend(check_rules(&p));
     // The last pass, because it writes into the tree where values are freed.
     reports.extend(check_owned(&mut p));
     if reports.is_empty() {
         debug_assert!(p.exprs.iter().all(|e| e.ty != UNKNOWN && !matches!(e.kind, TExprKind::Hole(_))), "a hole without a report");
-        debug_assert!(p.sizes.iter().enumerate().all(|(ty, size)| *size > 0 || ty == UNIT as usize), "a type without a size");
+        debug_assert!(p.sizes.iter().enumerate().all(|(ty, size)| *size > 0 || ty == UNIT as usize || open[ty]), "a type without a size");
+        debug_assert!(p.exprs.iter().all(|e| !open[e.ty as usize]), "a value of an open type");
         debug_assert!(p.funcs.iter().all(|f| f.locals.iter().all(|l| l.ty != UNKNOWN)), "an untyped local without a report");
         return Ok(p);
     }
@@ -310,6 +343,11 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether this is the first question with this key, for a report that comes only once.
+    pub(crate) fn once(&mut self, key: &str) -> bool {
+        self.unknown.insert(key.to_string())
+    }
+
     fn unknown_type(&mut self, name: &str, at: Span) {
         let fix = match foreign_type(name) {
             Some(t) => Some(format!("write `{t}`")),
@@ -322,8 +360,10 @@ impl<'a> Checker<'a> {
                 Some(format!("write `{generic}<{types}`{more}"))
             }
             None => {
-                let own = self.p.structs.iter().map(|s| s.name.as_str()).chain(self.p.enums.iter().map(|e| e.name.as_str()));
-                similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(own))
+                let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none()).map(|s| s.name.as_str());
+                let enums = self.p.enums.iter().filter(|e| e.copy_of.is_none()).map(|e| e.name.as_str());
+                let generics = self.generics.iter().map(|g| g.name.as_str()).chain(self.type_params.iter().map(|(name, _)| *name));
+                similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(structs).chain(enums).chain(generics))
             }
         };
         self.unknown(format!("type {name}"), format!("unknown type `{name}`"), at, fix);
@@ -339,6 +379,11 @@ impl<'a> Checker<'a> {
 
     fn sym(&self, name: &str) -> Option<Sym> {
         self.names.get(name).map(|(s, _)| *s)
+    }
+
+    /// `sym` where a type can stand: then it knows `Option` too.
+    fn type_sym(&self, name: &str) -> Option<Sym> {
+        if name == "Option" { Some(Sym::Generic(OPTION)) } else { self.sym(name) }
     }
 
     /// Why `name` cannot be declared again, apart from locals.
@@ -384,25 +429,25 @@ impl<'a> Checker<'a> {
     fn declare_names(&mut self) {
         let mut funcs = 0;
         for item in &self.ast.items {
-            let ty = self.p.types.len() as TyId;
-            if !matches!(item, Item::Fn(_)) {
-                // `find_owned` knows it when the fields are there.
-                self.p.owned.push(false);
-            }
             match item {
-                Item::Struct(s) => {
+                Item::Struct(s) if s.type_params.is_empty() => {
                     let id = self.p.structs.len() as u32;
-                    self.p.types.push(Ty::Struct(id));
-                    self.p.structs.push(StructDef { name: s.name.name.clone(), span: s.name.span, ty, fields: vec![] });
+                    // `find_owned` knows whether it is owned when the fields are there.
+                    let ty = self.new_type(Ty::Struct(id), false, false);
+                    self.p.structs.push(StructDef { name: s.name.name.clone(), span: s.name.span, ty, copy_of: None, fields: vec![] });
+                    self.decls.push(Decl::Type(ty));
                     self.declare(&s.name, Sym::Struct(id));
                 }
-                Item::Enum(e) | Item::Error(e) => {
+                Item::Enum(e) | Item::Error(e) if e.type_params.is_empty() => {
                     let is_error = matches!(item, Item::Error(_));
                     let id = self.p.enums.len() as u32;
-                    self.p.types.push(if is_error { Ty::Error(id) } else { Ty::Enum(id) });
-                    self.p.enums.push(EnumDef { name: e.name.name.clone(), span: e.name.span, ty, is_error, args: vec![], variants: vec![] });
+                    let ty = self.new_type(if is_error { Ty::Error(id) } else { Ty::Enum(id) }, false, false);
+                    self.p.enums.push(EnumDef { name: e.name.name.clone(), span: e.name.span, ty, is_error, copy_of: None, variants: vec![] });
+                    self.decls.push(Decl::Type(ty));
                     self.declare(&e.name, Sym::Enum(id));
                 }
+                Item::Struct(s) => self.declare_generic(&s.name, &s.type_params, true),
+                Item::Enum(e) | Item::Error(e) => self.declare_generic(&e.name, &e.type_params, false),
                 Item::Fn(f) => {
                     self.declare(&f.name, Sym::Func(funcs));
                     funcs += 1;
@@ -411,24 +456,93 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn declare_generic(&mut self, name: &'a Ident, params: &[Ident], is_struct: bool) {
+        let id = self.generics.len() as u32;
+        self.generics.push(Generic {
+            name: name.name.clone(),
+            span: name.span,
+            is_struct,
+            params: params.iter().map(|p| p.name.clone()).collect(),
+            variants: vec![],
+            is_owned: false,
+            is_refused: false,
+        });
+        self.decls.push(Decl::Generic(id));
+        self.declare(name, Sym::Generic(id));
+    }
+
+    pub(crate) fn new_type(&mut self, ty: Ty, is_owned: bool, is_open: bool) -> TyId {
+        self.p.types.push(ty);
+        self.p.owned.push(is_owned);
+        self.open.push(is_open);
+        self.p.types.len() as TyId - 1
+    }
+
     fn declare_fields(&mut self) {
-        let (mut structs, mut enums) = (0, 0);
+        let mut decls = self.decls.clone().into_iter();
         for item in &self.ast.items {
+            let decl = if matches!(item, Item::Fn(_)) { None } else { decls.next() };
+            let Some(decl) = decl else { continue };
+            let mut variants = vec![];
             match item {
                 Item::Struct(s) => {
-                    self.p.structs[structs].fields = self.fields(&s.fields);
-                    structs += 1;
+                    self.read_type_params(decl, &s.type_params, s.fields.iter());
+                    variants.push(VariantDef { name: String::new(), span: s.name.span, fields: self.fields(&s.fields) });
                 }
                 Item::Enum(e) | Item::Error(e) => {
+                    self.read_type_params(decl, &e.type_params, e.variants.iter().flat_map(|v| &v.fields));
                     self.unique(e.variants.iter().map(|v| &v.name), "variant");
                     for v in &e.variants {
                         let fields = self.fields(&v.fields);
-                        self.p.enums[enums].variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
+                        variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
-                    enums += 1;
                 }
                 Item::Fn(_) => {}
             }
+            match decl {
+                Decl::Generic(g) => self.generics[g as usize].variants = variants,
+                Decl::Type(ty) => match self.p.types[ty as usize] {
+                    Ty::Struct(i) => self.p.structs[i as usize].fields = variants.pop().map_or(vec![], |v| v.fields),
+                    Ty::Enum(i) | Ty::Error(i) => self.p.enums[i as usize].variants = variants,
+                    _ => {}
+                },
+            }
+        }
+        self.type_params.clear();
+        self.has_fields = true;
+    }
+
+    /// Makes the type parameters of a declaration known while its fields are read, and
+    /// checks that each one has a use: a type that no value fixes helps nobody.
+    fn read_type_params(&mut self, decl: Decl, params: &'a [Ident], fields: impl Iterator<Item = &'a FieldDecl> + Clone) {
+        self.type_params.clear();
+        for (place, p) in params.iter().enumerate() {
+            let message = if self.type_params.iter().any(|(name, _)| *name == p.name) {
+                Some(format!("the type parameter `{}` appears twice", p.name))
+            } else {
+                self.taken(&p.name)
+            };
+            let is_used = message.is_none() && fields.clone().any(|f| self.names_type(f.ty, &p.name));
+            if let (false, Decl::Generic(g)) = (is_used, decl) {
+                // The fix decides whether the type is owned, so its uses get no reports.
+                self.generics[g as usize].is_refused = true;
+            }
+            if let Some(message) = message {
+                self.report("C010", message, p.span, Some("choose another name".to_string()));
+            } else if !is_used {
+                let fix = format!("remove `{0}`, or use it as the type of a field", p.name);
+                self.report("C019", format!("no field uses the type parameter `{}`", p.name), p.span, Some(fix));
+            }
+            let ty = self.param_type(&p.name, place as u32);
+            self.type_params.push((&p.name, ty));
+        }
+    }
+
+    /// Whether the written type `id` is `name` or holds it.
+    fn names_type(&self, id: TypeId, name: &str) -> bool {
+        match &self.ast.types[id as usize].kind {
+            TypeKind::Named { name: n, args } => n == name || args.iter().any(|a| self.names_type(*a, name)),
+            TypeKind::Array { elem, .. } => self.names_type(*elem, name),
         }
     }
 
@@ -448,10 +562,19 @@ impl<'a> Checker<'a> {
         // type has levels; fine for some thousand types.
         loop {
             let mut changed = false;
+            for g in &mut self.generics {
+                let is_owned = !g.is_owned && g.variants.iter().flat_map(|v| &v.fields).any(|f| self.p.is_owned(f.ty));
+                g.is_owned |= is_owned;
+                changed |= is_owned;
+            }
             for ty in 0..self.p.types.len() {
                 let is_owned = match self.p.types[ty] {
                     _ if self.p.owned[ty] => continue,
                     Ty::Array { elem, .. } => self.p.is_owned(elem),
+                    // A copy has no fields yet.
+                    Ty::Struct(_) | Ty::Enum(_) if self.p.copy_of(ty as TyId).is_some() => self.p.copy_of(ty as TyId).is_some_and(|c| {
+                        self.generics[c.generic as usize].is_owned || c.args.iter().any(|a| self.p.is_owned(*a))
+                    }),
                     Ty::Struct(i) => self.p.structs[i as usize].fields.iter().any(|f| self.p.is_owned(f.ty)),
                     Ty::Enum(i) | Ty::Error(i) => self.p.enums[i as usize].variants.iter().flat_map(|v| &v.fields).any(|f| self.p.is_owned(f.ty)),
                     _ => false,
@@ -472,19 +595,21 @@ impl<'a> Checker<'a> {
         let t = &ast.types[id as usize];
         match &t.kind {
             TypeKind::Named { name: n, args } => {
+                let param = self.type_params.iter().find(|(name, _)| name == n);
                 let ty = match n.as_str() {
+                    _ if param.is_some() => param.map_or(UNKNOWN, |(_, ty)| *ty),
                     "Int" => INT,
                     "Float" => FLOAT,
                     "Bool" => BOOL,
                     "Text" => TEXT,
                     "List" => {
-                        return match self.one_type("List", args, t.span) {
-                            UNKNOWN => UNKNOWN,
-                            elem => self.list_of(elem),
+                        return match self.types_between("List", 1, args, t.span) {
+                            Some(elem) => self.list_of(elem[0]),
+                            None => UNKNOWN,
                         }
                     }
-                    "Option" => return self.option_type(args, t.span),
-                    _ => match self.sym(n) {
+                    _ => match self.type_sym(n) {
+                        Some(Sym::Generic(g)) => return self.generic_type(g, args, t.span),
                         Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
                         Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
                         Some(Sym::Func(_)) => {
@@ -518,80 +643,38 @@ impl<'a> Checker<'a> {
         self.report("C003", format!("`{name}` takes no types"), at, Some(format!("write `{right}`")));
     }
 
-    /// `Option<..>` as written, `UNKNOWN` after a mistake.
-    fn option_type(&mut self, args: &[TypeId], at: Span) -> TyId {
-        match self.one_type("Option", args, at) {
-            UNKNOWN => UNKNOWN,
-            arg => self.option_of(arg),
+    /// The `count` types between `<` and `>` after `name`. `None` after a mistake.
+    pub(crate) fn types_between(&mut self, name: &str, count: usize, args: &[TypeId], at: Span) -> Option<Vec<TyId>> {
+        if args.len() != count {
+            let (needs, word) = if count == 1 { ("one type".to_string(), "type") } else { (format!("{count} types"), "types") };
+            let example = vec!["Int"; count].join(", ");
+            self.report("C003", format!("`{name}` needs {needs}, found {}", args.len()), at, Some(format!("write `{name}<{example}>` with the right {word}")));
+            return None;
         }
-    }
-
-    pub(crate) fn option_of(&mut self, inner: TyId) -> TyId {
-        self.enum_copy(OPTION, &[inner])
-    }
-
-    /// The type between `<` and `>` after `name`, `UNKNOWN` after a mistake.
-    fn one_type(&mut self, name: &str, args: &[TypeId], at: Span) -> TyId {
-        let [arg] = args else {
-            let message = format!("`{name}` needs one type, found {}", args.len());
-            self.report("C003", message, at, Some(format!("write `{name}<Int>` with the right type")));
-            return UNKNOWN;
-        };
-        self.resolve(*arg)
+        let types: Vec<TyId> = args.iter().map(|a| self.resolve(*a)).collect();
+        (!types.contains(&UNKNOWN)).then_some(types)
     }
 
     /// The type of a list, without a check of its elements. Makes it when the program uses
     /// it for the first time.
-    fn list_of(&mut self, elem: TyId) -> TyId {
+    pub(crate) fn list_of(&mut self, elem: TyId) -> TyId {
         if let Some(ty) = self.lists.get(&elem) {
             return *ty;
         }
-        let ty = self.p.types.len() as TyId;
-        self.p.types.push(Ty::List { elem });
-        self.p.owned.push(true);
+        let ty = self.new_type(Ty::List { elem }, true, self.open[elem as usize]);
         self.lists.insert(elem, ty);
-        ty
-    }
-
-    /// The copy of the generic enum `generic` for these types, without a check of its
-    /// size. Makes it when the program uses it for the first time. While fields are
-    /// declared, whether it is owned is not final: `find_owned` corrects it.
-    fn enum_copy(&mut self, generic: u32, args: &[TyId]) -> TyId {
-        debug_assert!(generic == OPTION && args.len() == 1 && args[0] != UNKNOWN);
-        let key = (generic, args.to_vec());
-        if let Some(ty) = self.copies.get(&key) {
-            return *ty;
-        }
-        let (ty, id) = (self.p.types.len() as TyId, self.p.enums.len() as u32);
-        let nowhere = Span { start: 0, end: 0 };
-        let value = FieldDef { name: "value".to_string(), span: nowhere, ty: args[0] };
-        let variants = OPTION_VARIANTS.into_iter().zip([vec![], vec![value]]);
-        self.p.types.push(Ty::Enum(id));
-        self.p.owned.push(self.p.is_owned(args[0]));
-        self.p.enums.push(EnumDef {
-            name: format!("Option<{}>", self.p.type_name(args[0])),
-            span: nowhere,
-            ty,
-            is_error: false,
-            args: args.to_vec(),
-            variants: variants.map(|(name, fields)| VariantDef { name: name.to_string(), span: nowhere, fields }).collect(),
-        });
-        self.copies.insert(key, ty);
         ty
     }
 
     /// The `T` of the type `Option<T>`.
     pub(crate) fn inside_option(&self, ty: TyId) -> Option<TyId> {
-        match self.p.types.get(ty as usize)? {
-            Ty::Enum(e) => self.p.enums[*e as usize].args.first().copied(),
-            _ => None,
-        }
+        self.p.copy_of(ty).filter(|c| c.generic == OPTION).map(|c| c.args[0])
     }
 
     /// The array type, without a check of its total size. An element uses at
     /// least one byte, so a length over `MAX_SIZE` is always too large, and
     /// each accepted length fits a u32.
-    fn array(&mut self, elem: TyId, len: u64, at: Span) -> TyId {
+    pub(crate) fn array(&mut self, elem: TyId, len: u64, at: Span) -> TyId {
         if elem == UNKNOWN {
             return UNKNOWN;
         }
@@ -604,9 +687,7 @@ impl<'a> Checker<'a> {
         if let Some(t) = self.arrays.get(&key) {
             return *t;
         }
-        let t = self.p.types.len() as TyId;
-        self.p.types.push(Ty::Array { elem, len: len as u32 });
-        self.p.owned.push(self.p.is_owned(elem));
+        let t = self.new_type(Ty::Array { elem, len: len as u32 }, self.p.is_owned(elem), self.open[elem as usize]);
         self.arrays.insert(key, t);
         t
     }
@@ -627,31 +708,26 @@ impl<'a> Checker<'a> {
         self.report("C013", format!("this type has more than {MAX_LEVELS} levels of types inside each other"), at, Some(fix));
     }
 
-    /// `None` for a type that was already refused. Struct and enum layouts must
-    /// be in `layouts` already.
+    /// `None` for a type that was already refused. The layouts of structs, enums and errors
+    /// must be in `layouts` already.
     fn layout(&self, ty: TyId) -> Option<Layout> {
         match self.p.types.get(ty as usize)? {
-            Ty::Int | Ty::Float => Some(Layout { size: 8, align: 8, levels: 1 }),
-            Ty::Bool => Some(Layout { size: 1, align: 1, levels: 1 }),
+            Ty::Int | Ty::Float => Some(Layout::new(8, 8)),
+            Ty::Bool => Some(Layout::new(1, 1)),
             // `vet_text`: a pointer and two numbers.
-            Ty::Text => Some(Layout { size: 24, align: 8, levels: 1 }),
+            Ty::Text => Some(Layout::new(24, 8)),
             Ty::Unit => None,
+            // No type is smaller, so what is refused in a declaration is too large for all.
+            Ty::Param(_) => Some(Layout::new(1, 1)),
             Ty::Array { elem, len } => {
                 let e = self.layout(*elem)?;
-                Some(Layout { size: e.size.saturating_mul(*len as u64), align: e.align, levels: e.levels + 1 })
+                let size = e.size.saturating_mul(*len as u64).min(HUGE);
+                Some(Layout { size, align: e.align, levels: e.levels + 1, largest: e.largest.max(size) })
             }
             // As a text: a pointer and two numbers.
-            Ty::List { elem } => Some(Layout { size: 24, align: 8, levels: self.layout(*elem)?.levels + 1 }),
-            Ty::Enum(e) if !self.p.enums[*e as usize].args.is_empty() => {
-                let mut fields = Layout { size: 0, align: 4, levels: 1 };
-                for f in self.p.enums[*e as usize].variants.iter().flat_map(|v| &v.fields) {
-                    let field = self.layout(f.ty)?;
-                    // shortcut: right while a variant of a copy has at most one field.
-                    fields.size = fields.size.max(field.size);
-                    fields.align = fields.align.max(field.align);
-                    fields.levels = fields.levels.max(field.levels + 1);
-                }
-                Some(fields.after_number())
+            Ty::List { elem } => {
+                let e = self.layout(*elem)?;
+                Some(Layout { levels: e.levels + 1, largest: e.largest.max(24), ..Layout::new(24, 8) })
             }
             Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => self.layouts.get(&ty).copied().flatten(),
         }
@@ -665,69 +741,99 @@ impl<'a> Checker<'a> {
             self.too_deep(at);
             return UNKNOWN;
         }
-        if layout.size > MAX_SIZE {
-            let elem = match self.p.types[ty as usize] {
+        if layout.largest > MAX_SIZE {
+            let large = self.too_large_part(ty);
+            let elem = match self.p.types[large as usize] {
                 Ty::Array { elem, .. } => Some(elem),
                 _ => None,
             };
-            self.too_large(&self.p.type_name(ty), elem, at);
+            self.too_large(&self.p.type_name(large), elem, at);
             return UNKNOWN;
-        }
-        // The size of a list says nothing about its elements.
-        let mut inner = ty;
-        while let Some(next) = self.inside(inner) {
-            let is_list = self.p.list_elem(inner).is_some();
-            inner = next;
-            if is_list {
-                return if self.sized(inner, at) == UNKNOWN { UNKNOWN } else { ty };
-            }
         }
         ty
     }
 
-    /// The type of what an array, a list or an `Option` holds.
-    fn inside(&self, ty: TyId) -> Option<TyId> {
-        match self.p.types.get(ty as usize) {
-            Some(Ty::Array { elem, .. } | Ty::List { elem }) => Some(*elem),
-            _ => self.inside_option(ty),
+    /// `ty`, or the first type in it that is too large behind a list.
+    fn too_large_part(&self, mut ty: TyId) -> TyId {
+        let has_large = |ty: &TyId| self.layout(*ty).is_some_and(|l| l.largest > MAX_SIZE);
+        while self.layout(ty).is_some_and(|l| l.size <= MAX_SIZE) {
+            let inside = match self.p.types[ty as usize] {
+                Ty::Array { elem, .. } | Ty::List { elem } => Some(elem),
+                _ => self.fields_of(Decl::Type(ty)).into_iter().flatten().map(|f| f.ty).find(has_large),
+            };
+            let Some(inside) = inside else { break };
+            ty = inside;
+        }
+        ty
+    }
+
+    /// The fields of a struct, or those of each variant.
+    fn fields_of(&self, decl: Decl) -> Vec<&[FieldDef]> {
+        fn all(variants: &[VariantDef]) -> Vec<&[FieldDef]> {
+            variants.iter().map(|v| &v.fields[..]).collect()
+        }
+        match decl {
+            Decl::Generic(g) => all(&self.generics[g as usize].variants),
+            Decl::Type(ty) => match self.p.types[ty as usize] {
+                Ty::Struct(i) => vec![&self.p.structs[i as usize].fields],
+                Ty::Enum(i) | Ty::Error(i) => all(&self.p.enums[i as usize].variants),
+                _ => vec![],
+            },
         }
     }
 
-    /// Fields placed one after another. `None` if one of them is refused.
-    fn sequence(&mut self, fields: &[FieldDef]) -> Option<Layout> {
-        let mut all = Layout { size: 0, align: 1, levels: 1 };
-        for f in fields {
-            if self.sized(f.ty, f.span) == UNKNOWN {
-                return None;
+    /// The layout of a struct, an enum or an error whose parts have theirs. `None` if one of
+    /// them is refused.
+    fn whole(&self, decl: Decl) -> Option<Layout> {
+        let is_struct = match decl {
+            Decl::Generic(g) => self.generics[g as usize].is_struct,
+            Decl::Type(ty) => matches!(self.p.types[ty as usize], Ty::Struct(_)),
+        };
+        // An enum begins with the 4-byte number of its variant.
+        let mut all = Layout { size: 0, align: if is_struct { 1 } else { 4 }, levels: 1, largest: 0 };
+        for fields in self.fields_of(decl) {
+            // One after another.
+            let mut size = 0u64;
+            for f in fields {
+                let field = self.layout(f.ty)?;
+                size = size.next_multiple_of(field.align) + field.size;
+                all.align = all.align.max(field.align);
+                all.levels = all.levels.max(field.levels + 1);
+                all.largest = all.largest.max(field.largest);
             }
-            let field = self.layout(f.ty)?;
-            all.size = all.size.next_multiple_of(field.align) + field.size;
-            all.align = all.align.max(field.align);
-            all.levels = all.levels.max(field.levels + 1);
+            all.size = all.size.max(size);
         }
-        all.size = all.size.next_multiple_of(all.align);
+        let number = if is_struct { 0 } else { all.align };
+        all.size = (number + all.size).next_multiple_of(all.align).min(HUGE);
+        all.largest = all.largest.max(all.size);
         Some(all)
     }
 
-    fn definition_layout(&mut self, ty: TyId) -> Option<Layout> {
-        let (name, span, layout) = match self.p.types[ty as usize] {
-            Ty::Struct(i) => {
-                let s = self.p.structs[i as usize].clone();
-                (s.name, s.span, self.sequence(&s.fields)?)
+    pub(crate) fn layout_of_copy(&self, ty: TyId) -> Option<Layout> {
+        self.whole(Decl::Type(ty))
+    }
+
+    fn name_of(&self, decl: Decl) -> (String, Span) {
+        match decl {
+            Decl::Generic(g) => (self.generics[g as usize].name.clone(), self.generics[g as usize].span),
+            Decl::Type(ty) => match self.p.types[ty as usize] {
+                Ty::Struct(i) => (self.p.structs[i as usize].name.clone(), self.p.structs[i as usize].span),
+                Ty::Enum(i) | Ty::Error(i) => (self.p.enums[i as usize].name.clone(), self.p.enums[i as usize].span),
+                _ => unreachable!("a declared type is a struct, an enum or an error"),
+            },
+        }
+    }
+
+    fn definition_layout(&mut self, decl: Decl) -> Option<Layout> {
+        let fields: Vec<(TyId, Span)> = self.fields_of(decl).into_iter().flatten().map(|f| (f.ty, f.span)).collect();
+        for (ty, span) in fields {
+            self.fill(ty, span);
+            if self.sized(ty, span) == UNKNOWN || self.layout(ty).is_none() {
+                return None;
             }
-            Ty::Enum(i) | Ty::Error(i) => {
-                let e = self.p.enums[i as usize].clone();
-                let mut all = Layout { size: 0, align: 4, levels: 1 };
-                for v in &e.variants {
-                    let variant = self.sequence(&v.fields)?;
-                    all.size = all.size.max(variant.size);
-                    all.align = all.align.max(variant.align);
-                    all.levels = all.levels.max(variant.levels);
-                }
-                (e.name, e.span, all.after_number())
-            }
-            _ => return None,
-        };
+        }
+        let layout = self.whole(decl)?;
+        let (name, span) = self.name_of(decl);
         if layout.levels > MAX_LEVELS {
             self.too_deep(span);
             return None;
@@ -739,57 +845,60 @@ impl<'a> Checker<'a> {
         Some(layout)
     }
 
-    /// The declared structs, enums and errors that `ty` holds directly, in arrays, in lists or
-    /// in an `Option`, each with the field of `ty` where it is.
-    fn parts(&self, ty: TyId) -> Vec<(TyId, Span)> {
-        let fields: Vec<&FieldDef> = match self.p.types[ty as usize] {
-            Ty::Struct(i) => self.p.structs[i as usize].fields.iter().collect(),
-            Ty::Enum(i) | Ty::Error(i) => self.p.enums[i as usize].variants.iter().flat_map(|v| &v.fields).collect(),
-            _ => vec![],
-        };
+    /// The declarations that the fields of `decl` name, each with the field where it is.
+    fn parts(&self, decl: Decl) -> Vec<(Decl, Span)> {
         let mut out = vec![];
-        for f in fields {
-            let mut t = f.ty;
-            while let Some(inner) = self.inside(t) {
-                t = inner;
-            }
-            if matches!(self.p.types.get(t as usize), Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_))) {
-                out.push((t, f.span));
-            }
+        for f in self.fields_of(decl).into_iter().flatten() {
+            self.parts_of_type(f.ty, f.span, &mut out);
         }
         out
+    }
+
+    fn parts_of_type(&self, ty: TyId, at: Span, out: &mut Vec<(Decl, Span)>) {
+        match self.p.types.get(ty as usize) {
+            Some(Ty::Array { elem, .. } | Ty::List { elem }) => self.parts_of_type(*elem, at, out),
+            Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_)) => match self.p.copy_of(ty) {
+                Some(copy) => {
+                    out.push((Decl::Generic(copy.generic), at));
+                    for arg in &copy.args {
+                        self.parts_of_type(*arg, at, out);
+                    }
+                }
+                None => out.push((Decl::Type(ty), at)),
+            },
+            _ => {}
+        }
     }
 
     /// C013 for each declared type. Visits the parts of a type before the type,
     /// so every layout is ready when it is needed.
     fn check_layouts(&mut self) {
         struct Visit {
-            ty: TyId,
-            parts: Vec<(TyId, Span)>,
+            decl: Decl,
+            parts: Vec<(Decl, Span)>,
             next: usize,
         }
-        let all: Vec<TyId> = (0..self.p.types.len() as TyId)
-            .filter(|t| matches!(self.p.types[*t as usize], Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_)) && self.inside_option(*t).is_none())
-            .collect();
-        let mut open: HashSet<TyId> = HashSet::new();
-        let mut recursive: HashSet<TyId> = HashSet::new();
-        for root in all {
-            if self.layouts.contains_key(&root) {
+        // `Option` holds only its value, and nobody declares it.
+        let mut done: HashSet<Decl> = HashSet::from([Decl::Generic(OPTION)]);
+        let mut open: HashSet<Decl> = HashSet::new();
+        let mut recursive: HashSet<Decl> = HashSet::new();
+        for root in self.decls.clone() {
+            if done.contains(&root) {
                 continue;
             }
             open.insert(root);
-            let mut stack = vec![Visit { ty: root, parts: self.parts(root), next: 0 }];
+            let mut stack = vec![Visit { decl: root, parts: self.parts(root), next: 0 }];
             while let Some(top) = stack.last_mut() {
-                let ty = top.ty;
+                let decl = top.decl;
                 if let Some((part, span)) = top.parts.get(top.next).copied() {
                     top.next += 1;
                     if open.contains(&part) {
                         // One report for each type, also when two fields are wrong.
-                        if !recursive.contains(&ty) {
-                            let from = stack.iter().position(|v| v.ty == part).unwrap_or(0);
-                            let mut path: Vec<String> = stack[from..].iter().map(|v| self.p.type_name(v.ty)).collect();
+                        if !recursive.contains(&decl) {
+                            let from = stack.iter().position(|v| v.decl == part).unwrap_or(0);
+                            let mut path: Vec<String> = stack[from..].iter().map(|v| self.name_of(v.decl).0).collect();
                             path.push(path[0].clone());
-                            recursive.extend(stack[from..].iter().map(|v| v.ty));
+                            recursive.extend(stack[from..].iter().map(|v| v.decl));
                             self.report(
                                 "C013",
                                 format!("`{}` contains itself: {}", path[0], path.join(" -> ")),
@@ -797,18 +906,26 @@ impl<'a> Checker<'a> {
                                 Some("keep the values in a list and store an `Int` index here".to_string()),
                             );
                         }
-                    } else if !self.layouts.contains_key(&part) {
+                    } else if !done.contains(&part) {
                         open.insert(part);
                         let parts = self.parts(part);
-                        stack.push(Visit { ty: part, parts, next: 0 });
+                        stack.push(Visit { decl: part, parts, next: 0 });
                     }
                     continue;
                 }
                 stack.pop();
-                open.remove(&ty);
-                let layout = if recursive.contains(&ty) { None } else { self.definition_layout(ty) };
-                self.layouts.insert(ty, layout);
+                open.remove(&decl);
+                done.insert(decl);
+                let layout = if recursive.contains(&decl) { None } else { self.definition_layout(decl) };
+                match decl {
+                    Decl::Type(ty) => drop(self.layouts.insert(ty, layout)),
+                    Decl::Generic(g) => self.generics[g as usize].is_refused |= layout.is_none(),
+                }
             }
+        }
+        // The copies in a refused declaration.
+        for ty in 0..self.p.types.len() as TyId {
+            self.fill(ty, Span { start: 0, end: 0 });
         }
     }
 
@@ -1127,16 +1244,10 @@ impl<'a> Checker<'a> {
             return Example { expr, fails: None, span };
         };
         let mut fails = None;
-        if path.ty.name == "Option" {
-            self.report("C003", "`Option` is an enum, not an error".to_string(), path.span, None);
-        } else if let Some((e, v)) = self.variant(path) {
-            let def = &self.p.enums[e as usize];
-            if def.is_error {
-                fails = Some((def.ty, v));
-            } else {
-                let message = format!("`{}` is an enum, not an error", def.name);
-                self.report("C003", message, path.span, None);
-            }
+        match self.variant(path) {
+            Some((Sym::Enum(e), v)) if self.p.enums[e as usize].is_error => fails = Some((self.p.enums[e as usize].ty, v)),
+            Some(_) => self.report("C003", format!("`{}` is an enum, not an error", path.ty.name), path.span, None),
+            None => {}
         }
         Example { expr, fails, span }
     }
@@ -1295,7 +1406,8 @@ impl<'a> Checker<'a> {
                 let (v, ty) = self.value(*e, None);
                 if ty != UNKNOWN && !matches!(self.p.types[ty as usize], Ty::Error(_)) {
                     let name = self.p.type_name(ty);
-                    let is_own_enum = matches!(self.p.types[ty as usize], Ty::Enum(_)) && self.inside_option(ty).is_none();
+                    // An error has no type parameters.
+                    let is_own_enum = matches!(self.p.types[ty as usize], Ty::Enum(_)) && self.p.copy_of(ty).is_none();
                     let fix = is_own_enum.then(|| format!("declare `{name}` with `error` and not with `enum`"));
                     self.report("C003", format!("`fail` needs an error, found `{name}`"), self.span(*e), fix);
                 }
@@ -1588,32 +1700,19 @@ impl<'a> Checker<'a> {
         if self.p.makes_value(scrutinee) { Hold::Own } else { Hold::Look }
     }
 
-    /// `Option.None` as enum number and variant number, for the type `ty` that its
-    /// position has. `None` also for a type that is unknown or no `Option`, without a report.
-    fn option_variant(&mut self, path: &VariantPath, ty: TyId) -> Option<(u32, u32)> {
-        let Some(v) = OPTION_VARIANTS.iter().position(|v| *v == path.variant.name) else {
-            let names = OPTION_VARIANTS.map(String::from);
-            self.unknown_variant("Option", &names, &path.variant);
-            return None;
-        };
-        self.inside_option(ty)?;
-        match self.p.types[ty as usize] {
-            Ty::Enum(e) => Some((e, v as u32)),
-            _ => None,
-        }
-    }
-
     fn unknown_variant(&mut self, owner: &str, names: &[String], variant: &Ident) {
         let fix = similar(&variant.name, names.iter().map(String::as_str))
             .or_else(|| (!names.is_empty()).then(|| format!("the variants are {}", list(names.iter().cloned()))));
         self.unknown(format!("member {owner}.{}", variant.name), format!("`{owner}` has no variant `{}`", variant.name), variant.span, fix);
     }
 
-    /// `MathError.Empty` as enum number and variant number. Not for `Option`, whose number
-    /// depends on the position.
-    fn variant(&mut self, path: &VariantPath) -> Option<(u32, u32)> {
-        let e = match self.sym(&path.ty.name) {
-            Some(Sym::Enum(e)) => e,
+    /// `MathError.Empty` as its declaration, a `Sym::Enum` or a `Sym::Generic`, and the
+    /// number of the variant. Of an enum with type parameters, only the position or the
+    /// fields tell which copy it is.
+    fn variant(&mut self, path: &VariantPath) -> Option<(Sym, u32)> {
+        let (sym, variants) = match self.type_sym(&path.ty.name) {
+            Some(Sym::Enum(e)) => (Sym::Enum(e), &self.p.enums[e as usize].variants),
+            Some(Sym::Generic(g)) if !self.generics[g as usize].is_struct => (Sym::Generic(g), &self.generics[g as usize].variants),
             None if !TYPE_NAMES.contains(&path.ty.name.as_str()) && !FUNC_NAMES.contains(&path.ty.name.as_str()) && !self.is_local(&path.ty.name) => {
                 self.unknown_type(&path.ty.name, path.ty.span);
                 return None;
@@ -1623,11 +1722,10 @@ impl<'a> Checker<'a> {
                 return None;
             }
         };
-        let def = &self.p.enums[e as usize];
-        if let Some(v) = def.variants.iter().position(|v| v.name == path.variant.name) {
-            return Some((e, v as u32));
+        if let Some(v) = variants.iter().position(|v| v.name == path.variant.name) {
+            return Some((sym, v as u32));
         }
-        let names: Vec<String> = def.variants.iter().map(|v| v.name.clone()).collect();
+        let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
         self.unknown_variant(&path.ty.name, &names, &path.variant);
         None
     }
@@ -1689,25 +1787,29 @@ impl<'a> Checker<'a> {
                 (TPatternKind::Text(t.clone()), seen.texts.insert(t.clone()), text_lit(t))
             }
             PatternKind::Variant { path, fields } => {
-                let is_option = path.ty.name == "Option";
-                // The types are those of the matched value: a pattern has none.
-                let found = if is_option { self.option_variant(path, subject.unwrap_or(UNKNOWN)) } else { self.variant(path) };
-                let binds = self.binds(found, fields, hold);
-                let Some((id, variant)) = found else {
-                    if is_option && known && OPTION_VARIANTS.contains(&path.variant.name.as_str()) {
-                        let message = expected(self, "a variant of `Option`");
-                        self.report("C003", message, at, None);
+                let found = self.variant(path);
+                // The enum in `Program::enums`, and whether the matched value has this type.
+                let (id, fits) = match found {
+                    Some((Sym::Enum(e), _)) => {
+                        let def = &self.p.enums[e as usize];
+                        (Some(e), subject.map_or(def.is_error, |t| t == def.ty))
                     }
-                    return TPattern { kind: TPatternKind::Wildcard, span: at };
+                    // The types are those of the matched value: a pattern has none.
+                    Some((Sym::Generic(g), _)) => match subject.and_then(|t| Some((self.p.copy_of(t)?, self.p.types[t as usize]))) {
+                        Some((copy, Ty::Enum(e))) if copy.generic == g => (Some(e), true),
+                        _ => (None, false),
+                    },
+                    _ => (None, false),
                 };
-                let def = &self.p.enums[id as usize];
-                let (fits, name) = (subject.map_or(def.is_error, |t| t == def.ty), def.plain_name().to_string());
-                if known && !fits {
-                    let message = expected(self, &format!("a variant of `{name}`"));
+                let variant = found.map_or(0, |(_, v)| v);
+                let binds = self.binds(id.map(|e| (e, variant)), fields, hold);
+                if known && found.is_some() && !fits {
+                    let message = expected(self, &format!("a variant of `{}`", path.ty.name));
                     self.report("C003", message, at, None);
                     return TPattern { kind: TPatternKind::Wildcard, span: at };
                 }
-                let shown = format!("{name}.{}", path.variant.name);
+                let Some(id) = id else { return TPattern { kind: TPatternKind::Wildcard, span: at } };
+                let shown = format!("{}.{}", path.ty.name, path.variant.name);
                 (TPatternKind::Variant { id, variant, binds }, seen.variants.insert((id, variant)), shown)
             }
         };
@@ -2156,7 +2258,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The fix for `null` in a position that wants `want`.
-    fn none_for(&self, want: Option<TyId>) -> Option<String> {
+    pub(crate) fn none_for(&self, want: Option<TyId>) -> Option<String> {
         match want {
             None => Some(NONE_WITH_TYPE.to_string()),
             Some(UNIT) => None,
@@ -2292,21 +2394,18 @@ impl<'a> Checker<'a> {
                     ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
                 }
             }
-            ExprKind::StructLit { path, args, fields } => {
-                self.variant_types(path, args, at);
-                self.struct_lit(path, args, fields, at, want)
-            }
+            ExprKind::StructLit { path, args, fields } => self.struct_lit(path, args, fields, at, want),
             ExprKind::Unary { op, operand } => self.unary(*op, *operand, at),
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, *lhs, *rhs, at),
             ExprKind::Field { base, name } => {
                 if let ExprKind::TypedName { name: ty, args } = &ast.exprs[*base as usize].kind {
-                    self.variant_types(&[ty.clone(), name.clone()], args, at);
                     return self.variant_value(&VariantPath { ty: ty.clone(), variant: name.clone(), span: at }, args, None, want);
                 }
                 if let ExprKind::Name(n) = &ast.exprs[*base as usize].kind {
                     let ty = Ident { name: n.clone(), span: self.span(*base) };
                     // An unknown name with a capital is meant as a type.
-                    let is_type = n == "Option" || matches!(self.sym(n), Some(Sym::Enum(_))) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
+                    let is_enum = |s| matches!(s, Sym::Enum(_) | Sym::Generic(_)) && !self.is_struct(s);
+                    let is_type = self.type_sym(n).is_some_and(is_enum) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
                     if !self.is_local(n) && is_type {
                         return self.variant_value(&VariantPath { ty, variant: name.clone(), span: at }, &[], None, want);
                     }
@@ -2392,7 +2491,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The type of an expression that `value` has checked.
-    fn value_ty(&self, e: typed::ExprId) -> TyId {
+    pub(crate) fn value_ty(&self, e: typed::ExprId) -> TyId {
         Some(self.ty(e)).filter(|ty| *ty != UNIT).unwrap_or(UNKNOWN)
     }
 
@@ -2512,14 +2611,7 @@ impl<'a> Checker<'a> {
         } else {
             match self.sym(n) {
                 Some(Sym::Func(_)) => self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`"))),
-                Some(Sym::Struct(i)) => {
-                    let fix = format!("write `{n} {}`", braces(&self.p.structs[i as usize].fields));
-                    self.report("C003", format!("`{n}` is a type, not a value"), at, Some(fix));
-                }
-                Some(Sym::Enum(i)) => {
-                    let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{n}.{}`", v.name));
-                    self.report("C003", format!("`{n}` is a type, not a value"), at, fix);
-                }
+                Some(sym) => self.report("C003", format!("`{n}` is a type, not a value"), at, self.form_of(n, sym)),
                 // Each position can need another fix.
                 None if NULLS.contains(&n) => {
                     let fix = self.none_for(want);
@@ -2535,6 +2627,25 @@ impl<'a> Checker<'a> {
             }
         }
         self.hole(UNKNOWN, at, vec![])
+    }
+
+    fn is_struct(&self, sym: Sym) -> bool {
+        match sym {
+            Sym::Struct(_) => true,
+            Sym::Generic(g) => self.generics[g as usize].is_struct,
+            Sym::Func(_) | Sym::Enum(_) => false,
+        }
+    }
+
+    /// How to write a value of the declared type `name`.
+    fn form_of(&self, name: &str, sym: Sym) -> Option<String> {
+        let first = match sym {
+            Sym::Struct(i) => return Some(format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields))),
+            Sym::Generic(g) => self.generics[g as usize].variants.first()?,
+            Sym::Enum(i) => self.p.enums[i as usize].variants.first()?,
+            Sym::Func(_) => return None,
+        };
+        Some(if self.is_struct(sym) { format!("write `{name} {}`", braces(&first.fields)) } else { format!("name a variant, for example `{name}.{}`", first.name) })
     }
 
     /// Number and type of the field `name` of the value `base`.
@@ -2582,16 +2693,20 @@ impl<'a> Checker<'a> {
             let span = Span { start: ty.span.start, end: variant.span.end };
             return self.variant_value(&VariantPath { ty: ty.clone(), variant: variant.clone(), span }, types, Some((inits, at)), want);
         }
-        if let Some(Sym::Struct(i)) = self.sym(&name.name) {
-            let def = self.p.structs[i as usize].clone();
-            return match self.field_values(&def.name, &def.fields, inits, at) {
-                Ok(fields) => self.add(TExprKind::Struct { id: i, fields }, def.ty, at),
-                Err(inside) => self.hole(def.ty, at, inside),
-            };
+        let sym = self.type_sym(&name.name);
+        match sym {
+            Some(Sym::Generic(g)) if self.generics[g as usize].is_struct => return self.generic_value(g, 0, &name.name, name.span, types, inits, at, want),
+            Some(Sym::Struct(i)) => {
+                self.needless_types(name, types, name.span);
+                return self.literal(self.p.structs[i as usize].ty, 0, &name.name, inits, at);
+            }
+            _ => {}
         }
-        if let Some(Sym::Enum(i)) = self.sym(&name.name) {
-            let fix = self.p.enums[i as usize].variants.first().map(|v| format!("name a variant, for example `{}.{}`", name.name, v.name));
-            self.report("C003", format!("`{}` is not a struct", name.name), name.span, fix);
+        for t in types {
+            self.resolve(*t);
+        }
+        if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_))) = sym.filter(|_| name.name != "Option") {
+            self.report("C003", format!("`{}` is not a struct", name.name), name.span, self.form_of(&name.name, sym));
         } else if self.taken(&name.name).is_some() || self.is_local(&name.name) {
             let fix = (name.name == "Option").then(|| OPTION_FORMS.to_string());
             self.report("C003", format!("`{}` is not a struct", name.name), name.span, fix);
@@ -2602,112 +2717,92 @@ impl<'a> Checker<'a> {
         self.hole(UNKNOWN, at, inside)
     }
 
-    /// Checks the types between `<` and `>` of `Color<Int>.Red`. An enum of the
-    /// program has none; any other name gets its report from `variant`, and `option_value`
-    /// reads those of an `Option`.
-    fn variant_types(&mut self, path: &[Ident], args: &[TypeId], at: Span) {
-        if path[0].name == "Option" {
-            return;
+    /// C003 for the types between `<` and `>` of a type that has no parameters.
+    fn needless_types(&mut self, name: &Ident, types: &[TypeId], at: Span) {
+        for t in types {
+            self.resolve(*t);
         }
-        for a in args {
-            self.resolve(*a);
+        if let (Some(first), Some(last)) = (types.first(), types.last()) {
+            let written = Span { start: self.ast.types[*first as usize].span.start, end: self.ast.types[*last as usize].span.end };
+            let fix = format!("remove `<{}>`", self.source_of(written));
+            self.report("C003", format!("`{}` takes no types", name.name), at, Some(fix));
         }
-        if let ([ty, variant], false, Some(Sym::Enum(_))) = (path, args.is_empty(), self.sym(&path[0].name)) {
-            self.no_types(&ty.name, at, &format!("{}.{}", ty.name, variant.name));
-        }
-    }
-
-    /// `Option.None` or `Option.Some { value: x }`, with or without types. Gives the number
-    /// of the enum, or the whole expression when that is done or impossible.
-    fn option_value(&mut self, path: &VariantPath, types: &[TypeId], lit: Option<(&[FieldInit], Span)>, want: Option<TyId>) -> Result<(u32, u32), typed::ExprId> {
-        let (inits, at) = lit.unwrap_or((&[], path.span));
-        let want = if types.is_empty() {
-            want
-        } else {
-            let ty = self.option_type(types, path.span);
-            Some(self.sized(ty, path.span))
-        };
-        if let Some(found) = self.option_variant(path, want.unwrap_or(UNKNOWN)) {
-            return Ok(found);
-        }
-        let is_some = path.variant.name == "Some";
-        if let ([init], true) = (inits, is_some) {
-            if init.name.name == "value" {
-                // The value gives the type. A wrong `want` gets its report from the caller.
-                let (value, inner) = self.value(init.value, want.filter(|t| *t == UNKNOWN));
-                let ty = if inner == UNKNOWN { UNKNOWN } else { self.enum_copy(OPTION, &[inner]) };
-                let ty = self.sized(ty, at);
-                return Err(match self.p.types.get(ty as usize) {
-                    Some(Ty::Enum(id)) => self.add(TExprKind::Variant { id: *id, variant: 1, fields: vec![FieldValue { field: 0, value }] }, ty, at),
-                    _ => self.hole(UNKNOWN, at, vec![value]),
-                });
-            }
-        }
-        if is_some {
-            let value = FieldDef { name: "value".to_string(), span: at, ty: UNKNOWN };
-            let inside = match self.field_values("Option.Some", &[value], inits, at) {
-                Ok(fields) => fields.iter().map(|f| f.value).collect(),
-                Err(inside) => inside,
-            };
-            return Err(self.hole(UNKNOWN, at, inside));
-        }
-        let inside = self.values_of_mistake(inits.iter().map(|f| f.value));
-        if path.variant.name == "None" {
-            match want {
-                None => self.report("C019", "the type of `Option.None` is not known here".to_string(), path.span, Some(NONE_WITH_TYPE.to_string())),
-                Some(UNKNOWN) => {}
-                Some(UNIT) => self.report("C003", "expected a call without a result, found `Option.None`".to_string(), path.span, None),
-                Some(ty) => {
-                    let message = format!("expected `{}`, found `Option.None`", self.p.type_name(ty));
-                    self.report("C003", message, path.span, self.none_for(want));
-                }
-            }
-        }
-        Err(self.hole(UNKNOWN, at, inside))
     }
 
     /// `E.V`, or `E.V { .. }` when `lit` holds the fields and the whole span. `types` are
     /// those of `Option<Int>.None`, and `want` as in `expr`.
     fn variant_value(&mut self, path: &VariantPath, types: &[TypeId], lit: Option<(&[FieldInit], Span)>, want: Option<TyId>) -> typed::ExprId {
         let (inits, at) = lit.unwrap_or((&[], path.span));
-        let found = if path.ty.name == "Option" {
-            match self.option_value(path, types, lit, want) {
-                Ok(found) => Some(found),
-                Err(done) => return done,
+        let name = format!("{}.{}", path.ty.name, path.variant.name);
+        let found = self.variant(path);
+        if let Some((Sym::Generic(g), variant)) = found {
+            if lit.is_some() && inits.is_empty() && self.generics[g as usize].variants[variant as usize].fields.is_empty() {
+                self.needless_braces(&name, at);
             }
-        } else {
-            self.variant(path)
+            return self.generic_value(g, variant, &name, path.span, types, inits, at, want);
+        }
+        // The type is certain also when only the variant is wrong.
+        let ty = match self.sym(&path.ty.name) {
+            Some(Sym::Enum(e)) => self.p.enums[e as usize].ty,
+            _ => UNKNOWN,
         };
-        let Some((id, variant)) = found else {
+        for t in types {
+            self.resolve(*t);
+        }
+        if ty != UNKNOWN && !types.is_empty() {
+            self.no_types(&path.ty.name, at, &name);
+        }
+        let Some((_, variant)) = found else {
             let inside = self.values_of_mistake(inits.iter().map(|f| f.value));
-            // The type is certain when only the variant is wrong.
-            let ty = match self.sym(&path.ty.name) {
-                Some(Sym::Enum(e)) => self.p.enums[e as usize].ty,
-                _ => UNKNOWN,
-            };
             return self.hole(ty, at, inside);
         };
-        let ty = self.p.enums[id as usize].ty;
-        let fields = self.p.enums[id as usize].variants[variant as usize].fields.clone();
-        let name = format!("{}.{}", path.ty.name, path.variant.name);
-        if lit.is_some() && inits.is_empty() && fields.is_empty() {
-            self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(format!("write `{name}`")));
+        if lit.is_some() && inits.is_empty() && self.fields_of(Decl::Type(ty))[variant as usize].is_empty() {
+            self.needless_braces(&name, at);
         }
-        match self.field_values(&name, &fields, inits, at) {
-            Ok(fields) => self.add(TExprKind::Variant { id, variant, fields }, ty, at),
+        self.literal(ty, variant, &name, inits, at)
+    }
+
+    fn needless_braces(&mut self, name: &str, at: Span) {
+        self.report("C001", format!("`{name}` has no fields, so it has no braces"), at, Some(format!("write `{name}`")));
+    }
+
+    /// A value of the struct or enum `ty`, whose fields must be those of the variant.
+    pub(crate) fn literal(&mut self, ty: TyId, variant: u32, name: &str, inits: &[FieldInit], at: Span) -> typed::ExprId {
+        let fields = self.fields_of(Decl::Type(ty))[variant as usize].to_vec();
+        match self.field_values(name, &fields, inits, at, None) {
+            Ok(fields) => self.made(ty, variant, fields, at),
             Err(inside) => self.hole(ty, at, inside),
         }
     }
 
+    /// The node for a value of the struct or enum `ty`.
+    pub(crate) fn made(&mut self, ty: TyId, variant: u32, fields: Vec<FieldValue>, at: Span) -> typed::ExprId {
+        let kind = match self.p.types[ty as usize] {
+            Ty::Struct(id) => TExprKind::Struct { id, fields },
+            Ty::Enum(id) | Ty::Error(id) => TExprKind::Variant { id, variant, fields },
+            _ => unreachable!("only structs, enums and errors have fields"),
+        };
+        self.add(kind, ty, at)
+    }
+
     /// The fields of a literal. `Err` holds all the values, when the fields are
-    /// not exactly those of the type.
-    fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span) -> Result<Vec<FieldValue>, Vec<typed::ExprId>> {
+    /// not exactly those of the type. With `infer`, the types in `defs` can have parameters:
+    /// it holds what is known about them, and the type that the position of the literal
+    /// wants.
+    pub(crate) fn field_values(&mut self, owner: &str, defs: &[FieldDef], inits: &[FieldInit], at: Span, mut infer: Option<(&mut Vec<Option<TyId>>, Option<TyId>)>) -> Result<Vec<FieldValue>, Vec<typed::ExprId>> {
         let mut out: Vec<FieldValue> = vec![];
         let mut all = vec![];
         let mut wrong_name = false;
         for init in inits {
             let field = defs.iter().position(|f| f.name == init.name.name);
-            let (value, ty) = self.value(init.value, Some(field.map_or(UNKNOWN, |i| defs[i].ty)));
+            let def = field.map_or(UNKNOWN, |i| defs[i].ty);
+            // `None` if a parameter in it is not known yet.
+            let known = match &infer {
+                Some((known, _)) => self.substitute(def, known, init.span),
+                None => Some(def),
+            };
+            let hidden = infer.as_ref().and_then(|(_, want)| want.filter(|t| *t == UNKNOWN));
+            let (value, ty) = self.value(init.value, known.or(hidden));
             all.push(value);
             let Some(i) = field else {
                 wrong_name = true;
@@ -2718,7 +2813,10 @@ impl<'a> Checker<'a> {
                 self.report("C010", format!("the field `{}` appears twice", init.name.name), init.name.span, None);
                 continue;
             }
-            self.expect_kept(init.value, value, ty, defs[i].ty);
+            match (known, &mut infer) {
+                (None, Some((known, _))) => self.infer_from(init.value, value, def, known),
+                (known, _) => self.expect_kept(init.value, value, ty, known.unwrap_or(UNKNOWN)),
+            }
             out.push(FieldValue { field: i as u32, value });
         }
         let missing: Vec<FieldDef> = defs.iter().enumerate().filter(|(i, _)| !out.iter().any(|f| f.field == *i as u32)).map(|(_, f)| f.clone()).collect();
@@ -2850,9 +2948,8 @@ impl<'a> Checker<'a> {
         let values: Vec<(typed::ExprId, TyId)> = args.iter().zip(wants).map(|(a, want)| self.value(*a, Some(want))).collect();
         let Some(Sym::Func(f)) = self.sym(name) else {
             match self.sym(name) {
-                Some(Sym::Struct(i)) => {
-                    let fix = format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields));
-                    self.report("C003", format!("`{name}` is a struct, not a function"), callee.span, Some(fix));
+                Some(sym) if self.is_struct(sym) => {
+                    self.report("C003", format!("`{name}` is a struct, not a function"), callee.span, self.form_of(name, sym));
                 }
                 Some(_) => self.report("C003", format!("`{name}` is a type, not a function"), callee.span, None),
                 None if self.is_local(name) || TYPE_NAMES.contains(&name.as_str()) => {

@@ -290,12 +290,12 @@ impl<'a> Fmt<'a> {
             match item {
                 Item::Struct(s) => {
                     let members = s.fields.iter().map(|f| (self.field_text(f), f.span)).collect();
-                    self.braced(format!("struct {}", s.name.name), s.name.span.end, s.span, members);
+                    self.braced("struct ", &s.name, &s.type_params, s.span, members);
                 }
                 Item::Enum(d) | Item::Error(d) => {
-                    let kw = if matches!(item, Item::Error(_)) { "error" } else { "enum" };
+                    let word = if matches!(item, Item::Error(_)) { "error " } else { "enum " };
                     let members = d.variants.iter().map(|v| (self.variant_text(v), v.span)).collect();
-                    self.braced(format!("{kw} {}", d.name.name), d.name.span.end, d.span, members);
+                    self.braced(word, &d.name, &d.type_params, d.span, members);
                 }
                 Item::Fn(f) => self.func(f),
             }
@@ -372,11 +372,20 @@ impl<'a> Fmt<'a> {
 
     /// A struct, enum or error: header, one member per line, `}`. The parser
     /// refuses a declaration without members.
-    fn braced(&mut self, header: String, name_end: u32, span: Span, members: Vec<(String, Span)>) {
-        self.lead(0, span.start, &[(span.start, name_end)], &[]);
-        self.open(format!("{header} {{"), span.start);
+    fn braced(&mut self, word: &str, name: &Ident, params: &[Ident], span: Span, members: Vec<(String, Span)>) {
+        let mut header = String::from(word);
+        header.push_str(&name.name);
+        let mut header_end = name.span.end;
+        for (i, param) in params.iter().enumerate() {
+            header.push_str(if i == 0 { "<" } else { ", " });
+            header.push_str(&param.name);
+            header_end = param.span.end;
+        }
+        header.push_str(if params.is_empty() { " {" } else { "> {" });
+        self.lead(0, span.start, &[(span.start, header_end)], &[]);
+        self.open(header, span.start);
         let close = span.end - 1;
-        self.trailing(name_end, members.first().map_or(close, |m| m.1.start));
+        self.trailing(header_end,members.first().map_or(close, |m| m.1.start));
         for (i, (text, m)) in members.iter().enumerate() {
             self.lead(2, m.start, &[(m.start, m.end)], &[]);
             self.put(format!("{}{text},", pad(2)), m.start, m.end);

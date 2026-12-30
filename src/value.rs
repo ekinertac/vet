@@ -273,7 +273,7 @@ fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut Strin
         }
         (Value::Struct(fields), Ty::Struct(id)) => {
             let def = &p.structs[id as usize];
-            out.push_str(&def.name);
+            out.push_str(def.plain_name());
             return write_fields(p, &def.fields, fields, left, out);
         }
         (Value::Enum { variant, fields }, Ty::Enum(id) | Ty::Error(id)) => {

@@ -90,7 +90,8 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
     let types = e.types();
     let mut prototypes = String::new();
     for ty in 0..p.types.len() as TyId {
-        if !e.is_simple(ty) {
+        // A type with a parameter has the size 0, and no value has it.
+        if !e.is_simple(ty) && p.sizes[ty as usize] > 0 {
             let _ = writeln!(prototypes, "{};\n{};", e.equality_signature(ty), e.show_signature(ty));
             e.equality(ty);
             e.show_function(ty);
@@ -271,10 +272,11 @@ impl<'a> Emitter<'a> {
             Ty::Unit => "void".to_string(),
             Ty::Array { .. } => format!("T{ty}"),
             Ty::List { .. } => format!("L{ty}"),
-            Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].name),
             // No C name can have the `<` of `Option<Int>`, and the number already tells the
             // copies apart.
+            Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].plain_name()),
             Ty::Enum(e) | Ty::Error(e) => format!("T{ty}_{}", self.p.enums[e as usize].plain_name()),
+            Ty::Param(_) => unreachable!("no value has the type of a parameter"),
         }
     }
 
@@ -310,7 +312,9 @@ impl<'a> Emitter<'a> {
         let mut out = String::new();
         let mut done = vec![false; self.p.types.len()];
         for ty in 0..self.p.types.len() as TyId {
-            self.define(ty, &mut done, &mut out);
+            if self.p.sizes[ty as usize] > 0 {
+                self.define(ty, &mut done, &mut out);
+            }
         }
         for (i, f) in self.p.funcs.iter().enumerate().filter(|(_, f)| !f.errors.is_empty()) {
             let _ = writeln!(out, "typedef struct {{\n  uint32_t tag;\n  union {{");
@@ -489,7 +493,7 @@ impl<'a> Emitter<'a> {
             }
             Ty::Struct(s) => {
                 let def = &p.structs[s as usize];
-                fields(self, &def.name, &def.fields, "");
+                fields(self, def.plain_name(), &def.fields, "");
             }
             Ty::Enum(e) | Ty::Error(e) => {
                 let def = &p.enums[e as usize];

@@ -2264,9 +2264,10 @@ struct Forms {
     options: bool,
     lists: bool,
     loops: bool,
+    generics: bool,
 }
 
-const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true };
+const FORMS: Forms = Forms { texts: true, fields: true, edit: true, parts: true, options: true, lists: true, loops: true, generics: true };
 
 /// Writes one form. The number says how many levels can still go inside it. `None`
 /// means that the form does not fit here. Then nothing has changed.
@@ -2284,7 +2285,7 @@ struct Group {
 }
 
 /// Each list needs a form of level 0 that always fits, for each type.
-const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS, LOOPS];
+const GROUPS: &[Group] = &[TEXTS, FIELDS, EDIT, CUTS, OPTIONS, LISTS, LOOPS, GENERICS];
 
 const TEXTS: Group = Group {
     is_on: |f| f.texts,
@@ -2345,9 +2346,18 @@ const COUNT: TyId = 15;
 const WORDS: TyId = 16;
 /// `List<Pack>`, whose elements have a text, a plain part and an enum.
 const PACKS: TyId = 17;
-const NAMES: TyId = 18;
+// Then the types with type parameters, as they are declared.
+const NAMES: TyId = 25;
 /// `List<Big>`, whose elements are plain and have 40 bytes.
-const BIGS: TyId = 19;
+const BIGS: TyId = 26;
+/// `Pair<Text, Int>`
+const DUO: TyId = 28;
+/// `Pair<Int, Int>`, which is plain.
+const SPAN: TyId = 29;
+/// `Either<Text, Int>`
+const SIDE: TyId = 30;
+/// `Tray<Pair<Text, Int>>`, with a list of pairs.
+const TRAY: TyId = 31;
 
 /// Values with texts inside, and paths into them.
 const FIELDS: Group = Group {
@@ -2445,7 +2455,7 @@ const CUTS: Group = Group {
         (2, 0, Writer::renew_from_cut),
         (1, 0, Writer::cut_and_change),
         (1, 0, Writer::cut_and_take),
-        (1, 1, Writer::match_text),
+        (2, 1, Writer::match_text),
     ],
     gives: &[
         (TEXT, 1, 1, |w, depth| w.text_value(TEXT, depth)),
@@ -2508,7 +2518,7 @@ const LISTS: Group = Group {
     statements: &[
         (4, 0, Writer::add_to_list),
         (4, 0, Writer::change_list),
-        (4, 0, Writer::read_then_change_list),
+        (6, 0, Writer::read_then_change_list),
         (3, 0, Writer::change_and_look_at_list),
     ],
     gives: &[
@@ -2574,9 +2584,61 @@ const LOOPS: Group = Group {
     ],
 };
 
+/// Types with type parameters. The same declaration gives an owned and a plain type.
+const GENERICS: Group = Group {
+    is_on: |f| f.generics,
+    statements: &[(2, 1, Writer::match_side)],
+    gives: &[
+        (DUO, 2, 0, |w, _| Some(w.made(DUO))),
+        (DUO, 6, 0, |w, _| w.take(DUO)),
+        (DUO, 1, 0, |w, depth| Some(w.copy(DUO, depth))),
+        (DUO, 6, 1, |w, depth| Some(w.generic(DUO, "", &[("first", TEXT), ("second", INT)], depth))),
+        (DUO, 3, 1, |w, depth| w.call(DUO, depth, false)),
+        (DUO, 1, 1, |w, depth| Some(w.match_value(DUO, depth))),
+        (SPAN, 2, 0, |w, _| Some(w.made(SPAN))),
+        (SPAN, 4, 0, |w, _| w.name_of(SPAN)),
+        (SPAN, 4, 1, |w, depth| Some(w.generic(SPAN, "", &[("first", INT), ("second", INT)], depth))),
+        (SPAN, 2, 1, |w, depth| w.call(SPAN, depth, false)),
+        (SIDE, 2, 0, |w, _| Some(w.made(SIDE))),
+        (SIDE, 6, 0, |w, _| w.take(SIDE)),
+        (SIDE, 1, 0, |w, depth| Some(w.copy(SIDE, depth))),
+        (SIDE, 3, 1, |w, depth| Some(w.generic(SIDE, ".Left", &[("word", TEXT)], depth))),
+        (SIDE, 3, 1, |w, depth| Some(w.generic(SIDE, ".Right", &[("number", INT), ("pair", DUO)], depth))),
+        (SIDE, 3, 1, |w, depth| w.call(SIDE, depth, false)),
+        (TRAY, 2, 0, |w, _| Some(w.made(TRAY))),
+        (TRAY, 6, 0, |w, _| w.take(TRAY)),
+        (TRAY, 1, 0, |w, depth| Some(w.copy(TRAY, depth))),
+        (TRAY, 3, 1, |w, depth| Some(w.tray_literal(depth))),
+        (TRAY, 2, 1, |w, depth| w.call(TRAY, depth, false)),
+        (TEXT, 1, 1, |w, depth| w.side_value(TEXT, depth)),
+        (INT, 1, 1, |w, depth| w.side_value(INT, depth)),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(DUO, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(SPAN, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(SIDE, &["==", "!="], depth))),
+        (BOOL, 1, 0, |w, depth| Some(w.operator(TRAY, &["==", "!="], depth))),
+    ],
+    looks: &[
+        (TEXT, 1, 1, |w, depth| w.side_value(TEXT, depth)),
+        (DUO, 6, 0, |w, _| w.name_of(DUO)),
+        (DUO, 3, 0, |w, _| w.part(DUO)),
+        (DUO, 1, 0, |w, _| Some(w.made(DUO))),
+        (SIDE, 6, 0, |w, _| w.name_of(SIDE)),
+        (SIDE, 1, 0, |w, _| Some(w.made(SIDE))),
+        (TRAY, 6, 0, |w, _| w.name_of(TRAY)),
+        (TRAY, 1, 0, |w, _| Some(w.made(TRAY))),
+    ],
+};
+
 /// The way from a value with parts to a part: both types, and the steps. `[]` stands for
 /// an index.
-const PARTS: [(TyId, TyId, &str); 33] = [
+const PARTS: [(TyId, TyId, &str); 40] = [
+    (DUO, TEXT, ".first"),
+    (DUO, INT, ".second"),
+    (SPAN, INT, ".first"),
+    (SPAN, INT, ".second"),
+    (TRAY, DUO, ".top"),
+    (TRAY, DUO, ".items[]"),
+    (TRAY, TEXT, ".items[].first"),
     (WORDS, TEXT, "[]"),
     (WORDS, TEXT, "[]"),
     (BIGS, BIG, "[]"),
@@ -2635,13 +2697,17 @@ fn owned_type(ty: TyId) -> (&'static str, &'static str, &'static str) {
         BIGS => ("List<Big>", "make_bigs", "show_bigs"),
         PACKS => ("List<Pack>", "make_packs", "show_packs"),
         SHOP => ("Shop", "make_shop", "show_shop"),
+        DUO => ("Pair<Text, Int>", "make_duo", "show_duo"),
+        SPAN => ("Pair<Int, Int>", "make_span", "show_span"),
+        SIDE => ("Either<Text, Int>", "make_side", "show_side"),
+        TRAY => ("Tray<Pair<Text, Int>>", "make_tray", "show_tray"),
         _ => unreachable!("a type without tools"),
     }
 }
 
 /// These have no `take`, `copy` or `read`.
 fn is_plain(ty: TyId) -> bool {
-    matches!(ty, INT | BIG | COUNT)
+    matches!(ty, INT | BIG | COUNT | SPAN)
 }
 
 /// Follows `TOOLS` in each program.
@@ -3379,9 +3445,125 @@ fn show_packs_and(read some: List<Pack>, n: Int) -> Int
 }
 ";
 
+/// Functions for types with type parameters, after `LOOP_TOOLS`. A tray has at least two
+/// items.
+const GENERIC_TOOLS: &str = "\
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+enum Either<L, R> {
+  Left { word: L },
+  Right { number: R, pair: Pair<L, R> },
+}
+struct Tray<T> {
+  items: List<T>,
+  top: T,
+}
+fn make_duo(n: Int) -> Pair<Text, Int> {
+  return Pair { first: to_text(n), second: n % 100 };
+}
+fn make_span(n: Int) -> Pair<Int, Int> {
+  let pair = Pair { first: n % 100, second: n % 7 };
+  return pair;
+}
+fn make_side(n: Int) -> Either<Text, Int> {
+  if n % 3 == 0 {
+    return Either.Right { number: n % 100, pair: make_duo(n) };
+  }
+  return Either.Left { word: to_text(n) };
+}
+fn make_tray(n: Int) -> Tray<Pair<Text, Int>> {
+  let tray = Tray { items: list [make_duo(n), make_duo(n + 1)], top: make_duo(n + 2) };
+  return tray;
+}
+fn show_duo(read p: Pair<Text, Int>) -> Int
+  effects Console
+{
+  print(p.first);
+  return p.second;
+}
+fn show_span(p: Pair<Int, Int>) -> Int
+  effects Console
+{
+  print(p.first * 1000 + p.second);
+  return p.first;
+}
+fn show_side(read s: Either<Text, Int>) -> Int
+  effects Console
+{
+  match s {
+    Either.Left { word } => {
+      print(word);
+    }
+    Either.Right { number, pair } => {
+      return number + show_duo(pair);
+    }
+  }
+  return 1;
+}
+fn show_tray(read t: Tray<Pair<Text, Int>>) -> Int
+  effects Console
+{
+  for p in t.items {
+    show_duo(p);
+  }
+  return show_duo(t.top);
+}
+fn renewed_duo(edit p: Pair<Text, Int>) -> Pair<Text, Int> {
+  let was = copy(p);
+  p.first = to_text(p.second + 500);
+  return was;
+}
+fn relabel(take p: Pair<Text, Int>, take t: Text) -> Pair<Text, Int> {
+  var now = take p;
+  now.first = take t;
+  return now;
+}
+fn risky_duo(read t: Text, n: Int) -> Pair<Text, Int>
+  errors E
+{
+  return Pair { first: copy(t), second: risky_number(n)? };
+}
+fn turned_span(edit p: Pair<Int, Int>) -> Pair<Int, Int> {
+  let was = p;
+  p = Pair { first: was.second, second: was.first };
+  return was;
+}
+fn word_of(take s: Either<Text, Int>) -> Text {
+  return match take s {
+    Either.Left { word } => take word,
+    Either.Right { pair } => take pair.first,
+  };
+}
+fn turned_side(edit s: Either<Text, Int>) -> Either<Text, Int> {
+  let was = take s;
+  s = match was {
+    Either.Left { word } => Either.Right { number: len(word), pair: Pair { first: copy(word), second: 1 } },
+    Either.Right { number } => Either.Left { word: to_text(number) },
+  };
+  return was;
+}
+fn pull_duo(edit t: Tray<Pair<Text, Int>>) -> Pair<Text, Int> {
+  let was = remove(edit t.items, 0);
+  push(edit t.items, make_duo(len(was.first) + 90));
+  return was;
+}
+fn stack_duo(edit t: Tray<Pair<Text, Int>>, take p: Pair<Text, Int>) -> Int {
+  if len(t.items) > 8 {
+    t = make_tray(p.second);
+  }
+  push(edit t.items, take p);
+  return len(t.items);
+}
+fn top_of(take t: Tray<Pair<Text, Int>>) -> Pair<Text, Int> {
+  return take t.top;
+}
+";
+
 /// The start of each random program.
 fn all_tools() -> String {
-    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}")
+    format!("{TOOLS}{FIELD_TOOLS}{EDIT_TOOLS}{CUT_TOOLS}{OPTION_TOOLS}{GROWING_TOOLS}{LOOP_TOOLS}{GENERIC_TOOLS}")
 }
 
 /// Functions that each random program can call. Their texts own memory, and `show`,
@@ -3469,7 +3651,11 @@ const BLOCKS: u32 = 3;
 
 /// Shapes in which mistakes were found or missed before. The test counts the programs
 /// that have them.
-const SHAPES: [&str; 53] = [
+const SHAPES: [&str; 57] = [
+    "a type with parameters that gets its types from its fields",
+    "a type with parameters that gets its types from its position",
+    "a type with parameters that has its types between `<` and `>`",
+    "a case that owns the inside of an enum with type parameters",
     "a struct of 40 bytes that is read before an `edit` of its list",
     "a field of a made value",
     "a field with another name",
@@ -3683,7 +3869,7 @@ fn written(rng: &mut Rng, forms: &Forms) -> Written {
     static SIGS: OnceLock<Vec<Sig>> = OnceLock::new();
     let sigs = SIGS.get_or_init(|| {
         let tools = program(&Source::new("t.vet", &all_tools()));
-        for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT, WORDS, BIGS, PACKS, SHOP] {
+        for ty in [USER, STATE, BOX, NAMES, BIG, PACK, CARD, MAYBE, COUNT, WORDS, BIGS, PACKS, SHOP, DUO, SPAN, SIDE, TRAY] {
             assert_eq!(tools.type_name(ty), owned_type(ty).0, "the constants of the types are wrong");
         }
         let sig = |f: &Func| Sig {
@@ -3839,6 +4025,9 @@ impl Writer {
 
     /// The type of a new variable, parameter or result: mostly an owned one.
     fn any_type(&mut self) -> TyId {
+        if self.forms.generics && self.one_in(6) {
+            return self.pick(&[DUO, DUO, SPAN, SIDE, TRAY]);
+        }
         if self.forms.lists && self.one_in(3) {
             return self.pick(&[WORDS, BIGS, PACKS, SHOP]);
         }
@@ -4101,6 +4290,9 @@ impl Writer {
     /// A field or an element, mostly of a variable, and sometimes of a new value.
     fn part(&mut self, ty: TyId) -> Option<String> {
         let fit: Vec<_> = PARTS.iter().filter(|p| p.1 == ty).collect();
+        if fit.is_empty() {
+            return None;
+        }
         let (whole, _, steps) = *self.pick(&fit);
         // A plain part is read at once, so `f(edit x, x.age)` is right.
         let held = if is_plain(ty) { std::mem::take(&mut self.held) } else { self.held.clone() };
@@ -4176,6 +4368,31 @@ impl Writer {
         (self.waiting, self.building) = (waiting, building);
         self.has_type = has_type;
         format!("{name} {{ {} }}", out.join(", "))
+    }
+
+    /// A literal of a type with type parameters. `variant` starts with a point.
+    fn generic(&mut self, ty: TyId, variant: &str, fields: &[(&str, TyId)], depth: u32) -> String {
+        let whole = owned_type(ty).0;
+        let name = whole.split('<').next().expect("a name");
+        // `Either.Left` does not fix the other type.
+        let is_fixed = self.has_type || variant != ".Left";
+        let name = if !is_fixed || self.one_in(3) {
+            self.shapes.insert("a type with parameters that has its types between `<` and `>`");
+            whole
+        } else {
+            self.shapes.insert(if self.has_type { "a type with parameters that gets its types from its position" } else { "a type with parameters that gets its types from its fields" });
+            name
+        };
+        self.literal(&format!("{name}{variant}"), fields, depth)
+    }
+
+    fn tray_literal(&mut self, depth: u32) -> String {
+        let building = self.building;
+        let items = self.two(DUO, depth);
+        self.building += 1;
+        let top = self.give(DUO, depth - 1);
+        self.building = building;
+        format!("Tray {{ items: list {items}, top: {top} }}")
     }
 
     fn small_part(&mut self, ty: TyId, depth: u32) -> String {
@@ -4418,7 +4635,7 @@ impl Writer {
 
     /// A list in a variable or a field that can change now, and its type.
     fn list_to_change(&mut self) -> Option<(usize, &'static str, TyId)> {
-        let ty = self.pick(&[WORDS, BIGS, PACKS]);
+        let ty = self.pick(&[WORDS, BIGS, BIGS, PACKS]);
         let fit = self.editable(ty, true);
         if fit.is_empty() {
             return None;
@@ -5006,6 +5223,9 @@ impl Writer {
             if owns && variant == "Option.Some" {
                 self.shapes.insert("a case that owns the value of an `Option`");
             }
+            if owns && variant.starts_with("Either") {
+                self.shapes.insert("a case that owns the inside of an enum with type parameters");
+            }
             self.ways = before.clone();
             let views = self.views.len();
             if let (false, Some(i), Some(n)) = (owns, self.root(&on), names.iter().position(|n| n.1 != INT)) {
@@ -5081,6 +5301,22 @@ impl Writer {
         Some(self.with_values(found))
     }
 
+    fn on_side(&mut self, write: &dyn Fn(&mut Self) -> String) -> Option<Cases> {
+        let right: &[(&str, TyId)] = self.pick(&[&[("pair", DUO)], &[("number", INT), ("pair", DUO)]]);
+        let last = self.pick(&["Either.Left", "_"]);
+        self.on_variants(SIDE, &[("Either.Right", right), (last, &[])], write)
+    }
+
+    fn match_side(&mut self, depth: u32) -> Option<String> {
+        let found = self.on_side(&|w| w.block(depth - 1))?;
+        Some(self.with_blocks(found))
+    }
+
+    fn side_value(&mut self, ty: TyId, depth: u32) -> Option<String> {
+        let found = self.on_side(&|w| w.give(ty, depth - 1))?;
+        Some(self.with_values(found))
+    }
+
     fn with_blocks(&mut self, (on, cases, ways): Cases) -> String {
         self.ways = Ways::join(&ways);
         let cases: String = cases.iter().map(|(pattern, body)| format!("{pattern} => {{\n{body}}}\n")).collect();
@@ -5145,6 +5381,10 @@ impl Writer {
             BIGS => format!("copy({name})[1] == {name}[1] && list [{name}[0], {name}[1]][0].a == {name}[0].a"),
             PACKS => format!("match {name}[0].mood {{ State.Named {{ name }} => name == copy({name})[0].note || len({name}) > 0, _ => copy({name}) == {name} }}"),
             SHOP => format!("copy({name}).words == {name}.words && {name}.packs[1] == copy({name}.packs)[1]"),
+            DUO => format!("copy({name}).first == {name}.first && {name} == (Pair {{ first: copy({name}.first), second: {name}.second }})"),
+            SPAN => format!("{name} == (Pair {{ first: {name}.first, second: {name}.second }})"),
+            SIDE => format!("match {name} {{ Either.Left {{ word }} => word == copy(word), Either.Right {{ pair }} => pair == copy(pair) }}"),
+            TRAY => format!("copy({name}).items[1] == {name}.items[1] && {name}.top == copy({name}.top)"),
             _ => format!("{name}[0] == copy({name})[0]"),
         }
     }

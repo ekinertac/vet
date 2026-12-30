@@ -17,6 +17,7 @@
 
 use crate::ast::ExprKind;
 use crate::foreign::Refused;
+use crate::infer::OPTION;
 use crate::lexer::Span;
 use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
@@ -248,7 +249,7 @@ impl Checker<'_> {
         }
         let ret = match func {
             Builtin::Pop => {
-                let ty = self.option_of(elem);
+                let ty = self.copy_of(OPTION, &[elem], at);
                 self.sized(ty, at)
             }
             Builtin::Remove => elem,
