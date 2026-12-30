@@ -1,6 +1,6 @@
 // The lexer of Vet, written in Vet: turns source text into tokens and comments.
 // It is the port of `src/lexer.rs` and gives the same tokens, reports and fixes.
-// `tests/port_lexer.rs` compares the two.
+// `tests/port_lexer.rs` compares the two, so change both together.
 //
 // Reads the source from the standard input. Prints one line for each token, then for each
 // comment, then for the error: the first byte, the byte after the last, and the kind.
@@ -13,6 +13,10 @@
 // - An error stops the lexer, but the tokens before it stay.
 // - Vet has no table of letters. So the fix for an open character literal takes each
 //   character above ASCII as a letter. `src/lexer.rs` knows that `€` is none.
+// - These parts of `src/lexer.rs` are not here, because only reports and the formatter use
+//   them: `line_of`, `line_col`, `line_text`, `one_line` and `comment_start`.
+// - The UTF-8 check is not here. Input that is not UTF-8 ends this program with R016 and
+//   exit code 101 before `main` starts, where `src/lexer.rs` gives C001.
 enum Kind {
   Ident,
   Int,
@@ -110,19 +114,31 @@ error LexError {
 
 // ---------------------------------------------------------------- bytes and characters
 
-fn is_digit(byte: Int) -> Bool {
+fn is_digit(byte: Int) -> Bool
+  example is_digit('9')
+  example !is_digit('a')
+{
   return byte >= '0' && byte <= '9';
 }
 
-fn is_letter(byte: Int) -> Bool {
+fn is_letter(byte: Int) -> Bool
+  example is_letter('Z')
+  example !is_letter('_')
+{
   return byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z';
 }
 
-fn is_word_byte(byte: Int) -> Bool {
+fn is_word_byte(byte: Int) -> Bool
+  example is_word_byte('_')
+  example !is_word_byte('-')
+{
   return is_letter(byte) || is_digit(byte) || byte == '_';
 }
 
-fn is_space(byte: Int) -> Bool {
+fn is_space(byte: Int) -> Bool
+  example is_space('\n')
+  example !is_space('a')
+{
   return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n';
 }
 
@@ -130,6 +146,8 @@ fn is_space(byte: Int) -> Bool {
 fn is_blank(c: Int) -> Bool
   example is_blank(' ')
   example !is_blank('a')
+  example is_blank(9) && is_blank(13) && !is_blank(8) && !is_blank(14)
+  example is_blank(8192) && is_blank(8202) && !is_blank(8191) && !is_blank(8203)
 {
   return c >= 9 && c <= 13 || c == ' ' || c == 133 || c == 160 || c == 5760
     || c >= 8192 && c <= 8202
@@ -151,10 +169,12 @@ fn is_char(c: Int) -> Bool
 // How many bytes a character has.
 fn width(c: Int) -> Int
   ensures result >= 1 && result <= 4
-  example width('a') == 1
-  example width('é') == 2
-  example width('€') == 3
-  example width('😀') == 4
+  example width(127) == 1
+  example width(128) == 2
+  example width(2047) == 2
+  example width(2048) == 3
+  example width(65535) == 3
+  example width(65536) == 4
 {
   if c < 128 {
     return 1;
@@ -230,7 +250,10 @@ fn find(read text: Text, read what: Text, from: Int) -> Option<Int>
   return Option.None;
 }
 
-fn contains(read text: Text, read what: Text) -> Bool {
+fn contains(read text: Text, read what: Text) -> Bool
+  example contains("abc", "bc")
+  example !contains("abc", "ac")
+{
   return find(text, what, 0) != Option.None;
 }
 
@@ -329,7 +352,10 @@ fn char_in_line(read source: Text, at: Int) -> Option<Int>
 
 // ---------------------------------------------------------------- words and numbers
 
-fn word_kind(read word: Text) -> Kind {
+fn word_kind(read word: Text) -> Kind
+  example word_kind("list") == Kind.List
+  example word_kind("lists") == Kind.Ident
+{
   return match word {
     "_" => Kind.Underscore,
     "struct" => Kind.Struct,
@@ -380,6 +406,8 @@ fn word_token(read source: Text, start: Int) -> Token
 fn digits_end(read source: Text, start: Int) -> Int
   requires start >= 0 && start <= len(source)
   ensures result >= start && result <= len(source)
+  example digits_end("a12b", 1) == 3
+  example digits_end("ab", 1) == 1
 {
   var end = start;
   while end < len(source) && is_digit(byte_at(source, end)) {
@@ -450,6 +478,8 @@ fn number_token(read source: Text, start: Int) -> Token
 fn char_of_text(read source: Text, start: Int, at: Int) -> Int
   errors LexError
   requires start >= 0 && start < at && is_border(source, at)
+  example char_of_text("\"é", 0, 1) == 'é'
+  example char_of_text("\"a\n", 0, 2) fails LexError.Stop
 {
   match char_in_line(source, at)? {
     Option.Some { value } => {
@@ -459,6 +489,35 @@ fn char_of_text(read source: Text, start: Int, at: Int) -> Int
       fail LexError.Stop { problem: problem("text is not closed", start, at) };
     }
   }
+}
+
+// The character that an escape in a text stands for. `escape` is the character after the
+// `\`, which is at `start`. A literal has other escapes: see `escaped`.
+fn escaped_in_text(escape: Int, start: Int, end: Int) -> Int
+  errors LexError
+  requires is_char(escape)
+  example escaped_in_text('n', 1, 3) == '\n'
+  example escaped_in_text('\'', 1, 3) fails LexError.Stop
+{
+  match escape {
+    'n' => {
+      return '\n';
+    }
+    't' => {
+      return '\t';
+    }
+    'r' => {
+      return '\r';
+    }
+    '"' => {
+      return '"';
+    }
+    '\\' => {
+      return '\\';
+    }
+    _ => {}
+  }
+  fail LexError.Stop { problem: problem(with_char("unknown escape `\\", escape, "`"), start, end) };
 }
 
 // The text whose opening `"` is at `start`. The contract does not ask for this `"`, because
@@ -488,28 +547,7 @@ fn text_token(read source: Text, start: Int) -> Token
         }
         Option.Some { value: escape } => {
           let end = at + width(escape);
-          match escape {
-            'n' => {
-              push(edit value, '\n');
-            }
-            't' => {
-              push(edit value, '\t');
-            }
-            'r' => {
-              push(edit value, '\r');
-            }
-            '"' => {
-              push(edit value, '"');
-            }
-            '\\' => {
-              push(edit value, '\\');
-            }
-            _ => {
-              fail LexError.Stop {
-                problem: problem(with_char("unknown escape `\\", escape, "`"), at - 1, end),
-              };
-            }
-          }
+          push(edit value, escaped_in_text(escape, at - 1, end)?);
           at = end;
         }
       }
@@ -551,6 +589,8 @@ fn open_char(read source: Text, start: Int, end: Int) -> Problem
 fn char_of_literal(read source: Text, start: Int, at: Int) -> Int
   errors LexError
   requires start >= 0 && start < at && is_border(source, start + 1) && is_border(source, at)
+  example char_of_literal("'é", 0, 1) == 'é'
+  example char_of_literal("'a\n", 0, 2) fails LexError.Stop
 {
   match char_in_line(source, at)? {
     Option.Some { value } => {
@@ -602,6 +642,8 @@ fn escaped(escape: Int, start: Int, end: Int) -> Int
 fn long_literal(read source: Text, start: Int, after: Int) -> Problem
   errors LexError
   requires start >= 0 && start < after && is_border(source, start + 1) && is_border(source, after)
+  example long_literal("'ab' c", 0, 2) == not_one_char(0, 4, "write `\"ab\"` for a text")
+  example long_literal("'ab", 0, 2) == open_char("'ab", 0, 2)
 {
   var at = after;
   while true {
@@ -669,7 +711,10 @@ fn no_part_reference() -> Text {
 }
 
 // Whether a value can end with this token, so that an operator can follow.
-fn ends_value(read kind: Kind) -> Bool {
+fn ends_value(read kind: Kind) -> Bool
+  example ends_value(Kind.RParen)
+  example !ends_value(Kind.LParen)
+{
   return match kind {
     Kind.Ident => true,
     Kind.Int => true,
@@ -686,17 +731,26 @@ fn ends_value(read kind: Kind) -> Bool {
   };
 }
 
-fn opens(read kind: Kind) -> Bool {
+fn opens(read kind: Kind) -> Bool
+  example opens(Kind.LBrace)
+  example !opens(Kind.RBrace)
+{
   return kind == Kind.LParen || kind == Kind.LBracket || kind == Kind.LBrace;
 }
 
-fn closes(read kind: Kind) -> Bool {
+fn closes(read kind: Kind) -> Bool
+  example closes(Kind.RBrace)
+  example !closes(Kind.LBrace)
+{
   return kind == Kind.RParen || kind == Kind.RBracket || kind == Kind.RBrace;
 }
 
 // Whether the innermost open bracket is a `(`, so that an argument or a parameter stands
 // here, and not a field.
-fn is_in_parentheses(read before: List<Token>) -> Bool {
+fn is_in_parentheses(read before: List<Token>) -> Bool
+  example is_in_parentheses(lex("g([1], ").tokens)
+  example !is_in_parentheses(lex("g([1, ").tokens)
+{
   var closed = 0;
   var i = len(before);
   while i > 0 {
@@ -802,7 +856,10 @@ fn part_bracket(read text: Text) -> Option<Int>
 }
 
 // What to write in place of `&mut`. `rest` is the text after it.
-fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -> Text {
+fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -> Text
+  example reference_fix("g(", lex("g(").tokens, "a)") == "write `edit a`"
+  example reference_fix("fn f(n: ", lex("fn f(n: ").tokens, "Int)") == "write `edit n: Int`"
+{
   let what = first_part(rest);
   let count = len(before);
   if what == "" || !is_in_parentheses(before) {
@@ -813,8 +870,11 @@ fn reference_fix(read source: Text, read before: List<Token>, read rest: Text) -
     return joined("write `edit ", what, "`");
   }
   if count >= 2 && last == Kind.Colon && before[count - 2].kind == Kind.Ident {
-    let name = copy(source[before[count - 2].start..before[count - 2].end]);
-    return joined(joined("write `edit ", name, ": "), what, "`");
+    return joined(
+      joined("write `edit ", source[before[count - 2].start..before[count - 2].end], ": "),
+      what,
+      "`",
+    );
   }
   return no_reference();
 }
@@ -856,6 +916,10 @@ fn loop_reference_fix(read rest: Text) -> Text
 // after this character.
 fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int) -> Option<Text>
   requires is_border(source, after)
+  example operator_fix('&', "a & b", lex("a ").tokens, 3)
+    == (Option.Some { value: "for two conditions write `&&`; Vet has no operators on bits" })
+  example operator_fix('&', "g(&xs[1..3])", lex("g(").tokens, 3)
+    == (Option.Some { value: no_part_reference() })
 {
   let is_operator = len(before) > 0 && ends_value(before[len(before) - 1].kind);
   if c == '|' && is_operator {
@@ -868,12 +932,11 @@ fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int)
   if is_operator {
     return Option.Some { value: "for two conditions write `&&`; Vet has no operators on bits" };
   }
-  let rest = copy(source[after..len(source)]);
   if len(before) > 0 && before[len(before) - 1].kind == Kind.In {
-    return Option.Some { value: loop_reference_fix(rest) };
-  } else if has_at(rest, 0, "mut ") {
-    return Option.Some { value: reference_fix(source, before, rest[4..len(rest)]) };
-  } else if is_part(first_part(rest)) {
+    return Option.Some { value: loop_reference_fix(source[after..len(source)]) };
+  } else if has_at(source, after, "mut ") {
+    return Option.Some { value: reference_fix(source, before, source[after + 4..len(source)]) };
+  } else if is_part(first_part(source[after..len(source)])) {
     return Option.Some { value: no_part_reference() };
   }
   return Option.Some {
@@ -883,7 +946,10 @@ fn operator_fix(c: Int, read source: Text, read before: List<Token>, after: Int)
 
 // ---------------------------------------------------------------- signs
 
-fn pair_kind(read pair: Text) -> Option<Kind> {
+fn pair_kind(read pair: Text) -> Option<Kind>
+  example pair_kind("->") == (Option.Some { value: Kind.Arrow })
+  example pair_kind("-1") == Option.None
+{
   return match pair {
     ".." => Option.Some { value: Kind.DotDot },
     "->" => Option.Some { value: Kind.Arrow },
@@ -898,7 +964,10 @@ fn pair_kind(read pair: Text) -> Option<Kind> {
   };
 }
 
-fn sign_kind(byte: Int) -> Option<Kind> {
+fn sign_kind(byte: Int) -> Option<Kind>
+  example sign_kind('(') == (Option.Some { value: Kind.LParen })
+  example sign_kind('#') == Option.None
+{
   return match byte {
     '(' => Option.Some { value: Kind.LParen },
     ')' => Option.Some { value: Kind.RParen },
@@ -926,6 +995,7 @@ fn sign_kind(byte: Int) -> Option<Kind> {
 
 fn bad_character(read source: Text, start: Int, read before: List<Token>) -> Problem
   requires start >= 0 && start < len(source) && is_border(source, start)
+  example bad_character("a é", 2, list []) == problem("unexpected character `é`", 2, 4)
 {
   let c = match char_at(source, start) {
     Option.Some { value } => value,
@@ -992,6 +1062,8 @@ fn next_token(read source: Text, start: Int, read before: List<Token>) -> Token
   errors LexError
   requires start >= 0 && start < len(source) && is_border(source, start)
   ensures result.start == start && result.end > start && result.end <= len(source)
+  example next_token("a 12", 2, list []) == (Token { kind: Kind.Int, start: 2, end: 4 })
+  example next_token("a #", 2, list []) fails LexError.Stop
 {
   let byte = byte_at(source, start);
   if is_digit(byte) {
@@ -1056,7 +1128,9 @@ pub fn lex(read source: Text) -> Lexed
 
 // ---------------------------------------------------------------- output
 
-fn kind_name(read kind: Kind) -> Text {
+fn kind_name(read kind: Kind) -> Text
+  example kind_name(Kind.DotDot) == "DotDot"
+{
   return match kind {
     Kind.Ident => "Ident",
     Kind.Int => "Int",
@@ -1195,6 +1269,8 @@ fn print_problem(read found: Problem)
 // of a file.
 fn mark_size(read input: Text) -> Int
   ensures result <= len(input)
+  example mark_size(with_char("", 65279, "a")) == 3
+  example mark_size("a") == 0
 {
   if char_at(input, 0) == (Option.Some { value: 65279 }) {
     return 3;
