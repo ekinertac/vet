@@ -11,6 +11,7 @@
 //   from the result of the original, so a difference is a different line.
 // - A line has no value for a name or a number, because the source has it at that place.
 //   `printed` checks that this is true for the original.
+// - The program prints no code for its report, so the code C001 is not compared.
 // - `is_known_difference` is the only thing that the two do not have in common.
 // - `VET_ROUNDS` sets how many changed files run, and `VET_SEED` where they start.
 
@@ -22,7 +23,7 @@ use std::process::{Command, Stdio};
 
 use common::*;
 use vet::inputs::Rng;
-use vet::lexer::{lex, Source, TokenKind};
+use vet::lexer::{lex, Source, TokenKind, BYTE_ORDER_MARK};
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,15 +36,15 @@ fn build(name: &str) -> PathBuf {
     out
 }
 
-/// What the program prints for this source, and its exit code.
-fn ported(program: &Path, source: &str) -> (String, i32) {
+/// What the program prints for this source, and its exit code. `name` says which source it is.
+fn ported(program: &Path, name: &str, source: &str) -> (String, i32) {
     let mut child = Command::new(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("it starts");
     let mut pipe = child.stdin.take().expect("a pipe");
     let end = std::thread::scope(|s| {
         s.spawn(move || pipe.write_all(source.as_bytes()));
         child.wait_with_output().expect("it ends")
     });
-    assert_eq!(text(&end.stderr), "", "a bug of the program for {source:?}");
+    assert!(end.stderr.is_empty(), "{name}: `compiler/lexer.vet` stopped with a bug, so correct it:\n{}", text(&end.stderr));
     (text(&end.stdout), end.status.code().expect("no signal"))
 }
 
@@ -90,7 +91,8 @@ fn printed(source: &str) -> (String, Option<String>) {
 
 /// Rust knows which characters above ASCII are letters, and Vet has no table for that. The
 /// port takes all of them as letters. This changes only the fix for a character literal
-/// that is not closed, if a sign such as `€` follows its first character.
+/// that is not closed, if a sign such as `€` follows its first character. The port then
+/// gives `GENERAL_FIX`. Rust keeps its table, because its fix for `'a’` is the better one.
 fn is_known_difference(source: &str) -> bool {
     let src = Source::new("t.vet", source);
     lex(&src).error.is_some_and(|r| {
@@ -99,19 +101,57 @@ fn is_known_difference(source: &str) -> bool {
     })
 }
 
-fn compare(program: &Path, source: &str) {
-    let (got, code) = ported(program, source);
-    let (lines, fix) = printed(source);
-    let has_error = lex(&Source::new("t.vet", source)).error.is_some();
-    assert_eq!(code, i32::from(has_error), "the exit code for {source:?}");
-    if is_known_difference(source) {
-        assert!(got.starts_with(&lines), "{source:?}\n{got}\n{lines}");
-        return;
+const GENERAL_FIX: &str = "write one character between `'`, or a text between `\"`";
+
+/// The source around the byte `at`, because a whole file would hide the difference.
+fn near(source: &str, at: usize) -> &str {
+    const AROUND: usize = 30;
+    // No position counts the byte order mark.
+    let source = source.strip_prefix(BYTE_ORDER_MARK).unwrap_or(source);
+    let mut start = at.min(source.len()).saturating_sub(AROUND);
+    while !source.is_char_boundary(start) {
+        start -= 1;
     }
+    let mut end = (at + AROUND).min(source.len());
+    while !source.is_char_boundary(end) {
+        end += 1;
+    }
+    &source[start..end]
+}
+
+/// What to tell the person who changed only one of the two lexers. `None` if both outputs
+/// are the same.
+fn difference(name: &str, source: &str, got: &str, want: &str) -> Option<String> {
+    if got == want {
+        return None;
+    }
+    let (mut ours, mut theirs) = (got.lines(), want.lines());
+    let mut at = 0;
+    loop {
+        let (a, b) = (ours.next(), theirs.next());
+        // The first number of a line is its place in the source. A fix has none, and the
+        // error before it has the same place.
+        let place = b.or(a).and_then(|line| line.split(' ').next()?.parse().ok());
+        at = place.unwrap_or(at);
+        if a != b || a.is_none() {
+            let [a, b] = [a, b].map(|line| line.unwrap_or("no more lines"));
+            let near = near(source, at);
+            return Some(format!("{name}, at byte {at}: `compiler/lexer.vet` gives\n  {a}\n`src/lexer.rs` gives\n  {b}\nchange both together. The source there: {near:?}"));
+        }
+    }
+}
+
+/// `name` says which source it is, and how to run it again.
+fn compare(program: &Path, name: &str, source: &str) {
+    let (got, code) = ported(program, name, source);
+    let (lines, fix) = printed(source);
+    let fix = if is_known_difference(source) { Some(format!("fix {}\n", quoted(GENERAL_FIX))) } else { fix };
     let want = lines + &fix.unwrap_or_default();
-    let line = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(got.lines().count().min(want.lines().count()));
-    assert_eq!(got.lines().nth(line), want.lines().nth(line), "line {} is different for {source:?}", line + 1);
-    assert_eq!(got, want);
+    if let Some(message) = difference(name, source, &got, &want) {
+        panic!("{message}");
+    }
+    let has_error = lex(&Source::new("t.vet", source)).error.is_some();
+    assert_eq!(code, i32::from(has_error), "{name}: the exit code of `compiler/lexer.vet` must be 1 after an error, and 0 without one");
 }
 
 /// All `.vet` files below this folder that belong to the repository. The folders that Git
@@ -130,13 +170,27 @@ fn vet_files(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-fn sources() -> Vec<String> {
+/// The name and the text of each file.
+fn sources() -> Vec<(String, String)> {
     let mut files = vec![];
     vet_files(root(), &mut files);
     // The order of a folder is not always the same, and the changed files depend on it.
     files.sort();
     assert!(files.len() > 80, "found only {} files", files.len());
-    files.iter().map(|f| std::fs::read_to_string(f).expect("UTF-8")).collect()
+    files.iter().map(|f| (f.display().to_string(), std::fs::read_to_string(f).expect("UTF-8"))).collect()
+}
+
+#[test]
+fn a_difference_says_what_to_do() {
+    let source = format!("{}let é = 1;{}", "a ".repeat(100), " b".repeat(100));
+    let got = difference("seed 7", &source, "0 1 Ident\n204 206 error \"x\"\nfix \"y\"\n", "0 1 Ident\n204 206 error \"x\"\nfix \"z\"\n");
+    let near = "a a a a a a a a a a a a a let é = 1; b b b b b b b b b b b ";
+    let want = format!("seed 7, at byte 204: `compiler/lexer.vet` gives\n  fix \"y\"\n`src/lexer.rs` gives\n  fix \"z\"\nchange both together. The source there: {near:?}");
+    assert_eq!(got, Some(want));
+    // One of the two can stop first.
+    let got = difference("a text", "a", "", "0 1 Ident\n").expect("a difference");
+    assert!(got.contains("gives\n  no more lines\n`src/lexer.rs` gives\n  0 1 Ident\n"), "{got}");
+    assert_eq!(difference("a text", "a", "0 1 Ident\n", "0 1 Ident\n"), None);
 }
 
 #[test]
@@ -150,8 +204,8 @@ fn check_accepts_the_program() {
 #[test]
 fn all_files_have_the_same_tokens() {
     let program = build("files");
-    for source in sources() {
-        compare(&program, &source);
+    for (name, source) in sources() {
+        compare(&program, &name, &source);
     }
 }
 
@@ -191,11 +245,24 @@ fn chosen_texts_have_the_same_tokens() {
         "for x in &xs { }", "for x in &xs[1..n] { }", "for x in &xs[1] { }", "for x in &xs", "for x in &", "for x in &xs[a..b]\n{", "for x in & xs { }", "for x in &mut xs { }", "for u in &mut b.rows { }", "for x in &mut xs[1..n] { }", "for x in &mut g[i] { }", "for x in &mut g[i][1..n] { }", "for x in &mut xs[a[0]..n] { }", "for x in &mut a[1..2][3..4] { }", "for x in &mut make_all() { }", "for x in &mut f(a[0..1]) { }", "for x in &mut { }", "for x in &mut", "for x in &mut a]b[1..2] { }", "for x in &mut [1..2 { }", "for x in &mut é[1..2] { }", "for x in &mut \u{2028}xs\u{1680} { }",
     ];
     texts.extend(more.map(str::to_string));
+    // The last character with 1, 2 and 3 bytes and the first one with 2, 3 and 4, and both
+    // sides of the numbers in the middle that are no characters.
+    for c in ['\u{7f}', '\u{80}', '\u{7ff}', '\u{800}', '\u{d7ff}', '\u{e000}', '\u{ffff}', '\u{10000}', '\u{10ffff}'] {
+        texts.extend([format!("'{c}'"), format!("\"{c}\" a"), format!("'{c}{c}'"), format!("a {c}")]);
+    }
+    // Each end of the ranges of white space, and the characters beside them. `trim` in Rust
+    // and `trimmed` in the port take the white space from the argument.
+    for (first, last) in [('\t', '\r'), (' ', ' '), ('\u{85}', '\u{85}'), ('\u{a0}', '\u{a0}'), ('\u{1680}', '\u{1680}'), ('\u{2000}', '\u{200a}'), ('\u{2028}', '\u{2029}'), ('\u{202f}', '\u{202f}'), ('\u{205f}', '\u{205f}'), ('\u{3000}', '\u{3000}')] {
+        for number in [first as u32 - 1, first as u32, last as u32, last as u32 + 1] {
+            let c = char::from_u32(number).expect("a character");
+            texts.push(format!("g(&mut {c}a{c}, b)"));
+        }
+    }
     for text in &texts {
-        compare(&program, text);
         // Behind other tokens, all positions move.
-        compare(&program, &format!("// é\nlet z = 'é';\n{text}"));
-        compare(&program, &format!("{text}\n"));
+        for source in [text.clone(), format!("// é\nlet z = 'é';\n{text}"), format!("{text}\n")] {
+            compare(&program, "a chosen text", &source);
+        }
     }
 }
 
@@ -206,8 +273,8 @@ const PIECES: [&str; 50] = [
 ];
 
 /// A piece of a file with one to three changes.
-fn changed(rng: &mut Rng, files: &[String]) -> String {
-    let file = &files[rng.below(files.len() as u64) as usize];
+fn changed(rng: &mut Rng, files: &[(String, String)]) -> String {
+    let (_, file) = &files[rng.below(files.len() as u64) as usize];
     let place = |rng: &mut Rng, t: &str| {
         let mut at = rng.below(t.len() as u64 + 1) as usize;
         while !t.is_char_boundary(at) {
@@ -256,7 +323,7 @@ fn changed_files_have_the_same_tokens() {
     for_all(&threads, |thread| {
         let _core = Core::take();
         for seed in (start..start + rounds).filter(|s| s % THREADS == *thread) {
-            compare(&program, &changed(&mut Rng::new(seed), &files));
+            compare(&program, &format!("VET_SEED={seed} VET_ROUNDS=1"), &changed(&mut Rng::new(seed), &files));
         }
     });
     // Without errors in many of them, the reports would not be tested.
