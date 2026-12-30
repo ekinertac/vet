@@ -197,7 +197,7 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
     let outcome = match (m.go(Ok(())), example.fails) {
         (Outcome::Failed(ty, Value::Enum { variant, .. }), Some(expected)) if expected == (ty, variant) => Outcome::Done(Value::Unit),
         (Outcome::Failed(ty, value), _) => {
-            let error = ("error".to_string(), value_text(p, ty, &value));
+            let error = ("error".to_string(), value_text(p, f, ty, &value));
             *m.broken_example(example, vec![error], m.common_origin(&value))
         }
         (Outcome::NotFinished, _) => m.stopped(example, limits.steps),
@@ -1746,13 +1746,13 @@ impl<'a> Machine<'a, '_> {
     #[cold]
     fn bug(&self, code: &'static str, message: String, at: Span, values: Vec<(String, String)>, origin: Option<Origin>) -> Box<Outcome> {
         let func = self.func().name.clone();
-        let name = |f: u32| self.p.funcs[f as usize].name.clone();
+        let of = |f: u32| &self.p.funcs[f as usize];
         let mut report = Report::error(code, message, at, None);
         report.values = values;
         report.created = origin.map(|o| match o.func {
             // Inputs are made for the function that `call` runs.
-            INPUT => Created::Input { func: name(self.frames[0].func) },
-            f => Created::At { func: name(f), span: o.span },
+            INPUT => Created::Input { func: of(self.frames[0].func).name.clone(), at: of(self.frames[0].func).span },
+            f => Created::At { func: of(f).name.clone(), span: o.span },
         });
         report.blame = Some(func.clone());
         report.func = Some(func);
@@ -1801,7 +1801,7 @@ impl<'a> Machine<'a, '_> {
             return;
         }
         let e = self.expr(id);
-        if let Some(c) = self.p.const_at(e.span) {
+        if let Some((name, c)) = self.p.const_at(e.span) {
             let origin = self.origin(e.span);
             let value = match &c.value {
                 TExprKind::Int(n) => Value::Int(*n, origin),
@@ -1810,7 +1810,7 @@ impl<'a> Machine<'a, '_> {
                 TExprKind::Text(t) => Value::Text(Chars::new(t.clone()), origin),
                 _ => unreachable!("a constant has one of four types"),
             };
-            found.push((c.name.clone(), e.ty, Cow::Owned(value)));
+            found.push((name.to_string(), e.ty, Cow::Owned(value)));
             return;
         }
         for c in children(self.p, id) {
@@ -1840,7 +1840,7 @@ impl<'a> Machine<'a, '_> {
         let mut values: Vec<(String, String)> = vec![];
         let mut origins = vec![];
         for (name, ty, value) in found {
-            values.push((name, value_text(self.p, ty, value)));
+            values.push((name, value_text(self.p, self.func(), ty, value)));
             origins.extend(self.common_origin(value));
         }
         let computed = |o: &Origin| {

@@ -449,6 +449,11 @@ fn add_file(ast: &mut Ast, src: &Source) -> (Vec<Comment>, Vec<Report>) {
     }
     let end = start + src.text.len() as u32;
     let tokens = joined(lexed.tokens, &prefixes);
+    if let (Some(file), false) = (ast.files.last_mut(), prefixes.is_empty()) {
+        let names = tokens.iter().filter_map(|t| if let T::Ident(name) = &t.kind { name.split_once('.') } else { None });
+        let named: std::collections::HashSet<&str> = names.map(|(prefix, _)| prefix).collect();
+        file.uses.iter_mut().for_each(|u| u.is_used = named.contains(u.prefix.as_str()));
+    }
     let mut reports = items(ast, &tokens, &prefixes, end, lexed.error.as_ref(), &near);
     if !reports.is_empty() {
         // A wrong or late `use` line also names a file. Without this, each `lexer.lex(x)` in

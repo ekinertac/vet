@@ -43,7 +43,8 @@
 //   only in optimized code, and no sanitizer finds it.
 //
 // Names in C:
-//   v_NAME        function, field or variant of the user
+//   v_NAME        function of the start file, field or variant of the user
+//   w0_NAME       function of the file with the number 0, if it is not the start file
 //   g7_NAME       the function with the number 7, one copy of a function with type parameters
 //   v3_NAME       local with the number 3, so equal names in two blocks stay apart
 //   o3            the same for the value of an `old(..)`, which has no name
@@ -56,7 +57,8 @@
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned, `grow7`, `push7`, `insert7` and `remove7` for
-//                 a list
+//                 a list. `show5_1` is `show5` for the reports of file 1, which has its own
+//                 way to write the names of types (`show_name`)
 //
 // Constraints:
 // - Native code has only the contracts of `pub` functions, without `debug`, and each
@@ -77,6 +79,7 @@ use crate::own::{changes, place_of};
 use crate::rules::{children, has_edit, uses_local};
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 const RUNTIME: &str = include_str!("../runtime/vet_rt.h");
@@ -160,6 +163,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) calls: Vec<(u32, u32, Span)>,
     /// The owned temporaries that have a value now: type and C place. See `emit_own.rs`.
     pub(crate) alive: Vec<(TyId, String)>,
+    /// The `show5_1` that are in `data`: file and type.
+    shown: HashSet<(u32, TyId)>,
 }
 
 struct OpenLoop {
@@ -239,7 +244,7 @@ fn value_line(name: &str) -> String {
 
 impl<'a> Emitter<'a> {
     pub(crate) fn new(p: &'a Program, src: &'a Source, names: Option<&'a Names>) -> Emitter<'a> {
-        Emitter { p, src, names, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![] }
+        Emitter { p, src, names, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new() }
     }
 
     /// The functions that belong to a type, such as `eqN`. Nothing for a type without them.
@@ -248,9 +253,12 @@ impl<'a> Emitter<'a> {
         if self.is_simple(ty) || self.p.sizes[ty as usize] == 0 {
             return;
         }
-        let _ = writeln!(prototypes, "{};\n{};", self.equality_signature(ty), self.show_signature(ty));
+        let _ = writeln!(prototypes, "{};", self.equality_signature(ty));
         self.equality(ty);
-        self.show_function(ty);
+        if !self.depends_on_file(ty) {
+            let _ = writeln!(prototypes, "{};", self.show_signature(ty));
+            self.show_function(ty);
+        }
         if self.p.is_owned(ty) {
             let _ = writeln!(prototypes, "{};\n{};", self.free_signature(ty), self.copy_signature(ty));
             self.owner_functions(ty);
@@ -504,17 +512,53 @@ impl<'a> Emitter<'a> {
             Ty::Float => format!("vet_err_float({value}); vet_shown({left});"),
             Ty::Bool => format!("vet_err_bool({value}); vet_shown({left});"),
             Ty::Text => format!("vet_err_quoted({value}); vet_shown({left});"),
-            _ => format!("show{ty}({}, {left});", self.arg(ty, value)),
+            _ => {
+                if self.depends_on_file(ty) && self.shown.insert((self.viewer(), ty)) {
+                    // It stands in the data before the report that needs it.
+                    let (code, indent) = (std::mem::take(&mut self.code), std::mem::take(&mut self.indent));
+                    self.show_function(ty);
+                    let show = std::mem::replace(&mut self.code, code);
+                    self.data.push_str(&show);
+                    self.indent = indent;
+                }
+                format!("{}({}, {left});", self.show_name(ty), self.arg(ty, value))
+            }
+        }
+    }
+
+    /// The file of the current function. Its reports are for the reader of this file.
+    fn viewer(&self) -> u32 {
+        self.p.file_at(self.p.funcs[self.func as usize].span.start)
+    }
+
+    /// Whether the text of a value has the name of a declared type, which is `Token` in one
+    /// file and `lexer.Token` in another.
+    fn depends_on_file(&self, ty: TyId) -> bool {
+        let p = self.p;
+        p.files.len() > 1 && p.inside(ty).into_iter().any(|ty| match p.types[ty as usize] {
+            Ty::Struct(s) => p.structs[s as usize].span.end > 0,
+            Ty::Enum(e) | Ty::Error(e) => p.enums[e as usize].span.end > 0,
+            _ => false,
+        })
+    }
+
+    fn show_name(&self, ty: TyId) -> String {
+        match (self.depends_on_file(ty), self.names) {
+            (false, _) => format!("show{ty}"),
+            (true, None) => format!("show{ty}_{}", self.viewer()),
+            // A part has functions of one file only, and must not depend on the number of it.
+            (true, Some(_)) => format!("show{ty}_0"),
         }
     }
 
     fn show_signature(&mut self, ty: TyId) -> String {
-        format!("static __attribute__((cold)) void show{ty}({}, int *left)", self.look_param(ty, "x"))
+        format!("static __attribute__((cold)) void {}({}, int *left)", self.show_name(ty), self.look_param(ty, "x"))
     }
 
     /// `showN`: the same text as `write_value` in `value.rs`.
     fn show_function(&mut self, ty: TyId) {
         let p = self.p;
+        let viewer = self.viewer();
         let signature = self.show_signature(ty);
         let x = self.param_place(ty, "x");
         self.open(&format!("{signature} {{"));
@@ -555,13 +599,14 @@ impl<'a> Emitter<'a> {
             }
             Ty::Struct(s) => {
                 let def = &p.structs[s as usize];
-                fields(self, def.plain_name(), &def.fields, "");
+                fields(self, &p.name_for(viewer, def.span, def.plain_name()), &def.fields, "");
             }
             Ty::Enum(e) | Ty::Error(e) => {
                 let def = &p.enums[e as usize];
+                let def_name = p.name_for(viewer, def.span, def.plain_name());
                 self.open(&format!("switch ({x}.tag) {{"));
                 for (i, v) in def.variants.iter().enumerate() {
-                    let name = format!("{}.{}", def.plain_name(), v.name);
+                    let name = format!("{def_name}.{}", v.name);
                     self.open(&format!("case {i}:"));
                     if v.fields.is_empty() {
                         self.line(&format!("vet_err({});", sized(&name)));
@@ -761,7 +806,7 @@ impl<'a> Emitter<'a> {
                 Some((format!("{name}.{field}"), place, local))
             }
             TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) => {
-                let name = self.p.const_at(self.span(id))?.name.clone();
+                let name = self.p.const_at(self.span(id))?.0.to_string();
                 let is_text = self.p.exprs[id as usize].ty == TEXT;
                 Some((name, if is_text { self.look(id) } else { self.value(id) }, None))
             }
@@ -870,13 +915,19 @@ impl<'a> Emitter<'a> {
         format!("static {ret} {}({params})", self.function_name(f))
     }
 
-    /// The copies of one function have the same name in the source, so theirs has a number.
+    /// The copies of one function have the same name in the source, so theirs has a number. A
+    /// function of another file than the first has the number of its file.
     fn function_name(&self, f: u32) -> String {
         if let Some(names) = self.names {
             return names.funcs[f as usize].clone();
         }
         let func = &self.p.funcs[f as usize];
-        if func.type_args.is_empty() { format!("v_{}", func.name) } else { format!("g{f}_{}", func.name) }
+        let file = self.p.file_at(func.span.start);
+        match func.type_args.is_empty() {
+            false => format!("g{f}_{}", func.name),
+            true if file as usize + 1 < self.p.files.len() => format!("w{file}_{}", func.name),
+            true => format!("v_{}", func.name),
+        }
     }
 
     fn requires_signature(&mut self, f: u32) -> String {
@@ -1010,7 +1061,7 @@ impl<'a> Emitter<'a> {
     /// The table of recursive functions for R006, and `main`.
     pub(crate) fn start(&mut self) -> String {
         let p = self.p;
-        let Some(main) = p.funcs.iter().position(|f| f.name == "main") else { return String::new() };
+        let Some(main) = p.main() else { return String::new() };
         let mut out = self.begin(main as u32);
         let mut before = String::new();
         let first = if out.is_empty() { "v_main" } else { "begin" };

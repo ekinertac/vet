@@ -95,7 +95,7 @@ fn text_omits_missing_fields() {
 #[test]
 fn created_input_text() {
     let (mut report, src) = r012();
-    report.created = Some(Created::Input { func: "build".into() });
+    report.created = Some(Created::Input { func: "build".into(), at: span_of(TEXT, "build") });
     assert!(to_text(&report, &src).contains("  created   report.build, generated input\n"));
 }
 

@@ -52,8 +52,9 @@ use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
+use crate::names::{Declared, Names};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, foreign_generic, is_variant, other_name, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
+use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part,second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
 use crate::report::{line_mark, Report};
 use crate::rules::{check_rules, children, uses_local};
 use crate::typed::{self, *};
@@ -182,7 +183,10 @@ pub(crate) struct Checker<'a> {
     decls: Vec<Decl>,
     /// The fields of all declarations are known.
     pub(crate) has_fields: bool,
-    names: HashMap<&'a str, (Sym, Span)>,
+    /// The table of each file.
+    pub(crate) names: Vec<Names<'a>>,
+    /// Files that a fix needs, by the file with the `use` line and the prefix.
+    pub(crate) needed: HashSet<(u32, String)>,
     /// In source order. `None` if the value has a mistake, which has its report.
     pub(crate) consts: Vec<Option<Const>>,
     /// Each declared struct, enum and error and each copy, by `TyId`. `None` means that
@@ -235,7 +239,8 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
             types: vec![Ty::Int, Ty::Float, Ty::Bool, Ty::Text, Ty::Unit],
             owned: vec![false, false, false, true, false],
             text: ast.text.clone(),
-            items: ast.items.iter().map(|i| (i.name().to_string(), i.span())).collect(),
+            items: ast.items.iter().filter_map(|i| Some((i.name()?.to_string(), i.span()))).collect(),
+            files: ast.files.clone(),
             ..Program::default()
         },
         reports: vec![],
@@ -249,7 +254,8 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         copies_of_functions: Copies::default(),
         decls: vec![],
         has_fields: false,
-        names: HashMap::new(),
+        names: vec![HashMap::new(); ast.files.len()],
+        needed: HashSet::new(),
         consts: vec![],
         layouts: HashMap::new(),
         unknown: HashSet::new(),
@@ -269,6 +275,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         loops: 0,
     };
     c.copies_of_functions.is_second_round = is_second_round;
+    c.check_uses();
     c.declare_names();
     c.declare_consts();
     c.declare_fields();
@@ -276,6 +283,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
     c.check_layouts();
     c.declare_signatures();
     c.check_functions();
+    c.check_unused();
     let has_copies = (0..c.p.declared).any(|f| c.has_type_params(f));
     if is_second_round && !c.reports.is_empty() {
         // The first round accepted this program, so only the size of a type can be wrong.
@@ -400,6 +408,7 @@ impl<'a> Checker<'a> {
         // No program can have the name of a copy that ends with `..`. The short fixes with
         // `List<..>` are words for a person.
         let fix = fix.filter(|f| !(f.contains("..>") && f.chars().count() > MAX_NAME));
+        let fix = fix.map(|f| self.p.complete_fix(self.p.viewer, f));
         let mut r = Report::error(code, message, at, fix);
         r.func = self.func_name.clone();
         self.reports.push(r);
@@ -407,17 +416,21 @@ impl<'a> Checker<'a> {
 
     /// C002, once for each `key`.
     fn unknown(&mut self, key: String, message: String, at: Span, fix: Option<String>) {
-        if self.unknown.insert(key) {
+        if self.once(&key) {
             self.report("C002", message, at, fix);
         }
     }
 
-    /// Whether this is the first question with this key, for a report that comes only once.
+    /// Whether this is the first question with this key in the file, for a report that comes
+    /// only once.
     pub(crate) fn once(&mut self, key: &str) -> bool {
-        self.unknown.insert(key.to_string())
+        self.unknown.insert(format!("{} {key}", self.p.viewer))
     }
 
     fn unknown_type(&mut self, name: &str, at: Span) {
+        if self.is_name_of_files(name, "type", at) {
+            return;
+        }
         let fix = match (foreign_type(name), foreign_generic(name)) {
             (Some(t), _) => Some(format!("write `{t}`")),
             // `Some { value: 1 }`: nothing else has the name of a type and is no type.
@@ -432,9 +445,9 @@ impl<'a> Checker<'a> {
                 Some(format!("write `{generic}<{types}`{more}"))
             }
             _ => {
-                let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none()).map(|s| s.name.as_str());
-                let enums = self.p.enums.iter().filter(|e| e.copy_of.is_none()).map(|e| e.name.as_str());
-                let generics = self.generics.iter().map(|g| g.name.as_str()).chain(self.type_params.iter().map(|(name, _)| *name));
+                let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none() && self.is_own(s.span)).map(|s| s.name.as_str());
+                let enums = self.p.enums.iter().filter(|e| e.copy_of.is_none() && self.is_own(e.span)).map(|e| e.name.as_str());
+                let generics = self.generics.iter().enumerate().filter(|(n, g)| *n == OPTION as usize || self.is_own(g.span)).map(|(_, g)| g.name.as_str()).chain(self.type_params.iter().map(|(name, _)| *name));
                 similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(structs).chain(enums).chain(generics))
             }
         };
@@ -445,12 +458,8 @@ impl<'a> Checker<'a> {
         self.scope.iter().rev().copied().find(|l| self.locals[*l as usize].name == name)
     }
 
-    fn is_local(&self, name: &str) -> bool {
+    pub(crate) fn is_local(&self, name: &str) -> bool {
         self.lookup(name).is_some()
-    }
-
-    pub(crate) fn sym(&self, name: &str) -> Option<Sym> {
-        self.names.get(name).map(|(s, _)| *s)
     }
 
     /// `sym` where a type can stand: then it knows `Option` too.
@@ -460,17 +469,20 @@ impl<'a> Checker<'a> {
 
     /// Why `name` cannot be declared again, apart from locals.
     fn taken(&self, name: &str) -> Option<String> {
+        self.built_in(name).or_else(|| self.taken_here(name))
+    }
+
+    pub(crate) fn built_in(&self, name: &str) -> Option<String> {
         if TYPE_NAMES.contains(&name) {
             Some(format!("`{name}` is the name of a built-in type"))
         } else if FUNC_NAMES.contains(&name) {
             Some(format!("`{name}` is the name of a built-in function"))
         } else {
-            let (_, span) = self.names.get(name)?;
-            Some(format!("the name `{name}` is already used on line {}", line_mark(span.start)))
+            None
         }
     }
 
-    fn declare(&mut self, name: &'a Ident, sym: Sym) {
+    fn declare(&mut self, name: &'a Ident, sym: Sym, is_pub: bool) {
         let is_old = name.name == "old" && matches!(sym, Sym::Func(_));
         let taken = if name.name == "result" {
             Some("`result` is the returned value in `ensures`, so nothing else can have this name".to_string())
@@ -482,9 +494,12 @@ impl<'a> Checker<'a> {
         // Its calls have no report of their own, so this one must name them.
         let fix = if is_old { "choose another name, and use it in each call too" } else { "choose another name" };
         match taken {
-            Some(message) => self.report("C010", message, name.span, Some(fix.to_string())),
+            Some(message) => {
+                let fix = self.free_name(&name.name, fix);
+                self.report("C010", message, name.span, Some(fix));
+            }
             None => {
-                self.names.insert(&name.name, (sym, name.span));
+                self.names[self.p.viewer as usize].insert(&name.name, Declared { sym, span: name.span, is_pub });
             }
         }
     }
@@ -505,10 +520,11 @@ impl<'a> Checker<'a> {
         let mut funcs = 0;
         let mut consts = 0;
         for item in &self.ast.items {
+            self.enter(item.span());
             match item {
                 Item::Use(_) => {}
                 Item::Const(c) => {
-                    self.declare(&c.name, Sym::Const(consts));
+                    self.declare(&c.name, Sym::Const(consts), c.is_pub);
                     consts += 1;
                 }
                 Item::Struct(s) if s.type_params.is_empty() => {
@@ -517,7 +533,7 @@ impl<'a> Checker<'a> {
                     let ty = self.new_type(Ty::Struct(id), false, false);
                     self.p.structs.push(StructDef { name: s.name.name.clone(), span: s.name.span, ty, copy_of: None, fields: vec![] });
                     self.decls.push(Decl::Type(ty));
-                    self.declare(&s.name, Sym::Struct(id));
+                    self.declare(&s.name, Sym::Struct(id), s.is_pub);
                 }
                 Item::Enum(e) | Item::Error(e) if e.type_params.is_empty() => {
                     let is_error = matches!(item, Item::Error(_));
@@ -525,19 +541,19 @@ impl<'a> Checker<'a> {
                     let ty = self.new_type(if is_error { Ty::Error(id) } else { Ty::Enum(id) }, false, false);
                     self.p.enums.push(EnumDef { name: e.name.name.clone(), span: e.name.span, ty, is_error, copy_of: None, variants: vec![] });
                     self.decls.push(Decl::Type(ty));
-                    self.declare(&e.name, Sym::Enum(id));
+                    self.declare(&e.name, Sym::Enum(id), e.is_pub);
                 }
-                Item::Struct(s) => self.declare_generic(&s.name, &s.type_params, true),
-                Item::Enum(e) | Item::Error(e) => self.declare_generic(&e.name, &e.type_params, false),
+                Item::Struct(s) => self.declare_generic(&s.name, &s.type_params, true, s.is_pub),
+                Item::Enum(e) | Item::Error(e) => self.declare_generic(&e.name, &e.type_params, false, e.is_pub),
                 Item::Fn(f) => {
-                    self.declare(&f.name, Sym::Func(funcs));
+                    self.declare(&f.name, Sym::Func(funcs), f.is_pub);
                     funcs += 1;
                 }
             }
         }
     }
 
-    fn declare_generic(&mut self, name: &'a Ident, params: &[Ident], is_struct: bool) {
+    fn declare_generic(&mut self, name: &'a Ident, params: &[Ident], is_struct: bool, is_pub: bool) {
         let id = self.generics.len() as u32;
         self.generics.push(Generic {
             name: name.name.clone(),
@@ -549,7 +565,7 @@ impl<'a> Checker<'a> {
             is_refused: false,
         });
         self.decls.push(Decl::Generic(id));
-        self.declare(name, Sym::Generic(id));
+        self.declare(name, Sym::Generic(id), is_pub);
     }
 
     pub(crate) fn new_type(&mut self, ty: Ty, is_owned: bool, is_open: bool) -> TyId {
@@ -564,16 +580,19 @@ impl<'a> Checker<'a> {
         for item in &self.ast.items {
             let decl = if matches!(item, Item::Fn(_) | Item::Const(_) | Item::Use(_)) { None } else { decls.next() };
             let Some(decl) = decl else { continue };
+            self.enter(item.span());
             let mut variants = vec![];
             match item {
                 Item::Struct(s) => {
                     self.read_type_params(decl, &s.type_params, s.fields.iter());
+                    s.fields.iter().filter(|_| s.is_pub).for_each(|f| self.no_private_types(f.ty, &s.name.name));
                     variants.push(VariantDef { name: String::new(), span: s.name.span, fields: self.fields(&s.fields) });
                 }
                 Item::Enum(e) | Item::Error(e) => {
                     self.read_type_params(decl, &e.type_params, e.variants.iter().flat_map(|v| &v.fields));
                     self.unique(e.variants.iter().map(|v| &v.name), "variant");
                     for v in &e.variants {
+                        v.fields.iter().filter(|_| e.is_pub).for_each(|f| self.no_private_types(f.ty, &e.name.name));
                         let fields = self.fields(&v.fields);
                         variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
@@ -605,7 +624,8 @@ impl<'a> Checker<'a> {
                 self.generics[g as usize].is_refused = true;
             }
             if let Some(message) = message {
-                self.report("C010", message, p.span, Some("choose another name".to_string()));
+                let fix = self.free_name(&p.name, "choose another name");
+                self.report("C010", message, p.span, Some(fix));
             } else if !is_used && !fields.clone().any(|f| self.needs_types(f.ty)) {
                 let fix = format!("{}, or use `{}` as the type of a field", Self::without_param(params, &p.name), p.name);
                 self.report("C019", format!("no field uses the type parameter `{}`", p.name), p.span, Some(fix));
@@ -795,7 +815,7 @@ impl<'a> Checker<'a> {
         }
         if len > MAX_SIZE {
             let name = format!("[{}; {len}]", self.p.type_name(elem));
-            self.too_large(&name, true, Some(elem), at);
+            self.too_large(&name, true,Some(elem), at);
             return UNKNOWN;
         }
         let key = (elem, len as u32);
@@ -950,17 +970,19 @@ impl<'a> Checker<'a> {
     }
 
     fn name_of(&self, decl: Decl) -> (String, Span) {
-        match decl {
+        let (name, span) = match decl {
             Decl::Generic(g) => (self.generics[g as usize].name.clone(), self.generics[g as usize].span),
             Decl::Type(ty) => match self.p.types[ty as usize] {
                 Ty::Struct(i) => (self.p.structs[i as usize].name.clone(), self.p.structs[i as usize].span),
                 Ty::Enum(i) | Ty::Error(i) => (self.p.enums[i as usize].name.clone(), self.p.enums[i as usize].span),
                 _ => unreachable!("a declared type is a struct, an enum or an error"),
             },
-        }
+        };
+        (self.p.name_for(self.p.viewer, span, &name), span)
     }
 
     fn definition_layout(&mut self, decl: Decl) -> Option<Layout> {
+        self.enter(self.name_of(decl).1);
         let fields: Vec<(TyId, Span)> = self.fields_of(decl).into_iter().flatten().map(|f| (f.ty, f.span)).collect();
         for (ty, span) in fields {
             self.fill(ty, span);
@@ -1031,6 +1053,7 @@ impl<'a> Checker<'a> {
                     if open.contains(&part) {
                         // One report for each type, also when two fields are wrong.
                         if !recursive.contains(&decl) {
+                            self.enter(span);
                             let from = stack.iter().position(|v| v.decl == part).unwrap_or(0);
                             let mut path: Vec<String> = stack[from..].iter().map(|v| self.name_of(v.decl).0).collect();
                             path.push(path[0].clone());
@@ -1071,9 +1094,15 @@ impl<'a> Checker<'a> {
         let ast = self.ast;
         let decls = ast.items.iter().filter_map(|i| if let Item::Fn(f) = i { Some(f) } else { None });
         for (number, f) in decls.enumerate() {
+            self.enter(f.span);
             self.func_name = Some(f.name.name.clone());
             self.read_params_of_function(number as u32, f);
             self.read_where(number as u32, f);
+            if f.is_pub {
+                f.params.iter().map(|p| p.ty).chain(f.ret).for_each(|ty| self.no_private_types(ty, &f.name.name));
+                let errors = f.clauses.iter().filter_map(|c| if let Clause::Errors { names, .. } = c { Some(names) } else { None });
+                errors.flatten().for_each(|n| self.no_private_type(&n.name, n.span, &f.name.name));
+            }
             let is_main = f.name.name == "main";
             let mut params = vec![];
             for (n, p) in f.params.iter().enumerate() {
@@ -1187,8 +1216,9 @@ impl<'a> Checker<'a> {
                 self.report("C003", format!("`{}` is an enum, not an error", n.name), n.span, Some(fix));
             }
             Some(_) => self.report("C003", format!("`{}` is not an error", n.name), n.span, None),
+            None if self.is_name_of_files(&n.name, "error", n.span) => {}
             None => {
-                let fix = similar(&n.name, self.p.enums.iter().filter(|e| e.is_error).map(|e| e.name.as_str()));
+                let fix = similar(&n.name, self.p.enums.iter().filter(|e| e.is_error && self.is_own(e.span)).map(|e| e.name.as_str()));
                 self.unknown(format!("type {}", n.name), format!("unknown error `{}`", n.name), n.span, fix);
             }
         }
@@ -1296,7 +1326,7 @@ impl<'a> Checker<'a> {
 
     /// The advice for `exit(code)`.
     fn of_exit(&self, args: &[typed::ExprId]) -> String {
-        let main = self.p.funcs.iter().position(|f| f.name == "main" && f.ret == INT);
+        let main = self.p.funcs.iter().position(|f| f.name == "main" && f.ret == INT && self.is_own(f.span));
         let code = args.first().map_or("1".to_string(), |code| self.source(*code));
         match main {
             Some(main) if main == self.func => format!("write `return {code};`"),
@@ -1335,7 +1365,8 @@ impl<'a> Checker<'a> {
     /// Checks the function `i`, which is `f` or a copy of it.
     fn check_function(&mut self, i: usize, f: &'a FnDecl) {
         self.func = i;
-        let first = (self.p.exprs.len() as typed::ExprId, self.p.stmts.len() as typed::StmtId);
+        self.enter(f.span);
+        let first =(self.p.exprs.len() as typed::ExprId, self.p.stmts.len() as typed::StmtId);
         self.func_name = Some(f.name.name.clone());
         self.func_span = f.span;
         self.type_params.clear();
@@ -1359,10 +1390,10 @@ impl<'a> Checker<'a> {
                 self.report("C010", message.to_string(), p.name.span, Some("choose another name".to_string()));
             }
             // C015 fixes the names of these two, so the other item must give way.
-            let fix = match self.names.get(p.name.name.as_str()) {
+            let fix = match self.declared(&p.name.name) {
                 _ if f.name.name != "main" || !["args", "input"].contains(&p.name.name.as_str()) => "choose another name".to_string(),
-                Some((_, span)) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, line_mark(span.start)),
-                None => "remove this parameter".to_string(),
+                Some(d) => format!("rename `{}` on line {}: `main` needs this name for its parameter", p.name.name, line_mark(d.span.start)),
+                None =>"remove this parameter".to_string(),
             };
             let id = self.add_local(&p.name, ty, false, hold, &fix);
             // With the right word it can perhaps change, so the C021 comes alone.
@@ -1396,6 +1427,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.part = Part::Body;
+        self.no_private_conditions(i);
         let body = self.block(&f.body);
         self.report_lacks(f);
         self.p.funcs[i].body = body;
@@ -1472,7 +1504,7 @@ impl<'a> Checker<'a> {
             let fix = format!("write an example of `main` that leads to this output, or remove `{word}`");
             return Some(("C012", format!("`{word}` stands only after `main(..)` or `main(..) == N`"), output.span, fix));
         }
-        let ret = self.p.funcs.iter().find(|f| f.name == "main")?.ret;
+        let ret = self.p.funcs.iter().find(|f| f.name == "main" && self.is_own(f.span))?.ret;
         match exit_code {
             Some(code) if ret == UNIT => {
                 let fix = match kind(code) {
@@ -1538,7 +1570,8 @@ impl<'a> Checker<'a> {
     /// against the declaration that the writer sees last.
     fn add_local(&mut self, name: &Ident, ty: TyId, is_var: bool, hold: Hold, fix: &str) -> LocalId {
         if let Some(message) = self.used(&name.name) {
-            self.report("C010", message, name.span, Some(fix.to_string()));
+            let fix = self.free_name(&name.name, fix);
+            self.report("C010", message, name.span, Some(fix));
         }
         self.push_local(name, ty, is_var, hold)
     }
@@ -1883,7 +1916,8 @@ impl<'a> Checker<'a> {
         let function = &self.p.funcs[function as usize];
         let param = &function.params[param as usize];
         let elem = self.p.list_elem(param.ty).expect("only a list has this fix");
-        format!("if `{}` keeps the length, declare `edit {}: [{}]` in it. If not", function.name, param.name, self.p.type_name(elem))
+        let name = self.p.name_for(self.p.viewer, function.span, &function.name);
+        format!("if `{name}` keeps the length, declare `edit {}: [{}]` in it. If not", param.name, self.p.type_name(elem))
     }
 
     /// The message for an array of the type `ty` where a parameter is a whole list. `None` if
@@ -2183,7 +2217,7 @@ impl<'a> Checker<'a> {
             }
         };
         if !fresh && !seen.after_wildcard {
-            let shown = if let Some(c) = self.p.const_at(at) { format!("`{}`, which is `{shown}`,", c.name) } else { format!("`{shown}`") };
+            let shown = if let Some((name, _)) = self.p.const_at(at) { format!("`{name}`, which is `{shown}`,") } else { format!("`{shown}`") };
             self.report("C010", format!("the case {shown} appears twice"), at, Some("remove one of the two cases".to_string()));
         }
         TPattern { kind, span: at }
@@ -2195,7 +2229,7 @@ impl<'a> Checker<'a> {
         let def = variant.map(|(e, v)| {
             let e = &self.p.enums[e as usize];
             let v = &e.variants[v as usize];
-            (format!("{}.{}", e.plain_name(), v.name), v.fields.clone())
+            (format!("{}.{}", self.p.name_for(self.p.viewer, e.span, e.plain_name()), v.name), v.fields.clone())
         });
         let mut out: Vec<Bind> = vec![];
         let mut seen = HashSet::new();
@@ -2906,7 +2940,7 @@ impl<'a> Checker<'a> {
                     let ty = Ident { name: n.clone(), span: self.span(*base) };
                     // An unknown name with a capital is meant as a type.
                     let is_enum = |s| matches!(s, Sym::Enum(_) | Sym::Generic(_)) && !self.is_struct(s);
-                    let is_type = self.type_sym(n).is_some_and(is_enum) || (self.taken(n).is_none() && n.starts_with(|c: char| c.is_ascii_uppercase()));
+                    let is_type = self.type_sym(n).is_some_and(is_enum) || (self.taken(n).is_none() && own_part(n).starts_with(|c: char| c.is_ascii_uppercase()));
                     if !self.is_local(n) && is_type {
                         return self.variant_value(&VariantPath { ty, variant: name.clone(), span: at }, &[], None, want);
                     }
@@ -3253,6 +3287,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(Sym::Func(_)) => self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`"))),
                 Some(sym) => self.report("C003", format!("`{n}` is a type, not a value"), at, self.form_of(n, sym)),
+                None if self.is_name_of_files(n, "name", at) => {}
                 // Each position can need another fix.
                 None if NULLS.contains(&n) => {
                     let fix = self.none_for(want);
@@ -3261,7 +3296,7 @@ impl<'a> Checker<'a> {
                 None => {
                     let behind = self.ast.text.get(at.end as usize..).unwrap_or("");
                     let fix = self.of_argv(n, behind);
-                    let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()).chain(self.p.consts.iter().map(|c| c.name.as_str()))));
+                    let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()).chain(self.p.consts.iter().filter(|c| self.is_own(c.span)).map(|c| c.name.as_str()))));
                     let fix = fix.or_else(|| Self::of_main(n).map(str::to_string));
                     let fix = if n == "old" && self.part == Part::Ensures { Some(USE_OLD.to_string()) } else { fix };
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
@@ -3715,8 +3750,9 @@ impl<'a> Checker<'a> {
                     // Not only once: each call has another value.
                     self.report("C002", "unknown function `Some`".to_string(), callee.span, Some(fix));
                 }
+                None if self.is_name_of_files(name, "function", callee.span) => {}
                 None => {
-                    let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().map(|f| f.name.as_str())));
+                    let fix = similar(name, FUNC_NAMES.into_iter().chain(self.p.funcs.iter().filter(|f| self.is_own(f.span)).map(|f| f.name.as_str())));
                     let fix = fix.or_else(|| match name.as_str() {
                         "exit" | "abort" | "quit" => Some(self.of_exit(args)),
                         "panic" => Some("write `fail` with an error that the caller handles, or `requires` if the caller has the bug".to_string()),
@@ -3728,6 +3764,13 @@ impl<'a> Checker<'a> {
             }
             return self.hole(UNKNOWN, at, values.into_iter().map(|(e, _)| e).collect());
         };
+        // In a program that starts with the other file it is the first function. Here it is no
+        // part of the program, and it can print and end with an exit code.
+        if name.ends_with(".main") {
+            let fix = "move what both need into another `pub` function, and call that one";
+            self.report("C015", format!("`{name}` starts another program, so no function here can call it"), callee.span, Some(fix.to_string()));
+            return self.hole(UNKNOWN, at, values.into_iter().map(|(e, _)| e).collect());
+        }
         let has_type_params = self.has_type_params(f);
         let (callee, ret) = match copy {
             Some(copy) => copy,

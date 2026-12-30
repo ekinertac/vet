@@ -22,7 +22,7 @@
 use crate::ast::Ast;
 use crate::lexer::{Source, Span};
 use crate::parser::parse_file;
-use crate::report::{line_mark, Report};
+use crate::report::Report;
 use crate::types::similar;
 use crate::uses::{header, last_part, Line};
 use std::collections::{HashMap, HashSet};
@@ -40,6 +40,13 @@ pub struct File {
     pub uses: Vec<Use>,
 }
 
+impl File {
+    /// The path without `.vet`, as the command line takes it before the name of a function.
+    pub fn path(&self) -> &str {
+        self.name.strip_suffix(".vet").unwrap_or(&self.name)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Use {
     /// The name before the `.`: `words` in `words.split(..)`.
@@ -48,6 +55,8 @@ pub struct Use {
     pub span: Span,
     /// An index into the files. `None` after a mistake, or when nobody looked for it.
     pub file: Option<u32>,
+    /// Whether a name such as `words.split` stands somewhere in the file. The parser sets it.
+    pub is_used: bool,
 }
 
 /// What stands next to a file, for a fix that names another one. It reads the disk only when
@@ -298,7 +307,7 @@ impl Loader {
         let mut ast = Ast { text: src.text.clone(), ..Ast::default() };
         for (file, part) in self.order.iter().zip(&parts) {
             let start = starts[*file];
-            reports.extend(self.mistakes.iter().filter(|m| m.file == *file).map(|m| self.report(m, &starts)));
+            reports.extend(self.mistakes.iter().filter(|m| m.file == *file).map(|m| self.report(m, &starts, &src)));
             let f = &mut self.files[*file];
             let mut uses = uses_of(&f.lines, start);
             for (line, found) in uses.iter_mut().zip(&f.found) {
@@ -313,7 +322,7 @@ impl Loader {
         (src, if reports.is_empty() { Ok(ast) } else { Err(reports) })
     }
 
-    fn report(&self, mistake: &Mistake, starts: &[u32]) -> Report {
+    fn report(&self, mistake: &Mistake, starts: &[u32], src: &Source) -> Report {
         let line = &self.files[mistake.file].lines[mistake.line];
         let at = span_of(line, starts[mistake.file]);
         let (message, fix) = match &mistake.kind {
@@ -324,7 +333,8 @@ impl Loader {
                 let steps: Vec<String> = circle.iter().enumerate().map(|(i, (file, line))| {
                     let next = circle[(i + 1) % circle.len()].0;
                     let at = starts[*file] + self.files[*file].lines[*line].start as u32;
-                    format!("{} line {} uses {}", self.files[*file].name, line_mark(at), self.files[next].name)
+                    // No `line_mark`, because nobody remembers this report and each step names its file.
+                    format!("{} line {} uses {}", self.files[*file].name, src.line_col(at).0, self.files[next].name)
                 }).collect();
                 let fix = "move what both need into a third file, or put both into one file".to_string();
                 (format!("files use each other in a circle: {}", steps.join(", ")), fix)
@@ -340,7 +350,7 @@ fn span_of(line: &Line, start: u32) -> Span {
 
 /// The `use` lines of a file that begins at `start`, still without their files.
 fn uses_of(lines: &[Line], start: u32) -> Vec<Use> {
-    let of = |line: &Line| Use { prefix: line.prefix().to_string(), path: line.path.clone(), span: span_of(line, start), file: None };
+    let of = |line: &Line| Use { prefix: line.prefix().to_string(), path: line.path.clone(), span: span_of(line, start), file: None, is_used: false };
     lines.iter().map(of).collect()
 }
 

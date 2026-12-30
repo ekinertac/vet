@@ -26,9 +26,9 @@
 //   linker and `load.rs` refuse.
 
 use crate::emit_c::{runtime, Emitter, Names, LINE};
-use crate::lexer::Source;
+use crate::lexer::{Source, Span};
 use crate::parallel;
-use crate::typed::{Func, Program, TyId};
+use crate::typed::{Func, Program, Ty, TyId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -162,13 +162,39 @@ struct Stable {
 
 impl Stable {
     fn new(p: &Program, src: &Source) -> Stable {
-        // The name of a function with its types, as `first_or<Int>`.
-        let full = |f: &Func| f.type_args.iter().fold(f.name.clone(), |name, ty| format!("{name}<{}>", p.type_name(*ty)));
-        Stable {
-            types: (0..p.types.len() as TyId).map(|ty| hash(&p.type_name(ty))).collect(),
-            funcs: p.funcs.iter().map(|f| hash(&full(f))).collect(),
-            has_marks: !src.text.contains(LINE) && !src.name.contains(LINE),
+        let mut types = vec![String::new(); p.types.len()];
+        for ty in 0..p.types.len() as TyId {
+            Stable::hash_type(p, ty, &mut types);
         }
+        // The name of a function with its types, as `first_or<Int>`.
+        let full = |f: &Func| f.type_args.iter().fold(p.full_name(f).into_owned(), |name, ty| format!("{name}<{}>", types[*ty as usize]));
+        Stable {
+            funcs: p.funcs.iter().map(|f| hash(&full(f))).collect(),
+            has_marks: !src.text.contains(LINE) && !src.name.contains(LINE) && !p.files.iter().any(|f| f.name.contains(LINE)),
+            types,
+        }
+    }
+
+    /// The hash of the name of a type with the path of its file, because two files can have
+    /// a type with the same name. It takes the hashes of the parts, so it is never cut.
+    fn hash_type(p: &Program, ty: TyId, types: &mut [String]) {
+        if !types[ty as usize].is_empty() {
+            return;
+        }
+        let mut part = |ty: TyId| {
+            Stable::hash_type(p, ty, types);
+            types[ty as usize].clone()
+        };
+        let declared = |name: &str, span: Span| if p.files.len() < 2 { name.to_string() } else { format!("{}.{name}", p.path_at(span.start)) };
+        let text = match p.types[ty as usize] {
+            Ty::Array { elem, len } => format!("[{}; {len}]", part(elem)),
+            Ty::List { elem } => format!("List<{}>", part(elem)),
+            Ty::Struct(s) => declared(p.structs[s as usize].plain_name(), p.structs[s as usize].span),
+            Ty::Enum(e) | Ty::Error(e) => declared(p.enums[e as usize].plain_name(), p.enums[e as usize].span),
+            _ => p.stored_type_name(ty),
+        };
+        let args = p.copy_of(ty).map_or(&[][..], |copy| &copy.args);
+        types[ty as usize] = hash(&args.iter().fold(text, |text, arg| format!("{text}<{}>", part(*arg))));
     }
 
     /// `eq5` or `T5_Order` with the hash in place of the number. Other names stay. The `x` keeps
@@ -251,7 +277,7 @@ fn stable(text: &str, names: &Stable, is_code: bool) -> Piece {
                     out.push_str(&new);
                     done = i;
                     piece.uses.insert(new);
-                } else if (name.starts_with("v_") && !text[..start].ends_with(['.', '>']) || name.starts_with("gx")) && !piece.uses.contains(name) {
+                } else if (name.starts_with("v_") && !text[..start].ends_with(['.', '>']) || name.starts_with("gx") || name.starts_with("wx")) && !piece.uses.contains(name) {
                     // After `.` and `->` it is a field.
                     piece.uses.insert(name.to_string());
                 }
@@ -359,12 +385,13 @@ pub struct Part {
 /// It takes about 1.7 times as long to build.
 const LARGE: u64 = 256;
 
-/// Cuts the items into lists. `hashes` has the hash for the name of each one.
-fn cut(items: impl Iterator<Item = u32>, hashes: &[String]) -> Vec<Vec<u32>> {
+/// Cuts the items into lists, each from one file. `hashes` has the hash for the name of each
+/// one.
+fn cut(items: impl Iterator<Item = u32>, hashes: &[String], file: impl Fn(u32) -> u32) -> Vec<Vec<u32>> {
     let mut all: Vec<Vec<u32>> = vec![];
     for i in items {
         match all.last_mut() {
-            Some(last) if !begins(&hashes[i as usize]) => last.push(i),
+            Some(last) if !begins(&hashes[i as usize]) && file(last[0]) == file(i) => last.push(i),
             _ => all.push(vec![i]),
         }
     }
@@ -381,11 +408,20 @@ pub fn parts(p: &Program, src: &Source, jobs: usize) -> Vec<Part> {
         all.sort_unstable_by_key(|i| &hashes[*i as usize]);
         all
     };
-    let types = cut(sorted(0, p.types.len(), &hashes.types).into_iter(), &hashes.types);
+    // A type has no code with a line or a name of a file in it.
+    let types = cut(sorted(0, p.types.len(), &hashes.types).into_iter(), &hashes.types, |_| 0);
     let declared = p.declared as usize;
-    let funcs = cut((0..p.declared).chain(sorted(declared, p.funcs.len(), &hashes.funcs)), &hashes.funcs);
+    let file = |f: u32| p.file_at(p.funcs[f as usize].span.start);
+    let mut copies = sorted(declared, p.funcs.len(), &hashes.funcs);
+    copies.sort_by_key(|f| file(*f));
+    let funcs = cut((0..p.declared).chain(copies), &hashes.funcs, file);
 
-    let c_name = |(f, hash): (&Func, &String)| if f.type_args.is_empty() { format!("v_{}", f.name) } else { format!("gx{hash}_{}", f.name) };
+    let start = p.files.len().saturating_sub(1) as u32;
+    let c_name = |(f, hash): (&Func, &String)| match f.type_args.is_empty() {
+        false => format!("gx{hash}_{}", f.name),
+        true if p.file_at(f.span.start) < start => format!("wx{hash}_{}", f.name),
+        true => format!("v_{}", f.name),
+    };
     let mut names = Names { has_marks: hashes.has_marks, lines: vec![(String::new(), 0); p.funcs.len()], funcs: p.funcs.iter().zip(&hashes.funcs).map(c_name).collect() };
     let mut groups: Vec<(String, u32)> = vec![];
     for part in &funcs {

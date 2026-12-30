@@ -611,10 +611,10 @@ fn debug_contract_is_removed() {
 /// run, bugs inside a contract, and a contract that breaks another one.
 #[test]
 fn contract_reports_match() {
-    let code = "struct P {\n  x: Int,\n  f: Float,\n  ok: Bool,\n}\n\
-        enum E {\n  None,\n  One { n: Int },\n  Two { p: P, items: [Int; 12] },\n}\n\
-        struct Big {\n  e: E,\n  rows: [[Int; 9]; 9],\n}\n\
-        fn all(b: Big) -> Bool {\n  return b.rows[0][0] == 1;\n}\n\
+    let code = "pub struct P {\n  x: Int,\n  f: Float,\n  ok: Bool,\n}\n\
+        pub enum E {\n  None,\n  One { n: Int },\n  Two { p: P, items: [Int; 12] },\n}\n\
+        pub struct Big {\n  e: E,\n  rows: [[Int; 9]; 9],\n}\n\
+        pub fn all(b: Big) -> Bool {\n  return b.rows[0][0] == 1;\n}\n\
         pub fn big(b: Big) -> Int\n  requires all(b)\n{\n  return 1;\n}\n\
         pub fn kept(b: Big) -> Big\n  ensures result.e == E.None && result.rows[1][1] == 5\n{\n  return b;\n}\n\
         pub fn pick(e: E, k: Int) -> Int\n  requires match e {\n    E.None => k > 0,\n    E.One { n } => n > k,\n    E.Two { p, items } => p.x > k && items[k] == 0,\n  }\n{\n  return k;\n}\n\
@@ -685,7 +685,7 @@ fn odd_programs() {
 
 #[test]
 fn errors_match() {
-    let code = "error A {\n  One,\n  Two { items: [Int; 5], n: Int },\n}\nerror B {\n  Three { ok: Bool },\n  Four,\n}\n\
+    let code = "pub error A {\n  One,\n  Two { items: [Int; 5], n: Int },\n}\npub error B {\n  Three { ok: Bool },\n  Four,\n}\n\
         fn low(n: Int) -> [Int; 3]\n  errors A, B\n{\n  if n == 1 {\n    fail A.One;\n  }\n  if n == 2 {\n    fail A.Two { items: [n; 5], n: n };\n  }\n  if n == 3 {\n    fail B.Three { ok: n > 0 };\n  }\n  if n == 4 {\n    fail B.Four;\n  }\n  return [n, n, n];\n}\n\
         fn mid(n: Int) -> Int\n  errors B, A\n{\n  return low(n)?[2] + low(n + 1)?[0];\n}\n\
         pub fn unit(n: Int)\n  errors B, A\n  requires n < 9\n{\n  let x = mid(n)?;\n  if x > 14 {\n    let e = B.Four;\n    fail e;\n  }\n}\n\

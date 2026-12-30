@@ -698,7 +698,7 @@ impl Changes {
         let at_of = |name: &str| p.items.iter().find(|(item, _)| item == name).map(|(_, at)| *at);
         let functions: Vec<(String, Span)> = p.funcs[..p.declared as usize].iter().map(|f| (f.name.clone(), at_of(&f.name).expect("an item"))).collect();
         let others: Vec<(String, Span)> = p.items.iter().filter(|(name, _)| !functions.iter().any(|(f, _)| f == name)).cloned().collect();
-        let (consts, types): (Vec<_>, Vec<_>) = others.into_iter().partition(|(name, _)| p.const_named(name).is_some());
+        let (consts, types): (Vec<_>, Vec<_>) = others.into_iter().partition(|(name, at)| p.const_named(name, *at).is_some());
         let (name, at) = self.pick(&functions)?.clone();
         let (from, to) = (at.start as usize, at.end as usize);
         let lines_with = |words: &[&str]| -> Vec<(usize, usize)> {

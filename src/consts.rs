@@ -20,6 +20,7 @@ use crate::parser::{CONST_VALUES, NO_CONST};
 use crate::typed::{Const, TExprKind, TyId, BOOL, FLOAT, INT, TEXT};
 use crate::types::{similar, Checker, Sym};
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// How far the calculation of a constant is.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +52,11 @@ impl<'a> Checker<'a> {
             self.calculate_const(i, &decls, &mut states);
         }
         self.p.consts = self.consts.iter().flatten().cloned().collect();
-        self.p.const_names = self.p.consts.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
+        self.p.const_names = vec![HashMap::new(); self.p.files.len()];
+        for (i, c) in self.p.consts.iter().enumerate() {
+            let file = self.p.file_at(c.span.start) as usize;
+            self.p.const_names[file].insert(c.name.clone(), i);
+        }
     }
 
     /// Each constant waits in `rest` until those that it needs have their values. Not a
@@ -65,12 +70,13 @@ impl<'a> Checker<'a> {
             }
             states[i] = State::Running;
             let before = rest.len();
+            self.enter(decls[i].span);
             self.open_consts(decls[i].value, states, &mut rest);
             if rest.len() > before {
                 continue;
             }
             let value = self.const_value(decls[i].value, decls, states);
-            self.consts[i] = value.map(|(value, is_char)| Const { name: decls[i].name.name.clone(), value, is_char });
+            self.consts[i] = value.map(|(value, is_char)| Const { name: decls[i].name.name.clone(), span: decls[i].name.span, is_pub: decls[i].is_pub, value, is_char });
             states[i] = State::Done;
         }
     }
@@ -128,7 +134,10 @@ impl<'a> Checker<'a> {
             ExprKind::Text(t) => TExprKind::Text(t.clone()),
             ExprKind::Name(n) => {
                 let Some(Sym::Const(i)) = self.sym(n) else {
-                    let names = decls.iter().map(|d| d.name.name.as_str());
+                    if self.sym(n).is_none() && self.is_name_of_files(n, "constant", at) {
+                        return None;
+                    }
+                    let names = decls.iter().filter(|d| self.is_own(d.span)).map(|d| d.name.name.as_str());
                     self.report("C002", format!("unknown constant `{n}`"), at, similar(n, names));
                     return None;
                 };
@@ -216,7 +225,10 @@ impl<'a> Checker<'a> {
         if let Some(Sym::Const(i)) = self.sym(name) {
             return self.consts[i as usize].clone();
         }
-        let names = self.p.consts.iter().map(|c| c.name.as_str());
+        if self.sym(name).is_none() && self.is_name_of_files(name, "constant", at) {
+            return None;
+        }
+        let names = self.p.consts.iter().filter(|c| self.is_own(c.span)).map(|c| c.name.as_str());
         let fix = similar(name, names).unwrap_or_else(|| other.to_string());
         self.report("C002", format!("unknown constant `{name}`"), at, Some(fix));
         None

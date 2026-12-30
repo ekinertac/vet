@@ -44,9 +44,16 @@
 //   without owned values has none of them.
 // - An integer literal with a minus sign is one `Int` node. So the lowest Int
 //   needs no negation, which would overflow.
+// - A name in the tree has no file: two types `Token` of two files are two entries with the
+//   same name. Only a text for a reader has `lexer.Token` (`name_for`), and it depends on the
+//   file of the reader. So nothing that is compared or hashed depends on who uses a file.
 
 use crate::ast::{BinOp, Output, UnOp};
+use crate::files::File;
+use crate::infer::MAX_NAME;
 use crate::lexer::Span;
+use crate::uses::last_part;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -120,20 +127,30 @@ pub struct Program {
     pub exprs: Vec<TExpr>,
     pub stmts: Vec<TStmt>,
     pub consts: Vec<Const>,
-    /// The place of each name in `consts`, because `const_at` runs for each literal.
-    pub const_names: HashMap<String, usize>,
+    /// The place of each name in `consts` for each file, because `const_at` runs for each
+    /// literal.
+    pub const_names: Vec<HashMap<String, usize>>,
     /// The source text that every span points into. A bug report names its
     /// values with it.
     pub text: String,
     /// The name and the whole source of each declaration, in source order. `remember.rs` finds
     /// there what a function depends on.
     pub items: Vec<(String, Span)>,
+    /// The start file is the last one. Items are in the order of their files.
+    pub files: Vec<File>,
+    /// The file whose reader gets the names that `type_name` writes. Only `check_types` sets
+    /// it, for the file that it checks. The later stages say whom a name is for.
+    pub viewer: u32,
 }
 
 /// A `const`. A use of it is a literal in the tree, and the span of that is the name.
 #[derive(Clone, Debug)]
 pub struct Const {
+    /// Without a file.
     pub name: String,
+    /// Span of the name in the declaration.
+    pub span: Span,
+    pub is_pub: bool,
     /// An `Int`, `Float`, `Bool` or `Text`.
     pub value: TExprKind,
     /// Written as `'a'`, or as the name of such a constant.
@@ -193,6 +210,14 @@ impl EnumDef {
 
 fn without_types(name: &str) -> &str {
     name.split('<').next().unwrap_or(name)
+}
+
+/// `Pair` and `Int, Text` give `Pair<Int, Text>`. Long types end with `..`.
+pub(crate) fn with_types(name: &str, types: &str) -> String {
+    match types.char_indices().nth(MAX_NAME) {
+        Some((end, _)) => format!("{name}<{}..>", &types[..end]),
+        None => format!("{name}<{types}>"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -626,9 +651,118 @@ impl Program {
         self.funcs[..self.declared as usize].partition_point(|f| f.span.start <= span.start).checked_sub(1).map(|i| i as u32)
     }
 
-    /// Where the name of each declared function stands. Its places in a `Kept` count from there.
-    pub fn function_starts(&self) -> HashMap<&str, u32> {
-        self.funcs[..self.declared as usize].iter().map(|f| (f.name.as_str(), f.span.start)).collect()
+    /// Where the name of each declared function stands, by `full_name`. Its places in a `Kept`
+    /// count from there.
+    pub fn function_starts(&self) -> HashMap<Cow<'_, str>, u32> {
+        self.funcs[..self.declared as usize].iter().map(|f| (self.full_name(f), f.span.start)).collect()
+    }
+
+    /// The name of a function that no other function of the program has. The bare name if
+    /// there is only one file.
+    pub fn full_name<'p>(&'p self, func: &'p Func) -> Cow<'p, str> {
+        if self.files.len() < 2 {
+            return Cow::Borrowed(&func.name);
+        }
+        Cow::Owned(format!("{}.{}", self.path_at(func.span.start), func.name))
+    }
+
+    /// The function that starts the program: `main` of the start file. A `main` of another
+    /// file is a function that nobody calls.
+    pub fn main(&self) -> Option<usize> {
+        self.start_functions().map(|f| f as usize).find(|f| self.funcs[*f].name == "main")
+    }
+
+    /// The declared functions of the start file, which is the last one.
+    pub fn start_functions(&self) -> std::ops::Range<u32> {
+        let first = self.files.last().map_or(0, |f| f.start);
+        self.funcs[..self.declared as usize].partition_point(|f| f.span.start < first) as u32..self.declared
+    }
+
+    // ------------------------------------------------------------ files
+
+    /// The index of the file with this place.
+    pub fn file_at(&self, at: u32) -> u32 {
+        self.files.partition_point(|f| f.start <= at).saturating_sub(1) as u32
+    }
+
+    /// The path of the file with this place, without `.vet`, or nothing for a tree without files.
+    pub fn path_at(&self, at: u32) -> &str {
+        self.files.get(self.file_at(at) as usize).map_or("", |f| f.path())
+    }
+
+    /// The name of something that is declared at `span`, as it is written in the file
+    /// `viewer`: `Token` there, and `lexer.Token` where `lexer` is used.
+    pub fn name_for(&self, viewer: u32, span: Span, name: &str) -> String {
+        // `Option` is declared nowhere.
+        if self.files.len() < 2 || span.start == span.end || self.file_at(span.start) == viewer {
+            return name.to_string();
+        }
+        format!("{}.{name}", self.file_for(viewer, self.file_at(span.start)))
+    }
+
+    /// The name of the file `file` in the file `viewer`: what stands before the `.` there. A
+    /// value can have a type from a file that is not used here. Then it is the last part of the
+    /// path, or the path if another file has the same last part.
+    fn file_for(&self, viewer: u32, file: u32) -> String {
+        let uses = &self.files[viewer as usize].uses;
+        if let Some(u) = uses.iter().find(|u| u.file == Some(file)) {
+            return u.prefix.clone();
+        }
+        let path = self.files[file as usize].path();
+        let last = last_part(path);
+        // Only the files that this one needs: the text must not depend on who uses it.
+        let mut near = vec![viewer];
+        let mut seen = HashSet::from([viewer]);
+        while let Some(f) = near.pop() {
+            near.extend(self.files[f as usize].uses.iter().filter_map(|u| u.file).filter(|f| seen.insert(*f)));
+        }
+        let is_other = |f: &u32| *f != file && last_part(self.files[*f as usize].path()) == last;
+        let is_taken = uses.iter().any(|u| u.prefix == last) || seen.iter().any(is_other);
+        if is_taken { path.to_string() } else { last.to_string() }
+    }
+
+    /// The fix for the file `viewer`, with a `use` line for each name in it from a file that is
+    /// not used there. Without the line the fix would be the next mistake.
+    pub fn complete_fix(&self, viewer: u32, mut fix: String) -> String {
+        if self.files.len() < 2 || !fix.contains('.') {
+            return fix;
+        }
+        let uses = &self.files[viewer as usize].uses;
+        let mut lines = vec![];
+        for file in 0..viewer {
+            if uses.iter().any(|u| u.file == Some(file)) || !fix.contains(last_part(self.files[file as usize].path())) {
+                continue;
+            }
+            let shown = self.file_for(viewer, file) + ".";
+            let is_start = |at: usize| !fix[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '/'));
+            // A type or a constant, or a function in a `requires`. `c.size` can be a field.
+            let is_name = |at: usize| {
+                let rest = &fix[at + shown.len()..];
+                rest.starts_with(char::is_uppercase) || rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with('(')
+            };
+            let Some((at, _)) = fix.match_indices(&shown).find(|(at, _)| is_start(*at) && is_name(*at)) else { continue };
+            let path = self.path_from(viewer, file);
+            if shown.contains('/') || shown.starts_with(char::is_uppercase) {
+                let alias = format!("{}{}", last_part(&path), lines.len() + 2);
+                let shown = fix[at..at + shown.len()].to_string();
+                fix = fix.replace(&shown, &format!("{alias}."));
+                lines.push(format!("`use {path} as {alias};`"));
+            } else {
+                lines.push(format!("`use {path};`"));
+            }
+        }
+        if !lines.is_empty() {
+            fix.push_str(&format!(", and add {} at the top of the file", lines.join(" and ")));
+        }
+        fix
+    }
+
+    /// The path of `file` for a `use` line in the file `from`.
+    fn path_from(&self, from: u32, file: u32) -> String {
+        let parts = |f: u32| self.files[f as usize].path().split('/').collect::<Vec<_>>();
+        let (from, to) = (parts(from), parts(file));
+        let same = from.iter().zip(&to).take(from.len().min(to.len()) - 1).take_while(|(a, b)| a == b).count();
+        "../".repeat(from.len() - 1 - same) + &to[same..].join("/")
     }
 
     /// The expressions of the function at this place, in the order of the tree. To search all
@@ -644,13 +778,23 @@ impl Program {
         ids.map(|id| (id, &self.stmts[id as usize]))
     }
 
-    /// The constant whose name stands at this place. Nothing else can have its name.
-    pub fn const_at(&self, span: Span) -> Option<&Const> {
-        self.const_named(self.text.get(span.start as usize..span.end as usize)?)
+    /// The constant whose name stands at this place, and the name as it is written there.
+    /// Nothing else can have its name.
+    pub fn const_at(&self, span: Span) -> Option<(&str, &Const)> {
+        let name = self.text.get(span.start as usize..span.end as usize)?;
+        self.const_named(name, span).map(|c| (name, c))
     }
 
-    pub fn const_named(&self, name: &str) -> Option<&Const> {
-        self.const_names.get(name).map(|i| &self.consts[*i])
+    /// The constant that this name means in the file with the place `at`.
+    pub fn const_named(&self, name: &str, at: Span) -> Option<&Const> {
+        let mut file = self.file_at(at.start) as usize;
+        let mut own = name;
+        if let (Some((prefix, inside)), true) = (name.split_once('.'), self.files.len() > 1) {
+            let (prefix, inside) = (prefix.trim_end(), inside.trim_start());
+            file = self.files[file].uses.iter().find(|u| u.prefix == prefix)?.file? as usize;
+            own = inside;
+        }
+        self.const_names.get(file)?.get(own).map(|i| &self.consts[*i])
     }
 
     /// Whether a value of this type has memory of its own, so that it is moved or
@@ -706,7 +850,7 @@ impl Program {
 
     /// This type and each type inside it, once. Two types can hold the same one, so a walk
     /// without this memory can take a time that doubles with each level.
-    fn inside(&self, ty: TyId) -> Vec<TyId> {
+    pub(crate) fn inside(&self, ty: TyId) -> Vec<TyId> {
         let mut out = vec![ty];
         let mut seen = HashSet::from([ty]);
         let mut next = 0;
@@ -752,8 +896,50 @@ impl Program {
         &self.structs[s as usize].fields[field as usize]
     }
 
-    /// The type as written in source, for messages.
+    /// The type as written in the source of the `viewer`, for messages.
     pub fn type_name(&self, ty: TyId) -> String {
+        if self.files.len() < 2 {
+            return self.stored_type_name(ty);
+        }
+        let mut out = String::new();
+        self.write_type_name(ty, &mut out);
+        out
+    }
+
+    fn write_type_name(&self, ty: TyId, out: &mut String) {
+        let (name, span) = match self.types.get(ty as usize) {
+            Some(Ty::Array { elem, len }) => {
+                out.push('[');
+                self.write_type_name(*elem, out);
+                return out.push_str(&format!("; {len}]"));
+            }
+            Some(Ty::List { elem }) => {
+                out.push_str("List<");
+                self.write_type_name(*elem, out);
+                return out.push('>');
+            }
+            Some(Ty::Struct(i)) => (self.structs[*i as usize].plain_name(), self.structs[*i as usize].span),
+            Some(Ty::Enum(i) | Ty::Error(i)) => (self.enums[*i as usize].plain_name(), self.enums[*i as usize].span),
+            _ => return out.push_str(&self.stored_type_name(ty)),
+        };
+        let name = self.name_for(self.viewer, span, name);
+        let Some(copy) = self.copy_of(ty) else { return out.push_str(&name) };
+        let mut types = String::new();
+        for arg in &copy.args {
+            if !types.is_empty() {
+                types.push_str(", ");
+            }
+            self.write_type_name(*arg, &mut types);
+            // Each level can double the text, and nobody sees the rest of it.
+            if types.chars().count() > MAX_NAME {
+                break;
+            }
+        }
+        out.push_str(&with_types(&name, &types));
+    }
+
+    /// The type without the files of its names. It is the same for every viewer.
+    pub fn stored_type_name(&self, ty: TyId) -> String {
         match self.types.get(ty as usize) {
             None => "unknown".to_string(),
             Some(Ty::Int) => "Int".to_string(),
@@ -761,8 +947,8 @@ impl Program {
             Some(Ty::Bool) => "Bool".to_string(),
             Some(Ty::Text) => "Text".to_string(),
             Some(Ty::Unit) => "nothing".to_string(),
-            Some(Ty::Array { elem, len }) => format!("[{}; {len}]", self.type_name(*elem)),
-            Some(Ty::List { elem }) => format!("List<{}>", self.type_name(*elem)),
+            Some(Ty::Array { elem, len }) => format!("[{}; {len}]", self.stored_type_name(*elem)),
+            Some(Ty::List { elem }) => format!("List<{}>", self.stored_type_name(*elem)),
             Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
             Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
             Some(Ty::Param(i)) => self.params[*i as usize].name.clone(),

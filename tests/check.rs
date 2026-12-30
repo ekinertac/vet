@@ -159,7 +159,7 @@ fn texts_are_generated_and_shrink() {
 /// The same for a text inside a struct, an enum and an array.
 #[test]
 fn texts_inside_other_types_are_generated_and_shrink() {
-    let types = "struct User {\n  name: Text,\n  age: Int,\n}\nenum State {\n  Empty,\n  Named { name: Text, size: Int },\n}\n";
+    let types = "pub struct User {\n  name: Text,\n  age: Int,\n}\nenum State {\n  Empty,\n  Named { name: Text, size: Int },\n}\n";
     let body = "  match state {\n    State.Named { name } => {\n      if len(name) > 1 && len(user.name) > 2 && len(words[1]) > 0 {\n        return 1 / (user.age - user.age);\n      }\n    }\n    State.Empty => {\n    }\n  }\n  return 0;\n";
     let text = format!("{types}fn f(take user: User, read state: State, read words: [Text; 2]) -> Int {{\n{body}}}\n");
     let dir = folder("inner-texts", &text);
@@ -2332,7 +2332,7 @@ fn a_fix_for_a_list_works() {
 /// short as the bug allows. The token gives the same list again.
 #[test]
 fn lists_are_generated_and_shrink() {
-    let text = "struct Cart {\n  names: List<Text>,\n  rows: List<List<Int>>,\n}\n\
+    let text = "pub struct Cart {\n  names: List<Text>,\n  rows: List<List<Int>>,\n}\n\
         pub fn total(read c: Cart) -> Int\n  ensures result < 3\n{\n  return len(c.names);\n}\n\
         pub fn deep(read c: Cart) -> Bool {\n  for i in 0..len(c.rows) {\n    for k in 0..len(c.rows[i]) {\n      if c.rows[i][k] == 0 && k == 1 {\n        return list [true][5];\n      }\n    }\n  }\n  return false;\n}\n";
     let dir = folder("list-inputs", text);

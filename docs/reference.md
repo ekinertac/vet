@@ -1,23 +1,23 @@
 # Vet language reference
 
-Vet is a small, strict language that looks like Rust. A program is one `.vet` file. `vet check` finds compile errors, then runs each function with generated inputs. If a feature is not in this text, Vet does not have it.
+Vet is a small, strict language that looks like Rust. A program is one or more `.vet` files. `vet check` finds compile errors, then runs each function with generated inputs. If a feature is not in this text, Vet does not have it.
 
 ## A complete program
 
 ```vet
 // Adds up the orders of a shop.
-enum Kind {
+pub enum Kind {
   Retail,
   Bulk { percent_off: Int },
 }
 
-struct Order {
+pub struct Order {
   kind: Kind,
   quantity: Int,
   cents_each: Int,
 }
 
-error OrderError {
+pub error OrderError {
   Empty,
   TooLarge { quantity: Int },
 }
@@ -29,7 +29,7 @@ fn discount(kind: Kind) -> Int {
   };
 }
 
-fn is_valid(order: Order) -> Bool {
+pub fn is_valid(order: Order) -> Bool {
   let percent = discount(order.kind);
   return percent >= 0 && percent <= 100 && order.cents_each >= 0 && order.cents_each <= 1000000;
 }
@@ -92,7 +92,7 @@ total
 
 ## Differences from Rust that cause mistakes
 
-- There is no `+=`, `as`, `&`, `^`, `<<`, `::`, `..=`, `loop`, `impl`, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
+- There is no `+=`, `as`, `&`, `^`, `<<`, `::`, `..=`, `loop`, `impl`, lifetime, tuple, closure, macro, method or block alone, and no `;` after a `match` statement. Write `x = x + 1;`, `Kind.Retail` and `len(items)`. Repeat with `while true { .. break; }`.
 - `if` is a statement and gives no value. Assign to a `var` in each branch, or use `match condition { true => a, false => b }`.
 - Return a result with `return`, not as the last expression.
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
@@ -102,7 +102,6 @@ total
 - `print` takes one value. For two: `write(a); print(b);`. The function and each caller need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
-- There is no `&`, `String`, `Vec` or lifetime, but `read`, `edit` and `take`: see Text.
 - Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
@@ -144,10 +143,8 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 }
 ```
 
-- Each type parameter is only a name, and a field uses it. An `error` has none. Functions: see below.
+- Each type parameter is only a name, and a field uses it. An `error` has none.
 - A value gets its types from its position, or else from its fields, from the first field to the last: `Pair { first: 1, second: 2.5 }`. If these do not give all types, write them: `Reply<Int>.Missing`, `Pair<Int, Bool> { first: 1, second: true }`. A pattern has none: `Reply.Found { value }`.
-- `Pair<Int, Text>` is owned (next section), `Pair<Int, Int>` is not.
-
 ## Text
 
 A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
@@ -215,9 +212,8 @@ pub fn main()
 ```
 
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
-- The caller keeps the changes also after an error.
 - After `let kept = take name;`, an `edit` parameter needs a new value before each `return`, `fail` and `?` (C017).
-- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements or parts always do: use `swap`, or pass the whole and both indexes.
+- While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements or parts always do: use `swap`, or pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value, and `old(..)` gives a value from before the body, also of a `take` parameter: `len(items) == old(len(items)) + 1`, `old(copy(name))`. It is always calculated, so `&&` does not protect `old(items[0])`.
 
 Only an `edit` parameter can have the type `[T]`. It takes a list, an array or a part of one, and changes the elements in place:
@@ -246,7 +242,7 @@ fn sort<T>(edit items: [T])
 }
 ```
 
-- The caller writes `sort(edit scores)` or `sort(edit scores[2..5])`. Inside, `items` starts at 0 and works like a list with a fixed length: `push`, `pop`, `insert`, `remove` and `items = ..` are C021 and need `edit items: List<T>`. A part of a text cannot change.
+- The caller writes `sort(edit scores)` or `sort(edit scores[2..5])`. Inside, `items` starts at 0 and works like a list with a fixed length: `push`, `pop`, `insert`, `remove` and `items = ..` are C021 and need `edit items: List<T>`.
 
 ## Functions with type parameters
 
@@ -286,10 +282,8 @@ fn sorted<T>(read items: List<T>) -> List<T>
 ## Expressions
 
 - Both sides of an operator have the same type: write `to_float(count) * 1.5`.
-- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true, so no sort can place it. Comparisons do not chain: `0 <= i && i < n`.
-- `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
+- `==` and `!=` compare two values of any type, also arrays, structs and enums. `<`, `<=`, `>` and `>=` work on `Int`, `Float` and `Text`, which compares byte by byte: `"B" < "a"`. With `nan`, only `!=` is true.- `Int` division rounds toward zero, and `%` has the sign of the left side: `-7 / 2` is `-3`, `-7 % 2` is `-1`. `%` works only on `Int`.
 - `&&` and `||` skip the right side when the left side decides. All else runs from left to right, and each value is read when its turn comes. An assignment checks the index of its target before it calculates the value.
-- `1.0 / 0.0` is `inf`.
 
 All built-in functions (no `abs`, `min`, `max` or `pow`):
 
@@ -314,13 +308,67 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 
 ## Statements
 
-- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down. An `edit` in a `while` condition runs in each round.
-- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, constants, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields. `Kind.Int | Kind.Float => true,` is one case for both, and gives no names.
+- `if`, `while`, `for i in low..high { .. }`, `break;`, `continue;` and `return;` work as in Rust. `for` cannot count down.- `match` works on `Int`, `Bool`, texts, enums and errors. Patterns are `Type.Variant`, `Type.Variant { field }`, numbers, characters, texts, constants, `true`, `false` and `_`, without ranges or guards. A pattern can leave out fields. `Kind.Int | Kind.Float => true,` is one case for both, and gives no names.
 - In a `match` statement, each case is a block without a comma. In a `match` value, it is one expression or `fail` with a comma: `Option.None => fail E.Empty,`.
 - A `match` covers all cases, on `Int` and texts with `_`.
 
-`const MAX_SIZE = 4 * 1024;` stands outside of functions and names a number, `Bool` or text. It has capital letters, no type and no `pub`. The value is a literal, or arithmetic with literals and constants.
+`const MAX_SIZE = 4 * 1024;` stands outside of functions and names a number, `Bool` or text. It has capital letters and no type. The value is a literal, or arithmetic with literals and constants.
 
+## Several files
+
+```file money.vet
+pub const MOST = 1000;
+
+pub error MoneyError {
+  TooMuch { cents: Int },
+}
+
+pub struct Price {
+  cents: Int,
+}
+
+pub fn checked(price: Price) -> Price
+  errors MoneyError
+{
+  if price.cents > MOST {
+    fail MoneyError.TooMuch { cents: price.cents };
+  }
+  return price;
+}
+```
+
+```file tools/lists.vet
+pub fn last<T>(read items: List<T>) -> T
+  requires len(items) > 0
+{
+  return copy(items[len(items) - 1]);
+}
+```
+
+```file main.vet
+use money;
+use tools/lists;
+
+pub fn main()
+  effects Console
+{
+  let prices = list [money.Price { cents: money.MOST + 1 }];
+  let price = money.checked(lists.last(prices)) catch {
+    money.MoneyError.TooMuch { cents } => money.Price { cents: cents / 2 },
+  };
+  print(price.cents);
+}
+```
+
+```output
+500
+```
+
+- `use` lines come first in a file, one for each file. The path begins at the folder of this file, without `.vet` or quotes: `use ../common/ids;`. File names have only small letters, digits and `_`.
+- Always write the last part of the path before a name, also in patterns and contracts: `lists.last(..)`. No other name can be equal to it: `use old/money as old_money;`.
+- Other files see only what is `pub` (C023). The signature and the fields of something `pub` name only `pub` types, and its `requires` only `pub` functions and constants, also in a program with one file.
+- Two files cannot use each other (C022). Move what both need into a third one.
+- `vet check main.vet` checks all three files, and `vet check tools/lists.last` one function.
 ## Arguments, input and exit code
 
 The full form of `main`:
@@ -362,7 +410,7 @@ Clauses come after the result type, in this order:
 
 You can write several `requires`, `ensures` and `example` lines. Put `i < len(items)` above a clause that reads `items[i]`. Only an `example` of `main` can print, and `requires` and `ensures` cannot call a function that can fail.
 
-A missing `effects` or `errors` means none. An unused one is an error.
+An unused `effects` or `errors` is an error.
 
 `vet check` checks all contracts. Native programs check only those on `pub` functions, and none marked `debug` (`debug requires`, `debug ensures`).
 
@@ -403,8 +451,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 
 `at` is the place of the problem. `value` lines show the values there and the generated input. `created` is the place that made the bad value. `blame` is the function to correct, or `caller` when the function in `at` made a bad call. `fix` says what to change. `replay` runs the same input again.
 
-- Correct each **error**.
-- A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
+A **warning** is an overflow that needs a number beyond 32 bits. Ignore it if such numbers never occur.
 
 ## Commands
 
@@ -413,7 +460,7 @@ fn shelf_count(shelves: [Int; 4], place: Int) -> Int
 | `vet check FILE.vet` | Compile errors, examples and generated inputs. It hides all output. |
 | `vet check FILE.FUNCTION` | One function: `vet check shelf.shelf_count` |
 | `vet run FILE.vet -l x` | Runs `main` with the arguments `-l` and `x`. For long calculations: `vet run --release FILE.vet` |
-| `vet build FILE.vet -o OUT` | Writes a native program. `--emit-c` writes C text. |
+| `vet build FILE.vet -o OUT` | Writes a native program |
 | `vet fmt FILE.vet` | Rewrites the file in the standard layout |
 
 Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage. `vet run` returns that of the program.
@@ -421,7 +468,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 ## Limits
 
 - `vet check` tries about 250 inputs per function, so it misses rare cases, and bugs that need `nan`, `inf` or a huge `Float`.
-- A text that only a caller names is seldom tried: add an `example` with it or, for a function that prints, an `example` of `main` that reaches it.
+- A text that only a caller names is seldom tried: add an `example` with it.
 - One run in `vet check` stops after 100,000 steps with N001, which is normal for a long `main`.
 - `vet check` reports R006 at more than 10,000 nested calls.
 
@@ -436,13 +483,13 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | C005 | Error not declared |
 | C006 | Error not handled |
 | C007 | Effect not declared |
-| C008 | Declared effect or error never used |
+| C008 | Effect, error or `use` line not needed |
 | C009 | A name changes that is no `var` and no `edit` parameter |
 | C010 | Name already used, or case repeated |
 | C011 | A path has no `return` |
 | C012 | Contract prints, can fail or changes a value. Call another function. |
 | C013 | Type or constant contains itself, is too large or too deep, or grows with each call |
-| C014 | Clause in the wrong order |
+| C014 | Clause or `use` line in the wrong order |
 | C015 | Bad or missing `main` |
 | C016 | An owned value would be copied silently |
 | C017 | Used after `take`, or an `edit` parameter has no value at a way out |
@@ -451,6 +498,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | C020 | A type has no `Equal` or `Order` |
 | C021 | `read`, `edit` or `take` is missing or wrong |
 | C022 | File not found, or files use each other in a circle |
+| C023 | Not `pub` |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |
 | R003 | Index or part out of range |

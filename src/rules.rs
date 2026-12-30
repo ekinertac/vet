@@ -68,6 +68,8 @@ struct Facts {
 struct Rules<'a> {
     p: &'a Program,
     func: &'a Func,
+    /// The file of `func`: the names in the reports are for its reader.
+    viewer: u32,
     facts: &'a [Facts],
     reports: &'a mut Vec<Report>,
 }
@@ -81,7 +83,7 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
     let facts = facts(p, &bodies);
     let mut reports = vec![];
     for (i, func) in p.funcs.iter().enumerate() {
-        let mut r = Rules { p, func, facts: &facts, reports: &mut reports };
+        let mut r = Rules { p, func, viewer: p.file_at(func.span.start), facts: &facts, reports: &mut reports };
         for e in contracts(func) {
             let mut found = Found::default();
             find_in_expr(p, e, &mut found);
@@ -317,17 +319,23 @@ fn breaks(p: &Program, stmts: &[StmtId]) -> bool {
 
 impl<'a> Rules<'a> {
     fn report(&mut self, code: &'static str, message: String, at: Span, fix: Option<String>) {
-        let mut r = Report::error(code, message, at, fix);
+        let mut r = Report::error(code, message, at, fix.map(|f| self.p.complete_fix(self.viewer, f)));
         r.func = Some(self.func.name.clone());
         self.reports.push(r);
+    }
+
+    /// The name of a called function, as this file writes it.
+    fn callee_name(&self, callee: &Func) -> String {
+        self.p.name_for(self.viewer, callee.span, &callee.name)
     }
 
     fn span(&self, e: ExprId) -> Span {
         self.p.exprs[e as usize].span
     }
 
-    fn error_name(&self, e: u32) -> &'a str {
-        &self.p.enums[e as usize].name
+    fn error_name(&self, e: u32) -> String {
+        let def = &self.p.enums[e as usize];
+        self.p.name_for(self.viewer, def.span, &def.name)
     }
 
     /// `errors A, B`: the clause of this function with `more` added.
@@ -345,9 +353,10 @@ impl<'a> Rules<'a> {
         let mut out = vec![];
         for e in enums {
             let def = &self.p.enums[*e as usize];
+            let name = self.p.name_for(self.viewer, def.span, def.plain_name());
             for (v, variant) in def.variants.iter().enumerate() {
                 if !covered.contains(&(*e, v as u32)) {
-                    out.push(format!("{}.{}", def.plain_name(), variant.name));
+                    out.push(format!("{name}.{}", variant.name));
                 }
             }
         }
@@ -441,7 +450,7 @@ impl<'a> Rules<'a> {
             let callee = &p.funcs[f as usize];
             let raises = &self.facts[f as usize].raises;
             if callee.errors.is_empty() && raises.is_empty() {
-                let message = format!("`{}` cannot fail, so `{word}` has nothing to handle", callee.name);
+                let message = format!("`{}` cannot fail, so `{word}` has nothing to handle", self.callee_name(callee));
                 self.report("C003", message, self.span(u.expr), Some(format!("remove the `{word}`")));
                 continue;
             }
@@ -452,7 +461,7 @@ impl<'a> Rules<'a> {
             for pat in arms.iter().flat_map(|a| a.pat.sides()) {
                 if let TPatternKind::Variant { id, .. } = pat.kind {
                     if !raises.contains(&id) {
-                        let message = format!("`{}` cannot fail with `{}`", callee.name, self.error_name(id));
+                        let message = format!("`{}` cannot fail with `{}`", self.callee_name(callee),self.error_name(id));
                         self.report("C003", message, pat.span, Some("remove this case".to_string()));
                     }
                 }
@@ -495,7 +504,7 @@ impl<'a> Rules<'a> {
                     } else {
                         format!("write `{}` in the signature of `{}`, or use `catch`", self.clause_with(&missing), func.name)
                     };
-                    let message = format!("`?` passes on {} from `{}`, but `{}` does not declare it", names.join(", "), callee.name, func.name);
+                    let message = format!("`?` passes on {} from `{}`, but `{}` does not declare it", names.join(", "), self.callee_name(callee), func.name);
                     self.report("C005", message, self.span(u.expr), Some(fix));
                 }
                 Kind::Bare(f) => {
@@ -512,7 +521,7 @@ impl<'a> Rules<'a> {
                     } else {
                         format!("add {catch} after the call, or `?` and `{}` in the signature of `{}`", self.clause_with(&missing), func.name)
                     };
-                    self.report("C006", format!("`{}` can fail, but the error is not handled", callee.name), self.span(u.expr), Some(fix));
+                    self.report("C006", format!("`{}` can fail, but the error is not handled", self.callee_name(callee)), self.span(u.expr), Some(fix));
                 }
                 Kind::Print | Kind::Catch(_) => {}
             }
@@ -534,8 +543,8 @@ impl<'a> Rules<'a> {
             for u in &found.uses {
                 let what = match (u.callee(), &p.exprs[u.expr as usize].kind) {
                     // Also a `fail copy(e)` is a use whose expression is a built-in function.
-                    (None, TExprKind::Builtin { func, .. }) if u.kind == Kind::Print => builtin_name(*func),
-                    (Some(f), _) if p.funcs[f as usize].uses_console => &p.funcs[f as usize].name,
+                    (None, TExprKind::Builtin { func, .. }) if u.kind == Kind::Print => builtin_name(*func).to_string(),
+                    (Some(f), _) if p.funcs[f as usize].uses_console => self.callee_name(&p.funcs[f as usize]),
                     _ => continue,
                 };
                 let message = format!("`{what}` has the effect `Console`, but `{}` does not declare it", func.name);

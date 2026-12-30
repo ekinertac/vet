@@ -107,7 +107,7 @@ fn r001_overflow() {
     let r = assert_bug(text, &[max, 1], "R001", 3, &[("a", "9223372036854775807"), ("c", "1")]);
     assert_eq!(r.func.as_deref(), Some("f"));
     assert_eq!(r.blame.as_deref(), Some("f"));
-    assert_eq!(r.created, Some(Created::Input { func: "f".into() }));
+    assert_eq!(r.created, Some(Created::Input { func: "f".into(), at: Span { start: 3, end: 4 } }));
     let min = i64::MIN;
     let one = |e: &str| format!("fn f(a: Int) -> Int {{\n  return {e};\n}}\n");
     assert_bug(&one("a - 1"), &[min], "R001", 2, &[("a", "-9223372036854775808")]);
@@ -274,7 +274,7 @@ fn origin_of_generated_input() {
     let r = assert_bug(text, &[0], "R002", 2, &[("n", "0")]);
     assert_eq!(r.func.as_deref(), Some("g"));
     // The input was made for `f`, the function that was asked to run.
-    assert_eq!(r.created, Some(Created::Input { func: "f".into() }));
+    assert_eq!(r.created, Some(Created::Input { func: "f".into(), at: Span { start: 43, end: 44 } }));
 }
 
 #[test]

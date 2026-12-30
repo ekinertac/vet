@@ -226,6 +226,8 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
     };
     for f in 0..o.p.funcs.len() {
         if !has_hole(o.p, &o.p.funcs[f]) {
+            // The names in the messages are for the file of the function.
+            o.p.viewer = o.p.file_at(o.p.funcs[f].span.start);
             o.function(f);
         }
     }
@@ -422,7 +424,7 @@ impl Owner<'_> {
     // ------------------------------------------------------------ reports
 
     fn report(&mut self, code: &'static str, message: String, at: Span, fix: String) {
-        let mut r = Report::error(code, message, at, Some(fix));
+        let mut r = Report::error(code, message, at, Some(self.p.complete_fix(self.p.viewer, fix)));
         r.func = Some(self.p.funcs[self.func].name.clone());
         self.reports.push(r);
     }
@@ -1383,7 +1385,7 @@ impl Owner<'_> {
             }
             TExprKind::Call { func, args } => {
                 let callee = &self.p.funcs[*func as usize];
-                let name = callee.name.clone();
+                let name = self.p.name_for(self.p.viewer, callee.span, &callee.name);
                 let params: Vec<(TyId, Hold)> = callee.params.iter().map(|l| (l.ty, l.hold)).collect();
                 self.arguments(&name, args, &params, at);
             }

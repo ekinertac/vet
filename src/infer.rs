@@ -134,14 +134,9 @@ impl Checker<'_> {
             }
             return UNKNOWN;
         }
-        let names: Vec<String> = args.iter().map(|a| self.p.type_name(*a)).collect();
-        let mut names = names.join(", ");
-        if let Some((end, _)) = names.char_indices().nth(MAX_NAME) {
-            names.truncate(end);
-            names.push_str("..");
-        }
+        let names: Vec<String> = args.iter().map(|a| self.p.stored_type_name(*a)).collect();
         let decl = &self.generics[generic as usize];
-        let (name, span, is_struct) = (format!("{}<{names}>", decl.name), decl.span, decl.is_struct);
+        let (name, span, is_struct) = (with_types(&decl.name, &names.join(", ")), decl.span, decl.is_struct);
         // While fields are declared this is not final: `find_owned` corrects it.
         let is_owned = decl.is_owned || args.iter().any(|a| self.p.is_owned(*a));
         let is_open = args.iter().any(|a| self.open[*a as usize]);
@@ -225,7 +220,7 @@ impl Checker<'_> {
     /// `Pair<Int, Text>` as written, `UNKNOWN` after a mistake.
     pub(crate) fn generic_type(&mut self, generic: u32, args: &[TypeId], at: Span) -> TyId {
         let decl = &self.generics[generic as usize];
-        let (name, count) = (decl.name.clone(), decl.params.len());
+        let (name, count) = (self.p.name_for(self.p.viewer, decl.span, &decl.name), decl.params.len());
         match self.types_between(&name, count, args, at) {
             Some(types) => self.copy_of(generic, &types, at),
             None => UNKNOWN,
@@ -279,7 +274,9 @@ impl Checker<'_> {
             None => {
                 // The right type is not known, so the text says that this one is an example.
                 let types: Vec<String> = known.iter().map(|t| t.map_or(self.example_type().to_string(),|t| self.p.type_name(t))).collect();
-                let (ty, variant) = name.split_once('.').map_or((name, String::new()), |(ty, v)| (ty, format!(".{v}")));
+                // Not at the first `.`, because `name` can begin with a file.
+                let variant = if self.generics[generic as usize].is_struct { None } else { name.rsplit_once('.') };
+                let (ty, variant) = variant.map_or((name, String::new()), |(ty, v)| (ty, format!(".{v}")));
                 let word = if types.len() == 1 { "type" } else { "types" };
                 let fix = format!("write `{ty}<{}>{variant}` with the right {word}", types.join(", "));
                 self.report("C019", format!("the type of `{name}` is not known here"), at, Some(fix));

@@ -14,12 +14,12 @@ use vet::typed::*;
 use vet::types::check_types;
 
 const SAMPLE: &str = "\
-struct Range {
+pub struct Range {
   low: Int,
   high: Int,
 }
 
-error MathError {
+pub error MathError {
   Empty,
 }
 

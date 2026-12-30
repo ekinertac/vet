@@ -1,12 +1,12 @@
 // Second solution of the task `playlist`, written from task.md and not from solution.py.
 // It is compared with solution.py, to show places where the text is not clear.
-struct Playlist {
+pub struct Playlist {
   songs: [Int; 8],
   count: Int,
   playing: Int,
 }
 
-fn is_valid(playlist: Playlist) -> Bool {
+pub fn is_valid(playlist: Playlist) -> Bool {
   return playlist.count >= 0 && playlist.count <= 8 && playlist.playing >= -1
     && playlist.playing < playlist.count;
 }

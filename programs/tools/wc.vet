@@ -2,7 +2,7 @@
 // `-l`, `-w` and `-c` choose the numbers. The order of the numbers is always the same.
 // Only the six ASCII spaces separate words, as in `wc` with `LC_ALL=C`: a no-break space does not.
 // Example: vet run wc.vet -l -w < report.txt
-struct Counts {
+pub struct Counts {
   lines: Int,
   words: Int,
   bytes: Int,

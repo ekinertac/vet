@@ -254,7 +254,7 @@ pub fn report(name: &str, code: &str) -> String {
 /// The report with the texts that a user sees: the numbers of lines and not their marks.
 pub fn with_lines(mut report: Report, src: &Source) -> Report {
     for text in [Some(&mut report.message), report.fix.as_mut()].into_iter().flatten() {
-        *text = lines(text, src);
+        *text = lines(text, report.at, src);
     }
     report
 }

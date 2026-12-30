@@ -199,7 +199,7 @@ pub fn has_owned_input(p: &Program, func: u32) -> bool {
 /// tree, so the source tells them apart.
 fn words<'a>(p: &'a Program) -> Vec<Words<'a>> {
     let mut own = vec![Words::default(); p.declared as usize];
-    let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'') || p.const_at(span).is_some_and(|c| c.is_char);
+    let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'') || p.const_at(span).is_some_and(|(_, c)| c.is_char);
     let mut add = |span: Span, t: Option<&'a String>, n: Option<i64>| {
         let Some(func) = p.function_at(span) else { return };
         let words = &mut own[func as usize];
@@ -1381,7 +1381,8 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
             out.push(']');
         }
         Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => {
-            out.push_str(&p.type_name(ty));
+            // Without its file: a token must not depend on the file where a check starts.
+            out.push_str(&p.stored_type_name(ty));
             // Once is enough. Structs that use a struct twice would double the
             // text at every level.
             if seen.contains(&ty) {
@@ -1400,7 +1401,7 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
                 _ => {}
             }
         }
-        _ => out.push_str(&p.type_name(ty)),
+        _ => out.push_str(&p.stored_type_name(ty)),
     }
 }
 

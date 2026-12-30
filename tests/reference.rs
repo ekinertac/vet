@@ -7,6 +7,8 @@
 // - `vet`: a complete file in the canonical layout. `vet check` finds nothing, not
 //   even a warning or a note.
 // - `output`: what `vet run` prints for the `vet` block before it.
+// - `file PATH`: one file of a program. The blocks that follow each other are one program, the
+//   last one starts it, and an `output` block comes after them. `vet check` finds nothing.
 // - `wrong CODE`: a complete file. `vet check` prints errors with this code only.
 // - `text`: not a program and not tested.
 // Other tests compare the report in `README.md`, and the limits in the text with the
@@ -48,10 +50,18 @@ fn blocks() -> Vec<Block> {
 
 /// Exit code and stdout of `vet` for `text`, saved as `shelf.vet` in a new folder.
 fn vet(test: &str, text: &str, args: &[&str]) -> (i32, String) {
+    vet_files(test, &[("shelf.vet", text)], &[args, &["shelf.vet"]].concat())
+}
+
+/// The same for a program with several files.
+fn vet_files(test: &str, files: &[(&str, &str)], args: &[&str]) -> (i32, String) {
     let dir = std::env::temp_dir().join(format!("vet-reference-{}-{test}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp folder");
-    std::fs::write(dir.join("shelf.vet"), text).expect("write");
-    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).arg("shelf.vet").current_dir(&dir).env("VET_CACHE", dir.join("cache")).output().expect("vet runs");
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("temp folder");
+        std::fs::write(path, text).expect("write");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_vet")).args(args).current_dir(&dir).env("VET_CACHE", dir.join("cache")).output().expect("vet runs");
     std::fs::remove_dir_all(Path::new(&dir)).expect("remove");
     (out.status.code().expect("no signal"), String::from_utf8(out.stdout).expect("UTF-8"))
 }
@@ -109,12 +119,47 @@ fn reference_samples_compile() {
 fn reference_outputs_are_real() {
     let all = blocks();
     let mut found = 0;
-    for pair in all.windows(2).filter(|p| p[1].label == "output") {
+    for pair in all.windows(2).filter(|p| p[1].label == "output" && !p[0].label.starts_with("file ")) {
         assert_eq!(pair[0].label, "vet", "the output on line {} has no program before it", pair[1].line);
         assert_eq!(vet("run", &pair[0].text, &["run"]), (0, pair[1].text.clone()), "the output on line {}", pair[1].line);
         found += 1;
     }
     assert!(found > 0, "the first program shows no output");
+}
+
+/// The program with three files, and what the text says about it.
+#[test]
+fn the_sample_with_files_is_right() {
+    let all = blocks();
+    let files: Vec<(&str, &str)> = all.iter().filter_map(|b| Some((b.label.strip_prefix("file ")?, &b.text[..]))).collect();
+    let (start, output) = all.windows(2).find(|p| p[0].label.starts_with("file ") && p[1].label == "output").map(|p| (&p[0].label[5..], &p[1].text)).expect("the output of the program");
+    assert_eq!((files.len(), start), (3, files[2].0));
+    let run = |args: &[&str]| vet_files("files", &files, args);
+    let (code, out) = run(&["check", start]);
+    assert!(code == 0 && out.starts_with("checked 3 functions in 3 files with ") && out.contains(": no problems"), "{out}");
+    assert_eq!(run(&["run", start]), (0, output.clone()));
+    let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+    assert_eq!(run(&[&["fmt", "--check"], &names[..]].concat()), (0, String::new()));
+    let text = reference();
+    let one = "tools/lists.last";
+    assert!(text.contains(&format!("`vet check {start}` checks all three files, and `vet check {one}` one function")));
+    let (code, out) = run(&["check", one]);
+    assert!(code == 0 && out.starts_with("checked 1 function with "), "{out}");
+    // Each rule of the text, and what a reader gets who breaks it.
+    let changed = |file: usize, from: &str, to: &str| {
+        let text = files[file].1.replacen(from, to, 1);
+        assert_ne!(text, files[file].1, "{from}");
+        let mut files = files.clone();
+        files[file].1 = &text;
+        let (code, out) = vet_files("changed", &files, &["check", start]);
+        assert_eq!(code, 1, "{out}");
+        out[6..10].to_string()
+    };
+    assert_eq!(changed(0, "pub const", "const"), "C023");
+    assert_eq!(changed(0, "pub struct", "struct"), "C023");
+    assert_eq!(changed(1, "pub fn", "use ../main;\n\npub fn"), "C022");
+    assert_eq!(changed(2, "money.checked(", "checked("), "C002");
+    assert_eq!(changed(2, "let price =", "let money ="), "C010");
 }
 
 #[test]
@@ -195,7 +240,7 @@ fn readme_report_is_real() {
 #[test]
 fn every_label_is_known() {
     for b in blocks() {
-        let known = matches!(b.label.as_str(), "vet" | "output" | "text") || b.label.starts_with("wrong ");
+        let known = matches!(b.label.as_str(), "vet" | "output" | "text") || b.label.starts_with("wrong ") || b.label.starts_with("file ");
         assert!(known, "the block on line {} has the label `{}`, so nothing tests it", b.line, b.label);
     }
 }
@@ -217,5 +262,5 @@ fn all_codes_are_in_the_table() {
 #[test]
 fn reference_is_short() {
     let words = reference().split_whitespace().count();
-    assert!(words <= 4020, "the reference has {words} words, the limit is 4,020");
+    assert!(words <= 4170, "the reference has {words} words, the limit is 4,170");
 }

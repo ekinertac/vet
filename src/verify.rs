@@ -47,7 +47,7 @@ use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
-use crate::lexer::{one_line, Span};
+use crate::lexer::{lex, one_line, Source, Span, TokenKind};
 use crate::own::changes;
 use crate::parallel;
 use crate::remember::Store;
@@ -55,6 +55,7 @@ use crate::report::{line_mark, target, Kept, OutputLine, Report, Severity, Strea
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// The limit for one run. `docs/reference.md` names it.
@@ -105,9 +106,12 @@ pub struct CheckOptions {
 }
 
 pub struct Checked {
-    /// In source order, with at most one for each code and position.
+    /// In source order, with at most one for each code and position. A used file comes before
+    /// its user.
     pub reports: Vec<Report>,
     pub functions: usize,
+    /// The files of these functions.
+    pub files: usize,
     pub examples: usize,
     /// Generated inputs that satisfied `requires` and ran.
     pub inputs: u64,
@@ -132,10 +136,11 @@ pub fn verify_with(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> R
 /// What the runs of each function found, and the rest of `Checked`, still without reports.
 pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Result<(Vec<Found>, Checked), String> {
     let c = Checker { p, seed: opts.replay.is_none().then_some(opts.seed) };
+    let own = p.start_functions();
     let only = match &opts.only {
         Some(name) => {
-            let found = p.funcs.iter().position(|f| f.name == *name);
-            Some(found.ok_or_else(|| format!("{} has no function `{name}`", opts.file))? as u32)
+            let found = own.clone().find(|f| p.funcs[*f as usize].name == *name);
+            Some(found.ok_or_else(|| format!("{} has no function `{name}`", opts.file))?)
         }
         None => None,
     };
@@ -149,10 +154,14 @@ pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Resul
     let functions = funcs.len();
     let types = types_of(&p.funcs[funcs.start as usize..funcs.end as usize]);
     let examples = funcs.clone().map(|f| p.funcs[f as usize].examples.len()).sum();
-    // The inputs of a function also come from the examples of others, so one function alone
-    // needs them all too. Else it would get other inputs than in a check of the whole file.
+    // The inputs of a function also come from the examples of the others in its file, so one
+    // function alone needs them all too. Else it would get other inputs than in a check of the
+    // whole file.
     let needs_all = !opts.examples_only && funcs.clone().any(|f| has_owned_input(p, f));
-    let watched = if needs_all { 0..p.declared } else { funcs.clone() };
+    let watched = match only {
+        Some(_) if needs_all => own,
+        _ => funcs.clone(),
+    };
     let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32));
     let (mut found, mut seen) = (vec![], vec![]);
     for (func, (reports, calls)) in watched.clone().zip(results) {
@@ -180,7 +189,8 @@ pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Resul
         inputs = results.iter().map(|(_, ran)| ran).sum();
         found.extend(results.into_iter().flat_map(|(found, _)| found));
     }
-    Ok((found, Checked { reports: vec![], functions, examples, inputs, types, gone: None }))
+    let files = if only.is_some() { 1 } else { p.files.len() };
+    Ok((found, Checked { reports: vec![], functions, files, examples, inputs, types, gone: None }))
 }
 
 /// `T = Int` for the type parameters of these declared functions. `None` if they have none.
@@ -205,13 +215,18 @@ const MOST_CALLS: usize = 24;
 const MOST_COLLECTED: u64 = 20_000;
 
 /// The different arguments that each function got while the examples ran: first those from its
-/// own examples, which show the function best. `seen` has one entry for each function from
-/// `first` on.
+/// own examples, which show the function best. Examples of other files do not count: the inputs
+/// of a function must not depend on who uses its file. `seen` has one entry for each function
+/// from `first` on.
 fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<Vec<Vec<Value>>> {
     let mut calls: Vec<Vec<Vec<Value>>> = vec![vec![]; p.funcs.len()];
     let from = |by: usize| first as usize + by;
     let (own, others): (Vec<_>, Vec<_>) = seen.into_iter().enumerate().flat_map(|(by, seen)| seen.into_iter().map(move |call| (by, call))).partition(|(by, (func, _))| from(*by) == *func as usize);
-    for (_, (func, args)) in own.into_iter().chain(others) {
+    for (by, (func, args)) in own.into_iter().chain(others) {
+        let file = |func: usize| p.file_at(p.funcs[func].span.start);
+        if p.files.len() > 1 && file(from(by)) != file(func as usize) {
+            continue;
+        }
         let known = &mut calls[func as usize];
         if known.len() < MOST_CALLS && !known.iter().any(|k| k.iter().zip(&args).all(|(a, b)| a.same(b))) {
             known.push(args);
@@ -244,12 +259,15 @@ impl Found {
 }
 
 /// One report for each bug, in source order. The order of the functions in `found` does not
-/// matter, only that of the reports of one function. `file` is the path as the user wrote it.
+/// matter, only that of the reports of one function. `file` is the path of the start file as the
+/// user wrote it.
 pub fn merge(p: &Program, file: &str, found: Vec<Found>) -> Vec<Report> {
     let starts = p.function_starts();
     let placed = |f: Found| {
         let rank = f.rank();
-        let target = quoted_target(file, &p.funcs[f.func as usize].name);
+        let func = &p.funcs[f.func as usize];
+        let own = p.file_at(func.span.start) as usize;
+        let target = quoted_target(if own + 1 < p.files.len() { &p.files[own].name } else { file }, &func.name);
         let mut report = f.report.report(&starts).expect("each function ran in this program");
         report.replay = report.replay.map(|how| format!("vet check {target}{how}"));
         if let Some(fix) = report.fix.as_mut().filter(|fix| fix.contains(NEW_NAME)) {
@@ -496,7 +514,11 @@ impl Checker<'_> {
                 // An `edit` parameter can have another value when the bug happens.
                 (1, None) if is_fixed => report.values.push((name, value)),
                 (1, Some(true)) => {}
-                _ => report.values.push((format!("{name} (input of {})", self.func(func).name), value)),
+                _ => {
+                    let func = self.func(func);
+                    let func = self.p.name_for(self.p.file_at(report.at.start), func.span, &func.name);
+                    report.values.push((format!("{name} (input of {func})"), value));
+                }
             }
         }
         let token = encode(self.p, func, args);
@@ -545,7 +567,7 @@ impl Checker<'_> {
 
     /// The parameters with their values.
     fn named(&self, func: u32, args: &[Value]) -> Vec<(String, String)> {
-        self.func(func).params.iter().zip(args).map(|(l, v)| (l.name.clone(), value_text(self.p, l.ty, v))).collect()
+        self.func(func).params.iter().zip(args).map(|(l, v)| (l.name.clone(), value_text(self.p, self.func(func), l.ty, v))).collect()
     }
 
     // ------------------------------------------------------------ replay
@@ -555,7 +577,7 @@ impl Checker<'_> {
         let name = &self.func(func).name;
         let values: Vec<String> = self.named(func, &args).iter().map(|(n, v)| format!("{n} = {v}")).collect();
         let with = if values.is_empty() { String::new() } else { format!(" with {}", values.join(", ")) };
-        let mut checked = Checked { reports: vec![], functions: 1, examples: 0, inputs: 1, types: None, gone: None };
+        let mut checked = Checked { reports: vec![], functions: 1, files: 1, examples: 0, inputs: 1, types: None, gone: None };
         let mut found = vec![];
         match run.outcome {
             Outcome::Bug(report) => found.push(self.found(self.complete(func, &args, report, run.depth), func, false)),
@@ -566,7 +588,7 @@ impl Checker<'_> {
             }
             Outcome::Done(_) => checked.gone = Some(format!("the bug is gone: `{name}` ends normally{with}")),
             Outcome::Failed(ty, error) => {
-                let error = value_text(self.p, ty, &error);
+                let error = value_text(self.p, self.func(func), ty, &error);
                 checked.gone = Some(format!("the bug is gone: `{name}` fails with the declared error {error}{with}"));
             }
             Outcome::Skipped => checked.gone = Some(format!("the bug is gone: the `requires` of `{name}` refuses {}", values.join(", "))),
@@ -586,6 +608,10 @@ impl Checker<'_> {
 /// `None` when no other value could be tried. Both are empty when the input is
 /// not known, as in an example, and then no `requires` is named or advised.
 fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Option<bool>]) -> Option<String> {
+    advice(p, report, input, matters).map(|fix| p.complete_fix(p.file_at(report.at.start), fix))
+}
+
+fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[Option<bool>]) -> Option<String> {
     let func = &p.funcs[p.function_at(report.at)? as usize];
     let place = Place::of(func, report.at);
     let name = &func.name;
@@ -723,7 +749,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let (i, len) = (text(index), format!("len({of})"));
             // `insert` can also put a value behind the last one.
             let ends = if is_insert { vec!["0".to_string(), i.clone()] } else { vec![i.clone()] };
-            let Some(limits) = text_limits(p, &ends, &len, false) else {
+            let Some(limits) = text_limits(p, report.at, &ends, &len, false) else {
                 return Some(match i.strip_prefix('-') {
                     Some(n) => format!("write `{len} - {n}` to count from the end"),
                     None if is_negative(p, index) => FROM_ZERO.to_string(),
@@ -754,7 +780,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 let i = text(index);
                 // As for a part: the length of an array is known.
                 let in_array = if let (Some(n), TExprKind::Int(i)) = (array, &p.exprs[index as usize].kind) { Some((0..n).contains(i)) } else { None };
-                match text_limits(p, std::slice::from_ref(&i), &len, false) {
+                match text_limits(p, report.at, std::slice::from_ref(&i), &len, false) {
                     _ if in_array == Some(true) => {}
                     Some(limit) if in_array.is_none() => limits.push(limit),
                     _ => {
@@ -813,7 +839,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                 };
                 return Some(advise(&[base], &[], quoted(&[base]), String::new(), then.to_string()));
             }
-            let limits = text_limits(p, &ends.iter().map(|e| text(*e)).collect::<Vec<_>>(), &len, ends.last().is_some_and(is_in_array));
+            let limits = text_limits(p, report.at, &ends.iter().map(|e| text(*e)).collect::<Vec<_>>(), &len, ends.last().is_some_and(is_in_array));
             if report.code == "R007" {
                 // The first bad end stopped the program.
                 let byte = report.message.split(' ').nth(1)?;
@@ -945,12 +971,15 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
             let rule = report.message.strip_prefix("contract broken: ")?;
             let TExprKind::Call { func: called, args } = at(|k| matches!(k, TExprKind::Call { .. }))? else { return None };
             let callee = &p.funcs[*called as usize];
+            let viewer = p.file_at(func.span.start);
+            let callee_name = p.name_for(viewer, callee.span, &callee.name);
+            let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
+            let rule = rule_for(p, viewer, broken);
             if args.iter().all(|a| is_constant(p, *a)) {
-                return Some(format!("call `{}` with arguments for which `{rule}` holds", callee.name));
+                return Some(format!("call `{callee_name}` with arguments for which `{rule}` holds"));
             }
             // The rule uses the names of the called function. The caller may not
             // have them, or may use them for other values.
-            let broken = callee.requires.iter().find(|c| text(c.expr) == rule)?.expr;
             let mut used: Vec<ExprId> = args.iter().enumerate().filter(|(i, _)| uses_local(p, broken, *i as LocalId)).map(|(_, a)| *a).collect();
             used.sort_by_key(|a| gets_whole(p, *a));
             let store = to_store(p, &used);
@@ -984,7 +1013,7 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
                     advise(&store, &used, names.collect(), format!("check `{rule}` before the call{meaning}"), format!("check `{rule}`{meaning}"))
                 }
                 Place::Body => format!("check `{rule}` before the call{meaning}"),
-                Place::Example => format!("call `{}` with arguments for which `{rule}` holds{meaning}", callee.name),
+                Place::Example => format!("call `{callee_name}` with arguments for which `{rule}` holds{meaning}"),
                 // A clause has no statement before the call.
                 Place::Contract => {
                     if let Some(text) = disagree(&used, &format!("this call breaks `{rule}`{meaning}"), "correct the call") {
@@ -1030,6 +1059,47 @@ fn fix(p: &Program, report: &Report, input: &[(String, String)], matters: &[Opti
         }
         _ => None,
     }
+}
+
+/// The text of a `requires` for the file `viewer`: `is_letter(c)` of the file `lexer` is
+/// `lexer.is_letter(c)` there. It goes through the words of the text, because the typed tree
+/// has no place for the name of a type in a pattern.
+fn rule_for(p: &Program, viewer: u32, rule: ExprId) -> String {
+    let span = p.exprs[rule as usize].span;
+    let from_file = p.file_at(span.start);
+    if from_file == viewer {
+        return source_text(p, span);
+    }
+    let text = source_text(p, span);
+    let tokens = lex(&Source::new("", &text)).tokens;
+    let kind = |i: usize| tokens.get(i).map(|t| &t.kind);
+    let (mut out, mut from) = (String::new(), 0);
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut end = i;
+        let mut file = from_file;
+        if let (TokenKind::Ident(prefix), Some(TokenKind::Dot), Some(TokenKind::Ident(_))) = (&tokens[i].kind, kind(i + 1), kind(i + 2)) {
+            if let Some(used) = p.files[file as usize].uses.iter().find(|u| u.prefix == *prefix).and_then(|u| u.file) {
+                (file, end) = (used, i + 2);
+            }
+        }
+        let is_part = i > 0 && kind(i - 1) == Some(&TokenKind::Dot);
+        if let (TokenKind::Ident(name), false) = (&tokens[end].kind, is_part) {
+            let is_call = kind(end + 1) == Some(&TokenKind::LParen);
+            let here = |span: &Span| span.start < span.end && p.file_at(span.start) == file;
+            let funcs = p.funcs.iter().filter(|f| is_call && f.name == *name).map(|f| f.span);
+            let types = p.structs.iter().map(|s| (s.plain_name(), s.span)).chain(p.enums.iter().map(|e| (e.plain_name(), e.span)));
+            let consts = p.consts.iter().map(|c| (&c.name[..], c.span));
+            let others = types.chain(consts).filter(|(n, _)| n == name).map(|(_, span)| span);
+            if let Some(span) = funcs.chain(others).find(here) {
+                out += &text[from..tokens[i].span.start as usize];
+                out += &p.name_for(viewer, span, name);
+                from = tokens[end].span.end as usize;
+            }
+        }
+        i = end + 1;
+    }
+    out + &text[from..]
 }
 
 /// Advice for a broken example of `main` with an expected output. The expected text says what
@@ -1187,7 +1257,12 @@ const NEW_NAME: &str = "\rat\r";
 
 /// A name for a new variable of this function.
 fn unused_name(p: &Program, func: &Func) -> String {
-    let is_used = |name: &String| func.locals.iter().map(|l| &l.name).chain(p.funcs.iter().map(|f| &f.name)).any(|n| n == name);
+    let file = p.file_at(func.span.start);
+    // Only names of the same file, so the text does not change with another file.
+    let others = p.funcs.iter().filter(|f| p.file_at(f.span.start) == file).map(|f| &f.name);
+    let prefixes = p.files.get(file as usize).into_iter().flat_map(|f| f.uses.iter().map(|u| &u.prefix));
+    let names: HashSet<&String> = func.locals.iter().map(|l| &l.name).chain(others).chain(prefixes).collect();
+    let is_used = |name: &String| names.contains(name);
     let mut name = "at".to_string();
     for n in 2.. {
         if !is_used(&name) {
@@ -1215,8 +1290,8 @@ fn is_negative(p: &Program, e: ExprId) -> bool {
 /// The condition for an access that `access` found, without what is always true.
 /// `None` if the source shows that nothing can satisfy it. `is_end_right` says that the end
 /// of a part is known to be inside.
-fn text_limits(p: &Program, ends: &[String], len: &str, is_end_right: bool) -> Option<String> {
-    let of_const = |e: &String| p.const_named(e).and_then(|c| if let TExprKind::Int(n) = c.value { Some(n) } else { None });
+fn text_limits(p: &Program, at: Span, ends: &[String], len: &str, is_end_right: bool) -> Option<String> {
+    let of_const = |e: &String| p.const_named(e, at).and_then(|c| if let TExprKind::Int(n) = c.value { Some(n) } else { None });
     let number = |e: &String| e.parse::<i64>().ok().or_else(|| of_const(e));
     let mut limits = vec![];
     match number(&ends[0]) {

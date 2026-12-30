@@ -10,7 +10,7 @@
 //   `line_mark`, and only printing makes a line of it. So a report that `vet check` remembers
 //   stays right when lines are added above its function (`Kept`).
 // - `func` is the bare function name; text output prints `target`, so the reader
-//   can copy it into a command.
+//   can copy it into a command. The file comes from the place, so no report holds one.
 // - Text output has no trailing blank line; each report ends with one `\n`.
 // - JSON is a single line with a fixed field order. Missing optional fields
 //   are `null`, so a reader never has to test for a missing key.
@@ -18,6 +18,7 @@
 
 use crate::lexer::{Source, Span};
 use crate::typed::Program;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +41,9 @@ impl Severity {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Created {
     At { func: String, span: Span },
-    Input { func: String },
+    /// A generated input of this function, whose name stands at `at`: its file is the one of
+    /// the function.
+    Input { func: String, at: Span },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +119,8 @@ fn with_marks(text: &str, new: &mut dyn FnMut(u32) -> String) -> String {
 pub struct Kept {
     /// Each place in it is a distance, also in the marks.
     pub(crate) report: Report,
-    /// The function of each place, in the order of `Report::move_places`.
+    /// The function of each place, in the order of `Report::move_places`: `Program::full_name`,
+    /// because two files can have functions with one name.
     pub(crate) funcs: Vec<String>,
 }
 
@@ -126,14 +130,14 @@ impl Kept {
         let mut funcs = vec![];
         report.move_places(&mut |at| {
             let func = &p.funcs[p.function_at(Span { start: at.start, end: at.start }).expect("a place in a function") as usize];
-            funcs.push(func.name.clone());
+            funcs.push(p.full_name(func).into_owned());
             at.start - func.span.start
         });
         Kept { report, funcs }
     }
 
     /// The report for a source where the functions start at `starts`. `None` if one is gone.
-    pub fn report(self, starts: &HashMap<&str, u32>) -> Option<Report> {
+    pub fn report(self, starts: &HashMap<Cow<str>, u32>) -> Option<Report> {
         let starts: Vec<u32> = self.funcs.iter().map(|f| starts.get(f.as_str()).copied()).collect::<Option<_>>()?;
         let (mut report, mut starts) = (self.report, starts.into_iter());
         report.move_places(&mut |at| at.start + starts.next().expect("one for each place"));
@@ -142,7 +146,7 @@ impl Kept {
 
     /// Whether `report` gives a report with all its places inside a source of `size` bytes. Only
     /// a damaged one does not. Every place stays as it is.
-    pub(crate) fn fits(&mut self, starts: &HashMap<&str, u32>, size: u32) -> bool {
+    pub(crate) fn fits(&mut self, starts: &HashMap<Cow<str>, u32>, size: u32) -> bool {
         let (mut funcs, mut fits) = (self.funcs.iter(), true);
         self.report.move_places(&mut |at| {
             let start = funcs.next().and_then(|f| starts.get(f.as_str()));
@@ -163,7 +167,7 @@ impl Report {
             *span = Span { start, end: start + span.end.saturating_sub(span.start) };
         };
         move_span(&mut self.at);
-        if let Some(Created::At { span, .. }) = &mut self.created {
+        if let Some(Created::At { span, .. } | Created::Input { at: span, .. }) = &mut self.created {
             move_span(span);
         }
         for text in [Some(&mut self.message), self.fix.as_mut()].into_iter().flatten() {
@@ -202,13 +206,17 @@ pub fn target(file: &str, func: Option<&str>) -> String {
     }
 }
 
-/// The text with the number of the line for each mark.
-pub fn lines(text: &str, src: &Source) -> String {
-    with_marks(text, &mut |at| src.line_col(at).0.to_string())
+/// The text of a report at `from` with the number of the line for each mark. A line of another
+/// file gets the name of the file.
+pub fn lines(text: &str, from: Span, src: &Source) -> String {
+    with_marks(text, &mut |at| {
+        let (line, file) = (src.line_col(at).0, src.name_at(at));
+        if file == src.name_at(from.start) { line.to_string() } else { format!("{line} in {file}") }
+    })
 }
 
-fn place(src: &Source, func: Option<&str>) -> String {
-    target(&src.name, func)
+fn place(src: &Source, at: Span, func: Option<&str>) -> String {
+    target(src.name_at(at.start), func)
 }
 
 fn span_text(src: &Source, span: Span) -> &str {
@@ -219,8 +227,7 @@ fn span_text(src: &Source, span: Span) -> &str {
 
 /// The whole source line of an origin, trimmed, without `let `/`var ` and `;`.
 fn origin_text(src: &Source, span: Span) -> String {
-    let (line, _) = src.line_col(span.start);
-    let t = src.line_text(line).trim();
+    let t = src.line_at(span.start).trim();
     let t = t.strip_prefix("let ").or_else(|| t.strip_prefix("var ")).unwrap_or(t);
     t.strip_suffix(';').unwrap_or(t).trim().to_string()
 }
@@ -273,8 +280,8 @@ pub fn to_text(report: &Report, src: &Source) -> String {
 /// `to_text` with this text as the number of the line. A quick build knows the number only
 /// when the program runs.
 pub(crate) fn to_text_at(report: &Report, src: &Source, line: &str) -> String {
-    let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, lines(&report.message, src));
-    let place_at = place(src, report.func.as_deref());
+    let mut out = format!("{} {}: {}\n", report.severity.word(), report.code, lines(&report.message, report.at, src));
+    let place_at = place(src, report.at, report.func.as_deref());
     // Only the first line of the span: a multi-line call would break the layout.
     let at_text = span_text(src, report.at).lines().next().unwrap_or("").trim_end();
     if at_text.is_empty() {
@@ -293,13 +300,13 @@ pub(crate) fn to_text_at(report: &Report, src: &Source, line: &str) -> String {
             let (cline, _) = src.line_col(span.start);
             out.push_str(&format!(
                 "  created   {}, line {}: {}\n",
-                place(src, Some(func)),
+                place(src, *span, Some(func)),
                 cline,
                 origin_text(src, *span)
             ));
         }
-        Some(Created::Input { func }) => {
-            out.push_str(&format!("  created   {}, generated input\n", place(src, Some(func))));
+        Some(Created::Input { func, at }) => {
+            out.push_str(&format!("  created   {}, generated input\n", place(src, *at, Some(func))));
         }
         None => {}
     }
@@ -313,7 +320,7 @@ pub(crate) fn to_text_at(report: &Report, src: &Source, line: &str) -> String {
             out.push_str(&format!("  expected  {expected}\n"));
         }
     }
-    let fix = report.fix.as_ref().map(|fix| lines(fix, src));
+    let fix = report.fix.as_ref().map(|fix| lines(fix, report.at, src));
     for (label, field) in [("blame", &report.blame), ("fix", &fix), ("replay", &report.replay)] {
         if let Some(v) = field {
             out.push_str(&format!("  {label:<10}{v}\n"));
@@ -353,14 +360,15 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         Some(Created::At { func, span }) => {
             let (l, c) = src.line_col(span.start);
             format!(
-                "{{\"kind\":\"at\",\"func\":{},\"line\":{},\"column\":{},\"text\":{}}}",
+                "{{\"kind\":\"at\",\"file\":{},\"func\":{},\"line\":{},\"column\":{},\"text\":{}}}",
+                json_str(src.name_at(span.start)),
                 json_str(func),
                 l,
                 c,
                 json_str(&origin_text(src, *span))
             )
         }
-        Some(Created::Input { func }) => format!("{{\"kind\":\"input\",\"func\":{}}}", json_str(func)),
+        Some(Created::Input { func, at }) => format!("{{\"kind\":\"input\",\"file\":{},\"func\":{}}}", json_str(src.name_at(at.start)), json_str(func)),
     };
     let output: Vec<String> = report.output.iter().map(|l| {
         let stream = if l.stream == Stream::Out { "stdout" } else { "stderr" };
@@ -370,8 +378,8 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         "{{\"code\":{},\"severity\":{},\"message\":{},\"file\":{},\"line\":{},\"column\":{},\"func\":{},\"values\":{{{}}},\"types\":{},\"created\":{},\"output\":{},\"blame\":{},\"fix\":{},\"replay\":{}}}\n",
         json_str(report.code),
         json_str(report.severity.word()),
-        json_str(&lines(&report.message, src)),
-        json_str(&src.name),
+        json_str(&lines(&report.message, report.at, src)),
+        json_str(src.name_at(report.at.start)),
         line,
         column,
         json_opt(&report.func),
@@ -380,7 +388,7 @@ pub fn to_json(report: &Report, src: &Source) -> String {
         created,
         if output.is_empty() { "null".to_string() } else { format!("[{}]", output.join(",")) },
         json_opt(&report.blame),
-        json_opt(&report.fix.as_ref().map(|fix| lines(fix, src))),
+        json_opt(&report.fix.as_ref().map(|fix| lines(fix, report.at, src))),
         json_opt(&report.replay),
     )
 }

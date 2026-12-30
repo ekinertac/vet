@@ -2,8 +2,10 @@
 // code: `vet check`, `vet run`, `vet build` and `vet fmt`.
 //
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
-// Depends on: `lexer.rs` (`Source`), `parser.rs` (`parse`, `dump`), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
+// Depends on: `files.rs` (`load`: FILE and all files that it uses), `lexer.rs` (`Source`),
+// `parser.rs` (`parse`, `dump`: `vet fmt` needs only the file itself), `types.rs`,
+// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results, only for a
+// program with one file), `quick.rs` (`run` and `build --quick`), `emit_c.rs` and
 // `native.rs` (`run --release` and `build`), `format.rs` and `report.rs`.
 //
 // Exit codes: 0 success, 1 problems found (an error report, or `fmt --check`
@@ -29,6 +31,7 @@
 
 use crate::cache::Cache;
 use crate::emit_c::emit_c;
+use crate::files::load;
 use crate::format::format;
 use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
 use crate::native;
@@ -196,18 +199,14 @@ fn check_command(args: &[String]) -> i32 {
     let is_replay = replay.is_some();
     // Without a known number of cores, one at a time always works.
     let jobs = jobs.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZeroUsize::get);
-    let (src, checked) = match Source::from_bytes(&file, bytes) {
-        Ok(src) => {
-            let checked = parse(&src).and_then(|ast| check_types(&ast)).map(|p| {
-                // These two run no generated inputs that a store could have.
-                let cache = if is_replay || examples_only { None } else { Some(Cache::open()) };
-                let store = cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
-                verify_with(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }, store.as_ref())
-            });
-            (src, checked)
-        }
-        Err(report) => (Source::new(&file, ""), Err(vec![report])),
-    };
+    let (src, ast) = load(&file, bytes);
+    let checked = ast.and_then(|ast| check_types(&ast)).map(|p| {
+        // The first two run no generated inputs that a store could have. And a store finds
+        // declarations by their names alone, which two files can both have.
+        let cache = if is_replay || examples_only || p.files.len() > 1 { None } else { Some(Cache::open()) };
+        let store = cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
+        verify_with(&p, &CheckOptions { file, seed, only, replay, examples_only, jobs }, store.as_ref())
+    });
     match checked {
         Ok(Ok(checked)) => {
             print_reports(&checked.reports, &src, json);
@@ -261,7 +260,8 @@ fn print_end(checked: &Checked, examples_only: bool, json: bool) {
         false => plural(checked.inputs, "input"),
     };
     let types = checked.types.as_ref().map_or(String::new(), |types| format!(" (generic functions with {types})"));
-    print(&format!("{space}checked {} with {with}: {found}{types}\n", plural(checked.functions as u64, "function")));
+    let files = if checked.files < 2 { String::new() } else { format!(" in {} files", checked.files) };
+    print(&format!("{space}checked {}{files} with {with}: {found}{types}\n", plural(checked.functions as u64, "function")));
 }
 
 /// The bytes of a file, or `None` after a message.
@@ -318,15 +318,17 @@ fn build_command(args: &[String]) -> i32 {
     let stem = Path::new(file).file_stem().map_or("program".to_string(), |s| s.to_string_lossy().into_owned());
     let out = out.unwrap_or(if only_c { format!("{stem}.c") } else { stem });
     // A slip such as `-o report.vet` must not destroy the source.
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(file), std::fs::canonicalize(&out)) {
-        if a == b {
-            return usage(format!("the output {out} would replace the source"));
-        }
+    let is_out = |file: &str| matches!((std::fs::canonicalize(file), std::fs::canonicalize(&out)), (Ok(a), Ok(b)) if a == b);
+    if is_out(file) {
+        return usage(format!("the output {out} would replace the source"));
     }
     let (program, src) = match program(file) {
         Ok(both) => both,
         Err(code) => return code,
     };
+    if program.files.iter().any(|f| is_out(&f.name)) {
+        return usage(format!("the output {out} would replace a file that {file} uses"));
+    }
     let result = match (only_c, is_quick) {
         (true, _) => std::fs::write(&out, emit_c(&program, &src)).map_err(|e| format!("cannot write {out}: {e}")),
         (_, true) => quick::build(&program, &src, Path::new(&out)),
@@ -347,14 +349,8 @@ fn program(file: &str) -> Result<(Program, Source), i32> {
         return Err(usage(format!("`{file}` is not a .vet file")));
     }
     let bytes = read(file).ok_or(2)?;
-    let (src, program) = match Source::from_bytes(file, bytes) {
-        Ok(src) => {
-            let program = parse(&src).and_then(|ast| check_types(&ast)).and_then(has_main);
-            (src, program)
-        }
-        Err(report) => (Source::new(file, ""), Err(vec![report])),
-    };
-    let program = program.map_err(|reports| {
+    let (src, ast) = load(file, bytes);
+    let program = ast.and_then(|ast| check_types(&ast)).and_then(has_main).map_err(|reports| {
         let texts: Vec<String> = reports.iter().map(|r| to_text(r, &src)).collect();
         eprint!("{}", texts.join("\n"));
         1
@@ -365,11 +361,12 @@ fn program(file: &str) -> Result<(Program, Source), i32> {
 /// Not a rule of the type checker, because `vet check` also takes files that only
 /// have functions for others.
 fn has_main(p: Program) -> Result<Program, Vec<Report>> {
-    if p.funcs.iter().any(|f| f.name == "main") {
+    if p.main().is_some() {
         return Ok(p);
     }
+    let start = p.files.last().map_or(0, |f| f.start);
     let fix = "add `fn main()`, with `effects Console` if it prints, or use `vet check` for a file without a program".to_string();
-    Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start: 0, end: 0 }, Some(fix))])
+    Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start, end: start }, Some(fix))])
 }
 
 // -------------------------------------------------------------------- fmt

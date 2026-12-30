@@ -111,7 +111,8 @@ impl<'a> Checker<'a> {
         for (place, p) in f.type_params.iter().enumerate() {
             if let Some(message) = self.taken_for_param(&p.name) {
                 is_refused = true;
-                self.report("C010", message, p.span, Some("choose another name".to_string()));
+                let fix = self.free_name(&p.name, "choose another name");
+                self.report("C010", message, p.span, Some(fix));
                 // Nobody knows which of the two a place with this name means.
                 self.type_params.push((&p.name, UNKNOWN));
                 continue;
@@ -249,7 +250,7 @@ impl<'a> Checker<'a> {
         let abilities = self.copies_of_functions.signatures[&f].abilities.clone();
         for (place, (ty, needed)) in types.iter().zip(abilities).enumerate() {
             let (func, shown) = (&self.p.funcs[f as usize], self.p.type_name(*ty));
-            let (name, param) = (func.name.clone(), func.type_params[place].clone());
+            let (name, param) = (self.p.name_for(self.p.viewer, func.span, &func.name), func.type_params[place].clone());
             let mut message = format!("`{name}` needs `{}` for `{param}`", needed.word());
             if needed == Ability::Order && !matches!(self.p.types[*ty as usize], Ty::Int | Ty::Float | Ty::Text | Ty::Param(_)) {
                 message.push_str(&format!(", but `{shown}` has none"));
@@ -536,7 +537,12 @@ impl<'a> Checker<'a> {
             }
             n = asked.by;
         }
+        let viewer = self.p.viewer;
+        if let Some((at, _)) = place {
+            self.enter(at);
+        }
         let refused = self.refused_types(n, &self.p.funcs[n as usize].type_args);
+        self.p.viewer = viewer;
         self.reports.truncate(1);
         let r = &mut self.reports[0];
         r.message.insert_str(0, &refused);
@@ -550,7 +556,7 @@ impl<'a> Checker<'a> {
     fn refused_types(&self, f: u32, types: &[TyId]) -> String {
         let func = &self.p.funcs[f as usize];
         let types: Vec<String> = func.type_params.iter().zip(types).map(|(name, ty)| format!("`{name}` = `{}`", self.p.type_name(*ty))).collect();
-        format!("`{}` cannot have {}: ", func.name, types.join(", "))
+        format!("`{}` cannot have {}: ", self.p.name_for(self.p.viewer, func.span, &func.name), types.join(", "))
     }
 
     // ------------------------------------------------------------ endless types

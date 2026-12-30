@@ -17,12 +17,12 @@ struct Job {
   steps: List<Step>,
 }
 
-struct Node {
+pub struct Node {
   label: Text,
   children: List<Int>,
 }
 
-struct Tree {
+pub struct Tree {
   nodes: List<Node>,
 }
 

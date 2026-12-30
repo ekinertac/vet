@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::lexer::Span;
 use crate::report::control_text;
-use crate::typed::{FieldDef, Program, Ty, TyId};
+use crate::typed::{FieldDef, Func, Program, Ty, TyId};
 
 /// The place that made a value: a literal or an operation in a function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,12 +282,12 @@ impl Value {
 
 /// Text of a value for reports only. It looks like Vet source but may not parse:
 /// `nan` and `inf` have no literal, and long arrays and large values are cut:
-/// `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`.
-pub fn value_text(p: &Program, ty: TyId, v: &Value) -> String {
-    let mut out = String::new();
-    let mut left = SHOWN_NUMBERS;
-    write_value(p, ty, v, &mut left, &mut out);
-    out
+/// `[0, 0, 0, 0, 0, 0, 0, 0, ... 92 more]`. The names of types are for the reader of the
+/// function `func`.
+pub fn value_text(p: &Program, func: &Func, ty: TyId, v: &Value) -> String {
+    let mut shown = Shown { viewer: p.file_at(func.span.start), left: SHOWN_NUMBERS, out: String::new() };
+    write_value(p, ty, v, &mut shown);
+    shown.out
 }
 
 /// The most elements of one array or list that a report shows.
@@ -297,36 +297,44 @@ pub(crate) const SHOWN: usize = 8;
 /// long although each one is short.
 pub(crate) const SHOWN_NUMBERS: u32 = 50;
 
-/// `left` is how many numbers the text may still show.
-fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut String) {
+/// The text of a value while it is made.
+struct Shown {
+    viewer: u32,
+    /// How many numbers the text may still show.
+    left: u32,
+    out: String,
+}
+
+fn write_value(p: &Program, ty: TyId, v: &Value, shown: &mut Shown) {
+    let Shown { viewer, out, .. } = shown;
     match (v, p.types[ty as usize]) {
         (Value::Array(_) | Value::List(..), Ty::Array { elem, .. } | Ty::List { elem }) => {
             let items = v.parts();
             out.push_str(if matches!(v, Value::List(..)) { "list [" } else { "[" });
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    shown.out.push_str(", ");
                 }
-                if i == SHOWN || *left == 0 {
-                    out.push_str(&format!("... {} more", items.len() - i));
+                if i == SHOWN || shown.left == 0 {
+                    shown.out.push_str(&format!("... {} more", items.len() - i));
                     break;
                 }
-                write_value(p, elem, item, left, out);
+                write_value(p, elem, item, shown);
             }
-            out.push(']');
+            shown.out.push(']');
             return;
         }
         (Value::Struct(fields), Ty::Struct(id)) => {
             let def = &p.structs[id as usize];
-            out.push_str(def.plain_name());
-            return write_fields(p, &def.fields, fields, left, out);
+            out.push_str(&p.name_for(*viewer, def.span, def.plain_name()));
+            return write_fields(p, &def.fields, fields, shown);
         }
         (Value::Enum { variant, fields }, Ty::Enum(id) | Ty::Error(id)) => {
             let def = &p.enums[id as usize];
             let variant = &def.variants[*variant as usize];
-            out.push_str(&format!("{}.{}", def.plain_name(), variant.name));
+            out.push_str(&format!("{}.{}", p.name_for(*viewer, def.span, def.plain_name()), variant.name));
             if !fields.is_empty() {
-                write_fields(p, &variant.fields, fields, left, out);
+                write_fields(p, &variant.fields, fields, shown);
             }
         }
         (Value::Int(n, _), _) => out.push_str(&n.to_string()),
@@ -335,23 +343,23 @@ fn write_value(p: &Program, ty: TyId, v: &Value, left: &mut u32, out: &mut Strin
         (Value::Text(t, _), _) => out.push_str(&quoted_text(t.as_str())),
         _ => out.push_str("nothing"),
     }
-    *left = left.saturating_sub(1);
+    shown.left = shown.left.saturating_sub(1);
 }
 
-fn write_fields(p: &Program, defs: &[FieldDef], fields: &[Value], left: &mut u32, out: &mut String) {
-    out.push_str(" { ");
+fn write_fields(p: &Program, defs: &[FieldDef], fields: &[Value], shown: &mut Shown) {
+    shown.out.push_str(" { ");
     for (i, (def, field)) in defs.iter().zip(fields).enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            shown.out.push_str(", ");
         }
-        if *left == 0 {
-            out.push_str("...");
+        if shown.left == 0 {
+            shown.out.push_str("...");
             break;
         }
-        out.push_str(&format!("{}: ", def.name));
-        write_value(p, def.ty, field, left, out);
+        shown.out.push_str(&format!("{}: ", def.name));
+        write_value(p, def.ty, field, shown);
     }
-    out.push_str(" }");
+    shown.out.push_str(" }");
 }
 
 /// The most characters of a text that a report shows.

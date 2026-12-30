@@ -89,12 +89,14 @@ pub enum Item {
 }
 
 impl Item {
-    pub fn name(&self) -> &str {
+    /// What it declares. A `use` line declares nothing.
+    pub fn name(&self) -> Option<&str> {
         match self {
-            Item::Const(c) => &c.name.name,
-            Item::Struct(s) => &s.name.name,
-            Item::Enum(e) | Item::Error(e) => &e.name.name,
-            Item::Fn(f) => &f.name.name,
+            Item::Use(_) => None,
+            Item::Const(c) => Some(&c.name.name),
+            Item::Struct(s) => Some(&s.name.name),
+            Item::Enum(e) | Item::Error(e) => Some(&e.name.name),
+            Item::Fn(f) => Some(&f.name.name),
         }
     }
 

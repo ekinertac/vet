@@ -1,20 +1,20 @@
 // Second solution of the task `clinic`, written from task.md and not from solution.py.
 // It goes through the day minute by minute, and is compared with solution.py.
-enum Urgency {
+pub enum Urgency {
   Low,
   Normal,
   High,
   Emergency,
 }
 
-struct Patient {
+pub struct Patient {
   arrival: Int,
   urgency: Urgency,
   treatment: Int,
   patience: Int,
 }
 
-fn is_valid(patient: Patient) -> Bool {
+pub fn is_valid(patient: Patient) -> Bool {
   return patient.arrival >= 0 && patient.arrival <= 600 && patient.treatment >= 1
     && patient.treatment <= 180
     && patient.patience >= 0

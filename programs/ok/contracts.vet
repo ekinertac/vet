@@ -1,11 +1,11 @@
 // Contracts that hold: on parameters, on `result`, on struct fields, through a
 // helper function, and marked `debug`.
-struct Range {
+pub struct Range {
   low: Int,
   high: Int,
 }
 
-fn ordered(range: Range) -> Bool {
+pub fn ordered(range: Range) -> Bool {
   return range.low <= range.high;
 }
 

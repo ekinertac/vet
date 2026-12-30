@@ -735,12 +735,12 @@ fn inputs_come_from_constants() {
 
 #[test]
 fn a_report_names_the_constant_and_its_value() {
-    let code = "const LIMIT = 9223372036854775807;\nconst SIZE = 3;\nfn f(n: Int) -> Int {\n  return n + LIMIT;\n}\npub fn small(n: Int) -> Int\n  requires n < SIZE\n{\n  return n;\n}\n";
+    let code = "const LIMIT = 9223372036854775807;\npub const SIZE = 3;\nfn f(n: Int) -> Int {\n  return n + LIMIT;\n}\npub fn small(n: Int) -> Int\n  requires n < SIZE\n{\n  return n;\n}\n";
     let err = report("small_const_report", &(code.to_string() + &main_with("  print(to_text(f(1)));")));
     assert!(err.contains("the result of n + LIMIT does not fit") && err.contains("value     n = 1\n  value     LIMIT = 9223372036854775807\n"), "{err}");
     let err = report("small_const_contract", &(code.to_string() + &main_with("  print(to_text(small(5)));")));
     assert!(err.contains("contract broken: n < SIZE") && err.contains("value     n = 5\n  value     SIZE = 3\n"), "{err}");
-    let all = "const WORD = \"yes\";\nconst HALF = 0.5;\nconst IS_ON = true;\npub fn word(read t: Text, x: Float) -> Int\n  requires (t == WORD) == IS_ON && x > HALF && t != WORD[0..1]\n{\n  return len(t);\n}\n";
+    let all = "pub const WORD = \"yes\";\npub const HALF = 0.5;\npub const IS_ON = true;\npub fn word(read t: Text, x: Float) -> Int\n  requires (t == WORD) == IS_ON && x > HALF && t != WORD[0..1]\n{\n  return len(t);\n}\n";
     let err = report("small_const_contract_2", &(all.to_string() + &main_with("  print(to_text(word(\"no\", 1.5)));")));
     assert!(err.contains("  value     t = \"no\"\n  value     WORD = \"yes\"\n  value     IS_ON = true\n  value     x = 1.5\n  value     HALF = 0.5\n"), "{err}");
     let (out, _) = checked("small_const_json", code, &["--json"]);
@@ -764,7 +764,7 @@ fn an_operator_before_a_negative_constant() {
         + &main_with("  print(-NEG);\n  print(- -NEG);\n  print(-ZERO);\n  print(ZERO);\n  print(1.0 - NEG);\n  print(NEG - NEG);\n  print(-MINUS);\n  print(1 - MINUS - -MINUS);\n  print(-(LOWEST + 1));\n  print(MINUS % 4);\n  print(NEG < -NEG);\n  let xs = [NEG, ZERO, -NEG, 2.0, NEG];\n  print(xs[0] + xs[2]);\n  print(to_text(NEG));");
     let (out, err) = assert_same("small_const_negative", &code);
     assert_eq!((out.as_str(), err.as_str()), ("1.5\n-1.5\n0.0\n-0.0\n2.5\n0.0\n7\n1\n9223372036854775807\n-3\ntrue\n0.0\n-1.5\n", ""));
-    let err = report("small_const_negative_2", &("const HALF = 0.5;\npub fn f(x: Float) -> Int\n  requires x > -HALF\n{\n  return 1;\n}\n".to_string() + &main_with("  print(f(-2.0));")));
+    let err = report("small_const_negative_2", &("pub const HALF = 0.5;\npub fn f(x: Float) -> Int\n  requires x > -HALF\n{\n  return 1;\n}\n".to_string() + &main_with("  print(f(-2.0));")));
     assert!(err.contains("value     x = -2.0\n  value     HALF = 0.5\n"), "{err}");
     let err = report("small_const_negative_3", &("const HUGE = 100000000000000000000.0;\n".to_string() + &main_with("  print(to_int(-HUGE));")));
     assert!(err.contains("  value     -HUGE = -1e20\n"), "{err}");

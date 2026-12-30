@@ -26,8 +26,11 @@
 // - There is one index for each start file, because a file for each function would take longer
 //   to read than all the rest. Two `vet check` at the same time can lose results of each
 //   other, because the last one to write wins. That only costs time.
+// - Only for a program with one file: a dependency is found by its name alone, and two files can
+//   declare the same name. `cli.rs` opens no store for a program with several files.
 // - Nothing tells the user that a result was remembered.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -93,7 +96,7 @@ pub fn behaviours(p: &Program, jobs: usize) -> Vec<u128> {
     let nodes = parallel::map(jobs, p.items.len(), |i| {
         let (name, at) = &p.items[i];
         let text = &p.text[at.start as usize..at.end as usize];
-        if let Some(c) = p.const_named(name) {
+        if let Some(c) = p.const_named(name, *at) {
             return Node { own: hash(&[b"const", name.as_bytes(), format!("{:?} {}", c.value, c.is_char).as_bytes()]), names: vec![] };
         }
         let mut names = names(text, &all);
@@ -266,9 +269,10 @@ fn write_result((found, ran): &Ran) -> Option<Vec<u8>> {
         }
         match created {
             None => out.push(0),
-            Some(Created::Input { func }) => {
+            Some(Created::Input { func, at }) => {
                 out.push(1);
                 write_text(func, &mut out);
+                write_span(at, &mut out);
             }
             Some(Created::At { func, span }) => {
                 out.push(2);
@@ -332,7 +336,7 @@ impl<'a> Reader<'a> {
     }
 
     /// What `func` found, for a source of `size` bytes where the functions start at `starts`.
-    fn result(&mut self, func: u32, starts: &HashMap<&str, u32>, size: u32) -> Option<Ran> {
+    fn result(&mut self, func: u32, starts: &HashMap<Cow<str>, u32>, size: u32) -> Option<Ran> {
         let ran = self.long()?;
         let mut found = self.list(|r| r.found(func))?;
         (self.0.is_empty() && found.iter_mut().all(|f| f.report.fits(starts, size))).then_some((found, ran))
@@ -347,7 +351,7 @@ impl<'a> Reader<'a> {
         let values = self.list(|r| Some((r.text()?, r.text()?)))?;
         let created = match self.byte()? {
             0 => None,
-            1 => Some(Created::Input { func: self.text()? }),
+            1 => Some(Created::Input { func: self.text()?, at: self.span()? }),
             2 => Some(Created::At { func: self.text()?, span: self.span()? }),
             _ => return None,
         };
@@ -411,6 +415,7 @@ impl<'a> Store<'a> {
     /// The result of each function in `funcs`, remembered or from `run`. `calls` has the
     /// arguments from examples for each function of the program.
     pub(crate) fn results(&self, p: &Program, funcs: Range<u32>, seed: u64, calls: &[Vec<Vec<Value>>], jobs: usize, run: impl Fn(u32) -> Ran + Sync) -> Vec<Ran> {
+        assert!(p.files.len() < 2, "two files can have equal names");
         let behaviours = behaviours(p, jobs);
         let keys: Vec<u128> = funcs.clone().map(|f| key_of(behaviours[f as usize], seed, &calls[f as usize])).collect();
         let bytes = self.cache.get(&self.name).unwrap_or_default();

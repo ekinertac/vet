@@ -15,6 +15,7 @@ mod consts;
 mod copies;
 mod foreign;
 mod infer;
+mod names;
 mod own;
 pub mod rules;
 pub mod typed;

@@ -29,7 +29,7 @@ use vet::value::{Chars, Items, Value, NOWHERE};
 
 /// Functions that most programs here use.
 const TOOLS: &str = "\
-error E {
+pub error E {
   Stop { at: Int },
 }
 
@@ -281,17 +281,17 @@ fn rows_of_the_plan() {
 
 /// Types with a text for the programs below. All texts own memory.
 const TYPES: &str = "\
-struct User {
+pub struct User {
   name: Text,
   age: Int,
 }
-enum State {
+pub enum State {
   Empty,
   Sized { size: Int },
   Named { name: Text },
   Both { first: Text, size: Int, second: Text },
 }
-struct Load {
+pub struct Load {
   state: State,
   users: [User; 2],
   sizes: [Int; 3],
@@ -305,10 +305,10 @@ error Other {
   Deep { load: Load },
   Plain,
 }
-fn make_user(n: Int) -> User {
+pub fn make_user(n: Int) -> User {
   return User { name: to_text(n), age: n };
 }
-fn make_state(n: Int) -> State {
+pub fn make_state(n: Int) -> State {
   return match n {
     0 => State.Empty,
     1 => State.Sized { size: 11 },
@@ -316,10 +316,10 @@ fn make_state(n: Int) -> State {
     _ => State.Both { first: to_text(n * 10), size: n, second: to_text(n * 100) },
   };
 }
-fn make_load(n: Int) -> Load {
+pub fn make_load(n: Int) -> Load {
   return Load { users: [make_user(n), make_user(n + 1)], sizes: [n, n + 1, n + 2], state: make_state(n) };
 }
-fn state_text(read s: State) -> Text {
+pub fn state_text(read s: State) -> Text {
   return match s {
     State.Empty => \"empty\",
     State.Sized { size } => to_text(size),
@@ -429,7 +429,7 @@ fn owned_errors() {
 /// A later part of a value fails, so the parts before it must end.
 #[test]
 fn half_built_struct_is_freed() {
-    let functions = "struct Pair {\n  a: Text,\n  n: [Int; 3],\n  b: Text,\n}\nenum Box {\n  Full { pair: Pair, t: Text },\n}\n\
+    let functions = "pub struct Pair {\n  a: Text,\n  n: [Int; 3],\n  b: Text,\n}\nenum Box {\n  Full { pair: Pair, t: Text },\n}\n\
         fn in_let(n: Int) -> Int\n  errors E\n{\n  let p = Pair { a: make_text(n), n: [n, n, n], b: risky(n)? };\n  return len(p.b);\n}\n\
         fn in_return(n: Int) -> Pair\n  errors E\n{\n  return Pair { b: make_text(n), n: [n, n, n], a: risky(n)? };\n}\n\
         fn in_array(n: Int) -> [Text; 3]\n  errors E\n{\n  return [make_text(n), risky(n)?, risky(n + 1)?];\n}\n\
@@ -1101,12 +1101,12 @@ fn contracts_with_edit() {
 
 /// Structs, and `half`, which looks at a text in a contract.
 const OLD: &str = "\
-struct User {
+pub struct User {
   name: Text,
   age: Int,
 }
 
-struct Board {
+pub struct Board {
   cells: [Int; 40],
 }
 
@@ -1749,7 +1749,7 @@ fn a_field_under_another_name() {
 /// A report and the place of a value use the name in the code, not the field.
 #[test]
 fn reports_name_the_new_name() {
-    let code = "enum Shape {\n  Square { side: Int, name: Text },\n  Dot,\n}\n";
+    let code = "pub enum Shape {\n  Square { side: Int, name: Text },\n  Dot,\n}\n";
     let body = "{\n  return match s {\n    Shape.Square { side: width, name: label } => (100 + len(label)) / width,\n    Shape.Dot => 0,\n  };\n}\n";
     let call = |side: &str| main_with(&format!("  print(f(Shape.Square {{ side: {side}, name: \"abc\" }}));"));
     let err = report("renamed-r002", &format!("{code}fn f(read s: Shape) -> Int {body}{}", call("0")));
@@ -1822,12 +1822,12 @@ fn a_report_shows_an_option() {
 
 /// `Pair<Int, Text>` is owned and `Pair<Int, Int>` is not.
 const GENERICS: &str = "\
-struct Pair<A, B> {
+pub struct Pair<A, B> {
   a: A,
   b: B,
 }
 
-enum Either<A, B> {
+pub enum Either<A, B> {
   Nothing,
   Left { value: A },
   Right { value: B, more: List<A> },
@@ -2472,19 +2472,19 @@ fn the_order_of_long_texts_costs_steps() {
 /// pointer, and `eats` frees the memory that such a pointer can show. `noise` uses freed
 /// memory again, so a late read also finds other values without the sanitizers.
 const LISTS: &str = "\
-struct Row {
+pub struct Row {
   a: Int,
   b: Int,
   c: Int,
   d: Int,
   e: Int,
 }
-struct Named {
+pub struct Named {
   name: Text,
   row: Row,
   rows: List<Row>,
 }
-enum Item {
+pub enum Item {
   Empty,
   Sized { size: Int },
   Wide { it: Row },
