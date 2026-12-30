@@ -88,3 +88,46 @@ The first measurement was on 2026-12-27, with rustc 1.100.1. The numbers are rat
 - The Rust versions of `sort`, `words` and `lexer` use no `sort` and no `HashMap` of the library. With them, a Rust program would be shorter and perhaps faster, and Vet has nothing like them.
 - The two compilers use different versions of LLVM. A part of each difference can come from that and not from the language.
 - `-mllvm` options are internal to Clang. A future version can remove this one, and then every build fails until we change the flag.
+
+## Time from a change to the first line of output
+
+Measured on 2026-12-30 with `python3 bench/edit.py 300 1000 10000 100000`. It writes the same program in both languages, changes it, and measures the time until the new program has printed its first line. Vet is `vet run`, which makes a quick build. Rust is `cargo run` in the debug profile with its incremental build, warm. The numbers are the best and the median of 9 runs.
+
+| Lines of Vet | Change | Vet best | Vet median | Rust best | Rust median |
+| --- | --- | --- | --- | --- | --- |
+| 283 | body of one function | 25 ms | 26 ms | 1,513 ms | 1,651 ms |
+| 283 | a new line | 25 ms | 26 ms | 274 ms | 314 ms |
+| 283 | signature | 26 ms | 26 ms | 309 ms | 410 ms |
+| 283 | struct | 26 ms | 26 ms | 943 ms | 1,149 ms |
+| 283 | nothing | 4 ms | 4 ms | 166 ms | 550 ms |
+| 1,064 | body of one function | 29 ms | 46 ms | 351 ms | 691 ms |
+| 1,064 | a new line | 25 ms | 26 ms | 287 ms | 296 ms |
+| 1,064 | signature | 27 ms | 29 ms | 283 ms | 289 ms |
+| 1,064 | struct | 31 ms | 47 ms | 300 ms | 364 ms |
+| 1,064 | nothing | 5 ms | 6 ms | 121 ms | 128 ms |
+| 10,013 | body of one function | 42 ms | 44 ms | 374 ms | 1,694 ms |
+| 10,013 | a new line | 41 ms | 44 ms | 1,474 ms | 1,698 ms |
+| 10,013 | signature | 108 ms | 115 ms | 413 ms | 496 ms |
+| 10,013 | struct | 128 ms | 210 ms | 1,592 ms | 1,830 ms |
+| 10,013 | nothing | 28 ms | 33 ms | 615 ms | 1,140 ms |
+| 100,494 | body of one function | 154 ms | 213 ms | 1,092 ms | 2,126 ms |
+| 100,494 | a new line | 156 ms | 175 ms | 1,099 ms | 1,110 ms |
+| 100,494 | signature | 846 ms | 874 ms | 1,509 ms | 1,530 ms |
+| 100,494 | struct | 893 ms | 923 ms | 1,564 ms | 1,582 ms |
+| 100,494 | nothing | 139 ms | 156 ms | 186 ms | 191 ms |
+
+Rust wins in no row. It is close when nothing changed in the large program: Vet reads and checks the whole program each time, and Cargo only looks at the times of the files.
+
+A second run of the largest size directly after it gave a median of 176 ms instead of 213 ms for the body, and 1,092 ms instead of 2,126 ms for Rust. The other medians changed by at most 2%, except the first build. So the target of 200 ms for a change in one function is reached when the computer is not too busy. The target for a small tool, 50 ms, is reached.
+
+The first build with an empty cache: 118, 152, 371 and 2,766 ms for Vet, and 1,726, 1,627, 729 and 5,079 ms for Rust.
+
+How to read this:
+
+- The state of the computer: the Mac mini with Apple M4 from above, macOS 15.6.1, Apple Clang 17.0.0, rustc and cargo 1.101.0. Other work ran at the same time, with a load average between 5 and 9.
+- Rust has large differences between the best and the median, and between kinds of change that should cost the same. Most of this is macOS: it looks for malware in each new program file, which takes 90 ms when the computer is quiet and more than a second when it is busy. `vet run` writes no program file on Apple Silicon, so it does not pay this. It is a real wait for a user of Rust on a Mac, but it is not the work of the Rust compiler, and on Linux it is not there.
+- The best times are the fairer comparison of the two tools. There Vet needs 14% of the time of Rust for a body in the largest program, and 57% for a changed struct.
+- `signature` and `struct` change something that a quarter of all parts use, so Clang builds about 180 to 200 of 713 parts again.
+- The Rust program is one crate with one file for each module. Several crates could make Rust faster or slower. This is not measured.
+- The programs are generated: 18 templates for functions, with random choices, extra statements and numbers. A real program has fewer equal shapes.
+- A quick program calculates more slowly. `vet run` needs 1.3 s for `fib` and 1.8 s for Mandelbrot from the first table with the sizes in the files, and `vet run --release` 0.6 s for each, with its build. For a long calculation, `--release` is faster in total.

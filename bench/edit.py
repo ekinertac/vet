@@ -853,8 +853,9 @@ class Program:
             n = self.names[earlier]
             calls[0] += f"  sum = sum + step_{n}(sum % 500);\n"
             calls[1] += f"    sum = sum + crate::m{earlier}::step_{n}(sum % 500);\n"
+        number = rng.randint(1, 99)
         for side in (0, 1):
-            texts[side].append(fill(RUN[side], {**names, "A": rng.randint(1, 99), "calls": calls[side]}))
+            texts[side].append(fill(RUN[side], {**names, "A": number, "calls": calls[side]}))
         self.names.append(names["n"])
         self.vet.append("\n".join(texts[0]))
         self.files.append("\n".join(texts[1]))
