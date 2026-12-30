@@ -227,7 +227,7 @@ Only an `edit` parameter can have the type `[T]`. It takes a list, an array or a
 ```vet
 fn sort<T>(edit items: [T])
   where T: Order
-  ensures len(items) == old(len(items))
+  ensures len(items) == 0 || items[0] <= old(copy(items))[0]
   example sort(edit list [3, 1, 2])
 {
   if len(items) < 2 {
