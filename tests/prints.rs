@@ -12,8 +12,10 @@ mod common;
 
 use common::*;
 use vet::format::format;
+use vet::interp::{run_example, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::{lex, Source};
 use vet::parser::{dump, parse};
+use vet::verify::STEPS;
 
 /// Prints each line with a `!`. Without a line it complains and ends with 1.
 const SHOUT: &str = "\
@@ -224,6 +226,10 @@ fn output_without_end_stays_limited() {
         let code = format!("pub fn main(read input: Text)\n  effects Console\n  example main(\"a\") prints \"a\\n\"\n{{\n  {body}\n}}\n");
         let got = check(name, &code);
         assert!(got.0 == 0 && got.1.starts_with("note N001: the example main(\"a\") prints \"a\\n\" did not finish in 100000 steps\n"), "{}", got.1);
+        let p = program(&Source::new("t.vet", &code));
+        let mut out = String::new();
+        let end = run_example(&p, 0, 0, &Limits { steps: STEPS, depth: MAX_DEPTH }, &mut out);
+        assert!(matches!(end, Outcome::NotFinished) && out.len() < 4_000_000, "{name}: {} bytes", out.len());
     }
     // Much output that ends is compared completely.
     let code = "pub fn main(read input: Text)\n  effects Console\n  example main(\"a\") prints \"a\\n\"\n{\n  for _i in 0..20000 {\n    print(input);\n  }\n}\n";
