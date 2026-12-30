@@ -776,6 +776,47 @@ fn reports_name_the_types_of_other_files() {
     }
 }
 
+/// Each constant is calculated with the constants of its own file, also when another file, which
+/// has the same names, waits for it.
+#[test]
+fn a_constant_needs_constants_of_its_own_file() {
+    let left = "pub const A = BASE * 2;\nconst BASE = 1;\n";
+    let right = "use left;\n\npub const A = left.A * 100 + BASE;\nconst BASE = 7;\n";
+    let main = "use right;\nuse left;\n\nconst ALL = right.A * 1000 + BASE + left.A;\nconst BASE = 50;\n\npub fn main()\n  effects Console\n{\n  print(ALL);\n}\n";
+    both("const-names", &[("left.vet", left), ("right.vet", right), ("main.vet", main)], "main.vet", "207052\n", "");
+}
+
+/// The reports about ownership write the names for the file with the mistake.
+#[test]
+fn ownership_reports_have_the_names_of_the_file() {
+    let bag = "pub struct Bag {\n  items: List<Int>,\n}\n\npub fn add(edit bag: Bag, n: Int) {\n  push(edit bag.items, n);\n}\n\npub fn first<T>(edit value: T, n: Int) -> Int {\n  return n;\n}\n";
+    let program = |word: &str| format!("use lib/bag as b;\n\npub fn f(n: Int) -> Int {{\n  var bag = b.Bag {{ items: list [n] }};\n  b.add({word}bag, 1);\n  return len(bag.items);\n}}\n");
+    let got = only("owned", &[("lib/bag.vet", bag), ("main.vet", &program(""))], "main.vet");
+    assert_eq!([&got[0], &got[1], &got[3]], ["C021", "`b.add` changes `bag`", "write `edit bag`"]);
+    accepted("owned-right", &[("lib/bag.vet", bag), ("main.vet", &program("edit "))], "main.vet");
+}
+
+/// Two files with the same last part of the path, and this file uses none of the two: only the
+/// whole path tells their types apart.
+#[test]
+fn a_type_of_two_equal_file_names_has_the_path() {
+    let part = |n: i32| format!("pub struct P {{\n  x{n}: Int,\n}}\n\npub fn made() -> P {{\n  return P {{ x{n}: 1 }};\n}}\n\npub fn same(p: P) -> P {{\n  return p;\n}}\n");
+    let (one, two) = (part(1), part(2));
+    let middle = "use one/part;\nuse two/part as other;\n\npub fn first() -> part.P {\n  return part.made();\n}\n\npub fn second(p: other.P) -> Int {\n  return p.x2;\n}\n\npub fn third(p: part.P) -> Int {\n  return p.x1;\n}\n";
+    let main = |call: &str| format!("use middle;\n\nfn f() -> Int {{\n  return middle.{call}(middle.first());\n}}\n");
+    let (out, _) = check("two-parts", &[("one/part.vet", &one), ("two/part.vet", &two), ("middle.vet", middle), ("main.vet", &main("second"))], &["main.vet"]);
+    assert!(out.starts_with("error C003: expected `two/part.P`, found `one/part.P`\n  at        main.f, line 4: "), "{out}");
+    accepted("two-parts-right", &[("one/part.vet", &one), ("two/part.vet", &two), ("middle.vet", middle), ("main.vet", &main("third"))], "main.vet");
+}
+
+/// `k.R<Int>.None`: the prefix, the types and the variant. In a pattern it has no types.
+#[test]
+fn a_variant_of_another_file_can_have_types() {
+    let kinds = "pub enum R<T> {\n  None,\n  Some { value: T },\n}\n\npub fn is_none<T>(read r: R<T>) -> Bool {\n  return match r {\n    R.None => true,\n    R.Some { value } => false,\n  };\n}\n";
+    let main = "use kinds as k;\n\npub fn main()\n  effects Console\n{\n  let none = k.R<Int>.None;\n  let some = k.R<Text>.Some { value: \"a\" };\n  print(k.is_none(none) && !k.is_none(some));\n  print(match some {\n    k.R.None => \"none\",\n    k.R.Some { value } => \"some\",\n  });\n}\n";
+    both("typed-variant", &[("kinds.vet", kinds), ("main.vet", main)], "main.vet", "true\nsome\n", "");
+}
+
 /// A condition of another file, in the fix for its caller: with the prefix of this file, and
 /// with the `use` line if there is none. The fix is followed.
 #[test]
@@ -821,6 +862,12 @@ fn an_error_of_a_file_that_is_not_used_here() {
     assert_eq!([&got[0], &got[3]], ["C005", "write `errors low.Bad` in the signature of `h`, or use `catch`, and add `use ../lib/low;` at the top of the file"], "{got:?}");
     let right = main.replace("use ../lib/middle;\n", "use ../lib/middle;\nuse ../lib/low;\n").replace("-> Int {", "-> Int\n  errors low.Bad\n{");
     accepted("passed-right", &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", &right)], "app/main.vet");
+    // `low` is a parameter here, so the file needs another name.
+    let taken = main.replace("(n: Int) -> Int {\n  return middle.g(n)?;", "(low: Int) -> Int {\n  return middle.g(low)?;");
+    let got = run("passed-taken", &taken);
+    assert_eq!([&got[0], &got[3]], ["C005", "write `errors lib_low.Bad` in the signature of `h`, or use `catch`, and add `use ../lib/low as lib_low;` at the top of the file"], "{got:?}");
+    let fixed = taken.replace("use ../lib/middle;\n", "use ../lib/middle;\nuse ../lib/low as lib_low;\n").replace("-> Int {", "-> Int\n  errors lib_low.Bad\n{");
+    accepted("passed-taken-right", &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", &fixed)], "app/main.vet");
     // The message of an example has the name for this file.
     let other = right.replace("  errors low.Bad\n", "  errors low.Bad\n  example 1 == 2 fails low.Bad.Low\n").replace("example 1 == 2", "example one()") + "\nfn one() -> Int {\n  return 1;\n}\n";
     let (out, _) = check("passed-example", &[("lib/low.vet", low), ("lib/middle.vet", middle), ("app/main.vet", &other)], &["app/main.vet"]);
@@ -915,7 +962,12 @@ fn a_part_belongs_to_one_file() {
         let dir = place(name, &[("lib/aa.vet", a), ("lib/bb.vet", &b), ("main.vet", &main)]);
         let path = dir.join("main.vet").to_string_lossy().into_owned();
         let (src, ast) = vet::files::load(&path, std::fs::read(&path).expect("readable"));
-        let p = vet::types::check_types(&ast.expect("it parses")).expect("it checks");
+        let mut p = vet::types::check_types(&ast.expect("it parses")).expect("it checks");
+        // The names in C have a hash of the path, and which functions stand in one part follows
+        // from it. So the test must not depend on the folder of the repository.
+        for file in &mut p.files {
+            file.name = Path::new(&file.name).strip_prefix(&dir).expect("a file of the test").to_string_lossy().into_owned();
+        }
         vet::parts::parts(&p, &src, 1).into_iter().map(|part| part.text).collect()
     };
     // The names of functions that a part defines.
@@ -932,7 +984,6 @@ fn a_part_belongs_to_one_file() {
         seen += usize::from(files == 1);
     }
     assert!(seen >= 6, "only {seen} parts have functions");
-    // The same folder, because the names in C come from the path.
     let after = parts("parts", &many("aa", "// A line.\npub fn aa_new(n: Int) -> Int {\n  return n;\n}\n\n").replace("n % 9;", "n % 900;"));
     let is_same = |file: &str| {
         let of = |all: &[String]| all.iter().filter(|part| defines(part).iter().any(|n| n.contains(file))).cloned().collect::<Vec<_>>();
@@ -969,6 +1020,31 @@ fn a_replay_line_names_the_file() {
     let replay = field(&out, "replay");
     let again = end(&vet(&dir, &replay.split(' ').skip(1).collect::<Vec<_>>()));
     assert_eq!((&again.0, again.2), (&out, 1), "{replay}");
+}
+
+/// The line `created` names the file that made the value, and a token is the same for each start
+/// file, although the start file writes the type of the parameter in another way.
+#[test]
+fn a_report_about_another_file_has_its_places() {
+    let lib = "pub struct Token {\n  n: Int,\n}\n\npub fn share(token: Token) -> Int {\n  return 100 / token.n;\n}\n";
+    let user = "use lib as l;\n\npub fn zero(n: Int) -> l.Token {\n  let made = l.Token { n: n - n };\n  return made;\n}\n";
+    let main = "use user;\nuse lib;\n\nfn f(n: Int) -> Int {\n  return lib.share(user.zero(n % 9));\n}\n";
+    let files = [("lib.vet", lib), ("user.vet", user), ("main.vet", main)];
+    let dir = place("tokens", &files);
+    let of = |target: &str| {
+        let (out, _, code) = end(&vet(&dir, &["check", target]));
+        assert_eq!(code, 1, "{out}");
+        out
+    };
+    let whole = of("main.vet");
+    let replay = field(&whole, "replay");
+    assert!(replay.starts_with("vet check lib.share --replay "), "{replay}");
+    assert_eq!(field(&of("lib.vet"), "replay"), replay);
+    assert_eq!(field(&of("lib.vet"), "created"), "lib.share, generated input");
+    assert_eq!(field(&whole, "created"), "lib.share, generated input");
+    // `main.f` gives a value of `user` to `lib`.
+    let one = of("main.f");
+    assert_eq!([field(&one, "at"), field(&one, "created")], ["lib.share, line 6: 100 / token.n", "user.zero, line 4: made = l.Token { n: n - n }"]);
 }
 
 /// Forms of the command line for a file in a folder. A path can have dots.
