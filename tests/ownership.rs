@@ -2416,7 +2416,7 @@ fn run_only_for_edit() {
     // A length must be a number.
     for (wrong, fix) in [
         ("fn f(edit v: [Int; n]) {\n}\n", "write `[Int]` for any length"),
-        ("fn f(v: [Int; N]) {\n}\n", "write `List<Int>` for any length"),
+        ("fn f(v: [Int; n]) {\n}\n", "write `List<Int>` for any length"),
         ("fn f(n: Int) {\n  let v = [0; n];\n}\n", "write `list [0; n]`"),
         ("fn f(n: Int) {\n  let v = [n + 1; n * 2 + 1];\n}\n", "write `list [n + 1; n * 2 + 1]`"),
         ("fn f(n: Int) {\n  let v = [0; len(a[0..2])];\n}\n", "write `list [0; len(a[0..2])]`"),

@@ -645,6 +645,8 @@ fn constants_as_lengths() {
         assert!(r.iter().all(|r| r.message == message) && r.len() == 2, "{r:#?}");
     }
     assert!(reports(&f("4", "SIZ")).iter().all(|r| r.code == "C002" && r.fix.as_deref() == Some("did you mean `SIZE`?")));
+    let (code, _, _, fix) = wrong("fn f(v: [Int; N]) {\n}\n");
+    assert_eq!((code, fix.as_str()), ("C002", "declare `const N = ..;`, or use a `List` for any length"));
     let r = reports(&f("4", "size"));
     assert_eq!((r[0].code, r[0].message.as_str(), r[0].fix.as_deref()), ("C001", "the length of an array is a number", Some("write `List<Int>` for any length")));
     let r = reports(&f("4", "SIZE + 1"));

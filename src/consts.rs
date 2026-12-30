@@ -211,12 +211,14 @@ impl<'a> Checker<'a> {
 
     /// The constant with this name where only one can stand: the length of an array and a
     /// pattern. `None` after a report, here or at the constant.
-    pub(crate) fn constant(&mut self, name: &str, at: Span) -> Option<Const> {
+    /// `other` is the fix if no constant has a similar name.
+    fn constant(&mut self, name: &str, at: Span, other: &str) -> Option<Const> {
         if let Some(Sym::Const(i)) = self.sym(name) {
             return self.consts[i as usize].clone();
         }
         let names = self.p.consts.iter().map(|c| c.name.as_str());
-        self.report("C002", format!("unknown constant `{name}`"), at, similar(name, names));
+        let fix = similar(name, names).unwrap_or_else(|| other.to_string());
+        self.report("C002", format!("unknown constant `{name}`"), at, Some(fix));
         None
     }
 
@@ -226,7 +228,9 @@ impl<'a> Checker<'a> {
             ArrayLen::Number(n) => return Some(*n),
             ArrayLen::Const(name) => name,
         };
-        match self.constant(&name.name, name.span)?.value {
+        // In other languages `N` can be any length.
+        let other = format!("declare `const {name} = ..;`, or use a `List` for any length", name = name.name);
+        match self.constant(&name.name, name.span, &other)?.value {
             TExprKind::Int(n) if n >= 1 => return Some(n as u64),
             // As the parser says it for a number.
             TExprKind::Int(_) => self.report("C001", "an array needs at least one element".to_string(), name.span, None),
@@ -240,7 +244,7 @@ impl<'a> Checker<'a> {
 
     /// The literal pattern that means the same as this constant.
     pub(crate) fn const_pattern(&mut self, name: &str, at: Span) -> Option<PatternKind> {
-        let c = self.constant(name, at)?;
+        let c = self.constant(name, at, &format!("declare `const {name} = ..;`"))?;
         Some(match c.value {
             TExprKind::Int(n) if c.is_char => PatternKind::Char(n as u32),
             TExprKind::Int(n) => PatternKind::Int { negative: n < 0, magnitude: n.unsigned_abs() },
