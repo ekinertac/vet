@@ -9,6 +9,8 @@
 // `advice.rs` for fixes with a `let`.
 //
 // Constraints:
+// - Only the declared functions run here (`Program::declared`), one with type parameters
+//   with `Int` for each. Its other copies run only when an input or an example calls them.
 // - The number of threads never changes the result. The inputs of a function depend only on
 //   the seed, its name, and the literals and examples of the program, and the results are
 //   joined in source order. So nothing here may share a state between functions that can

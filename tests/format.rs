@@ -344,7 +344,9 @@ fn generic_functions_parse_and_format() {
 #[test]
 fn changed_new_forms_keep_their_meaning() {
     let words = ["edit", "take", "read", "list", "list []", "'a'", "\"a\"", "(", ")", "[", "]", "[0]", "[0..1]", "<", ">", "<Int>", "..", ".", ".x", "-", "?", "x", "5", "{", "}", ",", ";"];
-    let tokens = [NEW_FORMS, GENERIC_TYPES].map(|forms| lex(&Source::new("t.vet", forms)).tokens.into_iter().map(move |t| (forms, t)));
+    // Always wrong, as the others: `f` cannot fail, and `missing` has no declaration.
+    let function = "fn f<A, B>(read a: A, take b: List<B>) -> A requires len(b) > 0 { return f(a, b)?; } fn g() { missing(); missing(missing); }";
+    let tokens = [NEW_FORMS, GENERIC_TYPES, function].map(|forms| lex(&Source::new("t.vet", forms)).tokens.into_iter().map(move |t| (forms, t)));
     let mut count = 0;
     for (forms, t) in tokens.into_iter().flatten() {
         let (from, to) = (t.span.start as usize, t.span.end as usize);

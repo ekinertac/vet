@@ -1589,6 +1589,8 @@ fn print_of_t_is_c003() {
     for (wrong, message, fix, right) in [
         ("if o { }", "expected `Bool`, found `Option<T>`", is_some, "if match o { Option.None => false, _ => true } { }"),
         ("let b = !o;", "expected `Bool`, found `Option<T>`", is_some, "let b = !match o { Option.None => false, _ => true };"),
+        ("let b = n > 0 && !o;", "expected `Bool`, found `Option<T>`", is_some, "let b = n > 0 && !match o { Option.None => false, _ => true };"),
+        ("let b = o != Option.None && n > 0;", "`!=` does not work on `Option<T>`", is_some, "let b = match o { Option.None => false, _ => true } && n > 0;"),
         ("let b = o == Option.None;", "`==` does not work on `Option<T>`", "write `match o { Option.None => true, _ => false }`", "let b = match o { Option.None => true, _ => false };"),
         ("let b = o != Option.None;", "`!=` does not work on `Option<T>`", is_some, "let b = match o { Option.None => false, _ => true };"),
     ] {
@@ -2168,8 +2170,23 @@ const GENERICS: &str = "struct Pair<A, B> { a: A, b: B } enum Either<L, R> { Lef
     let x = Plain { p: Pair { a: c, b: [n < c, n > c] }, t: take t }; if len(x.t.all) > 1 { return Either.Left { value: copy(x.t.top.a) }; } \
     return Either<Text, Int>.Right { value: c, more: list [Pair { a: \"\", b: c }] }; }";
 
+const GENERIC_FUNCTIONS: &str = "struct Pair<A, B> { a: A, b: B } struct Plain { m: Int, n: [Int; 3] } error E { Empty, Full { size: Int } } \
+    fn renew<T>(edit x: T, read y: T, take z: T, n: Int) -> T { let was = take x; if n > 0 { x = take z; } else { x = copy(y); } return was; } \
+    fn turned<A, B>(take p: Pair<A, B>) -> Pair<B, A> { let q = copy(p); return Pair { a: take p.b, b: copy(q.a) }; } \
+    fn found<K, V>(read all: List<Pair<K, V>>, read other: K, i: Int) -> Pair<K, V> errors E { \
+    if i >= len(all) { fail E.Full { size: len(all[0..1]) }; } for one in all { if i > 1 { return copy(one); } } return Pair { a: copy(other), b: copy(all[i].b) }; } \
+    fn pulled<T>(edit xs: List<T>, take other: T) -> T { let got = match pop(edit xs) { Option.Some { value } => take value, Option.None => take other }; \
+    push(edit xs, copy(got)); let old = renew(edit xs[0], got, copy(got), 1); insert(edit xs, 0, take old); return got; } \
+    fn both<T>(read x: T, read y: T) -> [T; 2] { let one = found(list [Pair { a: copy(x), b: list [copy(y)] }], y, 0) catch { _ => Pair { a: copy(y), b: list [] } }; \
+    let two = turned(Pair { a: 1, b: take one.a }); return [take two.a, copy(y)]; } \
+    fn main() { var t = \"a\"; var n = 1; var p = Plain { m: 1, n: [1, 2, 3] }; var d = Pair { a: \"b\", b: 2 }; var xs = list [\"x\", copy(t)]; \
+    let a = renew(edit t, \"b\", copy(d.a), n); let b = renew(edit n, n, 2, n); let c = renew(edit p, p, p, b); let s = copy(d); let e = renew(edit d, s, copy(s), 1); \
+    let f = pulled(edit xs, take t); let g = both(p, c); let h = both(e, d); let i = both(n, b); let j = turned(turned(copy(d))); let k = both(xs, list [take f]); }";
+
 /// Programs with up to three tokens replaced, removed, doubled or exchanged, through the
 /// whole checker: no panic, no endless search, and each refusal has a report in the text.
+/// Of the programs with generic functions, some are still right. There the second round must
+/// accept each body that the first one accepts, whatever types the calls give.
 /// A stack overflow ends the whole test binary, without a report of this test.
 #[test]
 fn changed_tokens_never_stop_the_checker() {
@@ -2177,11 +2194,13 @@ fn changed_tokens_never_stop_the_checker() {
     // Also the names of variants.
     let is_type = |word: &str| word.starts_with(|c: char| c.is_ascii_uppercase());
     let mut rng = Rng::new(1);
-    let mut checked = 0;
-    for program in [CHARACTERS, PARTS, OPTIONS, FIELDS, GENERICS] {
+    let (mut checked, mut right) = (0, 0);
+    for program in [CHARACTERS, PARTS, OPTIONS, FIELDS, GENERICS, GENERIC_FUNCTIONS] {
+        right = 0;
         ok(program);
         let tokens = vet::lexer::lex(&Source::new("t.vet", program)).tokens;
         let words: Vec<&str> = tokens.iter().map(|t| &program[t.span.start as usize..t.span.end as usize]).collect();
+        let same = words.join(" ");
         for _ in 0..10_000 {
             let mut words = words.clone();
             for _ in 0..=rng.below(3) {
@@ -2199,12 +2218,34 @@ fn changed_tokens_never_stop_the_checker() {
             let text = words.join(" ");
             let Ok(ast) = parse(&Source::new("t.vet", &text)) else { continue };
             checked += 1;
-            if let Err(r) = check_types(&ast) {
-                assert!(!r.is_empty() && r.iter().all(|r| r.at.start <= r.at.end && r.at.end as usize <= text.len()), "{text}: {r:?}");
+            match check_types(&ast) {
+                Ok(_) => right += u32::from(text != same),
+                Err(r) => assert!(!r.is_empty() && r.iter().all(|r| r.at.start <= r.at.end && r.at.end as usize <= text.len()), "{text}: {r:?}"),
             }
         }
     }
     assert!(checked > 2_000, "only {checked} programs reached the checker");
+    assert!(right > 10, "only {right} changed programs with generic functions are right");
+}
+
+/// What the first round accepts for an unknown type must be right for each real one: the
+/// second round panics otherwise.
+#[test]
+fn each_type_fits_into_each_generic_body() {
+    let functions = &GENERIC_FUNCTIONS[..GENERIC_FUNCTIONS.find("fn main()").expect("it has a main")];
+    let values = [
+        "1", "1.5", "true", "\"a\"", "[1, 2]", "[true; 3]", "[\"a\", \"b\"]", "list [1]", "list [\"a\"]", "list [list [1.5]]", "Plain { m: 1, n: [1, 2, 3] }",
+        "Pair { a: 1, b: true }", "Pair { a: 1, b: \"a\" }", "Pair { a: list [1], b: Plain { m: 1, n: [0; 3] } }", "Option.Some { value: 1 }", "Option.Some { value: \"a\" }",
+        "Option.Some { value: Option.Some { value: list [\"a\"] } }", "[Pair { a: \"a\", b: Option.Some { value: 2 } }]",
+    ];
+    for x in values {
+        for y in values {
+            ok(&format!(
+                "{functions} fn main() {{ var x = {x}; let y = {y}; let a = renew(edit x, {x}, {x}, 1); let b = turned(Pair {{ a: {x}, b: {y} }}); \
+                 let c = found(list [Pair {{ a: {x}, b: {y} }}], {x}, 0) catch {{ _ => Pair {{ a: {x}, b: {y} }} }}; var xs = list [{x}]; let d = pulled(edit xs, {x}); let e = both(x, a); let f = both(b, b); let g = both(c, c); }}"
+            ));
+        }
+    }
 }
 
 #[test]
