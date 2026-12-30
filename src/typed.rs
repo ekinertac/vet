@@ -118,9 +118,20 @@ pub struct Program {
     pub declared: u32,
     pub exprs: Vec<TExpr>,
     pub stmts: Vec<TStmt>,
+    pub consts: Vec<Const>,
     /// The source text that every span points into. A bug report names its
     /// values with it.
     pub text: String,
+}
+
+/// A `const`. A use of it is a literal in the tree, and the span of that is the name.
+#[derive(Clone, Debug)]
+pub struct Const {
+    pub name: String,
+    /// An `Int`, `Float`, `Bool` or `Text`.
+    pub value: TExprKind,
+    /// Written as `'a'`, or as the name of such a constant.
+    pub is_char: bool,
 }
 
 /// Where a struct or an enum comes from when it is a copy of a declaration with type
@@ -598,6 +609,12 @@ pub struct Bind {
 }
 
 impl Program {
+    /// The constant whose name stands at this place. Nothing else can have its name.
+    pub fn const_at(&self, span: Span) -> Option<&Const> {
+        let name = self.text.get(span.start as usize..span.end as usize)?;
+        self.consts.iter().find(|c| c.name == name)
+    }
+
     /// Whether a value of this type has memory of its own, so that it is moved or
     /// looked at and never copied silently. False for `UNKNOWN`.
     pub fn is_owned(&self, ty: TyId) -> bool {

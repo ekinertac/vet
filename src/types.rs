@@ -45,6 +45,7 @@
 
 use crate::ast::*;
 use crate::builtins::{builtin, FUNC_NAMES};
+use crate::consts::type_of;
 use crate::copies::Copies;
 use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
@@ -82,7 +83,9 @@ const USE_OLD: &str = "the value from before the body is `old(..)`, with the val
 const OR_OPTION: &str = "if this can be missing, give it the type `Option<";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Sym {
+pub(crate) enum Sym {
+    /// An index into `Checker::consts`.
+    Const(u32),
     Func(u32),
     Struct(u32),
     /// An enum or an error.
@@ -178,6 +181,8 @@ pub(crate) struct Checker<'a> {
     /// The fields of all declarations are known.
     pub(crate) has_fields: bool,
     names: HashMap<&'a str, (Sym, Span)>,
+    /// In source order. `None` if the value has a mistake, which has its report.
+    pub(crate) consts: Vec<Option<Const>>,
     /// Each declared struct, enum and error and each copy, by `TyId`. `None` means that
     /// the type is refused and was reported.
     pub(crate) layouts: HashMap<TyId, Option<Layout>>,
@@ -242,6 +247,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
         decls: vec![],
         has_fields: false,
         names: HashMap::new(),
+        consts: vec![],
         layouts: HashMap::new(),
         unknown: HashSet::new(),
         func: 0,
@@ -261,6 +267,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
     };
     c.copies_of_functions.is_second_round = is_second_round;
     c.declare_names();
+    c.declare_consts();
     c.declare_fields();
     c.find_owned();
     c.check_layouts();
@@ -319,7 +326,7 @@ fn distance(a: &str, b: &str) -> usize {
 
 /// A fix that names the closest candidate. Up to a third of the letters can
 /// differ; in a name of one or two letters none can, or `a` would suggest `b`.
-fn similar<'n>(name: &str, candidates: impl IntoIterator<Item = &'n str>) -> Option<String> {
+pub(crate) fn similar<'n>(name: &str, candidates: impl IntoIterator<Item = &'n str>) -> Option<String> {
     let len = name.chars().count();
     let limit = if len < 3 { 0 } else { len / 3 };
     let best = candidates.into_iter().map(|c| (distance(name, c), c)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d)?;
@@ -439,7 +446,7 @@ impl<'a> Checker<'a> {
         self.lookup(name).is_some()
     }
 
-    fn sym(&self, name: &str) -> Option<Sym> {
+    pub(crate) fn sym(&self, name: &str) -> Option<Sym> {
         self.names.get(name).map(|(s, _)| *s)
     }
 
@@ -493,8 +500,13 @@ impl<'a> Checker<'a> {
 
     fn declare_names(&mut self) {
         let mut funcs = 0;
+        let mut consts = 0;
         for item in &self.ast.items {
             match item {
+                Item::Const(c) => {
+                    self.declare(&c.name, Sym::Const(consts));
+                    consts += 1;
+                }
                 Item::Struct(s) if s.type_params.is_empty() => {
                     let id = self.p.structs.len() as u32;
                     // `find_owned` knows whether it is owned when the fields are there.
@@ -546,7 +558,7 @@ impl<'a> Checker<'a> {
     fn declare_fields(&mut self) {
         let mut decls = self.decls.clone().into_iter();
         for item in &self.ast.items {
-            let decl = if matches!(item, Item::Fn(_)) { None } else { decls.next() };
+            let decl = if matches!(item, Item::Fn(_) | Item::Const(_)) { None } else { decls.next() };
             let Some(decl) = decl else { continue };
             let mut variants = vec![];
             match item {
@@ -562,7 +574,7 @@ impl<'a> Checker<'a> {
                         variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
             match decl {
                 Decl::Generic(g) => self.generics[g as usize].variants = variants,
@@ -703,8 +715,9 @@ impl<'a> Checker<'a> {
                         Some(Sym::Generic(g)) => return self.generic_type(g, args, t.span),
                         Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
                         Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
-                        Some(Sym::Func(_)) => {
-                            self.report("C003", format!("`{n}` is a function, not a type"), t.span, None);
+                        Some(sym @ (Sym::Func(_) | Sym::Const(_))) => {
+                            let what = if let Sym::Const(_) = sym { "constant" } else { "function" };
+                            self.report("C003", format!("`{n}` is a {what}, not a type"), t.span, None);
                             UNKNOWN
                         }
                         None if FUNC_NAMES.contains(&n.as_str()) => {
@@ -724,7 +737,8 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Array { elem, len } => {
                 let elem = self.resolve(*elem);
-                self.array(elem, *len, t.span)
+                let Some(len) = self.length(len) else { return UNKNOWN };
+                self.array(elem, len, t.span)
             }
             TypeKind::Run(elem) => match self.resolve(*elem) {
                 UNKNOWN => UNKNOWN,
@@ -1764,6 +1778,10 @@ impl<'a> Checker<'a> {
         let (base, step) = match &e.kind {
             ExprKind::Name(n) => {
                 let Some(l) = self.lookup(n) else {
+                    if let Some(Sym::Const(_)) = self.sym(n) {
+                        self.report("C009", format!("`{n}` is a constant, so it cannot change"), e.span, Some("store it in a `var` first".to_string()));
+                        return None;
+                    }
                     // Gives the report that fits this name.
                     inside.push(self.expr(id, None));
                     return None;
@@ -2080,6 +2098,12 @@ impl<'a> Checker<'a> {
                 seen.wildcard = true;
                 return TPattern { kind: TPatternKind::Wildcard, span: at };
             }
+            PatternKind::Const(name) => {
+                return match self.const_pattern(name, at) {
+                    Some(kind) => self.pattern(&Pattern { kind, span: at }, subject, hold, seen),
+                    None => TPattern { kind: TPatternKind::Wildcard, span: at },
+                };
+            }
             PatternKind::Or(sides) => {
                 let sides: Vec<TPattern> = sides.iter().map(|p| self.pattern(p, subject, hold, seen)).collect();
                 return TPattern { kind: TPatternKind::Or(sides), span: at };
@@ -2149,7 +2173,8 @@ impl<'a> Checker<'a> {
             }
         };
         if !fresh && !seen.after_wildcard {
-            self.report("C010", format!("the case `{shown}` appears twice"), at, Some("remove one of the two cases".to_string()));
+            let shown = if let Some(c) = self.p.const_at(at) { format!("`{}`, which is `{shown}`,", c.name) } else { format!("`{shown}`") };
+            self.report("C010", format!("the case {shown} appears twice"), at, Some("remove one of the two cases".to_string()));
         }
         TPattern { kind, span: at }
     }
@@ -2682,7 +2707,7 @@ impl<'a> Checker<'a> {
             })
     }
 
-    fn int(&mut self, negative: bool, magnitude: u64, at: Span) -> Option<i64> {
+    pub(crate) fn int(&mut self, negative: bool, magnitude: u64, at: Span) -> Option<i64> {
         if magnitude <= MAX_INT {
             return Some(if negative { -(magnitude as i64) } else { magnitude as i64 });
         }
@@ -2729,6 +2754,11 @@ impl<'a> Checker<'a> {
             ExprKind::Char(n) => self.add(TExprKind::Int(*n as i64), INT, at),
             ExprKind::Take(x) => {
                 let (e, ty) = self.value(*x, None);
+                if self.p.is_owned(ty) && self.p.const_at(self.span(*x)).is_some() {
+                    let name = self.source(*x);
+                    self.report("C021", format!("`{name}` is a constant, so each use makes a new value"), at, Some(format!("write `{name}`")));
+                    return self.hole(ty, at, vec![e]);
+                }
                 if self.p.is_owned(ty) && matches!(self.part, Part::Requires | Part::Ensures) {
                     self.report("C012", "a contract cannot change a value".to_string(), at, Some(format!("write `copy({})`", self.source(*x))));
                     return self.hole(ty, at, vec![e]);
@@ -2809,10 +2839,11 @@ impl<'a> Checker<'a> {
                     self.report("C003", "an owned value cannot be repeated".to_string(), at, Some("write each element".to_string()));
                     return self.hole(UNKNOWN, at, vec![e]);
                 }
-                let ty = self.array(t, *len, at);
+                let Some(len) = self.length(len) else { return self.hole(UNKNOWN, at, vec![e]) };
+                let ty = self.array(t, len, at);
                 match self.sized(ty, at) {
                     UNKNOWN => self.hole(UNKNOWN, at, vec![e]),
-                    ty => self.add(TExprKind::Repeat { elem: e, len: *len as u32 }, ty, at),
+                    ty => self.add(TExprKind::Repeat { elem: e, len: len as u32 }, ty, at),
                 }
             }
             ExprKind::ListRepeat { elem, value, count } => {
@@ -3190,6 +3221,12 @@ impl<'a> Checker<'a> {
             self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`")));
         } else {
             match self.sym(n) {
+                Some(Sym::Const(i)) => {
+                    if let Some(Const { value, .. }) = self.consts[i as usize].clone() {
+                        let ty = type_of(&value);
+                        return self.add(value, ty, at);
+                    }
+                }
                 Some(Sym::Func(_)) => self.report("C003", format!("`{n}` is a function, not a value"), at, Some(format!("call it: `{n}(..)`"))),
                 Some(sym) => self.report("C003", format!("`{n}` is a type, not a value"), at, self.form_of(n, sym)),
                 // Each position can need another fix.
@@ -3200,7 +3237,7 @@ impl<'a> Checker<'a> {
                 None => {
                     let behind = self.ast.text.get(at.end as usize..).unwrap_or("");
                     let fix = self.of_argv(n, behind);
-                    let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str())));
+                    let fix = fix.or_else(|| similar(n, self.scope.iter().map(|l| self.locals[*l as usize].name.as_str()).chain(self.p.consts.iter().map(|c| c.name.as_str()))));
                     let fix = fix.or_else(|| Self::of_main(n).map(str::to_string));
                     let fix = if n == "old" && self.part == Part::Ensures { Some(USE_OLD.to_string()) } else { fix };
                     self.unknown(key, format!("unknown name `{n}`"), at, fix);
@@ -3214,7 +3251,7 @@ impl<'a> Checker<'a> {
         match sym {
             Sym::Struct(_) => true,
             Sym::Generic(g) => self.generics[g as usize].is_struct,
-            Sym::Func(_) | Sym::Enum(_) => false,
+            Sym::Func(_) | Sym::Enum(_) | Sym::Const(_) => false,
         }
     }
 
@@ -3224,7 +3261,7 @@ impl<'a> Checker<'a> {
             Sym::Struct(i) => return Some(format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields))),
             Sym::Generic(g) => self.generics[g as usize].variants.first()?,
             Sym::Enum(i) => self.p.enums[i as usize].variants.first()?,
-            Sym::Func(_) => return None,
+            Sym::Func(_) | Sym::Const(_) => return None,
         };
         Some(if self.is_struct(sym) { format!("write `{name} {}`", braces(&first.fields)) } else { format!("name a variant, for example `{name}.{}`", first.name) })
     }
@@ -3632,6 +3669,10 @@ impl<'a> Checker<'a> {
             match self.sym(name) {
                 Some(sym) if self.is_struct(sym) => {
                     self.report("C003", format!("`{name}` is a struct, not a function"), callee.span, self.form_of(name, sym));
+                }
+                Some(Sym::Const(_)) => {
+                    let fix = args.is_empty().then(|| format!("write `{name}`"));
+                    self.report("C003", format!("`{name}` is not a function"), callee.span, fix);
                 }
                 Some(_) => self.report("C003", format!("`{name}` is a type, not a function"), callee.span, None),
                 None if self.is_local(name) || TYPE_NAMES.contains(&name.as_str()) => {

@@ -1230,6 +1230,6 @@ fn types_live_in_an_arena_and_refer_by_index() {
     let ast = ok("fn f(a: [[Int; 2]; 3]) -> Int { return 1; }");
     let Item::Fn(f) = &ast.items[0] else { panic!() };
     let TypeKind::Array { elem, len } = &ast.types[f.params[0].ty as usize].kind else { panic!() };
-    assert_eq!(*len, 3);
-    assert!(matches!(ast.types[*elem as usize].kind, TypeKind::Array { len: 2, .. }));
+    assert!(matches!(len, ArrayLen::Number(3)));
+    assert!(matches!(ast.types[*elem as usize].kind, TypeKind::Array { len: ArrayLen::Number(2), .. }));
 }

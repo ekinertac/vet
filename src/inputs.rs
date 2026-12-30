@@ -171,7 +171,7 @@ pub fn has_owned_input(p: &Program, func: u32) -> bool {
 /// tree, so the source tells them apart.
 fn words(p: &Program) -> Vec<Words> {
     let mut own = vec![Words::default(); p.funcs.len()];
-    let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'');
+    let is_char = |span: Span| p.text.as_bytes().get(span.start as usize) == Some(&b'\'') || p.const_at(span).is_some_and(|c| c.is_char);
     let mut add = |span: Span, t: Option<&String>, n: Option<i64>| {
         let Some(func) = function_at(p, span) else { return };
         let words = &mut own[func as usize];

@@ -76,14 +76,41 @@ pub enum Item {
     /// An `error` declaration has the shape of an enum.
     Error(EnumDecl),
     Fn(FnDecl),
+    Const(ConstDecl),
 }
 
 impl Item {
     pub fn span(&self) -> Span {
         match self {
+            Item::Const(c) => c.span,
             Item::Struct(s) => s.span,
             Item::Enum(e) | Item::Error(e) => e.span,
             Item::Fn(f) => f.span,
+        }
+    }
+}
+
+/// `const LIMIT = 100;`. The value can be any expression here: `consts.rs` calculates it.
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: Ident,
+    pub value: ExprId,
+    pub span: Span,
+}
+
+/// The length in `[Int; 3]` and `[0; SIZE]`.
+#[derive(Clone, Debug)]
+pub enum ArrayLen {
+    /// At least 1.
+    Number(u64),
+    Const(Ident),
+}
+
+impl std::fmt::Display for ArrayLen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ArrayLen::Number(n) => write!(f, "{n}"),
+            ArrayLen::Const(name) => write!(f, "{}", name.name),
         }
     }
 }
@@ -234,7 +261,7 @@ pub enum TypeKind {
     /// without `<..>`: the parser refuses `List<>`.
     Named { name: String, args: Vec<TypeId> },
     /// `[T; N]`. `len` is the number literal as written, never 0.
-    Array { elem: TypeId, len: u64 },
+    Array { elem: TypeId, len: ArrayLen },
     /// `[T]`, a run of elements whose number only the caller knows. Stands only directly
     /// behind the name of an `edit` parameter.
     Run(TypeId),
@@ -313,6 +340,8 @@ pub enum PatternKind {
     /// The number of the character in `'c'`.
     Char(u32),
     Text(String),
+    /// A constant, such as `LIMIT`. It never binds a new name.
+    Const(String),
     /// `Shape.Circle`, `Shape.Circle { radius }` or `Shape.Circle { radius: r }`.
     Variant { path: VariantPath, fields: Vec<PatternField> },
     /// `1 | 2`: two or more of the others. None is a `_` or an `Or`, and none has fields,
@@ -410,7 +439,7 @@ pub enum ExprKind {
     /// `list [value; count]` or `list<Int> [value; count]`.
     ListRepeat { elem: Option<TypeId>, value: ExprId, count: ExprId },
     /// `[elem; len]`, `len` is never 0.
-    Repeat { elem: ExprId, len: u64 },
+    Repeat { elem: ExprId, len: ArrayLen },
     /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names). `args`
     /// holds the types of `Option<Int>.Some { .. }` and is empty without `<..>`.
     StructLit { path: Vec<Ident>, args: Vec<TypeId>, fields: Vec<FieldInit> },

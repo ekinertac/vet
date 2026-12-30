@@ -304,8 +304,8 @@ fn loop_reference_fix(rest: &str) -> String {
 const PART_REFERENCE: &str = "remove the `&`: a part is not copied. To keep it, write `copy(..)`";
 const MUT_REFERENCE: &str = "remove the `&mut`: Vet has no references, and only a parameter can be an `edit`";
 
-/// What to write in place of `&`, which other languages have. `rest` is the text after the
-/// character.
+/// What to write in place of `&` and `#define`, which other languages have. `rest` is the
+/// text after the character.
 fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> {
     let is_operator = before.last().is_some_and(|t| ends_value(&t.kind));
     match c {
@@ -322,6 +322,7 @@ fn single_operator_fix(c: char, before: &[Token], rest: &str) -> Option<String> 
             }
             Some("remove the `&`: Vet has no references, and a call never copies a text or a list".to_string())
         }
+        '#' if rest.starts_with("define ") => Some("write a constant as `const NAME = value;`".to_string()),
         _ => None,
     }
 }

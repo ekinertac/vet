@@ -151,6 +151,7 @@ fn pattern_text(p: &Pattern) -> String {
         PatternKind::Bool(b) => b.to_string(),
         PatternKind::Char(c) => char_lit(*c),
         PatternKind::Text(s) => text_lit(s),
+        PatternKind::Const(name) => name.clone(),
         PatternKind::Variant { path, fields } if fields.is_empty() => path_text(path),
         PatternKind::Variant { path, fields } => {
             let mut out = path_text(path);
@@ -327,8 +328,23 @@ impl<'a> Fmt<'a> {
         let ast = self.ast;
         for (i, item) in ast.items.iter().enumerate() {
             let limit = ast.items.get(i + 1).map_or(u32::MAX, |n| n.span().start);
-            self.sep();
+            // Constants stand in one block, and `put` keeps a blank line between them.
+            let mut is_next_const = false;
+            if i > 0 {
+                if let (Item::Const(_), Item::Const(_)) = (&ast.items[i - 1], item) {
+                    is_next_const = true;
+                }
+            }
+            if !is_next_const {
+                self.sep();
+            }
             match item {
+                Item::Const(c) => {
+                    let mut head = "const ".to_string();
+                    head.push_str(&c.name.name);
+                    head.push_str(" = ");
+                    self.leaf_with(0, c.span, &head, c.value);
+                }
                 Item::Struct(s) => {
                     let members = s.fields.iter().map(|f| (self.field_text(f), f.span)).collect();
                     self.braced("struct ", &s.name, &s.type_params, s.span, members);

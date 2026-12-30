@@ -467,6 +467,261 @@ fn throw_and_panic_have_a_fix() {
     assert_eq!(fix, "write `fail` with an error that the caller handles, or `requires` if the caller has the bug");
 }
 
+// ---------------------------------------------------------------- `const`
+
+/// Everything means the same as with the value at that place.
+#[test]
+fn constants_run() {
+    let code = "const AREA = WIDTH * HEIGHT + 1;
+const WIDTH = 6;
+const HEIGHT = -WIDTH / 4 + 'a' - 91;
+const LOWEST = -9223372036854775808;
+const RATIO = -1.5 * 2.0;
+const IS_ON = true;
+const QUOTE = '\"';
+const HELLO = \"hello\";
+const SAME = HELLO;
+const N = 3;
+struct Pair {
+  text: Text,
+  board: [Int; N],
+}
+fn kind(n: Int, read t: Text) -> Int {
+  let a = match n {
+    WIDTH | HEIGHT => 1,
+    LOWEST => 2,
+    _ => 3,
+  };
+  let b = match t {
+    HELLO | \"x\" => 10,
+    _ => 20,
+  };
+  let c = match n == N {
+    IS_ON => 100,
+    false => 200,
+  };
+  return a + b + c;
+}
+fn both(take a: Text, read b: Text) -> Text {
+  var t = take a;
+  append(edit t, b);
+  return t;
+}
+fn limited(n: Int) -> Int
+  requires n < AREA
+  ensures result != LOWEST
+  example limited(AREA - 1) == AREA
+{
+  return n + 1;
+}
+"
+    .to_string()
+        + &main_with(
+            "  print(to_text(AREA));
+  print(to_text(LOWEST));
+  print(to_text(1.0 - RATIO));
+  print(both(HELLO, SAME));
+  print(HELLO);
+  let p = Pair { text: SAME, board: [N; N] };
+  let grid = [[0; WIDTH]; N];
+  print(to_text(len(grid) * len(grid[0]) + p.board[N - 1]));
+  if IS_ON && byte_at(\"\\\"\", 0) == QUOTE && p.text == HELLO {
+    print(to_text(kind(6, HELLO) + kind(LOWEST, \"\") + kind(N, \"x\")));
+  }
+  var t = HELLO;
+  append(edit t, HELLO[1..N]);
+  print(t);
+  for i in 0..N {
+    write(to_text(limited(i)));
+  }
+  print(copy(HELLO));",
+        );
+    let (out, err) = assert_same("small_const_run", &code);
+    assert_eq!(err, "");
+    assert_eq!(out, "31\n-9223372036854775808\n4.0\nhellohello\nhello\n21\n546\nhelloel\n123hello\n");
+    let (out, exit) = checked("small_const_check", &code, &[]);
+    assert_eq!(exit, 0, "{out}");
+}
+
+#[test]
+fn a_wrong_constant_has_one_report() {
+    let f = |value: &str| format!("const LIMIT = {value};\nstruct P {{\n  x: Int,\n}}\nfn f() -> Int {{\n  return 1;\n}}\nfn main() {{\n}}\nconst OTHER = 2;\n");
+    let of = "a constant is a number, a character, a text, `true` or `false`, or arithmetic with them and other constants";
+    for (value, at) in [("f()", "f()"), ("P { x: 1 }", "P { x: 1 }"), ("[1, 2]", "[1, 2]"), ("list [1]", "list [1]"), ("1 + f()", "f()"), ("1 < 2", "1 < 2"), ("!true", "!true"), ("Option.None", "Option.None"), ("\"a\"[0..1]", "\"a\"[0..1]")] {
+        let (code, place, message, fix) = wrong(&f(value));
+        assert_eq!((code, place.as_str(), message.as_str(), fix.as_str()), ("C001", at, of, "write a function that returns the value"), "{value}");
+    }
+    for (value, at, message) in [
+        ("9223372036854775807 + 1", "9223372036854775807 + 1", "overflow: this does not fit in an `Int`"),
+        ("-(-9223372036854775808)", "-(-9223372036854775808)", "overflow: this does not fit in an `Int`"),
+        ("OTHER * (4611686018427387904)", "OTHER * (4611686018427387904)", "overflow: this does not fit in an `Int`"),
+        ("1 + 2 / (OTHER - 2)", "2 / (OTHER - 2)", "division by zero"),
+        ("5 % 0", "5 % 0", "division by zero"),
+        ("1.0 / 0.0", "1.0 / 0.0", "a constant must be a finite number"),
+        ("9223372036854775808", "9223372036854775808", "`9223372036854775808` does not fit an `Int`, which goes from -9223372036854775808 to 9223372036854775807"),
+        ("1 + 2.0", "1 + 2.0", "`+` needs two numbers of the same type, found `Int` and `Float`"),
+        ("\"a\" + \"b\"", "\"a\" + \"b\"", "`+` needs two numbers of the same type, found `Text` and `Text`"),
+        ("-true", "-true", "`-` needs a number, found `Bool`"),
+    ] {
+        let (code, place, text, _) = wrong(&f(value));
+        assert_eq!((code, place.as_str(), text.as_str()), ("C003", at, message), "{value}");
+    }
+    let (code, at, message, fix) = wrong(&f("OTHR + 1"));
+    assert_eq!((code, at.as_str(), message.as_str(), fix.as_str()), ("C002", "OTHR", "unknown constant `OTHR`", "did you mean `OTHER`?"));
+    // At the use that closes the circle.
+    for (value, at) in [("LIMIT + 1", "LIMIT"), ("AAA", "LIMIT")] {
+        let (code, place, message, _) = wrong(&(f(value) + "const AAA = BBB - 1;\nconst BBB = LIMIT;\n"));
+        assert_eq!((code, place.as_str(), message), ("C013", at, "the constant `LIMIT` needs its own value".to_string()), "{value}");
+    }
+}
+
+/// Each constant needs the next one, so the calculation goes as deep as the file is long.
+#[test]
+fn a_long_chain_of_constants_ends() {
+    let mut code: String = (0..20_000).map(|i| format!("const A{i} = A{} + 1;\n", i + 1)).collect();
+    code += "const A20000 = 0;\nfn f(n: Int) -> Int\n  example f(1) == 20001\n{\n  return n % 5 + A0;\n}\n";
+    let (out, exit) = checked("small_const_chain", &code, &[]);
+    assert_eq!(exit, 0, "{out}");
+}
+
+/// Capital letters, so nothing can take a constant for a variable or a function, and one
+/// name for one thing, so nothing can take it for a type.
+#[test]
+fn the_name_of_a_constant() {
+    let rest = "fn f() -> Int {\n  return 1;\n}\n";
+    for (name, new) in [("limit", "LIMIT"), ("maxSize", "MAX_SIZE"), ("Limit", "LIMIT"), ("max_size", "MAX_SIZE"), ("kMaxSize2", "K_MAX_SIZE2"), ("parseURL", "PARSE_URL")] {
+        fixed(&format!("const {name} = 1;\n{rest}"), new);
+    }
+    let twice = |code: &str| {
+        let (code, _, message, _) = wrong(code);
+        assert_eq!(code, "C010", "{message}");
+    };
+    twice(&format!("const LIMIT = 1;\nconst LIMIT = 2;\n{rest}"));
+    twice(&format!("const URL = 1;\nstruct URL {{\n  x: Int,\n}}\n{rest}"));
+    twice(&format!("{rest}const LIMIT = 1;\nfn g(LIMIT: Int) -> Int {{\n  return LIMIT;\n}}\n"));
+    twice(&format!("{rest}const LIMIT = 1;\nfn g() -> Int {{\n  let LIMIT = 2;\n  return LIMIT;\n}}\n"));
+    twice(&format!("{rest}const T = 1;\nfn g<T>(take x: T) -> T {{\n  return x;\n}}\n"));
+    twice(&format!("{rest}const N = 1;\nstruct S {{\n  N: Int,\n}}\nfn g(s: S) -> Int {{\n  return match s.N {{ N => s.N, _ => 2 }};\n}}\nenum E {{\n  A {{ N: Int }},\n}}\nfn h(e: E) -> Int {{\n  return match e {{ E.A {{ N }} => 1 }};\n}}\n"));
+}
+
+/// A name in a pattern is always a constant, and never a new variable.
+#[test]
+fn constants_in_patterns() {
+    let f = |cases: &str| format!("const LIMIT = 100;\nconst NAME = \"a\";\nconst HALF = 0.5;\nfn f(n: Int) -> Int {{\n  return match n {{ {cases} }};\n}}\n");
+    assert_eq!(reports(&f("LIMIT => 1, _ => 2")), []);
+    let (code, at, message, _) = wrong(&f("100 => 1, LIMIT => 3, _ => 2"));
+    assert_eq!((code, at.as_str(), message.as_str()), ("C010", "LIMIT", "the case `LIMIT`, which is `100`, appears twice"));
+    assert_eq!(wrong(&f("NAME => 1, _ => 2")).0, "C003");
+    let (code, at, message, _) = wrong(&f("HALF => 1, _ => 2"));
+    assert_eq!((code, at.as_str(), message.as_str()), ("C003", "HALF", "a pattern cannot be a `Float`"));
+    let (code, at, _, fix) = wrong(&f("LIMTI => 1, _ => 2"));
+    assert_eq!((code, at.as_str(), fix.as_str()), ("C002", "LIMTI", "did you mean `LIMIT`?"));
+    // A small name binds nothing and is no constant.
+    let (code, at, _, _) = wrong(&f("limit => 1, _ => 2"));
+    assert_eq!((code, at.as_str()), ("C001", "=>"));
+}
+
+#[test]
+fn constants_as_lengths() {
+    let f = |value: &str, len: &str| format!("const SIZE = {value};\nfn f(xs: [Int; {len}]) -> Int {{\n  return xs[0];\n}}\nfn g() -> Int {{\n  return f([0; {len}]);\n}}\n");
+    assert_eq!(reports(&f("2 * 2", "SIZE")), []);
+    for (value, message) in [("0", "an array needs at least one element"), ("-1", "an array needs at least one element"), ("1.5", "the length of an array is an `Int`, and `SIZE` is a `Float`")] {
+        let r = reports(&f(value, "SIZE"));
+        assert!(r.iter().all(|r| r.message == message) && r.len() == 2, "{r:#?}");
+    }
+    assert!(reports(&f("4", "SIZ")).iter().all(|r| r.code == "C002" && r.fix.as_deref() == Some("did you mean `SIZE`?")));
+    let r = reports(&f("4", "size"));
+    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C001", Some("write a number or a constant such as `SIZE`")));
+    let r = reports(&f("4", "SIZE + 1"));
+    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C001", Some("declare a `const` with this value, and write its name")));
+}
+
+#[test]
+fn a_constant_cannot_change() {
+    let f = |body: &str| format!("const LIMIT = 1;\nconst NAME = \"a\";\nfn f() {{\n  {body}\n}}\nfn more(edit t: Text) {{\n  append(edit t, \"b\");\n}}\nfn eat(take t: Text) {{\n}}\n");
+    for body in ["LIMIT = 2;", "more(edit NAME);"] {
+        let (code, at, message, fix) = wrong(&f(body));
+        assert_eq!((code, message, fix.as_str()), ("C009", format!("`{at}` is a constant, so it cannot change"), "store it in a `var` first"), "{body}");
+    }
+    fixed(&f("eat(take NAME);"), "NAME");
+    let (code, _, message, fix) = wrong(&f("eat(NAME());"));
+    assert_eq!((code, message.as_str(), fix.as_str()), ("C003", "`NAME` is not a function", "write `NAME`"));
+    let (code, _, _, fix) = wrong(&f("eat(NAEM);"));
+    assert_eq!((code, fix.as_str()), ("C002", "did you mean `NAME`?"));
+}
+
+#[test]
+fn constants_of_other_languages_have_a_fix() {
+    let rest = "fn f() -> Int {\n  return LIMIT;\n}\n";
+    for wrong in [
+        "const LIMIT: Int", "static LIMIT: Int", "const int LIMIT", "static const int LIMIT", "public static final int LIMIT", "final int LIMIT", "let LIMIT", "var LIMIT", "let limit", "pub const LIMIT", "pub const limit: usize", "static LIMIT",
+        "constexpr int limit", "const limit: Int",
+    ] {
+        fixed(&format!("{wrong} = 1;\n{rest}"), "const LIMIT");
+    }
+    let (code, at, _, fix) = wrong(&format!("#define LIMIT 1\n{rest}"));
+    assert_eq!((code, at.as_str(), fix.as_str()), ("C001", "#", "write a constant as `const NAME = value;`"));
+    // Inside a function.
+    fixed(&"fn f() -> Int {\n  const x = 1;\n  return x;\n}\n".to_string(), "let");
+    let (code, _, _, fix) = wrong("fn f() -> Int {\n  const int x = 1;\n  return x;\n}\n");
+    assert_eq!((code, fix.as_str()), ("C001", "write `let x = ..`, or move the constant to the top level"));
+    // The word is free in other places.
+    assert_eq!(reports("fn f(const: Int) -> Int {\n  return const + 1;\n}\n"), []);
+}
+
+/// One wrong constant or function hides no report of another one.
+#[test]
+fn a_constant_starts_again_after_a_mistake() {
+    let r = reports("const A = ;\nconst B = 1\nconst C = 5;\nfn f( {\n}\nconst d = 1;\n");
+    assert_eq!(r.iter().map(|r| r.code).collect::<Vec<_>>(), ["C001"; 4], "{r:#?}");
+}
+
+#[test]
+fn constants_have_one_layout() {
+    let code = "// first\nconst   LIMIT=100;  // one\nconst SIZE = LIMIT*(2+ 1);\n\n// second\nconst NAME = \"a\";\nfn f(xs: [Int; SIZE]) -> Int {\n  return match xs[0] {\n    LIMIT|1 => 1,\n    _ => len([0;SIZE]),\n  };\n}\nconst LAST = -1;\nstruct S {\n  x: Int,\n}\n";
+    let want = "// first\nconst LIMIT = 100; // one\nconst SIZE = LIMIT * (2 + 1);\n\n// second\nconst NAME = \"a\";\n\nfn f(xs: [Int; SIZE]) -> Int {\n  return match xs[0] {\n    LIMIT | 1 => 1,\n    _ => len([0; SIZE]),\n  };\n}\n\nconst LAST = -1;\n\nstruct S {\n  x: Int,\n}\n";
+    assert_eq!(formatted(code), want);
+    assert_eq!(formatted(want), want);
+}
+
+/// `x == LIMIT` needs the value as an input, as a literal does.
+#[test]
+fn inputs_come_from_constants() {
+    let code = |a: &str, b: &str, c: &str, top: &str| format!("{top}fn number(n: Int) -> Int {{\n  if n == {a} {{\n    return 1 / (n - {a});\n  }}\n  return 0;\n}}\nfn text(read t: Text) -> Int {{\n  if t == {b} {{\n    return 1 / (len(t) - len(t));\n  }}\n  return 0;\n}}\nfn byte(read t: Text) -> Int {{\n  if len(t) > 2 && byte_at(t, 1) == {c} {{\n    return 1 / (len(t) - len(t));\n  }}\n  return 0;\n}}\n");
+    let top = "const LIMIT = 7654321;\nconst WORD = \"needle\";\nconst MARK = '~';\n";
+    let (out, exit) = checked("small_const_inputs", &code("LIMIT", "WORD", "MARK", top), &["--json"]);
+    assert_eq!((exit, out.matches("R002").count()), (1, 3), "{out}");
+    // The same inputs as with the literals.
+    let (plain, _) = checked("small_const_inputs_2", &code("7654321", "\"needle\"", "'~'", "\n\n\n"), &["--json"]);
+    let replays = |out: &str| out.lines().map(|l| l.split("\"replay\":").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert!(replays(&out).iter().filter(|r| !r.is_empty()).count() == 3, "{out}");
+    assert_eq!(replays(&out), replays(&plain));
+}
+
+#[test]
+fn a_report_names_the_constant_and_its_value() {
+    let code = "const LIMIT = 9223372036854775807;\nconst SIZE = 3;\nfn f(n: Int) -> Int {\n  return n + LIMIT;\n}\npub fn small(n: Int) -> Int\n  requires n < SIZE\n{\n  return n;\n}\n";
+    let err = report("small_const_report", &(code.to_string() + &main_with("  print(to_text(f(1)));")));
+    assert!(err.contains("the result of n + LIMIT does not fit") && err.contains("value     n = 1\n  value     LIMIT = 9223372036854775807\n"), "{err}");
+    let err = report("small_const_contract", &(code.to_string() + &main_with("  print(to_text(small(5)));")));
+    assert!(err.contains("contract broken: n < SIZE") && err.contains("value     n = 5\n  value     SIZE = 3\n"), "{err}");
+    let all = "const WORD = \"yes\";\nconst HALF = 0.5;\nconst IS_ON = true;\npub fn word(read t: Text, x: Float) -> Int\n  requires (t == WORD) == IS_ON && x > HALF && t != WORD[0..1]\n{\n  return len(t);\n}\n";
+    let err = report("small_const_contract_2", &(all.to_string() + &main_with("  print(to_text(word(\"no\", 1.5)));")));
+    assert!(err.contains("  value     t = \"no\"\n  value     WORD = \"yes\"\n  value     IS_ON = true\n  value     x = 1.5\n  value     HALF = 0.5\n"), "{err}");
+    let (out, _) = checked("small_const_json", code, &["--json"]);
+    assert!(out.contains("LIMIT") && out.contains("9223372036854775807"), "{out}");
+}
+
+/// The fix for a part or an index compares numbers, and a constant has one.
+#[test]
+fn a_fix_knows_the_value_of_a_constant() {
+    let code = "const FROM = 4;\nconst TO = 2;\nconst MINUS = -1;\nfn f(read t: Text) -> Text {\n  return copy(t[FROM..TO]);\n}\nfn g(read t: Text) -> Int {\n  return byte_at(t, TO);\n}\nfn h(read t: Text) -> Int {\n  return byte_at(t, MINUS);\n}\n";
+    let (out, _) = checked("small_const_fix", code, &[]);
+    // `TO >= 0` always holds, `FROM <= TO` never does, and `len(t) > MINUS` does not help.
+    let fixes: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("  fix       ")).collect();
+    assert_eq!(fixes, ["correct the ends: the start must not be after the end", "check `TO < len(t)` before this access", "use a position from 0"], "{out}");
+}
+
 #[test]
 fn a_failing_case_has_one_layout() {
     let code = "fn f(n: Int) -> Int\n  errors E\n{\n  return match n {\n    1 => fail   E.A{t:\"a\"}, // one\n    _ => 2,\n  };\n}\n";

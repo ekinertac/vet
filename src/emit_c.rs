@@ -69,7 +69,7 @@
 //   line runs it on a big stack.
 
 use crate::ast::{BinOp, UnOp};
-use crate::interp::{is_literal, source_text, MAX_EXIT_CODE};
+use crate::interp::{is_listed, source_text, MAX_EXIT_CODE};
 use crate::lexer::{Source, Span};
 use crate::report::{to_text, visible, Report};
 use crate::own::{changes, place_of};
@@ -544,7 +544,7 @@ impl<'a> Emitter<'a> {
 
     /// The start of the value line of an operand. Empty for a literal.
     pub(crate) fn operand_line(&self, e: ExprId) -> String {
-        if is_literal(self.p, e) { String::new() } else { value_line(&self.text(self.span(e))) }
+        if is_listed(self.p, e) { value_line(&self.text(self.span(e))) } else { String::new() }
     }
 
     /// A new site; the result is its address in C. A `NUMBER` in `head` divides it.
@@ -697,6 +697,11 @@ impl<'a> Emitter<'a> {
                 let field = self.field_name(base, field);
                 let place = self.look_at(self.p.exprs[id as usize].ty, &format!("{place}.v_{field}"));
                 Some((format!("{name}.{field}"), place, local))
+            }
+            TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) => {
+                let name = self.p.const_at(self.span(id))?.name.clone();
+                let is_text = self.p.exprs[id as usize].ty == TEXT;
+                Some((name, if is_text { self.look(id) } else { self.value(id) }, None))
             }
             _ => None,
         }

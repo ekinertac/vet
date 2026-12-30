@@ -274,6 +274,26 @@ fn is_upper(name: &str) -> bool {
     name.starts_with(char::is_uppercase)
 }
 
+/// Capital letters, digits and `_`. No variable or function of a careful writer looks so, and
+/// `types.rs` refuses the same name for two things.
+fn is_const_name(name: &str) -> bool {
+    is_upper(name) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// `maxSize`, `MaxSize` and `max_size` give `MAX_SIZE`, and `parseURL` gives `PARSE_URL`.
+fn right_const_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut was_small = false;
+    for c in name.trim_start_matches('_').chars() {
+        if c.is_uppercase() && was_small {
+            out.push('_');
+        }
+        was_small = c.is_lowercase();
+        out.extend(c.to_uppercase());
+    }
+    if is_const_name(&out) { out } else { "NAME".to_string() }
+}
+
 /// Whether the writer of a pattern means a variant or a constant with this name, as in
 /// `Some(None)`. As a new name it would fit each value without a report.
 pub(crate) fn is_variant(name: &str) -> bool {
@@ -761,13 +781,27 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The `N` of `[T; N]` and `[value; N]`.
-    fn array_len(&mut self) -> R<u64> {
+    /// The `N` of `[T; N]` and `[value; N]`: a number or the name of a constant.
+    fn array_len(&mut self) -> R<ArrayLen> {
         let at = self.here();
-        match self.int_literal()? {
-            0 => Err(c001("an array needs at least one element".to_string(), at, None)),
-            n => Ok(n),
+        let len = match self.peek() {
+            Some(T::Ident(n)) if is_const_name(n) => ArrayLen::Const(self.ident()?),
+            Some(T::Ident(_)) => {
+                let mut r = self.expected("a number");
+                r.fix = Some("write a number or a constant such as `SIZE`".to_string());
+                return Err(r);
+            }
+            _ => match self.int_literal()? {
+                0 => return Err(c001("an array needs at least one element".to_string(), at, None)),
+                n => ArrayLen::Number(n),
+            },
+        };
+        if let Some(T::Plus | T::Minus | T::Star | T::Slash) = self.peek() {
+            let mut r = self.expected("`]`");
+            r.fix = Some("declare a `const` with this value, and write its name".to_string());
+            return Err(r);
         }
+        Ok(len)
     }
 
     /// Skip to the next item start. Always moves past the item that failed, so
@@ -777,9 +811,15 @@ impl<'a> Parser<'a> {
         self.no_struct = false;
         self.in_example = false;
         self.pos = self.pos.max(item_start + 1);
-        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) {
+        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) && !self.is_const_line() {
             self.pos += 1;
         }
+    }
+
+    /// Whether a `const` stands at the start of a line, as none in a body does.
+    fn is_const_line(&self) -> bool {
+        let start = self.start() as usize;
+        self.at_word("const") && self.is_name(1) && (start == 0 || self.ast.text.as_bytes()[start - 1] == b'\n')
     }
 
     // ------------------------------------------------------------ limits
@@ -843,8 +883,51 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------------ items
 
+    /// `const NAME = value;`. `None` if no constant of any language starts here.
+    fn const_decl(&mut self) -> R<Option<ConstDecl>> {
+        let start = self.start();
+        if self.at_word("const") && self.is_name(1) && self.peek_at(2) == Some(&T::Eq) {
+            self.pos += 1;
+            let name = self.ident()?;
+            if !is_const_name(&name.name) {
+                let fix = format!("write `{}`, also where it is used", right_const_name(&name.name));
+                let message = "the name of a constant has only capital letters, digits and `_`".to_string();
+                return Err(c001(message, name.span, Some(fix)));
+            }
+            self.expect(&T::Eq)?;
+            let value = self.expr()?;
+            self.expect(&T::Semi)?;
+            return Ok(Some(ConstDecl { name, value, span: self.span_from(start) }));
+        }
+        // `pub const x: T =`, `static final int X =` and `let X =`: words, a name and maybe a type.
+        let Some(end) = self.toks[self.pos..].iter().position(|t| !matches!(t.kind, T::Ident(_) | T::Let | T::Var | T::Pub | T::Colon)) else { return Ok(None) };
+        if self.peek_at(end) != Some(&T::Eq) {
+            return Ok(None);
+        }
+        let head = &self.toks[self.pos..self.pos + end];
+        let colon = head.iter().position(|t| t.kind == T::Colon).unwrap_or(end);
+        let Some(Token { kind: T::Ident(name), .. }) = colon.checked_sub(1).map(|i| &head[i]) else { return Ok(None) };
+        // The last word before the name of a type has another report if the name is one.
+        let words: Vec<&str> = head[..colon - 1].iter().map(|t| self.text(t.span)).collect();
+        if !["const", "static", "final", "constexpr", "let", "var"].iter().any(|w| words.contains(w)) {
+            return Ok(None);
+        }
+        let message = if words == ["const"] {
+            "a constant has no type, because its value shows it"
+        } else if words == ["pub", "const"] {
+            "a constant has no `pub`"
+        } else {
+            "a value at the top level is a constant, as `const NAME = value;`"
+        };
+        let at = Span { start, end: head[end - 1].span.end };
+        Err(c001(message.to_string(), at, Some(format!("write `const {}`", right_const_name(name)))))
+    }
+
     fn item(&mut self) -> R<Item> {
         let start = self.start();
+        if let Some(c) = self.const_decl()? {
+            return Ok(Item::Const(c));
+        }
         match self.peek() {
             Some(T::Struct) => {
                 self.pos += 1;
@@ -878,6 +961,10 @@ impl<'a> Parser<'a> {
             }
             Some(T::Fn) | Some(T::Pub) => self.fn_decl().map(Item::Fn),
             _ => {
+                if self.at_word("const") && self.is_name(1) {
+                    self.pos += 2;
+                    return Err(self.expected("`=`"));
+                }
                 let mut r = self.expected("`fn`, `struct`, `enum` or `error`");
                 if self.at_word("use") || self.at_word("import") {
                     r.fix = Some("remove this line: Vet has no modules".to_string());
@@ -1725,6 +1812,15 @@ impl<'a> Parser<'a> {
                 self.expect(&T::Semi)?;
                 Ok(self.push_stmt(kind, start))
             }
+            Some(T::Ident(word)) if word == "const" && self.is_name(1) => {
+                let names = 1 + usize::from(self.is_name(2));
+                let Some(T::Ident(name)) = self.peek_at(names) else { return Err(self.expected("a statement")) };
+                let fix = match names {
+                    1 => "write `let`, or move the constant to the top level".to_string(),
+                    _ => format!("write `let {name} = ..`, or move the constant to the top level"),
+                };
+                Err(c001("a `const` stands only at the top level".to_string(), self.here(), Some(fix)))
+            }
             _ => {
                 self.no_foreign_fail()?;
                 let first = self.pos;
@@ -1948,6 +2044,10 @@ impl<'a> Parser<'a> {
             Some(T::Text(s)) => {
                 self.pos += 1;
                 PatternKind::Text(s)
+            }
+            Some(T::Ident(name)) if is_const_name(&name) && !matches!(self.peek_at(1), Some(T::Dot | T::Colon | T::LParen | T::LBrace)) => {
+                self.pos += 1;
+                PatternKind::Const(name)
             }
             Some(T::Ident(_)) => {
                 self.no_foreign_pattern()?;
@@ -3207,6 +3307,7 @@ fn pat_str(p: &Pattern) -> String {
         PatternKind::Bool(b) => b.to_string(),
         PatternKind::Char(c) => format!("(char {c})"),
         PatternKind::Text(s) => format!("{s:?}"),
+        PatternKind::Const(name) => name.clone(),
         PatternKind::Variant { path, fields } if fields.is_empty() => format!("({})", vpath(path)),
         PatternKind::Variant { path, fields } => {
             let field = |f: &PatternField| if f.name.name == f.field.name { f.name.name.clone() } else { format!("({} {})", f.field.name, f.name.name) };
@@ -3328,6 +3429,7 @@ pub fn dump(ast: &Ast) -> String {
                 let fields: String = s.fields.iter().map(|f| format!(" {}", field_str(ast, f))).collect();
                 out.push_str(&format!("(struct {}{}{fields})\n", s.name.name, type_params_str(&s.type_params)));
             }
+            Item::Const(c) => out.push_str(&format!("(const {} {})\n", c.name.name, expr_str(ast, c.value))),
             Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
             Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),
             Item::Fn(f) => {

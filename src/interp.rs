@@ -61,6 +61,7 @@ use crate::report::{Created, Report};
 use crate::rules::{children, has_edit};
 use crate::typed::*;
 use crate::value::{float_text, quoted_text, value_text, Chars, Items, Origin, Value, INPUT};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
@@ -1750,10 +1751,10 @@ impl<'a> Machine<'a, '_> {
         source_text(self.p, span)
     }
 
-    /// The operands that are not literals, with their source text.
+    /// The operands with a line in a report, with their source text.
     fn operands(&self, operands: &[(ExprId, Value)]) -> (Vec<(String, String)>, Option<Origin>) {
         let mut named: Vec<(String, TyId, &Value)> = vec![];
-        for (e, v) in operands.iter().filter(|(e, _)| !self.is_literal(*e)) {
+        for (e, v) in operands.iter().filter(|(e, _)| is_listed(self.p, *e)) {
             let name = self.text(self.expr(*e).span);
             // Two operands with the same text have the same value, unless they change something.
             if has_edit(self.p, *e) || named.iter().all(|(n, ..)| *n != name) {
@@ -1769,15 +1770,28 @@ impl<'a> Machine<'a, '_> {
         self.find_paths(expr, &mut found);
         let mut seen = HashSet::new();
         found.retain(|(name, ..)| seen.insert(name.clone()));
-        self.listed(found)
+        self.listed(found.iter().map(|(name, ty, value)| (name.clone(), *ty, value.as_ref())).collect())
     }
 
-    fn find_paths<'s>(&'s self, id: ExprId, found: &mut Vec<(String, TyId, &'s Value)>) {
+    fn find_paths<'s>(&'s self, id: ExprId, found: &mut Vec<(String, TyId, Cow<'s, Value>)>) {
         if let Some((name, value)) = self.field_path(id) {
             // The arm of a `match` that did not run left its names empty.
             if !matches!(value, Value::Unit) {
-                found.push((name, self.expr(id).ty, value));
+                found.push((name, self.expr(id).ty, Cow::Borrowed(value)));
             }
+            return;
+        }
+        let e = self.expr(id);
+        if let Some(c) = self.p.const_at(e.span) {
+            let origin = self.origin(e.span);
+            let value = match &c.value {
+                TExprKind::Int(n) => Value::Int(*n, origin),
+                TExprKind::Float(f) => Value::Float(*f, origin),
+                TExprKind::Bool(b) => Value::Bool(*b, origin),
+                TExprKind::Text(t) => Value::Text(Chars::new(t.clone()), origin),
+                _ => unreachable!("a constant has one of four types"),
+            };
+            found.push((c.name.clone(), e.ty, Cow::Owned(value)));
             return;
         }
         for c in children(self.p, id) {
@@ -1856,9 +1870,15 @@ fn number_text(value: &Value) -> String {
     }
 }
 
-/// A number, Bool or text as written, also `-1.5`, which is a negated literal. A
-/// report does not list it, because the source line shows it.
-pub(crate) fn is_literal(p: &Program, id: ExprId) -> bool {
+/// Whether a report lists the operand with its value. The source line shows a literal, but
+/// only the name of a constant.
+pub(crate) fn is_listed(p: &Program, id: ExprId) -> bool {
+    !is_literal(p, id) || p.const_at(p.exprs[id as usize].span).is_some()
+}
+
+/// A number, Bool or text as written, also `-1.5`, which is a negated literal. The use of a
+/// constant is one too.
+fn is_literal(p: &Program, id: ExprId) -> bool {
     match p.exprs[id as usize].kind {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) => true,
         TExprKind::Unary { op: UnOp::Neg, operand } => matches!(p.exprs[operand as usize].kind, TExprKind::Float(_)),
