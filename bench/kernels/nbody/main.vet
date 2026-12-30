@@ -1,0 +1,183 @@
+// Kernel n-body: the Sun and four planets, moved in steps of 0.01 days. It measures float
+// arithmetic on structs in a fixed array. main.c and main.rs do the same, and run.rs compares them.
+// Prints the energy before and after, in billionths, so no language needs its own float format.
+struct Body {
+  x: Float,
+  y: Float,
+  z: Float,
+  vx: Float,
+  vy: Float,
+  vz: Float,
+  mass: Float,
+}
+
+error UsageError {
+  BadSize,
+}
+
+fn solar_mass() -> Float {
+  return 4.0 * 3.141592653589793 * 3.141592653589793;
+}
+
+// Takes the speed for one day and the mass in Suns.
+fn planet(x: Float, y: Float, z: Float, vx: Float, vy: Float, vz: Float, mass: Float) -> Body {
+  let days = 365.24;
+  return Body {
+    x: x,
+    y: y,
+    z: z,
+    vx: vx * days,
+    vy: vy * days,
+    vz: vz * days,
+    mass: mass * solar_mass(),
+  };
+}
+
+fn sun_and_planets() -> [Body; 5] {
+  return [
+    planet(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+    planet(
+      4.841431442464721,
+      -1.1603200440274284,
+      -0.10362204447112311,
+      0.001660076642744037,
+      0.007699011184197404,
+      -0.0000690460016972063,
+      0.0009547919384243266,
+    ),
+    planet(
+      8.34336671824458,
+      4.124798564124305,
+      -0.4035234171143214,
+      -0.002767425107268624,
+      0.004998528012349172,
+      0.000023041729757376393,
+      0.0002858859806661308,
+    ),
+    planet(
+      12.894369562139131,
+      -15.111151401698631,
+      -0.22330757889265573,
+      0.002964601375647616,
+      0.0023784717395948095,
+      -0.000029658956854023756,
+      0.00004366244043351563,
+    ),
+    planet(
+      15.379697114850917,
+      -25.919314609987964,
+      0.17925877295037118,
+      0.0026806777249038932,
+      0.001628241700382423,
+      -0.00009515922545197159,
+      0.000051513890204661145,
+    ),
+  ];
+}
+
+// Gives the Sun a speed that makes the total momentum zero.
+fn offset_momentum(edit bodies: [Body; 5]) {
+  var px = 0.0;
+  var py = 0.0;
+  var pz = 0.0;
+  for i in 0..len(bodies) {
+    px = px + bodies[i].vx * bodies[i].mass;
+    py = py + bodies[i].vy * bodies[i].mass;
+    pz = pz + bodies[i].vz * bodies[i].mass;
+  }
+  bodies[0].vx = -px / solar_mass();
+  bodies[0].vy = -py / solar_mass();
+  bodies[0].vz = -pz / solar_mass();
+}
+
+fn energy(bodies: [Body; 5]) -> Float {
+  var e = 0.0;
+  for i in 0..len(bodies) {
+    let speed = bodies[i].vx * bodies[i].vx + bodies[i].vy * bodies[i].vy
+      + bodies[i].vz * bodies[i].vz;
+    e = e + 0.5 * bodies[i].mass * speed;
+    for j in i + 1..len(bodies) {
+      let dx = bodies[i].x - bodies[j].x;
+      let dy = bodies[i].y - bodies[j].y;
+      let dz = bodies[i].z - bodies[j].z;
+      let distance = sqrt(dx * dx + dy * dy + dz * dz);
+      e = e - bodies[i].mass * bodies[j].mass / distance;
+    }
+  }
+  return e;
+}
+
+fn advance(edit bodies: [Body; 5], dt: Float) {
+  for i in 0..len(bodies) {
+    for j in i + 1..len(bodies) {
+      let dx = bodies[i].x - bodies[j].x;
+      let dy = bodies[i].y - bodies[j].y;
+      let dz = bodies[i].z - bodies[j].z;
+      let square = dx * dx + dy * dy + dz * dz;
+      let mag = dt / (square * sqrt(square));
+      let mass_i = bodies[i].mass * mag;
+      let mass_j = bodies[j].mass * mag;
+      bodies[i].vx = bodies[i].vx - dx * mass_j;
+      bodies[i].vy = bodies[i].vy - dy * mass_j;
+      bodies[i].vz = bodies[i].vz - dz * mass_j;
+      bodies[j].vx = bodies[j].vx + dx * mass_i;
+      bodies[j].vy = bodies[j].vy + dy * mass_i;
+      bodies[j].vz = bodies[j].vz + dz * mass_i;
+    }
+  }
+  for i in 0..len(bodies) {
+    bodies[i].x = bodies[i].x + dt * bodies[i].vx;
+    bodies[i].y = bodies[i].y + dt * bodies[i].vy;
+    bodies[i].z = bodies[i].z + dt * bodies[i].vz;
+  }
+}
+
+// The first argument, or `standard` without one.
+fn size_from(read args: List<Text>, standard: Int, most: Int) -> Int
+  errors UsageError
+  example size_from(list [], 7, 10) == 7
+  example size_from(list ["10"], 7, 10) == 10
+  example size_from(list ["11"], 7, 10) fails UsageError.BadSize
+  example size_from(list ["1x"], 7, 10) fails UsageError.BadSize
+{
+  if len(args) == 0 {
+    return standard;
+  }
+  if len(args) > 1 || len(args[0]) == 0 || len(args[0]) > 12 {
+    fail UsageError.BadSize;
+  }
+  var n = 0;
+  for i in 0..len(args[0]) {
+    let digit = byte_at(args[0], i) - '0';
+    if digit < 0 || digit > 9 {
+      fail UsageError.BadSize;
+    }
+    n = n * 10 + digit;
+  }
+  if n < 1 || n > most {
+    fail UsageError.BadSize;
+  }
+  return n;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["10"]) == 0
+  example main(list ["0"]) == 2
+{
+  let steps = size_from(args, 5000000, 1000000000) catch {
+    UsageError.BadSize => 0,
+  };
+  if steps == 0 {
+    print("usage: nbody [STEPS]");
+    return 2;
+  }
+  var bodies = sun_and_planets();
+  offset_momentum(edit bodies);
+  print(to_int(energy(bodies) * 1000000000.0));
+  for step in 0..steps {
+    advance(edit bodies, 0.01);
+  }
+  print(to_int(energy(bodies) * 1000000000.0));
+  return 0;
+}

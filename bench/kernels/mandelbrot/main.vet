@@ -1,0 +1,98 @@
+// Kernel mandelbrot: which points of a square belong to the Mandelbrot set, with 50 steps for
+// each. It measures float arithmetic in a loop with an early end. main.c and main.rs do the same,
+// and run.rs compares them. Vet cannot print raw bytes, so all three print the number of points in
+// the set and a checksum of the bytes that a bitmap would have, instead of the bitmap.
+error UsageError {
+  BadSize,
+}
+
+// Whether the point stays near zero for 50 steps.
+fn is_inside(cx: Float, cy: Float) -> Bool
+  example is_inside(0.0, 0.0)
+  example !is_inside(1.0, 1.0)
+{
+  var x = 0.0;
+  var y = 0.0;
+  var xx = 0.0;
+  var yy = 0.0;
+  for step in 0..50 {
+    y = 2.0 * x * y + cy;
+    x = xx - yy + cx;
+    xx = x * x;
+    yy = y * y;
+    if xx + yy > 4.0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn draw(size: Int)
+  effects Console
+  requires size >= 1 && size <= 100000
+{
+  var inside = 0;
+  var checksum = 0;
+  for row in 0..size {
+    let cy = 2.0 * to_float(row) / to_float(size) - 1.0;
+    var bits = 0;
+    for column in 0..size {
+      let cx = 2.0 * to_float(column) / to_float(size) - 1.5;
+      bits = bits * 2;
+      if is_inside(cx, cy) {
+        bits = bits + 1;
+        inside = inside + 1;
+      }
+      if column % 8 == 7 || column == size - 1 {
+        checksum = (checksum * 31 + bits) % 1000000007;
+        bits = 0;
+      }
+    }
+  }
+  print(inside);
+  print(checksum);
+}
+
+// The first argument, or `standard` without one.
+fn size_from(read args: List<Text>, standard: Int, most: Int) -> Int
+  errors UsageError
+  example size_from(list [], 7, 10) == 7
+  example size_from(list ["10"], 7, 10) == 10
+  example size_from(list ["11"], 7, 10) fails UsageError.BadSize
+  example size_from(list ["1x"], 7, 10) fails UsageError.BadSize
+{
+  if len(args) == 0 {
+    return standard;
+  }
+  if len(args) > 1 || len(args[0]) == 0 || len(args[0]) > 12 {
+    fail UsageError.BadSize;
+  }
+  var n = 0;
+  for i in 0..len(args[0]) {
+    let digit = byte_at(args[0], i) - '0';
+    if digit < 0 || digit > 9 {
+      fail UsageError.BadSize;
+    }
+    n = n * 10 + digit;
+  }
+  if n < 1 || n > most {
+    fail UsageError.BadSize;
+  }
+  return n;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["9"]) == 0
+  example main(list ["0"]) == 2
+{
+  let n = size_from(args, 4000, 100000) catch {
+    UsageError.BadSize => 0,
+  };
+  if n == 0 {
+    print("usage: mandelbrot [SIZE]");
+    return 2;
+  }
+  draw(n);
+  return 0;
+}

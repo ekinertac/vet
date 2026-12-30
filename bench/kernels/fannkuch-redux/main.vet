@@ -1,0 +1,146 @@
+// Kernel fannkuch-redux: for each order of the numbers 0 to n - 1, how often the front must be
+// reversed until a 0 comes first. It measures integer arithmetic and indexes that come from
+// elements of an array, so no compiler can prove them right. main.c and main.rs do the same, and
+// run.rs compares them. Prints a checksum and the largest number of turns.
+struct Answer {
+  checksum: Int,
+  most: Int,
+}
+
+error UsageError {
+  BadSize,
+}
+
+// Whether each number from 0 to 15 is there once. Without this, `turns` can go on forever.
+fn is_order(numbers: [Int; 16]) -> Bool
+  example !is_order([1; 16])
+{
+  var seen = [false; 16];
+  for i in 0..len(numbers) {
+    let number = numbers[i];
+    if number < 0 || number >= len(seen) || seen[number] {
+      return false;
+    }
+    seen[number] = true;
+  }
+  return true;
+}
+
+// Reverses the first `numbers[0] + 1` elements until the first one is 0. Counts the turns.
+fn turns(order: [Int; 16]) -> Int
+  requires is_order(order)
+  example turns([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) == 0
+  example turns([2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) == 2
+{
+  var numbers = order;
+  var count = 0;
+  var first = numbers[0];
+  while first != 0 {
+    var low = 0;
+    var high = first;
+    while low < high {
+      let kept = numbers[low];
+      numbers[low] = numbers[high];
+      numbers[high] = kept;
+      low = low + 1;
+      high = high - 1;
+    }
+    count = count + 1;
+    first = numbers[0];
+  }
+  return count;
+}
+
+fn fannkuch(n: Int) -> Answer
+  requires n >= 2 && n <= 12
+  example fannkuch(4) == (Answer { checksum: 4, most: 4 })
+{
+  var order = [0; 16];
+  var left = [0; 16];
+  for i in 0..len(order) {
+    order[i] = i;
+  }
+  var checksum = 0;
+  var most = 0;
+  var number = 0;
+  var r = n;
+  while true {
+    while r != 1 {
+      left[r - 1] = r;
+      r = r - 1;
+    }
+    let count = turns(order);
+    if count > most {
+      most = count;
+    }
+    if number % 2 == 0 {
+      checksum = checksum + count;
+    } else {
+      checksum = checksum - count;
+    }
+    // The next order: turns the first r + 1 elements by one place.
+    while true {
+      if r == n {
+        return Answer { checksum: checksum, most: most };
+      }
+      let first = order[0];
+      for i in 0..r {
+        order[i] = order[i + 1];
+      }
+      order[r] = first;
+      left[r] = left[r] - 1;
+      if left[r] > 0 {
+        break;
+      }
+      r = r + 1;
+    }
+    number = number + 1;
+  }
+  return Answer { checksum: checksum, most: most };
+}
+
+// The first argument, or `standard` without one.
+fn size_from(read args: List<Text>, standard: Int, most: Int) -> Int
+  errors UsageError
+  example size_from(list [], 7, 10) == 7
+  example size_from(list ["10"], 7, 10) == 10
+  example size_from(list ["11"], 7, 10) fails UsageError.BadSize
+  example size_from(list ["1x"], 7, 10) fails UsageError.BadSize
+{
+  if len(args) == 0 {
+    return standard;
+  }
+  if len(args) > 1 || len(args[0]) == 0 || len(args[0]) > 12 {
+    fail UsageError.BadSize;
+  }
+  var n = 0;
+  for i in 0..len(args[0]) {
+    let digit = byte_at(args[0], i) - '0';
+    if digit < 0 || digit > 9 {
+      fail UsageError.BadSize;
+    }
+    n = n * 10 + digit;
+  }
+  if n < 1 || n > most {
+    fail UsageError.BadSize;
+  }
+  return n;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["4"]) == 0
+  example main(list ["1"]) == 2
+{
+  let n = size_from(args, 10, 12) catch {
+    UsageError.BadSize => 0,
+  };
+  if n < 2 {
+    print("usage: fannkuch-redux [SIZE]");
+    return 2;
+  }
+  let answer = fannkuch(n);
+  print(answer.checksum);
+  print(answer.most);
+  return 0;
+}

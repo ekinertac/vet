@@ -1,0 +1,121 @@
+// Kernel spectral-norm: the largest singular value of an endless matrix, from its first rows and
+// columns. It measures integer and float arithmetic with a division, and lists of floats.
+// main.c and main.rs do the same, and run.rs compares them. Prints the result in billionths.
+error UsageError {
+  BadSize,
+}
+
+// The element of the matrix in row `i` and column `j`.
+fn element(i: Int, j: Int) -> Float
+  requires i >= 0 && i <= 100000 && j >= 0 && j <= 100000
+  example element(0, 0) == 1.0
+  example element(1, 0) == 1.0 / 3.0
+{
+  return 1.0 / to_float((i + j) * (i + j + 1) / 2 + i + 1);
+}
+
+fn times_matrix(read v: List<Float>, edit out: List<Float>)
+  requires len(v) == len(out) && len(v) <= 100000
+{
+  for i in 0..len(v) {
+    var sum = 0.0;
+    for j in 0..len(v) {
+      sum = sum + element(i, j) * v[j];
+    }
+    out[i] = sum;
+  }
+}
+
+fn times_turned_matrix(read v: List<Float>, edit out: List<Float>)
+  requires len(v) == len(out) && len(v) <= 100000
+{
+  for i in 0..len(v) {
+    var sum = 0.0;
+    for j in 0..len(v) {
+      sum = sum + element(j, i) * v[j];
+    }
+    out[i] = sum;
+  }
+}
+
+fn times_both(read v: List<Float>, edit out: List<Float>, edit between: List<Float>)
+  requires len(v) == len(out) && len(v) == len(between) && len(v) <= 100000
+{
+  times_matrix(v, edit between);
+  times_turned_matrix(between, edit out);
+}
+
+fn filled(n: Int, value: Float) -> List<Float>
+  requires n >= 0 && n <= 100000
+  ensures len(result) == n
+  example filled(2, 1.0) == list [1.0, 1.0]
+{
+  var out = list<Float> [];
+  for i in 0..n {
+    push(edit out, value);
+  }
+  return out;
+}
+
+fn norm(n: Int) -> Float
+  requires n >= 1 && n <= 100000
+{
+  var u = filled(n, 1.0);
+  var v = filled(n, 0.0);
+  var between = filled(n, 0.0);
+  for round in 0..10 {
+    times_both(u, edit v, edit between);
+    times_both(v, edit u, edit between);
+  }
+  var uv = 0.0;
+  var vv = 0.0;
+  for i in 0..n {
+    uv = uv + u[i] * v[i];
+    vv = vv + v[i] * v[i];
+  }
+  return sqrt(uv / vv);
+}
+
+// The first argument, or `standard` without one.
+fn size_from(read args: List<Text>, standard: Int, most: Int) -> Int
+  errors UsageError
+  example size_from(list [], 7, 10) == 7
+  example size_from(list ["10"], 7, 10) == 10
+  example size_from(list ["11"], 7, 10) fails UsageError.BadSize
+  example size_from(list ["1x"], 7, 10) fails UsageError.BadSize
+{
+  if len(args) == 0 {
+    return standard;
+  }
+  if len(args) > 1 || len(args[0]) == 0 || len(args[0]) > 12 {
+    fail UsageError.BadSize;
+  }
+  var n = 0;
+  for i in 0..len(args[0]) {
+    let digit = byte_at(args[0], i) - '0';
+    if digit < 0 || digit > 9 {
+      fail UsageError.BadSize;
+    }
+    n = n * 10 + digit;
+  }
+  if n < 1 || n > most {
+    fail UsageError.BadSize;
+  }
+  return n;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["5"]) == 0
+  example main(list ["0"]) == 2
+{
+  let n = size_from(args, 2500, 100000) catch {
+    UsageError.BadSize => 0,
+  };
+  if n == 0 {
+    print("usage: spectral-norm [SIZE]");
+    return 2;
+  }
+  print(to_int(norm(n) * 1000000000.0));
+  return 0;
+}

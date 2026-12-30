@@ -1,0 +1,138 @@
+// Kernel binary-trees: builds many full trees, counts their nodes and drops them. It measures
+// recursion, memory and reads that depend on each other. A type of Vet cannot contain itself, so
+// the nodes of a tree are in one list and refer to each other with indexes. main.c and main.rs do
+// the same. malloc.c has one block of memory for each node, and run.rs compares all of them.
+struct Node {
+  left: Int,
+  right: Int,
+}
+
+error UsageError {
+  BadSize,
+}
+
+// Adds a tree with this depth to `nodes`, the children before their node. The result is the index
+// of its top node. A node without children has the index -1 twice.
+fn build(edit nodes: List<Node>, depth: Int) -> Int
+  requires depth >= 0 && depth <= 25
+  example build(edit list [], 0) == 0
+  example build(edit list [], 2) == 6
+{
+  if depth == 0 {
+    push(edit nodes, Node { left: -1, right: -1 });
+    return len(nodes) - 1;
+  }
+  let left = build(edit nodes, depth - 1);
+  let right = build(edit nodes, depth - 1);
+  push(edit nodes, Node { left: left, right: right });
+  return len(nodes) - 1;
+}
+
+// Whether the children of each node stand before it, so a walk always ends.
+fn is_tree(read nodes: List<Node>) -> Bool
+  example is_tree(list [Node { left: -1, right: -1 }])
+  example !is_tree(list [Node { left: 0, right: 0 }])
+{
+  for i in 0..len(nodes) {
+    let node = nodes[i];
+    let is_leaf = node.left == -1 && node.right == -1;
+    let has_two = node.left >= 0 && node.left < i && node.right >= 0 && node.right < i;
+    if !is_leaf && !has_two {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn count(read nodes: List<Node>, top: Int) -> Int
+  requires top >= 0 && top < len(nodes) && is_tree(nodes)
+  example count(list [Node { left: -1, right: -1 }], 0) == 1
+{
+  let node = nodes[top];
+  if node.left < 0 {
+    return 1;
+  }
+  return 1 + count(nodes, node.left) + count(nodes, node.right);
+}
+
+// The nodes of a new tree with this depth, which is gone after this.
+fn count_new(depth: Int) -> Int
+  requires depth >= 0 && depth <= 25
+  example count_new(3) == 15
+{
+  var nodes = list<Node> [];
+  let top = build(edit nodes, depth);
+  return count(nodes, top);
+}
+
+fn run(size: Int)
+  effects Console
+  requires size >= 1 && size <= 24
+{
+  var most = size;
+  if most < 6 {
+    most = 6;
+  }
+  print(count_new(most + 1));
+  var long_lived = list<Node> [];
+  let top = build(edit long_lived, most);
+  var depth = 4;
+  var trees = 1;
+  for i in 0..most {
+    trees = trees * 2;
+  }
+  while depth <= most {
+    var sum = 0;
+    for i in 0..trees {
+      sum = sum + count_new(depth);
+    }
+    print(trees);
+    print(sum);
+    depth = depth + 2;
+    trees = trees / 4;
+  }
+  print(count(long_lived, top));
+}
+
+// The first argument, or `standard` without one.
+fn size_from(read args: List<Text>, standard: Int, most: Int) -> Int
+  errors UsageError
+  example size_from(list [], 7, 10) == 7
+  example size_from(list ["10"], 7, 10) == 10
+  example size_from(list ["11"], 7, 10) fails UsageError.BadSize
+  example size_from(list ["1x"], 7, 10) fails UsageError.BadSize
+{
+  if len(args) == 0 {
+    return standard;
+  }
+  if len(args) > 1 || len(args[0]) == 0 || len(args[0]) > 12 {
+    fail UsageError.BadSize;
+  }
+  var n = 0;
+  for i in 0..len(args[0]) {
+    let digit = byte_at(args[0], i) - '0';
+    if digit < 0 || digit > 9 {
+      fail UsageError.BadSize;
+    }
+    n = n * 10 + digit;
+  }
+  if n < 1 || n > most {
+    fail UsageError.BadSize;
+  }
+  return n;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["0"]) == 2
+{
+  let n = size_from(args, 16, 24) catch {
+    UsageError.BadSize => 0,
+  };
+  if n == 0 {
+    print("usage: binary-trees [DEPTH]");
+    return 2;
+  }
+  run(n);
+  return 0;
+}
