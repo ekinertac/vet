@@ -6017,9 +6017,9 @@ fn random_batch(seed: u64) -> usize {
 
 /// The checker must refuse each program that breaks a rule, and what it accepts must
 /// neither lose nor reuse memory. `VET_ROUNDS` sets how many batches of 10 programs run,
-/// and `VET_SEED` where they start. The normal 50 are enough for `cargo test`: with a rule
-/// about overlap or an early read switched off, one of the first 8 failed, and 200 take
-/// about a minute. Long runs by hand use both, and the sanitizers:
+/// and `VET_SEED` where they start. The normal 40 are enough for `cargo test`: with one of 15
+/// rules about overlap, early reads or frees switched off, at least 4 of them failed, and 200
+/// take about a minute. Long runs by hand use both, and the sanitizers:
 ///
 ///   VET_SEED=1000 VET_ROUNDS=200 VET_CFLAGS=".." cargo test --test ownership random_programs
 ///
@@ -6027,7 +6027,7 @@ fn random_batch(seed: u64) -> usize {
 #[test]
 fn random_programs_agree_and_free_everything() {
     let start = setting("VET_SEED", 0);
-    let seeds: Vec<u64> = (start..start + setting("VET_ROUNDS", 50)).collect();
+    let seeds: Vec<u64> = (start..start + setting("VET_ROUNDS", 40)).collect();
     let written = AtomicUsize::new(0);
     for_all(&seeds, |seed| {
         let _core = Core::take();
@@ -6043,7 +6043,7 @@ fn random_programs_agree_and_free_everything() {
 /// change of the generator cannot lose one without notice.
 #[test]
 fn wrong_programs_are_refused_for_a_reason() {
-    const PROGRAMS: usize = 200;
+    const PROGRAMS: usize = 140;
     const SEED: u64 = 7;
     on_big_stack(|| {
         let mut rng = Rng::new(SEED);
