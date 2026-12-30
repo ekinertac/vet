@@ -102,7 +102,7 @@ fn is_known_difference(source: &str) -> bool {
 fn compare(program: &Path, source: &str) {
     let (got, code) = ported(program, source);
     let (lines, fix) = printed(source);
-    let has_error = lines.lines().last().is_some_and(|l| l.contains(" error "));
+    let has_error = lex(&Source::new("t.vet", source)).error.is_some();
     assert_eq!(code, i32::from(has_error), "the exit code for {source:?}");
     if is_known_difference(source) {
         assert!(got.starts_with(&lines), "{source:?}\n{got}\n{lines}");
@@ -114,12 +114,16 @@ fn compare(program: &Path, source: &str) {
     assert_eq!(got, want);
 }
 
-/// All `.vet` files below this folder. `target` has only copies.
+/// All `.vet` files below this folder that belong to the repository. The folders that Git
+/// ignores differ between computers, and the changed files must be the same everywhere.
 fn vet_files(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("readable") {
         let path = entry.expect("an entry").path();
-        if path.is_dir() && path.file_name().is_some_and(|n| n != "target" && n != ".git") {
-            vet_files(&path, found);
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(".");
+            if !name.starts_with('.') && name != "target" && name != "results" {
+                vet_files(&path, found);
+            }
         } else if path.extension().is_some_and(|e| e == "vet") {
             found.push(path);
         }
@@ -177,7 +181,7 @@ fn chosen_texts_have_the_same_tokens() {
         "0..5", "1.5.2", "1.", "1.x", "a.0", "12abc", "3.25", "1.0..2.0", "/", "a / b", "/ /", "//", "// é", "// a\r\nb", "// a\r\n// b\r", "// a\rb", "\r", "a\r\r\n", "// x\r",
         r#""a\"b\n\t\r\\é😀""#, r#""""#, "\"abc", "\"abc\n\"", "\"a\r\n\"", "\"a\rb\"", "\"a\\", "\"\\q\"", "\"\\é\"", "\"\\\n\"", "\"\\\r\n\"", "\"", "\"é",
         "'a'", r"'\n'", r"'\t'", r"'\r'", r"'\\'", r"'\''", "'\"'", "' '", "'é'", "'€'", "'😀'", "'a'..'z'", "'/'// '",
-        "''", "'''", "'ab'", "'hello, world'", "'\\nx'", "'a\"b'", "'a\\b'", "'a", "'a;", "'a\n'", "'a\r\n'", "'\\n", "'abc", "'", "'\n'", "'\\", "'\\\n'", r"'\0'", r"'\é'", r#"'\"'"#, "let a = 'ab';", "'a\rb'", "'\rb'",
+        "\"an error here\"", "''", "'''", "'ab'", "'hello, world'", "'\\nx'", "'a\"b'", "'a\\b'", "'a", "'a;", "'a\n'", "'a\r\n'", "'\\n", "'abc", "'", "'\n'", "'\\", "'\\\n'", r"'\0'", r"'\é'", r#"'\"'"#, "let a = 'ab';", "'a\rb'", "'\rb'",
         "'ab\r'", "'a€b", "'aéb", "'é", "'\\q", "'\t", "'a\t", "''a", "''''", "'\\''a", "'éé'",
         "let a = #;", "a @ b", "a\u{0}", "a\u{7f}", "“a”", "a ^ b", "~", "$x", "`", "\\", "é = 1",
         "a & b", "1 & 2", "1.0 & 2", "\"a\" & b", "'a' & b", "true & b", "false & a", "f() & b", "a[0] & b", "} & b", "f()? & b", "return & b", "& b", "&", "&&&", "a | b", "| b", "match x { 1 | 2 => 3 }", "|", "|||",
