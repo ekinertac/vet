@@ -98,10 +98,9 @@ total
 - A local has no type: `let a = 1;`, never `let a: Int = 1;`.
 - Only a `var` and an `edit` parameter can change. Copy another parameter, loop counter or pattern name first: `var rest = amount;`.
 - A name cannot be used again while the first one is visible. A local cannot have the name of a function or type: with `fn total`, `let total = ..` is an error. Separate blocks can use the same name. `_` is not a name (`for _ in 0..3` and `let _ = 1;` are errors), and there is no parameter named `result`.
-- A pattern binds a field under its own or a new name: `Kind.Bulk { percent_off: p }`. The new name starts with a small letter.
+- A pattern binds a field under its own or a new name: `Kind.Bulk { percent_off: p }`.
 - `print` takes one value. For two: `write(a); print(b);`. The function and each caller need `effects Console`.
-- A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`. Inside call arguments it does not.
-- `Int` is the only integer type, also for indexes.
+- A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
 - There is no `&`, `String`, `Vec` or lifetime, but `read`, `edit` and `take`: see Text.
 - Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
@@ -151,7 +150,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 
 ## Text
 
-A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently. The compiler frees it.
+A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
 
 ```vet
 fn is_short(read name: Text) -> Bool {
@@ -218,7 +217,7 @@ pub fn main()
 
 - The caller writes `edit` before a `var`, an `edit` parameter, or a part of one. In an `example`, it can stand before a value.
 - The caller keeps the changes also after an error.
-- An `edit` parameter needs a value at each `return`, `fail` and `?`: after `take name`, assign a new one first (C017).
+- After `let kept = take name;`, an `edit` parameter needs a new value, `name = "";`, before each `return`, `fail` and `?` (C017).
 - While a call edits or takes a value, no other argument can use it: `append(edit name, name)` and `f(name, take name)` are C018. Plain values and nested calls with `edit` come first, so `add(edit n, n)` and `push(edit items, remove(edit items, 0))` are right, but not `add(edit a[0], next(edit a[1]))`. `==` has the same rule. An index cannot edit its own list, and neither can the value for an element: `items[0] = remove(edit items, 1);`. A `match` case cannot edit what its names look at. Two fields never overlap, but two elements always do: pass the whole and both indexes.
 - A contract cannot use `edit` or `take`. In `ensures`, an `edit` parameter has its new value.
 
