@@ -28,6 +28,7 @@ type Texts = BTreeMap<String, String>;
 const NUM: &str = "\
 pub const LIMIT = 40;
 pub const STEP = LIMIT / 8;
+pub const COUNT = 3;
 
 pub struct Item {
   count: Int,
@@ -98,7 +99,18 @@ pub fn token(n: Int) -> Token {
 }
 ";
 
-/// `both` always has a bug, and with `l` and `r` exchanged it has none.
+/// Nobody uses it at first. Its path is the prefix that others have for `base/num.vet`.
+const OTHER_NUM: &str = "\
+pub const LIMIT = 9;
+
+pub fn one(n: Int) -> Int {
+  return n % 3;
+}
+";
+
+/// `both` always has a bug, and with `l` and `r` exchanged it has none. Only `odd` names
+/// another file in the circle of `even` and `odd`, and only `Row` names `COUNT`. The fix for
+/// `limited` has the prefix `num`.
 const MID: &str = "\
 use base/num;
 use left/part as l;
@@ -130,6 +142,34 @@ pub fn weigh(token: r.Token) -> Int
   requires token != r.token(5)
 {
   return token.size;
+}
+
+fn even(n: Int) -> Int {
+  if n < 1 || n > 30 {
+    return 0;
+  }
+  return odd(n - 1);
+}
+
+fn odd(n: Int) -> Int {
+  if n < 1 {
+    return num.size(n);
+  }
+  return even(n - 1);
+}
+
+struct Row {
+  cells: [Int; num.COUNT],
+}
+
+fn first_cell(row: Row) -> Int {
+  return row.cells[0];
+}
+
+fn limited(n: Int) -> Int
+  ensures result != num.LIMIT
+{
+  return n % 100;
 }
 ";
 
@@ -214,7 +254,7 @@ fn tool(n: Int) -> Int
 ";
 
 fn shop() -> Texts {
-    [("base/num.vet", NUM), ("left/part.vet", LEFT), ("right/part.vet", RIGHT), ("mid.vet", MID), ("words.vet", WORDS), ("main.vet", MAIN), ("tool.vet", TOOL)]
+    [("base/num.vet", NUM), ("num.vet", OTHER_NUM),("left/part.vet", LEFT), ("right/part.vet", RIGHT), ("mid.vet", MID), ("words.vet", WORDS), ("main.vet", MAIN), ("tool.vet", TOOL)]
         .into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
 }
 
@@ -274,24 +314,26 @@ fn options() -> CheckOptions {
 /// What changes, the changes (a file, the old text, the new one), and what runs again.
 type Case = (&'static str, &'static [(&'static str, &'static str, &'static str)], &'static [&'static str]);
 
-const ALL: usize = 22;
+const ALL: usize = 26;
 
 const RUNS_AGAIN: &[Case] = &[
     ("nothing", &[], &[]),
     ("a line above", &[("base/num.vet", "fn less", "// new\n\nfn less")], &[]),
     ("a body in the lowest file", &[("base/num.vet", "- STEP", "- STEP - 1")], &["base/num.less", "base/num.share", "mid.size_of", "mid.price_of", "main.run"]),
     ("a body that no other file reaches", &[("main.vet", "(n - 3)", "(n - 2)")], &["main.alone", "main.main"]),
-    ("a constant of another constant", &[("base/num.vet", "LIMIT = 40", "LIMIT = 80")], &["base/num.less", "base/num.share", "mid.size_of", "mid.price_of", "main.run"]),
+    ("a constant of another constant", &[("base/num.vet", "LIMIT = 40", "LIMIT = 80")], &["base/num.less", "base/num.share", "mid.size_of", "mid.price_of", "mid.limited", "main.run"]),
     ("a constant with the name of another one", &[("right/part.vet", "SIZE = 3", "SIZE = 4")], &["right/part.token", "mid.pair", "mid.weigh", "main.weighed", "main.unseen", "main.main"]),
     ("a struct with the name of another one", &[("right/part.vet", "  size: Int,", "  more: Int,\n  size: Int,"), ("right/part.vet", "Token { size", "Token { more: 0, size")], &["right/part.token", "mid.pair", "mid.weigh", "main.weighed", "main.unseen", "main.main"]),
     ("a struct inside a struct of another file", &[("base/num.vet", "  count: Int,\n  price: Int,", "  price: Int,\n  count: Int,")], &["base/num.share", "left/part.token", "mid.size_of", "mid.price_of", "main.run"]),
     // Each `step` finds the result of the other one, because it has no report.
     ("two bodies change places", &[("left/part.vet", "n % 100 + 1", "n % 100 + 2"), ("right/part.vet", "n % 100 + 2", "n % 100 + 1")], &["left/part.token", "right/part.token", "mid.both", "mid.size_of", "mid.price_of", "mid.pair", "mid.weigh", "main.weighed", "main.stepped", "main.run", "main.unseen", "main.main"]),
-    ("two prefixes change places", &[("mid.vet", "left/part as l", "left/part as x"), ("mid.vet", "right/part as r", "right/part as l"), ("mid.vet", "as x", "as r"), ("mid.vet", "l.token", "Q"), ("mid.vet", "r.token", "l.token"), ("mid.vet", "Q", "r.token"), ("mid.vet", "l.Bad", "r.Bad"), ("mid.vet", "r.Token", "l.Token")], &["mid.both", "mid.size_of", "mid.price_of", "mid.pair", "mid.weigh", "main.weighed", "main.run", "main.unseen", "main.alone", "main.main"]),
+    ("two prefixes change places", &[("mid.vet", "left/part as l", "left/part as x"), ("mid.vet", "right/part as r", "right/part as l"), ("mid.vet", "as x", "as r"), ("mid.vet", "l.token", "Q"), ("mid.vet", "r.token", "l.token"), ("mid.vet", "Q", "r.token"), ("mid.vet", "l.Bad", "r.Bad"), ("mid.vet", "r.Token", "l.Token")], &["mid.both", "mid.size_of", "mid.price_of", "mid.pair", "mid.weigh", "mid.limited", "main.weighed", "main.run", "main.unseen", "main.alone", "main.main"]),
     // The names in the reports of `mid.vet` and `main.vet` could be others now.
-    ("a new `use` line", &[("mid.vet", "use base/num;\n", "use base/num;\nuse words as w;\n"), ("mid.vet", "pub fn both", "fn more(n: Int) -> Int {\n  return w.gives(n);\n}\n\npub fn both")], &["mid.more", "mid.both", "mid.size_of", "mid.price_of", "main.weighed", "main.run", "main.unseen", "main.alone"]),
+    ("a new `use` line", &[("mid.vet", "use base/num;\n", "use base/num;\nuse words as w;\n"), ("mid.vet", "pub fn both", "fn more(n: Int) -> Int {\n  return w.gives(n);\n}\n\npub fn both")], &["mid.more", "mid.both", "mid.size_of", "mid.price_of", "mid.limited", "main.weighed", "main.run", "main.unseen", "main.alone"]),
     ("another prefix", &[("main.vet", "part as p", "part as q"), ("main.vet", "p.step", "q.step")], &["main.weighed", "main.stepped", "main.run", "main.unseen", "main.alone"]),
-    ("a comment in a contract", &[("base/num.vet", "price > 1\n", "price > 1 // new\n")], &["base/num.share", "mid.size_of", "mid.price_of", "main.run"]),
+    ("a body that a circle of calls reaches", &[("base/num.vet", "n % 7", "n % 5")], &["base/num.size", "mid.even", "mid.odd"]),
+    ("the length of an array in a struct", &[("base/num.vet", "COUNT = 3", "COUNT = 4")], &["mid.first_cell"]),
+    ("a comment in a contract",&[("base/num.vet", "price > 1\n", "price > 1 // new\n")], &["base/num.share", "mid.size_of", "mid.price_of", "main.run"]),
     ("a contract", &[("base/num.vet", "price > 1\n", "price > 2\n")], &["base/num.share", "mid.size_of", "mid.price_of", "main.run"]),
     ("the arguments of an example", &[("words.vet", "gives(8) == 1", "gives(7) == 0")], &["words.sum_of", "words.gives"]),
     ("a body with type parameters", &[("words.vet", "len(items) - 1]", "len(items) - 1 + 0]")], &["words.last", "words.last_word", "main.unseen", "main.main"]),
@@ -444,6 +486,33 @@ fn a_fix_has_the_prefixes_of_now() {
         f.write(&[("part.vet", part), ("mid.vet", mid), ("main.vet", &format!("use mid;\n{uses}\n\n{main}\n{more}"))].map(|(n, t)| (n.to_string(), t.to_string())).into());
         let out = f.check("main.vet", options(), false).1.out;
         assert!(out.contains(fix), "{fix}\n{out}");
+    }
+}
+
+/// The fix for `b.vet` has a prefix or a text that looks like the name of a file that only
+/// `main.vet` uses. That file must change nothing, with a store and without one.
+#[test]
+fn a_fix_does_not_depend_on_who_uses_the_file() {
+    let sizes = "use lib/util;\n\npub fn size(n: Int) -> Int\n  ensures result != util.MAX\n{\n  return n % 100;\n}\n";
+    let codes = "fn code(read name: Text) -> Int {\n  return len(name);\n}\n\npub fn size(n: Int) -> Int {\n  return 10 / (n - code(\"lib.Thing\"));\n}\n";
+    let one = "pub fn one(n: Int) -> Int {\n  return n % 3;\n}\n";
+    // Here `b.vet` needs both files with the name `util.vet`, one of them only through `c.vet`.
+    let both = format!("use c;\n{}", sizes.replace("n % 100", "n % 100 + c.two(n) / 9"));
+    let two = "use util;\n\npub fn two(n: Int) -> Int {\n  return util.one(n) * 2;\n}\n";
+    for (i, (b, other, fix)) in [(sizes, "util", "`result != util.MAX`"), (&both, "util", "`result != util.MAX`"), (codes, "lib", "`n - code(\"lib.Thing\") != 0`")].into_iter().enumerate() {
+        let mut f = Folder::new(&format!("fix-{i}"));
+        let main = "use b;\n\nfn f(n: Int) -> Int {\n  return b.size(1) + n % 3;\n}\n";
+        let files: Texts = [("lib/util.vet", "pub const MAX = 10;\n"), (&format!("{other}.vet"), one), ("c.vet", two), ("b.vet", b), ("main.vet", main)].map(|(n, t)| (n.to_string(), t.to_string())).into();
+        f.write(&files);
+        // Only with a path from the folder itself, `util.vet` is shown as `util`.
+        let fix_of = |f: &Folder| {
+            let out = by_command(f, 0);
+            out.lines().find(|l| l.starts_with("  fix")).unwrap_or_else(|| panic!("no fix in\n{out}")).to_string()
+        };
+        let before = fix_of(&f);
+        assert!(before.contains(fix) && !before.contains("add `use"), "{before}");
+        f.write(&changed(&files, &[("main.vet", "use b;", &format!("use {other};\nuse b;")), ("main.vet", "n % 3", &format!("{other}.one(2)"))]));
+        assert_eq!(fix_of(&f), before);
     }
 }
 
@@ -700,7 +769,8 @@ impl Changes {
             }
             31 | 32 => {
                 // Maybe a circle, or a name that is taken, and mostly nothing that uses it.
-                let other = self.pick(&names)?;
+                // A third of them with the file that is shown as `num`.
+                let other = if self.below(3) == 0 && files.contains_key("num.vet") { "num.vet".to_string() } else { self.pick(&names)? };
                 let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
                 let line = format!("use {} as new{};\n", to_path(folder, other.strip_suffix(".vet")?), n % 3);
                 let function = decls(&files[&other]).into_iter().find(|d| d.1).map_or("step".to_string(), |d| d.0);
@@ -756,8 +826,8 @@ fn to_path(folder: &str, stem: &str) -> String {
 }
 
 /// `vet check` as a command of another folder, with a path of its own, against one without a
-/// store.
-fn by_command(f: &Folder, step: usize) {
+/// store. Returns what it prints.
+fn by_command(f: &Folder, step: usize) -> String {
     let (dir, file) = [("", "main.vet"), ("left", "../main.vet"), ("", "left/../main.vet"), ("right", ".././main.vet"), ("", "./main.vet")][step % 5];
     let dir = f.dir.join(dir);
     let args = ["check", file, "--json"];
@@ -765,6 +835,7 @@ fn by_command(f: &Folder, step: usize) {
     let run = |cache: &Path| end(&vet_command(&dir, args).env("VET_CACHE", cache).output().expect("vet runs"));
     let (with, without) = (run(&f.dir.join("cache")), run(Path::new("")));
     assert!(with == without, "with the store:\n{}{}\n\nwithout it:\n{}{}\n\n{:#?}", with.0, with.1, without.0, without.1, f.files);
+    with.0
 }
 
 #[test]
@@ -807,8 +878,9 @@ fn random_changes_print_the_same() {
                     }
                     let is_all = opts.only.is_none() && opts.seed == 0;
                     let (again, printed) = f.check(start, opts, changes.below(4) == 0);
-                    if changes.below(6) == 0 {
-                        by_command(&f, step);
+                    // Often from the folder itself: then a file can be shown as a prefix of others.
+                    if changes.below(3) == 0 {
+                        by_command(&f, if step % 2 == 0 { 0 } else { step });
                     }
                     let is_right = !printed.out.contains("error C") && !printed.out.contains("\"code\":\"C") && printed.code != 2;
                     if is_right {

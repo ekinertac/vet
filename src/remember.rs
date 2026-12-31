@@ -468,9 +468,10 @@ impl<'a> Index<'a> {
         Index { entries, places }
     }
 
-    /// The entry of the first key that has one.
-    fn first(&self, keys: [u128; 2]) -> Option<(u128, &'a [u8])> {
-        keys.iter().find_map(|key| self.places.get(key)).map(|i| self.entries[*i])
+    /// The first of the two entries that `read` accepts. If only the first one counted, one that
+    /// does not fit would hide the other, and the function would run in each check.
+    fn find(&self, keys: [u128; 2], read: impl Fn(&'a [u8]) -> Option<Ran>) -> Option<(Ran, (u128, &'a [u8]))> {
+        keys.iter().filter_map(|key| self.places.get(key)).find_map(|i| Some((read(self.entries[*i].1)?, self.entries[*i])))
     }
 }
 
@@ -496,22 +497,22 @@ impl<'a> Store<'a> {
         let bytes = self.cache.get(&self.name).unwrap_or_default();
         let index = Index::new(&bytes);
         let (starts, size) = (p.function_starts(), p.text.len() as u32);
-        // The new ones also have the bytes for the index.
+        // Each with its entry: the old one, or the bytes of a new one.
         let results = parallel::map(jobs, keys.len(), |i| {
             let func = funcs.start + i as u32;
-            let known = index.first(keys[i]).and_then(|(_, bytes)| Reader(bytes).result(func, &starts, size));
-            known.map(|result| (result, None)).unwrap_or_else(|| {
+            let known = index.find(keys[i], |bytes| Reader(bytes).result(func, &starts, size));
+            known.map(|(result, entry)| (result, Ok(entry))).unwrap_or_else(|| {
                 let result = run(func);
                 let bytes = write_result(&result);
-                (result, Some(bytes))
+                (result, Err(bytes))
             })
         });
-        let ran = |i: usize| results[i].1.is_some();
+        let ran = |i: usize| results[i].1.is_err();
         *self.ran.borrow_mut() = (0..keys.len()).filter(|i| ran(*i)).map(|i| p.full_name(&p.funcs[funcs.start as usize + i]).into_owned()).collect();
         if (0..keys.len()).any(ran) {
-            let now = keys.iter().zip(&results).filter_map(|(keys, ((found, _), new))| match new {
-                Some(new) => Some((keys[usize::from(!found.is_empty())], new.as_deref()?)),
-                None => index.first(*keys),
+            let now = keys.iter().zip(&results).filter_map(|(keys, ((found, _), entry))| match entry {
+                Ok(old) => Some(*old),
+                Err(new) => Some((keys[usize::from(!found.is_empty())], new.as_deref()?)),
             });
             self.write(now, &index, KEPT * p.declared as usize);
         }
@@ -550,6 +551,23 @@ mod tests {
         let variant = |variant: u32| key(Value::Enum { variant, fields: vec![] });
         assert_eq!(variant(1), variant(1));
         assert_ne!(variant(0), variant(1));
+    }
+
+    /// Else the function would run in each check, and the index would be written each time.
+    #[test]
+    fn an_entry_that_does_not_fit_does_not_hide_the_second_one() {
+        let right = write_result(&(vec![], 250)).expect("it has a form");
+        let mut bytes = vec![];
+        for (key, result) in [(1u128, &right[..3]), (2, &right[..])] {
+            bytes.extend(key.to_le_bytes());
+            write_number(result.len() as u32, &mut bytes);
+            bytes.extend(result);
+        }
+        let index = Index::new(&bytes);
+        let find = |keys| index.find(keys, |bytes| Reader(bytes).result(0, &HashMap::new(), 0)).map(|((_, ran), (key, _))| (ran, key));
+        assert_eq!(find([1, 2]), Some((250, 2)));
+        assert_eq!(find([2, 1]), Some((250, 2)));
+        assert_eq!(find([1, 3]), None);
     }
 
     #[test]

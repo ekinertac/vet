@@ -710,15 +710,23 @@ impl Program {
         }
         let path = self.files[file as usize].path();
         let last = last_part(path);
-        // Only the files that this one needs: the text must not depend on who uses it.
-        let mut near = vec![viewer];
-        let mut seen = HashSet::from([viewer]);
+        let is_other = |f: &u32| *f != file && last_part(self.files[*f as usize].path()) == last;
+        let is_taken = uses.iter().any(|u| u.prefix == last) || self.needs(viewer).iter().any(is_other);
+        if is_taken { path.to_string() } else { last.to_string() }
+    }
+
+    /// This file and all that it uses, also through others, in the order of the program. A text
+    /// for the reader of a file may look only at these. Else it would depend on who uses the
+    /// file, and `remember.rs` could give an old one.
+    fn needs(&self, file: u32) -> Vec<u32> {
+        let mut near = vec![file];
+        let mut seen = HashSet::from([file]);
         while let Some(f) = near.pop() {
             near.extend(self.files[f as usize].uses.iter().filter_map(|u| u.file).filter(|f| seen.insert(*f)));
         }
-        let is_other = |f: &u32| *f != file && last_part(self.files[*f as usize].path()) == last;
-        let is_taken = uses.iter().any(|u| u.prefix == last) || seen.iter().any(is_other);
-        if is_taken { path.to_string() } else { last.to_string() }
+        let mut all: Vec<u32> = seen.into_iter().collect();
+        all.sort_unstable();
+        all
     }
 
     /// The fix for the file `viewer`, with a `use` line for each name in it from a file that is
@@ -730,11 +738,17 @@ impl Program {
         let uses = &self.files[viewer as usize].uses;
         let mut own = self.text_of_file(viewer).to_string();
         let mut lines = vec![];
-        for file in 0..viewer {
-            if uses.iter().any(|u| u.file == Some(file)) || !fix.contains(last_part(self.files[file as usize].path())) {
+        for file in self.needs(viewer) {
+            if file == viewer || uses.iter().any(|u| u.file == Some(file)) || !fix.contains(last_part(self.files[file as usize].path())) {
                 continue;
             }
-            let shown = self.file_for(viewer, file) + ".";
+            let shown = self.file_for(viewer, file);
+            // `util` can also be the whole path of a file next to the start file. In this fix it
+            // means the file that the `use` line names.
+            if uses.iter().any(|u| u.prefix == shown) {
+                continue;
+            }
+            let shown = shown + ".";
             let is_start = |at: usize| !fix[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '/'));
             // A type or a constant, or a function in a `requires`. `c.size` can be a field.
             let is_name = |at: usize| {
