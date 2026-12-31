@@ -166,7 +166,7 @@ How to read this:
 
 ## Time of `vet check` for a program with many files
 
-Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/files.py rust --run`, on the same computer. The program has files of about 500 lines in folders of 50. Each file uses 3 to 5 earlier files, and one file is used everywhere. The numbers are the median in milliseconds of 10 runs of the whole command. A row that takes longer than 20 seconds in total has fewer runs, at least one.
+Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/files.py rust --run`, on the same computer. The program has files of about 500 lines in folders of 50. Each file uses 3 to 5 earlier files, and one file is used everywhere. The numbers are the median in milliseconds of 10 runs of the whole command. Measured only once: the rows `no store` and `first check` in all three columns, except the 168, and each first `cargo check` and first `cargo run`. The Rust rows with a million lines have 2 runs for each change and 10 for `nothing`.
 
 | Change | 10,631 lines in 23 files | 109,728 lines in 206 files | 1,103,696 lines in 2,042 files |
 | --- | --- | --- | --- |
@@ -179,9 +179,9 @@ Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/fi
 
 The 168 is the median of 15 other runs. In the run of this table that check was the first start of a new `vet`, and macOS looks for malware in each new program file, so it took 616 ms.
 
-`vet check` remembers the results of functions that did not change. It still reads, parses and checks the types of all files, and that is the time of the last row. Before, it remembered nothing for a program with several files, and each row was like the first one: 15,175 ms for a changed body in the largest program.
+`vet check` remembers the results of functions that did not change. It still reads, parses and checks the types of all files, and that is the time of the last row. Before, it remembered nothing for a program with several files, and each row was like the first one: 15,175 ms for a changed body in the largest program, also measured once.
 
-Where the time goes after one changed body, in milliseconds, measured inside the compiler with one run each:
+Where the time goes after one changed body, in milliseconds, measured inside the compiler. All three columns are measured only once:
 
 | Part | 10,631 lines | 109,728 lines | 1,103,696 lines |
 | --- | --- | --- | --- |
@@ -210,6 +210,5 @@ How to read this:
 
 - `cargo check` runs nothing. It finds type errors, and `vet check` also runs each function with about 250 inputs. So the two commands do not do the same work, and only the wait is compared.
 - Cargo decides from the times of the files that nothing changed. Its last row is what this costs.
-- The Rust rows with a million lines have 2 runs for each change.
 - The generated program has almost no bugs. A function with a bug costs more, because its input is made small.
 - The load average was between 4 and 11. Another task ran at the same time.

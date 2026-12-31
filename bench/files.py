@@ -24,8 +24,7 @@
 #   above a function. `none` changes nothing. Each run has a new number, so no result fits.
 # - Only the files that change are written, because both tools look at the times of files.
 # - The first round of each kind only warms up, except when one alone takes longer than `ENOUGH`.
-#   The last output is compared with that of a
-#   check without a store.
+#   After each kind, the output is compared with that of a check without a store.
 # - Everything is in one temporary folder that is deleted at the end.
 #
 # Exit code: 1 if a program does not work or an output is wrong, and 0 for each result.
@@ -315,10 +314,10 @@ def check(sizes, base):
                 program.write("vet", folder)
                 times.append(timed(command, folder, store)[0])
             show(kind, times[1:] or times)
-        with_store, without = timed(command, folder, store)[1], timed(command, folder, {"VET_CACHE": ""})
-        show("no store", [without[0]])
-        if (with_store.returncode, with_store.stdout, with_store.stderr) != (without[1].returncode, without[1].stdout, without[1].stderr):
-            sys.exit("the output with remembered results differs")
+            with_store, (time_without, without) = timed(command, folder, store)[1], timed(command, folder, {"VET_CACHE": ""})
+            if (with_store.returncode, with_store.stdout, with_store.stderr) != (without.returncode, without.stdout, without.stderr):
+                sys.exit(f"the output with remembered results differs after `{kind}`")
+        show("no store", [time_without])
         print(f"  {done.stdout.decode().splitlines()[-1]}")
         shutil.rmtree(folder)
 
