@@ -63,6 +63,7 @@ use crate::rules::{children, has_edit};
 use crate::typed::*;
 use crate::value::{float_text, quoted_text, value_text, Chars, Items, Origin, Value, INPUT};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 
 /// The call depth that counts as a bug (R006), ruling P5. The first call has
@@ -134,9 +135,11 @@ pub fn call_counted(p: &Program, func: u32, mut args: Vec<Value>, limits: &Limit
         frames: vec![],
         loans: vec![],
         seen: None,
+        entered: ENTERED.take(),
     };
     let start = m.enter(func, None);
     let outcome = m.go(start);
+    ENTERED.set(m.entered.take());
     Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len(), errors: m.errors, is_end_ignored: m.keys.is_end_ignored() }
 }
 
@@ -196,6 +199,7 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
         frames: vec![Frame { func, call: None, slots: 0, tasks: 0, values: 0, loans: 0 }],
         loans: vec![],
         seen,
+        entered: ENTERED.take(),
     };
     m.tasks.push(Task::Judge(index));
     match m.comparison(example) {
@@ -212,6 +216,7 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
         (Outcome::NotFinished, _) => m.stopped(example, limits.steps),
         (other, _) => other,
     };
+    ENTERED.set(m.entered.take());
     out.push_str(&printed);
     outcome
 }
@@ -340,6 +345,48 @@ struct Machine<'a, 'o> {
     loans: Vec<Loan<'a>>,
     /// For `watch_example` only.
     seen: Option<&'o mut Seen>,
+    /// For `entered_by` only.
+    entered: Option<Entered>,
+}
+
+/// The functions that the runs on this thread entered.
+#[derive(Default)]
+struct Entered {
+    /// Each one once.
+    funcs: Vec<u32>,
+    /// By function: whether it is in `funcs`.
+    is_there: Vec<bool>,
+}
+
+impl Entered {
+    fn add(&mut self, func: u32) {
+        if !std::mem::replace(&mut self.is_there[func as usize], true) {
+            self.funcs.push(func);
+        }
+    }
+}
+
+thread_local! {
+    /// Each run takes it and puts it back. So the many ways to start a run do not have to pass it on.
+    static ENTERED: RefCell<Option<Entered>> = const { RefCell::new(None) };
+}
+
+/// The result of `work`, and the functions that its runs on this thread entered. If one of them is
+/// a stub, the result is wrong. A program with one file has no stubs, so there nobody counts.
+pub(crate) fn entered_by<T>(p: &Program, work: impl FnOnce() -> T) -> (T, Vec<u32>) {
+    if p.files.len() < 2 {
+        return (work(), vec![]);
+    }
+    // The large table stays for the next work.
+    thread_local!(static TABLE: RefCell<Vec<bool>> = const { RefCell::new(vec![]) });
+    let mut is_there = TABLE.take();
+    is_there.resize(p.funcs.len(), false);
+    ENTERED.set(Some(Entered { funcs: vec![], is_there }));
+    let result = work();
+    let Entered { funcs, mut is_there } = ENTERED.take().expect("each run puts it back");
+    funcs.iter().for_each(|f| is_there[*f as usize] = false);
+    TABLE.set(is_there);
+    (result, funcs)
 }
 
 impl<'a> Machine<'a, '_> {
@@ -962,6 +1009,13 @@ impl<'a> Machine<'a, '_> {
     /// Starts a call whose arguments are the last values.
     fn enter(&mut self, func: u32, call: Option<ExprId>) -> Step {
         let f = &self.p.funcs[func as usize];
+        if let Some(entered) = &mut self.entered {
+            entered.add(func);
+        }
+        if f.is_stub {
+            // `entered` says it, so nobody uses this run.
+            return Err(Box::new(Outcome::NotFinished));
+        }
         self.spend(f.locals.len() as u64 / COPY_PER_STEP)?;
         let loans = self.loans.len();
         if let Some(TExprKind::Call { args, .. }) = call.map(|e| &self.expr(e).kind) {

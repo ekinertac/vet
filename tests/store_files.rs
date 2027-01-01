@@ -12,11 +12,13 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use common::{end, folder, vet_command};
 use vet::cache::Cache;
-use vet::cli::{check_file, Printed};
+use vet::cli::{check_file, Printed, Work};
+use vet::files::SETTLED;
 use vet::inputs::Rng;
 use vet::lexer::Source;
 use vet::parser::parse;
@@ -267,6 +269,9 @@ struct Folder {
 
 impl Folder {
     fn new(name: &str) -> Folder {
+        // The next check comes at once, and it must know the files by their stamps. The disks that
+        // run tests count nanoseconds, so a change gives another stamp.
+        SETTLED.store(0, Ordering::Relaxed);
         let dir = folder(name);
         Folder { dir, files: Texts::new() }
     }
@@ -291,13 +296,23 @@ impl Folder {
     /// Checks with the store of this folder, compares with a check without it, and returns the
     /// functions that ran, without the folder.
     fn check(&self, file: &str, opts: CheckOptions, json: bool) -> (Vec<String>, Printed) {
+        let (work, printed) = self.check_all(file, opts, json);
+        (work.ran, printed)
+    }
+
+    fn work(&self, opts: CheckOptions) -> Work {
+        self.check_all("main.vet", opts, false).0
+    }
+
+    fn check_all(&self, file: &str, opts: CheckOptions, json: bool) -> (Work, Printed) {
         let path = format!("{}/{file}", self.dir.display());
         let opts = |jobs: usize| CheckOptions { file: path.clone(), only: opts.only.clone(), replay: None, jobs, ..opts };
         let without = check_file(opts(2), json, || Cache::at(None, 0)).0;
         let (with, work) = check_file(opts(1), json, || self.cache());
         assert!(with == without, "with the store:\n{}{}{}\n\nwithout it:\n{}{}{}\n\n{:#?}", with.out, with.err, with.code, without.out, without.err, without.code, self.files);
         let folder = format!("{}/", self.dir.display());
-        (work.ran.iter().map(|name| name.replace(&folder, "")).collect(), with)
+        let short = |names: Vec<String>| names.iter().map(|name| name.replace(&folder, "")).collect();
+        (Work { ran: short(work.ran), files: work.files.map(short) }, with)
     }
 
     fn ran(&self) -> Vec<String> {
@@ -366,6 +381,44 @@ fn a_change_runs_only_the_functions_that_it_reaches() {
             wrong.push(format!("{what}: {ran:?} and not {again:?}"));
         }
         assert_eq!(f.ran(), [""; 0], "{what}: the second check");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What changes, and the files that are checked completely. The others stay as the index has them.
+const COMPLETE: &[Case] = &[
+    ("nothing", &[], &[]),
+    ("a line above", &[("base/num.vet", "fn less", "// new\n\nfn less")], &["base/num.vet"]),
+    ("a comment in a body", &[("mid.vet", "  let token =", "  // new\n  let token =")], &["mid.vet", "main.vet"]),
+    ("a body that others reach", &[("base/num.vet", "- STEP", "- STEP - 1")], &["base/num.vet", "mid.vet", "main.vet"]),
+    ("a body of the start file", &[("main.vet", "(n - 3)", "(n - 2)")], &["main.vet"]),
+    ("a mistake in a body", &[("left/part.vet", "n % 100 + 1", "n % 100 + 1.5")], &["left/part.vet", "mid.vet", "main.vet"]),
+    ("a comment in a type", &[("right/part.vet", "  size: Int,", "  size: Int, // new")], &["right/part.vet"]),
+    ("a signature that no other file names", &[("main.vet", "fn alone(n: Int)", "fn alone(m: Int)"), ("main.vet", "(n - 3)", "(m - 3)")], &["main.vet"]),
+    ("a new private function", &[("base/num.vet", "fn less", "fn new() -> Int {\n  return 1;\n}\n\nfn less")], &["base/num.vet"]),
+    ("a new `pub` function", &[("base/num.vet", "fn less", "pub fn new() -> Int {\n  return 1;\n}\n\nfn less")], &["base/num.vet", "left/part.vet", "mid.vet", "main.vet"]),
+    ("the signature of a private function", &[("base/num.vet", "fn less(n: Int)", "fn less(m: Int)"), ("base/num.vet", "n % 1000", "m % 1000")], &["base/num.vet", "mid.vet", "main.vet"]),
+    ("a body with type parameters", &[("words.vet", "len(items) - 1]", "len(items) - 1 + 0]")], &["words.vet", "main.vet"]),
+    ("a missing `pub`", &[("right/part.vet", "pub fn step", "fn step")], &["right/part.vet", "mid.vet", "main.vet"]),
+];
+
+#[test]
+fn only_files_that_a_change_reaches_are_checked() {
+    let mut wrong = vec![];
+    // A file with a broken example is checked each time.
+    let first = changed(&shop(), &[("words.vet", "gives(8) == 1", "gives(7) == 0")]);
+    for (what, changes, files) in COMPLETE {
+        let mut f = Folder::new("complete");
+        f.write(&first);
+        assert_eq!(f.work(options()).files, None, "{what}: the first check");
+        f.write(&changed(&first, changes));
+        let complete = f.work(options()).files;
+        if complete.as_ref().is_none_or(|complete| complete != files) {
+            wrong.push(format!("{what}: {complete:?} and not {files:?}"));
+        }
+        // Back again. After a mistake the index still has the program of before.
+        f.write(&first);
+        assert!(f.work(options()).files.is_some(), "{what}: back");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

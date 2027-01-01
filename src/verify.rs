@@ -2,7 +2,7 @@
 // with generated inputs, makes each failing input small, and returns one report
 // for each bug.
 //
-// Called by: `cli.rs`, and tests.
+// Called by: `cli.rs`, `skip.rs` (the same steps for a part of the functions), and tests.
 // Depends on: `inputs.rs` (inputs, shrinking, tokens), `interp.rs` (runs them and
 // makes the first form of a report), `parallel.rs` (checks several functions at the
 // same time), `remember.rs` (results of functions that did not change), `rules.rs` for
@@ -48,12 +48,12 @@ use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
-use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
+use crate::interp::{call_counted, entered_by, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
 use crate::own::changes;
 use crate::parallel;
-use crate::remember::Store;
+use crate::remember::{Ran, Store};
 use crate::report::{line_mark, target, Created, Kept, OutputLine, Report, Severity, Stream};
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
@@ -165,26 +165,12 @@ pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Resul
         Some(_) if needs_all => own,
         _ => funcs.clone(),
     };
-    let results = parallel::map(opts.jobs, watched.len(), |i| c.examples(watched.start + i as u32));
-    let (mut found, mut seen) = (vec![], vec![]);
-    for (func, (reports, calls)) in watched.clone().zip(results) {
-        if funcs.contains(&func) {
-            found.extend(reports);
-        }
-        seen.push(calls);
-    }
+    let watched: Vec<u32> = watched.collect();
+    let Examples { found: of_examples, calls, .. } = run_examples(p, opts, &watched);
+    let mut found: Vec<Found> = of_examples.into_iter().filter(|f| funcs.contains(&f.func)).collect();
     let mut inputs = 0;
     if !opts.examples_only {
-        let calls = calls_of(p, watched.start, seen);
-        // Only when a function runs, because they need a look at the whole program.
-        let literals = OnceLock::new();
-        // `remember.rs` has a key with everything that this depends on.
-        let run = |func: u32| {
-            let mut found = vec![];
-            let rng = Rng::new(seed_for(opts.seed, &p.funcs[func as usize].name));
-            let ran = c.generated(func, Inputs::new(p, literals.get_or_init(|| Literals::new(p)), func, &calls[func as usize], rng), &mut found);
-            (found, ran)
-        };
+        let run = runner(p, opts, &calls);
         let results = match store {
             Some(store) => store.results(p, funcs.clone(), opts.seed, &calls, opts.jobs, run),
             None => parallel::map(opts.jobs, functions, |i| run(funcs.start + i as u32)),
@@ -196,9 +182,50 @@ pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Resul
     Ok((found, Checked { reports: vec![], functions, files, examples, inputs, types, gone: None }))
 }
 
+/// What the examples of some functions gave.
+pub(crate) struct Examples {
+    pub(crate) found: Vec<Found>,
+    /// See `calls_of`.
+    pub(crate) calls: Vec<Vec<Vec<Value>>>,
+    /// For each of the functions, what its examples entered.
+    pub(crate) entered: Vec<Vec<u32>>,
+}
+
+/// Runs the examples of these functions.
+pub(crate) fn run_examples(p: &Program, opts: &CheckOptions, funcs: &[u32]) -> Examples {
+    let c = Checker { p, seed: Some(opts.seed) };
+    let results = parallel::map(opts.jobs, funcs.len(), |i| entered_by(p, || c.examples(funcs[i])));
+    let (mut found, mut seen, mut entered) = (vec![], vec![], vec![]);
+    for ((reports, calls), funcs) in results {
+        found.extend(reports);
+        seen.push(calls);
+        entered.push(funcs);
+    }
+    Examples { found, calls: calls_of(p, funcs, seen), entered }
+}
+
+/// What a function finds with its generated inputs. `remember.rs` has a key with everything that this
+/// depends on.
+pub(crate) fn runner<'a>(p: &'a Program, opts: &CheckOptions, calls: &'a [Vec<Vec<Value>>]) -> impl Fn(u32) -> Ran + Sync + 'a {
+    let (c, seed) = (Checker { p, seed: Some(opts.seed) }, opts.seed);
+    // Only when a function runs, because they need a look at the whole program.
+    let literals = OnceLock::new();
+    move |func| {
+        let mut found = vec![];
+        let rng = Rng::new(seed_for(seed, &p.funcs[func as usize].name));
+        let ran = c.generated(func, Inputs::new(p, literals.get_or_init(|| Literals::new(p)), func, &calls[func as usize], rng), &mut found);
+        (found, ran)
+    }
+}
+
 /// `T = Int` for the type parameters of these declared functions. `None` if they have none.
 fn types_of(funcs: &[Func]) -> Option<String> {
-    let mut lists: Vec<&[String]> = funcs.iter().map(|f| &f.type_params[..]).filter(|names| !names.is_empty()).collect();
+    types_in(funcs.iter().map(|f| &f.type_params[..]).collect())
+}
+
+/// The same for the lists of their type parameters, also the empty ones.
+pub(crate) fn types_in(mut lists: Vec<&[String]>) -> Option<String> {
+    lists.retain(|names| !names.is_empty());
     lists.sort();
     lists.dedup();
     match lists[..] {
@@ -219,11 +246,11 @@ const MOST_COLLECTED: u64 = 20_000;
 
 /// The different arguments that each function got while the examples ran: first those from its
 /// own examples, which show the function best. Examples of other files do not count: the inputs
-/// of a function must not depend on who uses its file. `seen` has one entry for each function
-/// from `first` on.
-fn calls_of(p: &Program, first: u32, seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<Vec<Vec<Value>>> {
+/// of a function must not depend on who uses its file. `seen` has one entry for each one of `funcs`,
+/// and the result one for each function of the program.
+fn calls_of(p: &Program, funcs: &[u32], seen: Vec<Vec<(u32, Vec<Value>)>>) -> Vec<Vec<Vec<Value>>> {
     let mut calls: Vec<Vec<Vec<Value>>> = vec![vec![]; p.funcs.len()];
-    let from = |by: usize| first as usize + by;
+    let from = |by: usize| funcs[by] as usize;
     let (own, others): (Vec<_>, Vec<_>) = seen.into_iter().enumerate().flat_map(|(by, seen)| seen.into_iter().map(move |call| (by, call))).partition(|(by, (func, _))| from(*by) == *func as usize);
     for (by, (func, args)) in own.into_iter().chain(others) {
         let file = |func: usize| p.file_at(p.funcs[func].span.start);
@@ -265,6 +292,11 @@ impl Found {
 /// matter, only that of the reports of one function. `file` is the path of the start file as the
 /// user wrote it.
 pub fn merge(p: &Program, file: &str, found: Vec<Found>) -> Vec<Report> {
+    merge_with(p, file, found, &mut vec![])
+}
+
+/// `missing` gets each stub whose body a report needs. With one of them the reports are wrong.
+pub(crate) fn merge_with(p: &Program, file: &str, found: Vec<Found>, missing: &mut Vec<u32>) -> Vec<Report> {
     let starts = p.function_starts();
     let placed = |f: Found| {
         let rank = f.rank();
@@ -275,6 +307,9 @@ pub fn merge(p: &Program, file: &str, found: Vec<Found>) -> Vec<Report> {
         report.replay = report.replay.map(|how| format!("vet check {target}{how}"));
         if let Some(fix) = report.fix.as_mut().filter(|fix| fix.contains(NEW_NAME)) {
             let func = p.function_at(report.at).expect("a bug is in a function");
+            if p.funcs[func as usize].is_stub {
+                missing.push(func);
+            }
             *fix = fix.replace(NEW_NAME, &unused_name(p, &p.funcs[func as usize]));
         }
         (report, rank)

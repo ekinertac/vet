@@ -38,6 +38,7 @@
 
 use crate::files::File;
 use crate::lexer::{Comment, Span};
+use std::collections::HashSet;
 
 pub type ExprId = u32;
 pub type StmtId = u32;
@@ -60,6 +61,9 @@ pub struct Ast {
     pub text: String,
     /// In the order of `items` and `text`. One entry for a program with one file.
     pub files: Vec<File>,
+    /// The functions without their body and examples, by the place of their name. Only
+    /// `skip.rs` asks for such, in files that did not change. The body here is then empty.
+    pub stubs: HashSet<u32>,
 }
 
 impl Ast {

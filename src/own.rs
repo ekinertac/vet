@@ -225,7 +225,7 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
         lets: vec![],
     };
     for f in 0..o.p.funcs.len() {
-        if !has_hole(o.p, &o.p.funcs[f]) {
+        if !o.p.funcs[f].is_stub && !has_hole(o.p, &o.p.funcs[f]) {
             // The names in the messages are for the file of the function.
             o.p.viewer = o.p.file_at(o.p.funcs[f].span.start);
             o.function(f);

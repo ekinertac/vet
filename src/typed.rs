@@ -332,6 +332,9 @@ pub struct Func {
     /// inside a new `Take`, and each `Free`.
     pub exprs: Range<ExprId>,
     pub stmts: Range<StmtId>,
+    /// The body and the examples are not here, because nobody needed them so far. The rest is
+    /// right. A run that comes here ends, and `skip.rs` starts it again with the body.
+    pub is_stub: bool,
 }
 
 /// `span` is the whole clause. The condition alone is the span of `expr`.

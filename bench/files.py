@@ -21,7 +21,8 @@
 # How it measures:
 # - Kinds of change: `body` replaces a number in one function that 10 others reach. `signature`
 #   adds a parameter to a function that 20 others call, in about 20 files. `line` adds a line
-#   above a function. `none` changes nothing. Each run has a new number, so no result fits.
+#   above a function. `mistake` puts a number of the wrong type into the same function as `body`.
+#   `none` changes nothing. Each run has a new number, so no result fits.
 # - Only the files that change are written, because both tools look at the times of files.
 # - The first round of each kind only warms up, except when one alone takes longer than `ENOUGH`.
 #   After each kind, the output is compared with that of a check without a store.
@@ -48,7 +49,7 @@ FILES_IN_FOLDER = 50
 LINES_IN_FILE = 500
 GROUP = 8
 CALLERS_OF_SCALE = 20
-KINDS = ["body", "line", "signature", "none"]
+KINDS = ["body", "line", "signature", "mistake", "none"]
 
 
 def for_other_files(text):
@@ -118,7 +119,7 @@ class Program:
             self.groups.append([runs[i:i + GROUP] for i in range(0, len(runs), GROUP)])
         self.callers_of_scale = rng.sample(self.modules, min(CALLERS_OF_SCALE, len(self.modules)))
         self.changed = min(self.modules, key=lambda m: (abs(self.users(m) - 10), m.number))
-        self.step, self.lines, self.params = 1, 0, 0
+        self.step, self.lines, self.params, self.is_wrong = 1, 0, 0, False
 
     def chosen_uses(self, rng, file):
         near = range(file - file % FILES_IN_FOLDER, file)
@@ -185,7 +186,8 @@ class Program:
             before, rest = text.split("<<", 1)
             number, rest = rest.split(">>", 1)
             if m is self.changed:
-                number = str(self.step)
+                # A number of the wrong type in both languages.
+                number = f"{self.step}.5" if self.is_wrong else str(self.step)
                 word = "pub fn score_"
                 before = before.replace(word, "// one more line\n" * self.lines + word)
             out.append(before + number + rest.replace("@SCALE", scale))
@@ -277,6 +279,7 @@ class Program:
         self.step += kind != "none"
         self.lines = (self.lines + 1) % 5 if kind == "line" else self.lines
         self.params += kind == "signature"
+        self.is_wrong = kind == "mistake"
 
 
 # ---------------------------------------------------------------- measurement

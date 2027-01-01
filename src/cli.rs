@@ -4,7 +4,8 @@
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
 // Depends on: `files.rs` (`load`: FILE and all files that it uses), `lexer.rs` (`Source`),
 // `parser.rs` (`parse`, `dump`: `vet fmt` needs only the file itself), `types.rs`,
-// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `quick.rs`
+// `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `skip.rs` (the same
+// for several files, where only the files that a change reaches are checked), `quick.rs`
 // (`run` and `build --quick`), `emit_c.rs` and
 // `native.rs` (`run --release` and `build`), `format.rs` and `report.rs`.
 //
@@ -31,7 +32,7 @@
 
 use crate::cache::Cache;
 use crate::emit_c::emit_c;
-use crate::files::load;
+use crate::files::{load, load_from, read_text};
 use crate::format::format;
 use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
 use crate::native;
@@ -39,9 +40,11 @@ use crate::parser::{dump, parse};
 use crate::quick;
 use crate::remember::{Store, VERSION};
 use crate::report::{to_json, to_text, Report, Severity};
+use crate::skip;
 use crate::typed::Program;
 use crate::types::check_types;
 use crate::verify::{verify_with, CheckOptions, Checked};
+use std::cell::LazyCell;
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -217,6 +220,8 @@ pub struct Printed {
 pub struct Work {
     /// The functions that got generated inputs, by `Program::full_name`.
     pub ran: Vec<String>,
+    /// The files that were checked completely. `None` if `skip.rs` skipped nothing.
+    pub files: Option<Vec<String>>,
 }
 
 /// `vet check` of `opts.file`. `cache` opens the store, and only if this check can use one.
@@ -228,16 +233,31 @@ pub fn check_file(opts: CheckOptions, json: bool, cache: impl FnOnce() -> Cache)
         Ok(bytes) => bytes,
         Err(e) => return (wrong(cannot_read(&file, &e)), Work::default()),
     };
-    let (src, ast) = load(&file, bytes);
+    let start = read_text(&file, bytes);
     let mut work = Work::default();
-    let checked = ast.and_then(|ast| check_types(&ast)).map(|p| {
-        // These two run no generated inputs that a store could have.
-        let cache = if is_replay || examples_only { None } else { Some(cache()) };
-        let store = cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
-        let checked = verify_with(&p, &opts, store.as_ref());
-        work.ran = store.map_or(vec![], |store| store.ran.take());
-        checked
-    });
+    // These two run no generated inputs that a store could have.
+    let has_inputs = !is_replay && !examples_only;
+    let cache = LazyCell::new(|| has_inputs.then(cache));
+    let open = || cache.as_ref().and_then(|cache| Store::open(cache, VERSION, Path::new(&file)));
+    // One file has nothing to skip, and a check of one function does not need all files.
+    let can_skip = has_inputs && opts.only.is_none() && !start.is_alone();
+    let (src, checked) = match if can_skip { open() } else { None } {
+        Some(store) => {
+            let answer = skip::check(&opts, start, &store);
+            work = Work { ran: answer.ran, files: answer.files };
+            (answer.src, answer.checked.map(Ok))
+        }
+        None => {
+            let (src, ast) = load_from(start);
+            let checked = ast.and_then(|ast| check_types(&ast)).map(|p| {
+                let store = open();
+                let checked = verify_with(&p, &opts, store.as_ref());
+                work.ran = store.map_or(vec![], |store| store.ran.take());
+                checked
+            });
+            (src, checked)
+        }
+    };
     let printed = match checked {
         Ok(Ok(checked)) => {
             let mut printed = Printed { out: texts_of(&checked.reports, &src, json), err: String::new(), code: exit_code(&checked.reports) };

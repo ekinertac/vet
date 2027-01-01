@@ -85,7 +85,8 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
     }).collect();
     let facts = facts(p, &bodies);
     let mut reports = vec![];
-    for (i, func) in p.funcs.iter().enumerate() {
+    // A stub was right when its body was here, and then `Facts` has only what it declares too.
+    for (i, func) in p.funcs.iter().enumerate().filter(|(_, f)| !f.is_stub) {
         let mut r = Rules { p, func, viewer: p.file_at(func.span.start), facts: &facts, reports: &mut reports };
         for e in contracts(func) {
             let mut found = Found::default();

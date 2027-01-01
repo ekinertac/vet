@@ -1,0 +1,913 @@
+// `vet check` of a program with several files that looks only at the files that a change reaches.
+// The output is the same as without it, byte for byte.
+//
+// Called by: `cli.rs`, for a usual check of several files with a store. `remember.rs` asks for the
+// results in an index (`results_of`).
+// Depends on: `files.rs` (the search through the `use` lines, and a tree with only a part of the
+// files), `types.rs`, `verify.rs` (runs and `merge_with`), `remember.rs` (behaviour hashes, results
+// and the file of the index).
+// Related: `tests/store_files.rs`. Its random test is the one that finds a wrong result.
+//
+// How it works: the index describes the last program without compile errors. From it and from the
+// files of now, `Plan` makes a small program, and the stages of every other check work on it. All
+// files are in it with their names and `use` lines. A file is complete, or it has only declarations
+// (`Want`), or no text at all. The results of the other files come from the index.
+//
+// A file stays out if all of this is true:
+// - Its text is the same, and its `use` lines lead to the same paths. A stamp can prove the first
+//   one without reading the file (`files.rs`).
+// - The declarations of the files that it uses are the same (`OldFile::key`), so its type check
+//   gives the same. The text of a function without its body and its examples is a declaration. One
+//   with type parameters counts with its body, because each call checks that again.
+// - No declaration in it names a changed one, also through others (`Plan::stale`). So each
+//   behaviour hash, each argument from an example and each result is the same.
+// - If it has reports, the names in them are the same (`names_in_files`).
+// - It is not one of those that run each time: with a report from an example, or with a result that
+//   has no form in the index.
+//
+// Constraints:
+// - What comes from the index is compared with a hash of the present text, or it is only a guess
+//   that saves time, such as the bodies that a run enters. Which declarations are stale is such a
+//   guess too: after the type check the real hashes are compared, and then more files become
+//   complete. A function whose run came to a stub runs again from its start.
+// - A complete file is the only one that can have a compile error, because the program of the index
+//   had none. What a body does can be a mistake in its callers (`facts` in `rules.rs`), so a file is
+//   complete if it names a function that could do something else. A message can also name a
+//   declaration of a file behind a used one, so after a mistake the small program is made again
+//   with those. The index stays as it is then.
+// - `None` from `Plan::run` means the slow way, where every file is complete. It is always right,
+//   so it is the answer to each doubt and to each rare case.
+// - The index is not trusted: each number in it is checked before something is found with it.
+
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{Ast, Clause, Item};
+use crate::cache::hash;
+use crate::files::{short, Files, Known, Loading, Stamp, Want};
+use crate::infer::MAX_COPIES;
+use crate::lexer::{one_line, Source};
+use crate::remember::{find_or_run, functions_in, hashes, keys_of, names_in_file, split_index, write_entries, write_number, write_text, Entry, Hashes, Index, Outcome, Reader, Store, KEPT};
+use crate::report::Report;
+use crate::typed::{Program, TExprKind};
+use crate::types::check_and_count;
+use crate::verify::{merge_with, run_examples, runner, types_in, verify, CheckOptions, Checked, Examples, Found};
+
+/// What `cli.rs` prints, and what only tests see.
+pub(crate) struct Answer {
+    pub(crate) src: Source,
+    pub(crate) checked: Result<Checked, Vec<Report>>,
+    pub(crate) ran: Vec<String>,
+    /// The complete files. `None` after the slow way.
+    pub(crate) files: Option<Vec<String>>,
+}
+
+/// How often the small program can grow before the slow way is shorter.
+const MOST_ROUNDS: usize = 20;
+
+/// So many files are read in each check before an index is written only for their stamps.
+const MOST_WITHOUT_STAMP: usize = 50;
+
+/// Checks the program that starts with the file `start`.
+pub(crate) fn check(opts: &CheckOptions, start: Loading, store: &Store) -> Answer {
+    let bytes = store.read();
+    let (section, others) = split_index(&bytes);
+    let old = Old::read(section);
+    let known = |stamp: &Stamp| old.as_ref()?.known(stamp);
+    let mut files = Files::follow(start, Some(&known));
+    if old.as_ref().is_some_and(|old| old.seed == opts.seed && old.start == opts.file) {
+        if let Some(answer) = Plan::new(opts, old.as_ref(), &others, &mut files, false).run(store) {
+            return answer;
+        }
+    }
+    if !(0..files.all.len()).all(|i| files.fetch(i)) {
+        // A file changed since the search, so its `use` lines can be others too.
+        files = files.again();
+    }
+    Plan::new(opts, old.as_ref(), &others, &mut files, true).whole(store)
+}
+
+// ---------------------------------------------------------------- the index
+
+/// What the index knows about the files of a program.
+struct Old<'a> {
+    seed: u64,
+    /// The path of the start file as the user wrote it. All others begin with its folder.
+    start: &'a str,
+    /// At most so many copies of types and of functions are in the program. See `Plan::run`.
+    copies: u32,
+    /// In the order of the program.
+    files: Vec<OldFile<'a>>,
+    by_name: HashMap<&'a str, usize>,
+    by_stamp: HashMap<Stamp, usize>,
+}
+
+/// A file in the index.
+struct OldFile<'a> {
+    name: &'a str,
+    /// See `Known`.
+    head: &'a str,
+    stamp: Option<Stamp>,
+    /// Of the text.
+    hash: u128,
+    /// The file of each `use` line.
+    uses: Vec<usize>,
+    /// For each `use` line whether a declaration has its prefix.
+    shown: &'a [u8],
+    /// Of the declarations that another file can need.
+    declared: u128,
+    /// The same with the keys of the files that they name.
+    key: u128,
+    /// See `names_in_files`.
+    names: u128,
+    runs_always: bool,
+    has_reports: bool,
+    functions: u32,
+    examples: u32,
+    inputs: u64,
+    /// The type parameters of each function that has some.
+    types: Vec<Vec<&'a str>>,
+    items: &'a [u8],
+    /// From `items`, which most checks do not need.
+    parsed: OnceCell<Option<Vec<OldItem<'a>>>>,
+}
+
+/// A declaration in the index.
+struct OldItem<'a> {
+    name: &'a str,
+    /// See `own_hash`.
+    own: u64,
+    /// The behaviour hash.
+    hash: u128,
+    names: Vec<Named>,
+    /// Only for a function.
+    func: Option<OldFunc<'a>>,
+}
+
+struct OldFunc<'a> {
+    has_examples: bool,
+    key: u128,
+    /// `None` if it has no form here.
+    result: Option<&'a [u8]>,
+    /// What its runs entered, also those of its examples.
+    entered: Vec<Entered>,
+}
+
+/// A name in a declaration: the number of the `use` line, or `OWN`, and `short` of the name.
+type Named = (u32, u32);
+
+const OWN: u32 = u32::MAX;
+
+/// A function: `short` of the path of its file and of its name.
+type Entered = (u32, u32);
+
+impl<'a> Old<'a> {
+    /// `None` if anything in it cannot be right.
+    fn read(section: &'a [u8]) -> Option<Old<'a>> {
+        let mut r = Reader(section);
+        let (seed, start, copies) = (r.long()?, r.str()?, r.number()?);
+        let files = r.list(OldFile::read)?;
+        let is_right = |(i, f): (usize, &OldFile)| f.uses.iter().all(|u| *u < i) && f.uses.len() == f.shown.len();
+        if !r.0.is_empty() || !files.iter().enumerate().all(is_right) {
+            return None;
+        }
+        let by_name = files.iter().enumerate().map(|(i, f)| (f.name, i)).collect();
+        let by_stamp = files.iter().enumerate().filter_map(|(i, f)| Some((f.stamp?, i))).collect();
+        Some(Old { seed, start, copies, files, by_name, by_stamp })
+    }
+
+    fn known(&self, stamp: &Stamp) -> Option<Known> {
+        let file = &self.files[*self.by_stamp.get(stamp)?];
+        Some(Known { head: file.head.to_string(), hash: file.hash })
+    }
+}
+
+impl<'a> OldFile<'a> {
+    fn read(r: &mut Reader<'a>) -> Option<OldFile<'a>> {
+        let (name, head) = (r.str()?, r.str()?);
+        let stamp = match r.byte()? {
+            0 => None,
+            _ => Some(Stamp { id: (r.long()?, r.long()?), size: r.long()?, modified: r.long()? as i64, changed: r.long()? as i64 }),
+        };
+        let hash = r.hash()?;
+        let uses = r.list(|r| r.number().map(|u| u as usize))?;
+        let shown = r.sized()?;
+        let (declared, key, names) = (r.hash()?, r.hash()?, r.hash()?);
+        let (runs_always, has_reports) = (r.byte()? != 0, r.byte()? != 0);
+        let (functions, examples, inputs) = (r.number()?, r.number()?, r.long()?);
+        let types = r.list(|r| r.list(Reader::str))?;
+        let items = r.sized()?;
+        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, examples, inputs, types, items, parsed: OnceCell::new() })
+    }
+
+    fn items(&self) -> Option<&[OldItem<'a>]> {
+        self.parsed.get_or_init(|| {
+            let mut r = Reader(self.items);
+            let is_right = |(line, _): &Named| *line == OWN || (*line as usize) < self.uses.len();
+            let items = r.list(OldItem::read)?;
+            (r.0.is_empty() && items.iter().flat_map(|i| &i.names).all(is_right)).then_some(items)
+        }).as_deref()
+    }
+
+    fn results(&self) -> Vec<Entry<'a>> {
+        self.items().unwrap_or_default().iter().filter_map(|i| i.func.as_ref()).filter_map(|f| Some((f.key, f.result?))).collect()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        write_text(self.name, out);
+        write_text(self.head, out);
+        out.push(u8::from(self.stamp.is_some()));
+        if let Some(Stamp { id, size, modified, changed }) = self.stamp {
+            [id.0, id.1, size, modified as u64, changed as u64].iter().for_each(|n| out.extend(n.to_le_bytes()));
+        }
+        out.extend(self.hash.to_le_bytes());
+        write_number(self.uses.len() as u32, out);
+        self.uses.iter().for_each(|u| write_number(*u as u32, out));
+        write_bytes(self.shown, out);
+        [self.declared, self.key, self.names].iter().for_each(|h| out.extend(h.to_le_bytes()));
+        out.extend([u8::from(self.runs_always), u8::from(self.has_reports)]);
+        write_number(self.functions, out);
+        write_number(self.examples, out);
+        out.extend(self.inputs.to_le_bytes());
+        write_number(self.types.len() as u32, out);
+        for list in &self.types {
+            write_number(list.len() as u32, out);
+            list.iter().for_each(|name| write_text(name, out));
+        }
+        write_bytes(self.items, out);
+    }
+}
+
+impl<'a> OldItem<'a> {
+    fn read(r: &mut Reader<'a>) -> Option<OldItem<'a>> {
+        let (name, own, hash) = (r.str()?, r.long()?, r.hash()?);
+        let pairs = |r: &mut Reader| r.list(|r| Some((r.number()?, r.number()?)));
+        let names = pairs(r)?;
+        let func = match r.byte()? {
+            0 => None,
+            kind => Some(OldFunc { has_examples: kind & 2 != 0, key: r.hash()?, result: Some(r.sized()?).filter(|_| kind & 4 != 0), entered: pairs(r)? }),
+        };
+        Some(OldItem { name, own, hash, names, func })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        write_text(self.name, out);
+        out.extend(self.own.to_le_bytes());
+        out.extend(self.hash.to_le_bytes());
+        write_pairs(&self.names, out);
+        let Some(f) = &self.func else { return out.push(0) };
+        out.push(1 | u8::from(f.has_examples) << 1 | u8::from(f.result.is_some()) << 2);
+        out.extend(f.key.to_le_bytes());
+        write_bytes(f.result.unwrap_or_default(), out);
+        write_pairs(&f.entered, out);
+    }
+}
+
+fn write_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    write_number(bytes.len() as u32, out);
+    out.extend(bytes);
+}
+
+fn write_pairs(pairs: &[(u32, u32)], out: &mut Vec<u8>) {
+    write_number(pairs.len() as u32, out);
+    for (a, b) in pairs {
+        write_number(*a, out);
+        write_number(*b, out);
+    }
+}
+
+/// The results in the part of an index that is for files, for a check that does not skip any.
+pub(crate) fn results_of(section: &[u8]) -> Vec<Entry<'_>> {
+    Old::read(section).map_or(vec![], |old| old.files.iter().flat_map(OldFile::results).collect())
+}
+
+// ---------------------------------------------------------------- facts from the text
+
+/// What a file says to the files that use it.
+struct Facts {
+    /// See `OldFile`.
+    declared: u128,
+    shown: Vec<u8>,
+}
+
+/// The hash that says whether a declaration changed. A function counts with its comments, as in
+/// `remember.rs`.
+fn own_hash(text: &str, is_function: bool) -> u64 {
+    if is_function { hash(&[text.as_bytes()]) as u64 } else { hash(&[one_line(text).as_bytes()]) as u64 }
+}
+
+/// The text of a declaration that another file can depend on when it is checked. The examples are
+/// the last clauses (C014).
+fn declaration<'t>(ast: &'t Ast, item: &Item) -> &'t str {
+    let (start, mut end) = (item.span().start, item.span().end);
+    if let Item::Fn(f) = item {
+        if f.type_params.is_empty() {
+            end = f.clauses.iter().find(|c| matches!(c, Clause::Example { .. })).map_or(f.body.span.start, |c| c.span().start);
+        }
+    }
+    &ast.text[start as usize..end as usize]
+}
+
+/// The declarations of a file.
+fn items_of(ast: &Ast, file: usize) -> impl Iterator<Item = &Item> {
+    let end = ast.files.get(file + 1).map_or(u32::MAX, |f| f.start);
+    let from = ast.items.partition_point(|i| i.span().start < ast.files[file].start);
+    ast.items[from..].iter().take_while(move |i| i.span().start < end).filter(|i| i.name().is_some())
+}
+
+fn facts(ast: &Ast, file: usize) -> Facts {
+    // How often each word is in the declarations.
+    let mut words: HashMap<&str, u32> = HashMap::new();
+    for item in items_of(ast, file) {
+        declaration(ast, item).split(|c: char| !c.is_ascii_alphanumeric() && c != '_').for_each(|word| *words.entry(word).or_default() += 1);
+    }
+    // A function without `pub` is nothing for another file, as long as no other declaration has its
+    // name: a contract can show it (C023), and a body with type parameters can call it.
+    let is_private = |item: &Item| matches!(item, Item::Fn(f) if !f.is_pub && words[&f.name.name[..]] == 1);
+    let texts: Vec<String> = items_of(ast, file).filter(|i| !is_private(i)).map(|i| one_line(declaration(ast, i))).collect();
+    // Here the private ones count too, because their declarations are in the small program.
+    let shown = ast.files[file].uses.iter().map(|u| u8::from(words.contains_key(&u.prefix[..]))).collect();
+    Facts { declared: hash(&texts.iter().map(String::as_bytes).collect::<Vec<_>>()), shown }
+}
+
+/// The key of a file with these declarations. Each of `uses` is a `use` line: whether a declaration
+/// has its prefix, the prefix, and the key of its file.
+fn key_of_file<'u>(declared: u128, uses: impl Iterator<Item = (bool, &'u str, u128)>) -> u128 {
+    let uses: Vec<u8> = uses.filter(|(is_shown, ..)| *is_shown).flat_map(|(_, prefix, key)| hash(&[prefix.as_bytes(), &key.to_le_bytes()]).to_le_bytes()).collect();
+    hash(&[&declared.to_le_bytes(), &uses])
+}
+
+// ---------------------------------------------------------------- the small program
+
+/// The program of now, and what is known about it.
+struct Plan<'p, 'a, 'f> {
+    opts: &'p CheckOptions,
+    old: Option<&'p Old<'a>>,
+    /// The results in the index that belong to no file there.
+    others: &'p [Entry<'a>],
+    files: &'p mut Files<'f>,
+    is_whole: bool,
+    /// For each file with the same text and the same files behind its `use` lines: its place in the
+    /// index. In the slow way no file has one.
+    same: Vec<Option<usize>>,
+    complete: Vec<bool>,
+    /// The declarations that changed, or that name one of them: a file and `short` of the name.
+    stale: HashSet<(usize, u32)>,
+    /// `short` of the functions that are no stubs, for the files that are not complete.
+    bodies: Vec<HashSet<u32>>,
+    /// For each file the same as in `OldFile`. Empty before `find_changes`.
+    facts: Vec<Facts>,
+    keys: Vec<u128>,
+    names: Vec<u128>,
+    by_name: HashMap<String, usize>,
+    /// By `short` of the path.
+    by_path: HashMap<u32, usize>,
+}
+
+/// The results of earlier rounds by their keys, and what their runs entered.
+type Fresh = HashMap<u128, (Vec<u8>, Vec<Entered>)>;
+
+/// The end of a round.
+enum Step {
+    /// A body was missing, or one more file is complete now.
+    Again,
+    /// The check, and the functions that ran.
+    Done(Checked, Vec<String>),
+}
+
+impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
+    fn new(opts: &'p CheckOptions, old: Option<&'p Old<'a>>, others: &'p [Entry<'a>], files: &'p mut Files<'f>, is_whole: bool) -> Plan<'p, 'a, 'f> {
+        let same_as = |f: &Loading| {
+            let old = old.filter(|_| !is_whole)?;
+            let known = *old.by_name.get(&f.name[..])?;
+            let was = &old.files[known];
+            let is_same_line = |(now, then): (&Option<usize>, &usize)| now.is_some_and(|now| files.all[now].name == old.files[*then].name);
+            (was.hash == f.hash && was.uses.len() == f.found.len() && f.found.iter().zip(&was.uses).all(is_same_line)).then_some(known)
+        };
+        let same: Vec<Option<usize>> = files.all.iter().map(same_as).collect();
+        let by_name = files.all.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
+        let by_path = files.all.iter().enumerate().map(|(i, f)| (short(f.path()), i)).collect();
+        let bodies = vec![HashSet::new(); same.len()];
+        let complete = same.iter().map(Option::is_none).collect();
+        Plan { opts, old, others, files, is_whole, same, complete, stale: HashSet::new(), bodies, facts: vec![], keys: vec![], names: vec![], by_name, by_path }
+    }
+
+    /// What the index knows about a file that did not change.
+    fn known(&self, file: usize) -> Option<&'p OldFile<'a>> {
+        self.same[file].and_then(|i| Some(&self.old?.files[i]))
+    }
+
+    /// What it knows about the file with this name, whatever is in it now.
+    fn earlier(&self, file: usize) -> Option<&'p OldFile<'a>> {
+        let old = self.old?;
+        old.by_name.get(&self.files.all[file].name[..]).map(|i| &old.files[*i])
+    }
+
+    fn complete_files(&self) -> Vec<String> {
+        self.files.all.iter().zip(&self.complete).filter(|(_, c)| **c).map(|(f, _)| f.name.clone()).collect()
+    }
+
+    /// The slow way.
+    fn whole(mut self, store: &Store) -> Answer {
+        let (src, ast) = self.files.parse(&|_| &Want::All);
+        let mut copies = 0;
+        let program = ast.and_then(|ast| {
+            self.find_changes(&ast);
+            check_and_count(&ast, &mut copies)
+        });
+        let (checked, ran) = match program {
+            Err(reports) => (Err(reports), vec![]),
+            Ok(p) => match self.judge(&p, copies, &mut Fresh::new(), store) {
+                Some(Step::Done(checked, ran)) => (Ok(checked), ran),
+                // It cannot happen without stubs. But then the answer without a store is right.
+                _ => (Ok(verify(&p, self.opts).expect("no function and no token")), vec![]),
+            },
+        };
+        Answer { src, checked, ran, files: None }
+    }
+
+    /// `None` if only the slow way is surely right, or if it is shorter.
+    fn run(mut self, store: &Store) -> Option<Answer> {
+        let count = self.complete.len();
+        if self.complete.iter().filter(|c| **c).count() * 2 > count {
+            return None;
+        }
+        let with_mistakes = self.files.with_mistakes();
+        let first: Vec<Want> = (0..count).map(|i| if self.complete[i] || with_mistakes.contains(&i) { Want::All } else { Want::Names }).collect();
+        let answer = |plan: &Self, src, checked, ran| Some(Answer { src, checked, ran, files: Some(plan.complete_files()) });
+        match self.parse(&first)? {
+            // The other files have no mistake of this kind.
+            (src, Err(reports)) => return answer(&self, src, Err(reports), vec![]),
+            (_, Ok(ast)) => self.find_changes(&ast)?,
+        }
+        self.spread()?;
+        self.guess_bodies()?;
+        let (mut fresh, mut wrong) = (Fresh::new(), HashSet::new());
+        for _ in 0..MOST_ROUNDS {
+            let want = self.wants(&wrong)?;
+            let (src, ast) = self.parse(&want)?;
+            let ast = ast.ok()?;
+            let mut copies = 0;
+            let program = check_and_count(&ast, &mut copies);
+            // Each copy of the whole program was there before, or the small program has it too.
+            let copies = self.old?.copies.saturating_add(copies);
+            if copies as usize >= MAX_COPIES {
+                return None;
+            }
+            match program {
+                Err(reports) => {
+                    let file_of = |r: &Report| ast.files.partition_point(|f| f.start <= r.at.start).saturating_sub(1);
+                    // C013 is also the limit for all copies of the program.
+                    if reports.iter().any(|r| r.code == "C013" || !self.complete[file_of(r)]) {
+                        return None;
+                    }
+                    let now: HashSet<usize> = reports.iter().map(file_of).collect();
+                    if now == wrong {
+                        return answer(&self, src, Err(reports), vec![]);
+                    }
+                    if !wrong.is_empty() {
+                        return None;
+                    }
+                    wrong = now;
+                }
+                // The mistake came from what was missing here.
+                Ok(_) if !wrong.is_empty() => return None,
+                Ok(p) => {
+                    if let Step::Done(checked, ran) = self.judge(&p, copies, &mut fresh, store)? {
+                        return answer(&self, src, Ok(checked), ran);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The tree with so much of each file. `None` if a text is another one by now.
+    fn parse(&mut self, want: &[Want]) -> Option<(Source, Result<Ast, Vec<Report>>)> {
+        let is_there = want.iter().enumerate().all(|(i, want)| matches!(want, Want::Names) || self.files.fetch(i));
+        is_there.then(|| self.files.parse(&|i| &want[i]))
+    }
+
+    /// Compares the files with a new text with the index. `ast` has all of these.
+    fn find_changes(&mut self, ast: &Ast) -> Option<()> {
+        let (mut keys, mut names, mut all_facts, mut stale): (Vec<u128>, Vec<u128>, Vec<Facts>, _) = (vec![], vec![], vec![], HashSet::new());
+        for (i, file) in self.files.all.iter().enumerate() {
+            let known = self.known(i);
+            let facts = known.map_or_else(|| facts(ast, i), |k| Facts { declared: k.declared, shown: k.shown.to_vec() });
+            let found = || file.prefixes().zip(file.found.iter().flatten().copied());
+            let key = key_of_file(facts.declared, found().zip(&facts.shown).map(|((prefix, used), shown)| (*shown != 0, prefix, keys[used])));
+            let names_of_file = names_in_file(file.path(), found().map(|(prefix, used)| (prefix, names[used])));
+            keys.push(key);
+            names.push(names_of_file);
+            all_facts.push(facts);
+            let (Some(was), Some(old)) = (self.earlier(i).filter(|_| known.is_none() && !self.is_whole), self.old) else { continue };
+            // Behind other `use` lines each name can mean something else.
+            let now_used = file.found.iter().flatten().map(|f| &self.files.all[*f].name[..]);
+            let has_same_lines = file.head() == Some(was.head) && now_used.eq(was.uses.iter().map(|f| old.files[*f].name));
+            let mut now: HashMap<&str, u64> = items_of(ast, i).map(|item| {
+                let text = &ast.text[item.span().start as usize..item.span().end as usize];
+                (item.name().expect("a declaration"), own_hash(text, matches!(item, Item::Fn(_))))
+            }).collect();
+            for item in was.items()? {
+                if now.remove(item.name) != Some(item.own) || !has_same_lines {
+                    stale.insert((i, short(item.name)));
+                }
+            }
+            stale.extend(now.into_keys().map(|new| (i, short(new))));
+        }
+        (self.keys, self.names, self.facts, self.stale) = (keys, names, all_facts, stale);
+        Some(())
+    }
+
+    /// Finds everything that names a stale declaration, and the files that cannot stay out.
+    fn spread(&mut self) -> Option<()> {
+        let old = self.old?;
+        let mut has_stale = vec![false; self.complete.len()];
+        self.stale.iter().for_each(|(file, _)| has_stale[*file] = true);
+        for i in 0..self.complete.len() {
+            let Some(was) = self.earlier(i) else { continue };
+            if self.known(i).is_some() {
+                let has_new_key = self.files.all[i].found.iter().flatten().zip(&was.uses).any(|(now, then)| self.keys[*now] != old.files[*then].key);
+                self.complete[i] |= has_new_key || was.runs_always || was.has_reports && self.names[i] != was.names;
+            }
+            // `None` for a file that is gone: what names it is stale.
+            let used: Vec<Option<usize>> = was.uses.iter().map(|u| self.by_name.get(old.files[*u].name).copied()).collect();
+            if !has_stale[i] && used.iter().all(|u| u.is_some_and(|u| !has_stale[u])) {
+                continue;
+            }
+            let mut users: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut open = vec![];
+            for item in was.items()? {
+                let name = short(item.name);
+                let is_far_stale = item.names.iter().any(|(line, far)| *line != OWN && used[*line as usize].is_none_or(|u| self.stale.contains(&(u, *far))));
+                if is_far_stale {
+                    self.stale.insert((i, name));
+                }
+                if self.stale.contains(&(i, name)) {
+                    open.push(name);
+                }
+                item.names.iter().filter(|(line, _)| *line == OWN).for_each(|(_, own)| users.entry(*own).or_default().push(name));
+            }
+            if open.is_empty() {
+                // A new name is in no item of the index, and its file is complete already.
+                continue;
+            }
+            (has_stale[i], self.complete[i]) = (true, true);
+            while let Some(name) = open.pop() {
+                let more = users.remove(&name).unwrap_or_default();
+                open.extend(more.into_iter().filter(|user| self.stale.insert((i, *user))));
+            }
+        }
+        Some(())
+    }
+
+    /// Chooses the bodies that the runs of the complete files will need.
+    fn guess_bodies(&mut self) -> Option<()> {
+        let old = self.old?;
+        for i in (0..self.complete.len()).filter(|i| self.complete[*i]).collect::<Vec<_>>() {
+            let Some(was) = self.earlier(i) else { continue };
+            for item in was.items()? {
+                let Some(func) = &item.func else { continue };
+                let is_stale = self.stale.contains(&(i, short(item.name)));
+                if is_stale || func.has_examples || func.result.is_none() {
+                    self.add_bodies(&func.entered);
+                }
+                for (line, name) in item.names.iter().filter(|(line, _)| is_stale && *line != OWN) {
+                    if let Some(file) = self.by_name.get(old.files[was.uses[*line as usize]].name) {
+                        self.bodies[*file].insert(*name);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn add_bodies(&mut self, entered: &[Entered]) {
+        for (path, name) in entered {
+            if let Some(file) = self.by_path.get(path) {
+                self.bodies[*file].insert(*name);
+            }
+        }
+    }
+
+    /// Whether one of these functions is a stub. Then the next round has its body.
+    fn load(&mut self, p: &Program, funcs: impl IntoIterator<Item = u32>) -> Option<bool> {
+        let stubs: HashSet<u32> = funcs.into_iter().filter(|f| p.funcs[*f as usize].is_stub).collect();
+        let place = |func: &u32| (p.file_at(p.funcs[*func as usize].span.start) as usize, &p.funcs[*func as usize].name[..]);
+        // If it was asked for and is not here, another round does not help.
+        if stubs.iter().map(place).any(|(file, name)| self.bodies[file].contains(&short(name))) {
+            return None;
+        }
+        for (file, name) in stubs.iter().map(place) {
+            self.bodies[file].insert(short(name));
+            let func = self.known(file)?.items()?.iter().find(|i| i.name == name)?.func.as_ref()?;
+            self.add_bodies(&func.entered);
+        }
+        Some(!stubs.is_empty())
+    }
+
+    /// How much of each file the small program needs. `wrong` are the files with mistakes.
+    fn wants(&self, wrong: &HashSet<usize>) -> Option<Vec<Want>> {
+        let count = self.complete.len();
+        let mut is_needed: Vec<bool> = self.bodies.iter().map(|b| !b.is_empty()).collect();
+        let used = |file: usize| self.files.all[file].found.iter().flatten().copied();
+        // `names.rs` looks for a name that is missing in a used file also in the files that this
+        // one uses, and no message goes further.
+        for file in wrong.iter().flat_map(|file| used(*file)).flat_map(used) {
+            is_needed[file] = true;
+        }
+        for i in (0..count).filter(|i| !self.complete[*i]) {
+            let Some(was) = self.known(i).filter(|was| was.has_reports) else { continue };
+            is_needed[i] = true;
+            for result in was.items()?.iter().filter_map(|i| i.func.as_ref()?.result) {
+                // The places of a report are in these functions.
+                for name in functions_in(result)? {
+                    is_needed[*self.by_path.get(&short(name.rsplit_once('.')?.0))?] = true;
+                }
+            }
+        }
+        // Each user stands behind the files that it uses.
+        for i in (0..count).rev() {
+            let needs_all = self.complete[i] || !self.bodies[i].is_empty();
+            if self.complete[i] || is_needed[i] {
+                for (used, shown) in used(i).zip(&self.facts[i].shown) {
+                    is_needed[used] |= needs_all || *shown != 0;
+                }
+            }
+        }
+        let want = |i: usize| match (self.complete[i], is_needed[i]) {
+            (true, _) => Want::All,
+            (false, true) => Want::Declarations(self.bodies[i].clone()),
+            (false, false) => Want::Names,
+        };
+        Some((0..count).map(want).collect())
+    }
+
+    /// The behaviour hashes, with those of the index for the files that are not complete.
+    fn hashes<'x>(&self, p: &'x Program) -> Option<Hashes<'x>> {
+        let mut known = vec![None; p.items.len()];
+        let mut of_file: Option<(usize, HashMap<&str, u128>)> = None;
+        for ((name, at), known) in p.items.iter().zip(&mut known) {
+            let file = p.file_at(at.start) as usize;
+            if self.complete[file] {
+                continue;
+            }
+            if of_file.as_ref().is_none_or(|(f, _)| *f != file) {
+                of_file = Some((file, self.known(file)?.items()?.iter().map(|i| (i.name, i.hash)).collect()));
+            }
+            *known = Some(*of_file.as_ref()?.1.get(&name[..])?);
+        }
+        Some(hashes(p, self.opts.jobs, &|i| known[i]))
+    }
+
+    /// The declarations of complete files with another behaviour than in the index that are not
+    /// stale yet.
+    fn more_stale(&self, p: &Program, hashes: &Hashes) -> Option<Vec<(usize, u32)>> {
+        let mut now: HashMap<(usize, &str), u128> = p.items.iter().zip(&hashes.all).map(|((name, at), hash)| ((p.file_at(at.start) as usize, &name[..]), *hash)).collect();
+        let mut more = vec![];
+        for i in (0..self.complete.len()).filter(|i| self.complete[*i]) {
+            let Some(was) = self.earlier(i) else { continue };
+            for item in was.items()? {
+                let name = (i, short(item.name));
+                if now.remove(&(i, item.name)) != Some(item.hash) && !self.stale.contains(&name) {
+                    more.push(name);
+                }
+            }
+        }
+        Some(more)
+    }
+
+    /// Runs the functions of the complete files, and takes the rest from the index.
+    fn judge(&mut self, p: &Program, copies: u32, fresh: &mut Fresh, store: &Store) -> Option<Step> {
+        let hashes = self.hashes(p)?;
+        if !self.is_whole {
+            let more = self.more_stale(p, &hashes)?;
+            if !more.is_empty() {
+                self.stale.extend(more);
+                let before = self.complete.clone();
+                self.spread()?;
+                if self.complete != before {
+                    self.guess_bodies()?;
+                    return Some(Step::Again);
+                }
+            }
+        }
+        let file_of = |func: u32| p.file_at(p.funcs[func as usize].span.start) as usize;
+        let funcs: Vec<u32> = (0..p.declared).filter(|f| self.complete[file_of(*f)]).collect();
+        let examples = run_examples(p, self.opts, &funcs);
+        if self.load(p, examples.entered.iter().flatten().copied())? {
+            return Some(Step::Again);
+        }
+        let keys: Vec<[u128; 2]> = funcs.iter().map(|f| {
+            let behaviour = hashes.all[hashes.functions[*f as usize] as usize];
+            keys_of(behaviour, self.opts.seed, &examples.calls[*f as usize], Some(self.names[file_of(*f)]))
+        }).collect();
+        let displaced = self.displaced();
+        let of_rounds = fresh.iter().map(|(key, (bytes, _))| (*key, &bytes[..]));
+        let index = Index::new(self.others.iter().chain(&displaced).copied().chain(of_rounds).collect());
+        // The inputs of a function have the literals of those that it calls.
+        let called = |func: u32| p.funcs[func as usize].exprs.clone().filter_map(|e| if let TExprKind::Call { func, .. } = p.exprs[e as usize].kind { Some(func) } else { None });
+        let will_run = funcs.iter().zip(&keys).filter(|(_, keys)| !index.has(**keys)).map(|(f, _)| *f);
+        if self.load(p, will_run.flat_map(called))? {
+            return Some(Step::Again);
+        }
+        let outcomes = find_or_run(p, &funcs, &keys, &index, self.opts.jobs, runner(p, self.opts, &examples.calls));
+        let stubs_of = |func: u32, o: &Outcome| -> Vec<u32> {
+            let needed = o.entered.iter().flatten().copied().chain(o.entered.iter().flat_map(|_| called(func)));
+            needed.filter(|f| p.funcs[*f as usize].is_stub).collect()
+        };
+        let missing: Vec<u32> = funcs.iter().zip(&outcomes).flat_map(|(f, o)| stubs_of(*f, o)).collect();
+        if !missing.is_empty() {
+            // Those that came to no stub are right, and the next round finds them.
+            let right = funcs.iter().zip(outcomes).filter(|(f, o)| stubs_of(**f, o).is_empty());
+            let right: Vec<_> = right.filter_map(|(_, o)| Some((o.key, (o.bytes?.into_owned(), entered_names(p, &o.entered?))))).collect();
+            fresh.extend(right);
+            return self.load(p, missing).map(|_| Step::Again);
+        }
+        let ran = |o: &Outcome| o.entered.is_some() || fresh.contains_key(&o.key);
+        let names_of_ran = funcs.iter().zip(&outcomes).filter(|(_, o)| ran(o)).map(|(f, _)| p.full_name(&p.funcs[*f as usize]).into_owned()).collect();
+        let (checked, index) = {
+            let blobs = self.blobs(p, &hashes, &funcs, &examples, &outcomes, fresh);
+            let records = self.records(p, &funcs, &examples, &outcomes, &blobs);
+            let has_new_result = outcomes.iter().any(|o| ran(o) && o.bytes.is_some());
+            let index = (has_new_result || self.has_news()).then(|| self.index(&records, copies, &outcomes, &displaced));
+            (checked_of(&records), index)
+        };
+        let mut found = self.found_elsewhere(p)?;
+        found.extend(examples.found);
+        found.extend(outcomes.into_iter().flat_map(|o| o.result.0));
+        let mut missing = vec![];
+        let reports = merge_with(p, &self.opts.file, found, &mut missing);
+        if self.load(p, missing)? {
+            return Some(Step::Again);
+        }
+        index.iter().for_each(|index| store.write(index));
+        Some(Step::Done(Checked { reports, ..checked }, names_of_ran))
+    }
+
+    /// The results in the index whose files are not there any more as they were.
+    fn displaced(&self) -> Vec<Entry<'a>> {
+        let kept: HashSet<usize> = self.same.iter().zip(&self.complete).filter(|(_, c)| !**c).filter_map(|(same, _)| *same).collect();
+        let files = self.old.map_or(&[][..], |old| &old.files);
+        files.iter().enumerate().filter(|(i, _)| !kept.contains(i)).flat_map(|(_, f)| f.results()).collect()
+    }
+
+    /// What the functions of the other files found.
+    fn found_elsewhere(&self, p: &Program) -> Option<Vec<Found>> {
+        let with_reports: Vec<_> = (0..self.complete.len()).filter(|i| !self.complete[*i]).filter_map(|i| self.known(i)).filter(|was| was.has_reports).collect();
+        if with_reports.is_empty() {
+            return Some(vec![]);
+        }
+        let starts = p.function_starts();
+        let numbers: HashMap<_, u32> = (0..p.declared).map(|f| (p.full_name(&p.funcs[f as usize]), f)).collect();
+        let mut found = vec![];
+        for was in with_reports {
+            for item in was.items()? {
+                let Some(result) = item.func.as_ref().and_then(|f| f.result) else { continue };
+                let name = format!("{}.{}", was.name.strip_suffix(".vet").unwrap_or(was.name), item.name);
+                found.extend(Reader(result).result(*numbers.get(&name[..])?, &starts, p.text.len() as u32)?.0);
+            }
+        }
+        Some(found)
+    }
+
+    // ------------------------------------------------------------ the new index
+
+    /// Whether the index would be another one, also if no function ran.
+    fn has_news(&self) -> bool {
+        let has_new_stamp = |i: &usize| self.files.all[*i].stamp.is_some() && self.known(*i).is_some_and(|was| was.stamp != self.files.all[*i].stamp);
+        self.same.iter().any(Option::is_none) || (0..self.same.len()).filter(has_new_stamp).count() > MOST_WITHOUT_STAMP
+    }
+
+    /// `OldFile::items` of each complete file, and nothing for the others.
+    fn blobs(&self, p: &Program, hashes: &Hashes, funcs: &[u32], examples: &Examples, outcomes: &[Outcome], fresh: &Fresh) -> Vec<Vec<u8>> {
+        let mut blobs = vec![vec![]; self.complete.len()];
+        let mut counts = vec![0u32; self.complete.len()];
+        // The place in `funcs` of each item that is a function.
+        let places: HashMap<u32, usize> = funcs.iter().enumerate().map(|(i, f)| (hashes.functions[*f as usize], i)).collect();
+        let mut before: HashMap<&str, &OldFunc> = HashMap::new();
+        for (i, (name, at)) in p.items.iter().enumerate() {
+            let file = p.file_at(at.start) as usize;
+            if !self.complete[file] {
+                continue;
+            }
+            if counts[file] == 0 {
+                blobs[file].extend([0; 4]);
+                let items = self.earlier(file).and_then(OldFile::items).unwrap_or_default();
+                before = items.iter().filter_map(|i| Some((i.name, i.func.as_ref()?))).collect();
+            }
+            counts[file] += 1;
+            let uses = &p.files[file].uses;
+            let line = |prefix: Option<&str>| prefix.and_then(|prefix| uses.iter().position(|u| u.prefix == prefix)).map_or(OWN, |line| line as u32);
+            let func = places.get(&(i as u32)).map(|n| {
+                let o = &outcomes[*n];
+                let mut entered = entered_names(p, &examples.entered[*n]);
+                entered.extend(match (&o.entered, fresh.get(&o.key)) {
+                    (Some(now), _) => entered_names(p, now),
+                    (None, Some((_, now))) => now.clone(),
+                    // Only the last run knows it.
+                    (None, None) => before.get(&name[..]).map_or(vec![], |f| f.entered.clone()),
+                });
+                entered.sort_unstable();
+                entered.dedup();
+                OldFunc { has_examples: !p.funcs[funcs[*n] as usize].examples.is_empty(), key: o.key, result: o.bytes.as_deref(), entered }
+            });
+            OldItem {
+                name,
+                own: own_hash(&p.text[at.start as usize..at.end as usize], func.is_some()),
+                hash: hashes.all[i],
+                names: hashes.named_by(i).map(|(prefix, item)| (line(prefix), short(&p.items[item as usize].0))).collect(),
+                func,
+            }.write(&mut blobs[file]);
+        }
+        for (blob, count) in blobs.iter_mut().zip(counts).filter(|(_, count)| *count > 0) {
+            blob[..4].copy_from_slice(&count.to_le_bytes());
+        }
+        blobs
+    }
+
+    /// The files of the next index.
+    fn records<'x>(&'x self, p: &'x Program, funcs: &[u32], examples: &Examples, outcomes: &[Outcome], blobs: &'x [Vec<u8>]) -> Vec<OldFile<'x>> {
+        let file_of = |func: u32| p.file_at(p.funcs[func as usize].span.start) as usize;
+        let mut records: Vec<OldFile<'x>> = (0..self.complete.len()).map(|i| {
+            let (file, facts, known) = (&self.files.all[i], &self.facts[i], self.known(i));
+            let record = OldFile {
+                name: &file.name,
+                head: known.map_or_else(|| file.head().unwrap_or_default(), |k| k.head),
+                stamp: file.stamp,
+                hash: file.hash,
+                uses: file.found.iter().flatten().copied().collect(),
+                shown: &facts.shown,
+                declared: facts.declared,
+                key: self.keys[i],
+                names: self.names[i],
+                runs_always: false,
+                has_reports: false,
+                functions: 0,
+                examples: 0,
+                inputs: 0,
+                types: vec![],
+                // A file without declarations has no blob.
+                items: if blobs[i].is_empty() { &[0; 4] } else { &blobs[i] },
+                parsed: OnceCell::new(),
+            };
+            match known.filter(|_| !self.complete[i]) {
+                Some(k) => OldFile { has_reports: k.has_reports, functions: k.functions, examples: k.examples, inputs: k.inputs, types: k.types.clone(), items: k.items, ..record },
+                None => record,
+            }
+        }).collect();
+        for (func, o) in funcs.iter().zip(outcomes) {
+            let (f, record) = (&p.funcs[*func as usize], &mut records[file_of(*func)]);
+            record.functions += 1;
+            record.examples += f.examples.len() as u32;
+            record.inputs += o.result.1;
+            record.runs_always |= o.bytes.is_none();
+            record.has_reports |= !o.result.0.is_empty();
+            if !f.type_params.is_empty() {
+                record.types.push(f.type_params.iter().map(String::as_str).collect());
+            }
+        }
+        examples.found.iter().for_each(|f| records[file_of(f.func)].runs_always = true);
+        records
+    }
+
+    fn index(&self, records: &[OldFile], copies: u32, outcomes: &[Outcome], displaced: &[Entry]) -> Vec<u8> {
+        let mut out = vec![0; 4];
+        out.extend(self.opts.seed.to_le_bytes());
+        write_text(&self.opts.file, &mut out);
+        write_number(copies, &mut out);
+        write_number(records.len() as u32, &mut out);
+        records.iter().for_each(|r| r.write(&mut out));
+        let size = out.len() as u32 - 4;
+        out[..4].copy_from_slice(&size.to_le_bytes());
+        // The results in the files count too.
+        let most = (KEPT - 1) * records.iter().map(|r| r.functions as usize).sum::<usize>();
+        let now = outcomes.iter().filter(|o| o.bytes.is_some()).map(|o| o.key).collect();
+        write_entries(displaced.iter().chain(self.others).copied(), now, most, &mut out);
+        out
+    }
+}
+
+/// The counts for the last line, without the reports.
+fn checked_of(records: &[OldFile]) -> Checked {
+    let sum = |count: fn(&OldFile) -> u64| records.iter().map(count).sum::<u64>();
+    let lists: Vec<Vec<String>> = records.iter().flat_map(|r| &r.types).map(|list| list.iter().map(|t| t.to_string()).collect()).collect();
+    Checked {
+        reports: vec![],
+        functions: sum(|r| r.functions.into()) as usize,
+        files: records.len(),
+        examples: sum(|r| r.examples.into()) as usize,
+        inputs: sum(|r| r.inputs),
+        types: types_in(lists.iter().map(Vec::as_slice).collect()),
+        gone: None,
+    }
+}
+
+/// The functions as the index has them, each once. A copy for other types counts as the declared one.
+fn entered_names(p: &Program, funcs: &[u32]) -> Vec<Entered> {
+    let names = funcs.iter().filter_map(|f| p.function_at(p.funcs[*f as usize].span)).map(|f| {
+        let func = &p.funcs[f as usize];
+        (short(p.path_at(func.span.start)), short(&func.name))
+    });
+    names.collect::<HashSet<_>>().into_iter().collect()
+}

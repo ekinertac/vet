@@ -509,6 +509,7 @@ impl<'a> Checker<'a> {
             body: vec![],
             exprs: 0..0,
             stmts: 0..0,
+            is_stub: false,
         }
     }
 
