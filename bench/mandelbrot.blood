@@ -1,0 +1,37 @@
+// Speed test: the Mandelbrot set. Measures f64 arithmetic in a loop that the compiler cannot
+// count in advance. The Vet version is mandelbrot.vet, the Rust version is mandelbrot.rs, and
+// run.py compares all three.
+namespace bench.mandelbrot
+
+/// How many steps the point (cx, cy) stays near zero, at most `limit`.
+fn steps(cx: f64, cy: f64, limit: i64) -> i64 {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let n: i64 = 0
+    while n < limit && x * x + y * y <= 4.0 {
+        let next = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = next
+        n = n + 1
+    }
+    n
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let size: i64 = 1400
+        let limit: i64 = 200
+        let inside: i64 = 0
+        let total: i64 = 0
+        for row in 0..size {
+            let cy = 2.0 * row.to_f64() / size.to_f64() - 1.0
+            for column in 0..size {
+                let cx = 2.0 * column.to_f64() / size.to_f64() - 1.5
+                let n = steps(cx, cy, limit)
+                total = total + n
+                if n == limit { inside = inside + 1 }
+            }
+        }
+        std.sys.Stdio.write_out("$inside\n$total\n")?
+    }
+}

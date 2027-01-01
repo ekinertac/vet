@@ -1,0 +1,52 @@
+// Speed test: quicksort in place. Measures index checks, `swap` and parts of a list that a
+// function changes. The Vet version is sort.vet, the Rust version is sort.rs, and run.py
+// compares all three.
+//
+// Each round sorts other numbers, so no round can use the result of an earlier one. The library
+// has a faster `sort`, as Rust has, but this test is about the code of a program.
+namespace bench.sort
+
+const COUNT: u64 = 2000000
+
+/// The next number of a simple random formula, from 0 to 2147483647.
+fn next_random(mut seed: i64) -> i64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed
+}
+
+fn sort<T: std.Ord>(mut items: [T]) {
+    if items.len() < 2 { return }
+    let last = items.len() - 1
+    items.swap(last / 2, last)
+    let p: u64 = 0
+    for i in 0..last {
+        if items[i] < items[last] {
+            items.swap(i, p)
+            p = p + 1
+        }
+    }
+    items.swap(p, last)
+    sort(mut items[0..p])
+    sort(mut items[p + 1..])
+}
+
+/// A number that depends on the place of each element.
+fn checksum(items: [i64]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..items.len() {
+        sum = (sum + items[i] % 1000 * (i.to_i64() % 1000)) % 1000000007
+    }
+    sum
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let seed: i64 = 1
+        for _ in 0..3u64 {
+            let items = Vec.new<i64>()
+            for _ in 0..COUNT { items.push(next_random(mut seed)) }
+            sort(mut items)
+            std.sys.Stdio.write_out("${items[0]}\n${items[COUNT / 2]}\n${items[COUNT - 1]}\n${checksum(items)}\n")?
+        }
+    }
+}

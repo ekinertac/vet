@@ -1,0 +1,140 @@
+// Speed test: splits 8 MB of source text into tokens. Measures index checks, small functions that
+// can fail, comparisons of texts and `push` of structs. The Vet version is lexer.vet, the Rust
+// version is lexer.rs, and run.py compares all three.
+//
+// A token holds positions and no text. Each round starts at another place of the source, so no
+// round can use the result of an earlier one.
+namespace bench.lexer
+
+const SIZE: u64 = 8000000
+
+@derive(Copy)
+enum Kind { Name, Keyword, Number, Quote, Symbol }
+
+@derive(Copy)
+struct Token { kind: Kind, start: u64, end: u64 }
+
+struct Lexed { tokens: Vec<Token>, comments: Vec<Token>, problem: str }
+
+@derive(Copy)
+enum LexError { NotClosed { start: u64 }, BadCharacter { start: u64 } }
+
+fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+fn is_word(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || is_digit(byte) || byte == '_'
+}
+
+fn byte_or_zero(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+fn word_end(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && is_word(bytes[i]) { i = i + 1 }
+    i
+}
+
+fn quote_end(bytes: [u8], start: u64) -> u64 fails { LexError } {
+    let i = start + 1
+    while i < bytes.len() && bytes[i] != '\n' {
+        match bytes[i] {
+            '"' => return i + 1,
+            '\\' => i = i + 2,
+            _ => i = i + 1,
+        }
+    }
+    fail .NotClosed { start }
+}
+
+fn symbol_size(first: u8, second: u8) -> u64 {
+    let is_double = match first {
+        '-' => second == '>',
+        '=' => second == '>' || second == '=',
+        '.' => second == '.',
+        _ => false,
+    }
+    if is_double { 2 } else if first >= '!' && first <= '~' { 1 } else { 0 }
+}
+
+fn next_token(source: str, bytes: [u8], start: u64) -> Token fails { LexError } {
+    let byte = bytes[start]
+    if is_digit(byte) { return Token { kind: .Number, start, end: word_end(bytes, start) } }
+    if is_word(byte) {
+        let end = word_end(bytes, start)
+        let word = source[start..end]
+        let kind: Kind = if word == "fn" || word == "let" { .Keyword } else { .Name }
+        return Token { kind, start, end }
+    }
+    if byte == '"' { return Token { kind: .Quote, start, end: quote_end(bytes, start)? } }
+    let size = symbol_size(byte, byte_or_zero(bytes, start + 1))
+    if size == 0 { fail .BadCharacter { start } }
+    Token { kind: .Symbol, start, end: start + size }
+}
+
+fn lex_into(mut out: Lexed, source: str) fails { LexError } {
+    // One view of the bytes, because `source.byte(i)` looks again where the text is stored.
+    let bytes: [u8] = source
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if byte == ' ' || byte == '\n' {
+            i = i + 1
+        } else if byte == '/' && byte_or_zero(bytes, i + 1) == '/' {
+            let start = i
+            while i < bytes.len() && bytes[i] != '\n' { i = i + 1 }
+            out.comments.push(Token { kind: .Quote, start, end: i })
+        } else {
+            let token = next_token(source, bytes, i)?
+            out.tokens.push(token)
+            i = token.end
+        }
+    }
+}
+
+fn lex(source: str) -> Lexed {
+    let out = Lexed { tokens: [], comments: [], problem: "" }
+    try { lex_into(mut out, source)? } catch {
+        LexError.NotClosed { start } => out.problem = "text is not closed at byte $start",
+        LexError.BadCharacter { start } => out.problem = "unexpected character at byte $start",
+    }
+    out
+}
+
+fn kind_number(kind: Kind) -> u64 {
+    match kind {
+        .Name => 1,
+        .Keyword => 2,
+        .Number => 3,
+        .Quote => 4,
+        .Symbol => 5,
+    }
+}
+
+/// The sum of all kinds and lengths.
+fn total(tokens: [Token]) -> u64 {
+    let sum: u64 = 0
+    for token in tokens {
+        sum = sum + kind_number(token.kind) + token.end - token.start
+    }
+    sum
+}
+
+const PIECE: str = "// Adds the price of each order, without the ones that were sent back.\nfn total_price(read orders: List<Order>, limit: Int) -> Int {\n  let first = orders[0].price; // the lowest one\n  var sum = 0;\n  for order in orders {\n    if order.price >= first && order.name != \"sent \\\"back\\\"\" {\n      sum = sum + order.price * 100 / limit;\n    }\n  }\n  write(\"The total is \");\n  print(sum);\n  return match sum {\n    0 => 12345,\n    _ => sum,\n  };\n}\n\n"
+
+fn make_source() -> str {
+    let source = ""
+    while source.len() < SIZE { source.push(PIECE) }
+    source
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let source = make_source()
+        for round in 0..23u64 {
+            let lexed = lex(source[round * 3..])
+            let sum = total(lexed.tokens) + total(lexed.comments)
+            std.sys.Stdio.write_out("${lexed.tokens.len()}\n${lexed.comments.len()}\n${lexed.problem}\n$sum\n")?
+        }
+    }
+}

@@ -1,0 +1,109 @@
+// Speed test: counts the words of a text of 4 MB in a sorted list, and shows the most frequent
+// ones. Measures `push`, index checks, parts of a text, comparisons of texts and `insert` into a
+// list of structs that own a text. The Vet version is words.vet, the Rust version is words.rs,
+// and run.py compares all three.
+//
+// Each round makes another text, so no round can use the result of an earlier one.
+// A `str` of at most 23 bytes is stored without its own memory block, so no word here needs one.
+namespace bench.words
+
+const WORDS: u64 = 5000
+const SIZE: u64 = 4000000
+
+struct Count { word: str, times: i64 }
+
+/// The next number of a simple random formula, from 0 to 32767. The low bits of the seed
+/// repeat too soon, so they are not used.
+fn next_random(mut seed: i64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 65536).to_u64()
+}
+
+fn make_words(mut seed: i64) -> Vec<str> {
+    let words: Vec<str> = []
+    for _ in 0..WORDS {
+        let word = ""
+        for _ in 0..2 + next_random(mut seed) % 9 {
+            word.push_byte('a' + (next_random(mut seed) % 26).to_u8())
+        }
+        words.push(word)
+    }
+    words
+}
+
+/// The product of two random numbers makes the first words more frequent than the last ones,
+/// as in a real text.
+fn make_text(words: [str], mut seed: i64) -> str {
+    let text = ""
+    while text.len() < SIZE {
+        let a = next_random(mut seed) % WORDS
+        let b = next_random(mut seed) % WORDS
+        text.push(words[a * b / WORDS])
+        text.push(" ")
+    }
+    text
+}
+
+/// The place of `word`, or the place where it must go. No word is in the list twice.
+fn place_of(counts: [Count], word: str) -> u64 {
+    let low: u64 = 0
+    let high = counts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match counts[middle].word.cmp(word) {
+            .Equal => return middle,
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+        }
+    }
+    low
+}
+
+fn add(mut counts: Vec<Count>, word: view str) fails { std.NotFound } {
+    let i = place_of(counts, word)
+    if i < counts.len() && counts[i].word == word {
+        counts[i].times = counts[i].times + 1
+    } else {
+        counts.insert(i, Count { word: word.to_owned(), times: 1 })?
+    }
+}
+
+/// Each word of `text` ends with a space.
+fn count_words(text: str) -> Vec<Count> fails { std.NotFound } {
+    let counts: Vec<Count> = []
+    // One view of the bytes, because `text.byte(i)` looks again where the text is stored.
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == ' ' {
+            add(mut counts, text[start..i])?
+            start = i + 1
+        }
+    }
+    counts
+}
+
+/// The place of the most frequent word, and of the first one if several are equal.
+fn most_frequent(counts: [Count]) -> u64 {
+    let best: u64 = 0
+    for i in 0..counts.len() {
+        if counts[i].times > counts[best].times { best = i }
+    }
+    best
+}
+
+pub fn main() fails { std.sys.IoError, std.NotFound } {
+    provide { std.sys.Host } {
+        let seed: i64 = 1
+        for _ in 0..5u64 {
+            let words = make_words(mut seed)
+            let text = make_text(words, mut seed)
+            let counts = count_words(text)?
+            std.sys.Stdio.write_out("${counts.len()}\n")?
+            for _ in 0..20u64 {
+                let found = counts.remove(most_frequent(counts))?
+                std.sys.Stdio.write_out("${found.word} ${found.times}\n")?
+            }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+// Speed test: prime sieve. Measures index checks and writes to a large array. The Vet version
+// is sieve.vet, the Rust version is sieve.rs, and run.py compares all three.
+//
+// The sieve runs many times. Each run has another limit, so no run can use the result of an
+// earlier one.
+namespace bench.sieve
+
+fn count_primes(limit: u64) -> u64 {
+    let prime = [true; 1000000]
+    prime[0] = false
+    prime[1] = false
+    let n: u64 = 2
+    while n * n < limit {
+        if prime[n] {
+            let k = n * n
+            while k < limit {
+                prime[k] = false
+                k = k + n
+            }
+        }
+        n = n + 1
+    }
+    let count: u64 = 0
+    for is_prime in prime[0..limit] {
+        if is_prime { count = count + 1 }
+    }
+    count
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let total: u64 = 0
+        for round in 0..200u64 {
+            total = total + count_primes(1000000 - round * 1000)
+        }
+        std.sys.Stdio.write_out("${count_primes(1000000)}\n$total\n")?
+    }
+}

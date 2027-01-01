@@ -1,0 +1,14 @@
+// Speed test: naive Fibonacci. Measures calls, returns and checked arithmetic on i64.
+// The Vet version is fib.vet, the Rust version is fib.rs, and run.py compares all three.
+namespace bench.fib
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("${fib(41)}\n")?
+    }
+}
