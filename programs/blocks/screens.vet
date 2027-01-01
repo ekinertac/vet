@@ -28,6 +28,26 @@ fn command(edit out: Text, read letters: Text) {
   append(edit out, letters);
 }
 
+// An empty second screen without a cursor, so the text before the game comes back at its end.
+// The command with 2004 puts marks around a text that the player pastes, see keys.vet.
+pub fn open() -> Text {
+  var out = "";
+  for letters in list ["?1049h", "?25l", "?2004h", "2J", "H"] {
+    command(edit out, letters);
+  }
+  append(edit out, "Press a key to start. Q ends.");
+  return out;
+}
+
+// The runtime also does this after Ctrl-C or a bug. The last line of the game needs it earlier.
+pub fn close() -> Text {
+  var out = "";
+  for letters in list ["?2004l", "?25h", "?1049l"] {
+    command(edit out, letters);
+  }
+  return out;
+}
+
 fn color(kind: pieces.Kind) -> Int
   ensures result >= 16 && result <= 255
 {

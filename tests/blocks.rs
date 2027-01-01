@@ -1,25 +1,24 @@
-// Tests for the game with falling blocks in `programs/blocks`: the check, games with fixed keys,
-// times and seeds, states from elsewhere, and `play.sh` in a pseudo terminal.
+// Tests for the game with falling blocks in `programs/blocks`: the check, the rules with fixed
+// keys, times, seeds and states, and the whole game with keys from a pipe and from a terminal.
 //
-// Uses `tests/common` for the `vet` binary and for both engines. The header of
-// `programs/blocks/main.vet` has the arguments and the output of the program.
+// Uses `tests/common` for the `vet` binary, for both engines and for the pseudo terminal. The
+// header of `tests/data/steps.vet` has the arguments and the output of the program for the rules.
 //
 // - `Players` runs each step in the interpreter and in both native builds, which must agree.
-// - Each step gets the state line that the step before printed, as in `play.sh`.
+// - Each step gets the state that the step before printed.
 // - The expected fields and points were worked out by hand from the rules, not copied from the
 //   output of the program.
-// - `play.sh` needs `expect` and `zsh`. Without them its test is skipped with a reason.
 
 mod common;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::*;
+use vet::keys::timed;
 use vet::value::{Chars, Items, Value, NOWHERE};
 
-const FILES: [&str; 8] = ["pieces.vet", "fields.vet", "bags.vet", "keys.vet", "games.vet", "states.vet", "screens.vet", "main.vet"];
+const FILES: [&str; 7] = ["pieces.vet", "fields.vet", "bags.vet", "keys.vet", "games.vet", "screens.vet", "main.vet"];
 
 fn sources() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("programs/blocks")
@@ -32,6 +31,11 @@ fn copied(name: &str) -> PathBuf {
         std::fs::copy(sources().join(file), dir.join(file)).expect("a file of the game");
     }
     dir
+}
+
+/// The value of the parameter `args`.
+fn arguments(args: &[&str]) -> Value {
+    Value::List(Items::new(args.iter().map(|a| Value::Text(Chars::new(a.to_string()), NOWHERE)).collect()), NOWHERE)
 }
 
 struct Players {
@@ -56,25 +60,25 @@ impl Seen {
     }
 
     fn status(&self) -> &str {
-        self.word(1)
+        self.word(0)
     }
 
     /// The turn, the column and the row of the piece.
     fn piece(&self) -> [i64; 3] {
-        self.numbers([7, 8, 9])
+        self.numbers([6, 7, 8])
     }
 
     fn points(&self) -> i64 {
-        self.numbers([3, 3, 3])[0]
+        self.numbers([2, 2, 2])[0]
     }
 
     fn lines(&self) -> i64 {
-        self.numbers([4, 4, 4])[0]
+        self.numbers([3, 3, 3])[0]
     }
 
     /// The rows of the field that are not empty, from the top.
     fn rows(&self) -> Vec<&str> {
-        let cells = self.word(13);
+        let cells = self.word(11);
         (0..20).map(|r| &cells[r * 10..r * 10 + 10]).skip_while(|r| *r == "..........").collect()
     }
 }
@@ -82,7 +86,8 @@ impl Seen {
 impl Players {
     fn new(name: &str) -> Players {
         let dir = copied(name);
-        let native = [&["build", "main.vet", "-o", "game"][..], &["build", "--quick", "main.vet", "-o", "quick"]].map(|args| {
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/steps.vet"), dir.join("steps.vet")).expect("the program for the rules");
+        let native = [&["build", "steps.vet", "-o", "steps"][..], &["build", "--quick", "steps.vet", "-o", "quick"]].map(|args| {
             assert_eq!(end(&vet(&dir, args)), (String::new(), String::new(), 0));
             dir.join(args[args.len() - 1])
         });
@@ -90,8 +95,7 @@ impl Players {
     }
 
     fn run(&self, args: &[&str]) -> End {
-        let list = args.iter().map(|a| Value::Text(Chars::new(a.to_string()), NOWHERE)).collect();
-        let want = interpreted(&self.dir, "main.vet", vec![Value::List(Items::new(list), NOWHERE)]).expect("it finishes");
+        let want = interpreted(&self.dir, "steps.vet", vec![arguments(args)]).expect("it finishes");
         for program in &self.native {
             assert_eq!(ends(program, args, b""), want, "{} {args:?}", program.display());
         }
@@ -108,11 +112,11 @@ impl Players {
     }
 
     fn new_game(&self, seed: &str) -> Seen {
-        self.seen(&["new", seed])
+        self.seen(&[seed])
     }
 
     fn step(&self, state: &str, time: i64, keys: &str) -> Seen {
-        self.seen(&["step", state, &time.to_string(), keys])
+        self.seen(&[state, &time.to_string(), keys])
     }
 }
 
@@ -134,7 +138,7 @@ fn plain(picture: &str) -> Vec<String> {
 /// A game with these rows at the bottom. `piece` is the kind, the turn, the column and the row.
 fn state(lines: i64, piece: &str, bottom: &[&str]) -> String {
     let empty = "..........".repeat(20 - bottom.len());
-    format!("blocks1 p 0 0 {lines} 1 {piece} O :SZ n {empty}{}", bottom.concat())
+    format!("p 0 0 {lines} 1 {piece} O :SZ {empty}{}", bottom.concat())
 }
 
 #[test]
@@ -155,7 +159,7 @@ fn the_check_finds_nothing() {
 fn a_game_with_one_full_row() {
     let players = Players::new("one-row");
     let mut seen = players.new_game("7");
-    assert_eq!((seen.wait, seen.word(6), seen.word(10)), (800, "T", "S"));
+    assert_eq!((seen.wait, seen.word(5), seen.word(9)), (800, "T", "S"));
     for (keys, points) in [("aaa ", 36), ("\x1b[D\x1b[D\x1b[D ", 32), (" ", 36), (" ", 34), (" ", 30), ("A ", 28), ("d\x1b[CDd ", 36 + 100)] {
         let before = seen.points();
         seen = players.step(&seen.state, 0, keys);
@@ -255,14 +259,16 @@ fn pause_new_game_and_end() {
     let new = players.step(&over.state, 0, "r");
     assert_eq!((new.status(), new.points(), new.rows().len()), ("p", 0, 0));
     for (from, keys) in [(&first, " xq   "), (&paused, "q"), (&over, "Q")] {
-        let points = if keys.len() > 1 { 36 } else { from.points() };
-        assert_eq!(players.run(&["step", &from.state, "0", keys]), (format!("Points {points}, lines 0, level 1\n"), String::new(), 3));
+        let end = players.step(&from.state, 0, keys);
+        assert_eq!((end.status(), end.points()), ("q", if keys.len() > 1 { 36 } else { from.points() }));
     }
     // An arrow in two parts, an arrow with Shift, another key with the same start, and Escape.
-    let half = players.step(&first.state, 0, "\x1b");
-    assert_eq!(players.step(&half.state, 0, "[D").piece()[1], 2);
+    assert_eq!(players.seen(&[&first.state, "0", "\x1b", "0", "[D"]).piece()[1], 2);
     assert_eq!(players.step(&first.state, 0, "\x1b[1;2D").piece()[1], 2);
     assert_eq!(players.step(&first.state, 0, "\x1b[3~\x1b\x1ba").piece()[1], 2);
+    // A pasted text is no key, and the next key is one again.
+    let pasted = players.step(&first.state, 0, "\x1b[200~q a~ 200~\x1b[201~a");
+    assert_eq!((pasted.status(), pasted.piece()[1], pasted.points()), ("p", 2, 0));
 }
 
 /// Each seven pieces are different, no block gets lost, and both engines agree for a long time.
@@ -271,7 +277,7 @@ fn a_long_game_keeps_the_rules() {
     let players = Players::new("long");
     for seed in ["0", "-5", "9999999999"] {
         let mut seen = players.new_game(seed);
-        let (mut order, mut locked) = (seen.word(6).to_string(), 0);
+        let (mut order, mut locked) = (seen.word(5).to_string(), 0);
         for i in 0..40i64 {
             let keys = [" ", "a", "wd", "www", "aaaa", "ddddd"][(i * i % 6) as usize].to_string() + &"d".repeat((i * 7 % 10) as usize) + " ";
             seen = players.step(&seen.state, i * 13 % 90, &keys);
@@ -279,10 +285,10 @@ fn a_long_game_keeps_the_rules() {
             if seen.status() != "p" {
                 break;
             }
-            let blocks = seen.word(13).chars().filter(|c| *c != '.').count();
+            let blocks = seen.word(11).chars().filter(|c| *c != '.').count();
             assert_eq!(blocks, 4 * locked - 10 * seen.lines() as usize, "{}", seen.state);
             order.push_str(if keys.len() > 1 && keys.starts_with(' ') { "?" } else { "" });
-            order.push_str(seen.word(6));
+            order.push_str(seen.word(5));
         }
         assert!(locked > 7, "{}", seen.state);
         for bag in order.as_bytes().chunks(7).filter(|b| b.len() == 7) {
@@ -321,106 +327,93 @@ fn the_picture_shows_the_game() {
     assert_eq!(seen.picture[18..21].iter().map(|r| &r[3..7]).collect::<Vec<_>>(), ["[][]", "[][]", "::::"]);
 }
 
+// ---------------------------------------------------------------- the whole game
+
+/// The output of the game in the interpreter, where the times of the keys are exact.
+fn timed_game(dir: &Path, args: &[&str], keys: &[(i64, &str)]) -> String {
+    let (out, err, code) = interpreted(dir, "main.vet", vec![arguments(args), timed(keys)]).expect("it finishes");
+    assert_eq!((&err[..], code), ("", 0), "{keys:?}");
+    out
+}
+
+/// The line after the game. It stands on the first screen.
+fn last_words(out: &str) -> &str {
+    out.rsplit_once("\x1b[?1049l").expect("the first screen comes back").1
+}
+
+/// The pictures of a game without colors, and not the screen before them.
+fn pictures(out: &str) -> Vec<Vec<String>> {
+    out.split("\x1b[?2026h").skip(1).map(|picture| plain(picture.split("\x1b[?2026l").next().expect("a picture"))).collect()
+}
+
+/// All keys come at once, so time changes nothing, and both engines print the same pictures.
 #[test]
-fn a_wrong_state_is_an_error() {
-    let players = Players::new("wrong");
-    let good = state(0, "T 0 3 5", &["ZZZ......."]);
-    players.step(&good, 0, "");
-    let with = |at: usize, word: &str| {
-        let mut words: Vec<&str> = good.split(' ').collect();
-        words[at] = word;
-        words.join(" ")
-    };
-    let cells = good.split(' ').nth(13).expect("the cells").to_string();
-    for (state, reason) in [
-        (String::new(), "this is no state of this game"),
-        ("hello".to_string(), "this is no state of this game"),
-        (good[..100].to_string(), "wrong number of cells"),
-        (format!("{good} "), "this is no state of this game"),
-        (format!("{good}\n"), "wrong number of cells"),
-        (with(0, "blocks2"), "this is no state of this game"),
-        (with(1, "x"), "wrong status"),
-        (with(2, "1.5"), "wrong time"),
-        (with(2, "1001"), "the rules cannot give this state"),
-        (with(3, "99999999999999999999999"), "wrong points"),
-        (with(3, "9999999999"), "the rules cannot give this state"),
-        (with(4, "-1"), "the rules cannot give this state"),
-        (with(5, "0"), "the rules cannot give this state"),
-        (with(6, "X"), "wrong piece"),
-        (with(7, "4"), "the rules cannot give this state"),
-        (with(8, "-9"), "the rules cannot give this state"),
-        (with(9, "19"), "the rules cannot give this state"),
-        // The piece covers a block.
-        (state(0, "T 0 2 18", &["ZZZ......."]), "the rules cannot give this state"),
-        (with(10, "é"), "wrong next piece"),
-        (with(11, ":SS"), "the rules cannot give this state"),
-        (with(11, "S"), "wrong bag"),
-        (with(12, ""), "wrong keys"),
-        (with(13, &cells.replace("ZZZ", "ZéZ")), "wrong number of cells"),
-        (with(13, &cells.replace("ZZZ", "Z#Z")), "wrong cell"),
-        (with(13, &cells.replace("ZZZ.......", "ZZZZZZZZZZ")), "the rules cannot give this state"),
-    ] {
-        assert_eq!(players.run(&["step", &state, "0", "a"]), (String::new(), format!("blocks: {reason}\n"), 1), "{state}");
+fn a_game_from_a_pipe() {
+    let dir = copied("pipe");
+    for args in [&["build", "main.vet", "-o", "game"][..], &["build", "--quick", "main.vet", "-o", "quick"]] {
+        assert_eq!(end(&vet(&dir, args)), (String::new(), String::new(), 0));
     }
-    assert_eq!(players.run(&["step", &good, "soon", ""]).1, "blocks: wrong time\n");
-    assert_eq!(players.run(&["new", "x"]).1, "blocks: wrong seed\n");
-    for args in [&[][..], &["new"], &["new", "1", "2"], &["step", "a", "b"], &["go", "1"]] {
-        assert_eq!(players.run(args), (String::new(), "use: blocks new SEED, or blocks step STATE MS KEYS\n".to_string(), 1));
+    // The game of `a_game_with_one_full_row`, and a last key that no longer counts.
+    for (keys, last) in [("aaa aaa    a dddd q ", "Points 332, lines 1, level 1\n"), ("\x1b[D\x1b[D ", "Points 36, lines 0, level 1\n"), ("", "Points 0, lines 0, level 1\n")] {
+        let want = timed_game(&dir, &["7"], &[(0, keys)]);
+        assert_eq!(last_words(&want), last);
+        for program in ["game", "quick"] {
+            let got = ends(&dir.join(program), &["7"], keys.as_bytes());
+            // Without a Q, the end of the pipe can come a moment later, after one more picture.
+            let is_same = if keys.ends_with("q ") { got.0 == want } else { last_words(&got.0) == last };
+            assert!(is_same && got.1.is_empty() && got.2 == 0, "{program} {keys:?} {got:?}");
+        }
     }
 }
 
-/// Plays in a pseudo terminal. Each way out must leave the terminal as it was.
-const PLAY: &str = r#"
-set timeout 30
-set stty_init "rows 24 columns 80"
-proc want {text} {
-  global expect_out spawn_id
-  expect -ex $text {} timeout { puts "\nMISSING $text"; exit 9 } eof { puts "\nENDED before $text"; exit 9 }
+#[test]
+fn the_loop_keeps_the_time() {
+    let dir = copied("loop");
+    let last = |keys: &[(i64, &str)]| last_words(&timed_game(&dir, &["7"], keys)).to_string();
+    // The first piece falls by itself after 800 ms, and then the drop is one row shorter.
+    assert_eq!(last(&[(799, " "), (0, "q")]), "Points 36, lines 0, level 1\n");
+    assert_eq!(last(&[(801, " "), (0, "q")]), "Points 34, lines 0, level 1\n");
+    // Keys that do nothing do not stop the clock. After each, the game looks for more keys, and
+    // here one look costs 1 ms that the game does not see.
+    assert_eq!(last(&[(300, "x"), (300, "x"), (201, " "), (0, "q")]), "Points 36, lines 0, level 1\n");
+    assert_eq!(last(&[(300, "x"), (300, "x"), (202, " "), (0, "q")]), "Points 34, lines 0, level 1\n");
+    // A pause does, and the picture comes again in it.
+    assert_eq!(last(&[(300, "p"), (5000, "p"), (500, " "), (0, "q")]), "Points 36, lines 0, level 1\n");
+    let out = timed_game(&dir, &["7"], &[(300, "p"), (5000, "p"), (501, " "), (0, "q")]);
+    assert_eq!(last_words(&out), "Points 34, lines 0, level 1\n");
+    assert_eq!(pictures(&out).iter().filter(|p| p[10].contains("PAUSED")).count(), 5);
+    // All keys that are there get one picture.
+    assert_eq!(pictures(&timed_game(&dir, &["7"], &[(10, "aaddaadd"), (10, "q")])).len(), 2);
 }
-foreach {way code} {q 0 int 130 paused 130 term 143} {
-  spawn sh -c {trap : INT; stty -g; echo ready; "$PLAY" 7; echo "code $?"; read line; echo "got $line"; stty -g; echo done}
-  want ready
-  regexp {[a-z0-9]*:?[^\r\n]*lflag=[^\r\n]*} $expect_out(buffer) before
-  want "Q    end"
-  want "\033\[?2026l"
-  send "\033\[D \xc3\xa9"
-  want "Points  36"
-  send "p"
-  want "PAUSED"
-  if {$way ne "paused"} { send "p"; want "\033\[?2026l" }
-  switch $way {
-    q { send "q"; want "\033\[?1049l"; want "Points 36, lines 0, level 1" }
-    term { exec pkill -TERM -P [exp_pid] }
-    default { send "\003" }
-  }
-  want "code $code"
-  # A line with an echo works again. The system also marks the return to lines in the settings,
-  # until the first line is read.
-  send "hello\r"
-  want "hello"
-  want "got hello"
-  want done
-  regexp {[a-z0-9]*:?[^\r\n]*lflag=[^\r\n]*} $expect_out(buffer) after
-  if {$before ne $after} { puts "\nCHANGED $before $after"; exit 9 }
-  expect eof
-  wait
-}
-"#;
 
 #[test]
-fn the_script_plays_and_cleans_up() {
-    if !["/usr/bin/expect", "/bin/zsh"].iter().all(|p| Path::new(p).exists()) {
-        let _ = writeln!(std::io::stderr(), "SKIPPED: play.sh is not tested without expect and zsh");
-        return;
+fn the_first_key_gives_the_seed() {
+    let dir = copied("seed");
+    let first = |args: &[&str], keys: &[(i64, &str)]| pictures(&timed_game(&dir, args, keys))[0].clone();
+    for time in ["1234", "987", "50021"] {
+        assert_eq!(first(&[], &[(time.parse().expect("a number"), "x"), (5, "q")]), first(&[time], &[]));
     }
-    let dir = folder("play");
-    // The script puts the game next to `vet`, so this one gets a folder of its own.
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_vet"), dir.join("vet")).expect("a link");
-    let mut command = Command::new("/usr/bin/expect");
-    command.args(["-c", PLAY]).current_dir(&dir).env("PLAY", sources().join("play.sh")).env("VET", dir.join("vet")).env("VET_CACHE", dir.join("cache"));
-    let (out, err, code) = end(&command.output().expect("expect runs"));
-    assert_eq!((&err[..], code), ("", 0), "{out}");
-    // Not in a terminal, it says so and changes nothing.
-    let (_, err, code) = end(&feed(&mut Command::new(sources().join("play.sh")), b""));
-    assert_eq!((&err[..], code), ("play.sh: this needs a terminal\n", 1));
+    // An arrow as the first key is no other key, and Q ends before the game.
+    let out = timed_game(&dir, &[], &[(1234, "\x1b[B"), (5, "q")]);
+    assert_eq!(last_words(&out), "Points 1, lines 0, level 1\n");
+    assert_eq!(last_words(&timed_game(&dir, &[], &[(1234, "Q")])), "");
+}
+
+/// Plays in a pseudo terminal. Each way out leaves the terminal as it was.
+#[test]
+fn a_game_in_a_terminal() {
+    let dir = copied("terminal");
+    assert_eq!(end(&vet(&dir, &["build", "main.vet", "-o", "game"])), (String::new(), String::new(), 0));
+    let game = ["want:Q    end", "want:\\e[?2026l", "keys", "send:\\e[D é", "want:Points  36", "send:\\e[200~q\\e[201~p", "want:PAUSED"];
+    for (way, code, last) in [(&["send:p", "want:\\e[?2026l", "send:q"][..], 0, "Points 36, lines 0, level 1\r\n"), (&["send:\x03"], -2, ""), (&["send:p", "signal:SIGTERM"], -15, "")] {
+        let built = Command::new(dir.join("game"));
+        for mut command in [vet_command(&dir, &["run", "main.vet"]), vet_command(&dir, &["run", "--release", "main.vet"]), built] {
+            command.arg("7");
+            let Some(played) = play(&[&game, way].concat(), &mut command) else { return };
+            assert!(played.is_same && played.code == code, "{way:?} {command:?} {played:?}");
+            // The runtime also cleans up, and that shows nothing after the last line.
+            let (_, shown) = played.output.split_once("\x1b[?1049l").expect("the first screen comes back");
+            assert_eq!(shown.split("\x1b[?2026l").next(), Some(last), "{way:?} {command:?}");
+        }
+    }
 }

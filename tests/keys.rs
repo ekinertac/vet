@@ -187,7 +187,7 @@ fn the_time_passes_and_comes_back() {
 const WAYS: &str = "error Stop {\n  Now,\n}\n\nfn act(key: Int) -> Int\n  errors Stop\n{\n  if key == 'b' {\n    return 1 / (key - 'b');\n  }\n  if key == 'e' {\n    fail Stop.Now;\n  }\n  return key;\n}\n\nfn main() -> Int\n  effects Console\n{\n  print(\"ready\");\n  while true {\n    var left = 20000;\n    match wait_byte(edit left) {\n      Option.Some { value } => {\n        if value == 'q' {\n          break;\n        }\n        if value == 'c' {\n          return 3;\n        }\n        let got = act(value) catch { Stop.Now => 0 };\n        if got == 0 {\n          print_error(\"stopped\");\n          return 1;\n        }\n        write(\"<\");\n        write(got);\n        print(\">\");\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }\n  return 0;\n}\n";
 
 /// What `vet_restore` writes.
-const CLEAN: &str = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b7\x1b[?1049l";
+const CLEAN: &str = "\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?25h\x1b7\x1b[?1049l";
 
 #[test]
 fn each_way_out_gives_the_terminal_back() {

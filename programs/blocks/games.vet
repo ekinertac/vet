@@ -1,5 +1,5 @@
 // The rules: what a key and some time do to a game, the points and the levels.
-// Used by: states.vet, screens.vet and main.vet. The state of a game is one value, and nothing
+// Used by: screens.vet and main.vet. The state of a game is one value, and nothing
 // here reads a clock or prints, so the same keys and times always give the same game.
 use bags;
 use fields;

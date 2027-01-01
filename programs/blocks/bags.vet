@@ -1,6 +1,6 @@
 // The order of the pieces. All seven go into a bag in a random order and come out one by one,
 // so the longest wait for a piece is 12 others. The same seed gives the same order.
-// Used by: games.vet and states.vet.
+// Used by: games.vet.
 use pieces;
 
 // The generator of Park and Miller. Its numbers go from 1 to MODULUS - 1, and the product with

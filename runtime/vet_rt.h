@@ -98,10 +98,10 @@ static __attribute__((cold)) void vet_restore(void) {
   signal(SIGTTOU, SIG_IGN);
   tcsetattr(0, TCSANOW, &vet_before);
   // A program that draws cannot clean up after Ctrl-C or a bug, and a report on the second
-  // screen would disappear with it. So: show what was drawn in part, normal colors, the cursor,
-  // and the first screen. The last one also moves the cursor to the place that was kept, so
+  // screen would disappear with it. So: show what was drawn in part, normal colors, no marks
+  // around pasted text, the cursor, and the first screen. The last one also moves the cursor to the place that was kept, so
   // the place is kept again before it. Then nothing moves if this is the first screen.
-  static const char clean[] = "\033[?2026l\033[0m\033[?25h\0337\033[?1049l";
+  static const char clean[] = "\033[?2026l\033[0m\033[?2004l\033[?25h\0337\033[?1049l";
   if (vet_out_by_line) vet_write(1, clean, sizeof clean - 1);
   // Only now, because a signal can come before, and then its handler must do it.
   vet_is_changed = 0;
@@ -1114,10 +1114,11 @@ static int64_t vet_wait_byte(int64_t *left, const vet_site *site) {
   // program that gets many keys would else have a slow clock.
   static int64_t rest;
   if (VET_RARE(*left < 0)) vet_bug_index(site, *left);
-  // The player must see the picture before the answer.
-  if (vet_out_used > 0) vet_flush();
+  // Before the output, so a fast answer to it has no echo.
   if (!is_ready) vet_take_terminal();
   is_ready = true;
+  // The player must see the picture before the answer.
+  if (vet_out_used > 0) vet_flush();
   int64_t start = vet_now() - rest;
   for (;;) {
     int64_t passed = vet_now() - start, ms = passed / MS;

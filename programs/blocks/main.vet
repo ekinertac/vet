@@ -1,121 +1,161 @@
-// A game with falling blocks for the terminal. play.sh runs this program once for each picture,
-// because a Vet program cannot wait for a key and has no clock.
+// A game with falling blocks for the terminal.
 //
-// Use: blocks new SEED             starts a game. SEED is a number and decides all pieces.
-//      blocks step STATE MS KEYS   goes on after MS milliseconds and then these keys.
+// Use: vet run --release programs/blocks/main.vet [SEED]
 //
-// The output has three parts: a line with the milliseconds until the next picture is needed when
-// no key comes, a line with the new state, and the picture, which has no newline at its end.
-// Exit code: 0 the game goes on, 3 the player ended it (the output is one last line), 1 wrong
-// arguments or a state that is not from this game. Each other code is a bug.
+// SEED is a number and decides all pieces. Without it, the program waits for a key before the
+// game, and the milliseconds until then are the seed.
+//
+// The terminal needs 22 rows and 41 columns. A Vet program cannot ask for its size. The game ends
+// with Q, Ctrl-C or the end of the input. Exit code: 0, or 1 for wrong arguments.
 //
 // The files: pieces.vet has the shapes, fields.vet the blocks that lie, bags.vet the order of the
-// pieces, keys.vet the keys, games.vet the rules, states.vet the state as text and screens.vet
-// the picture.
+// pieces, keys.vet the keys, games.vet the rules and screens.vet the picture. Only this file
+// waits, reads and prints.
 use games;
 use keys;
 use screens;
-use states;
 
-const ENDED = 3;
+const HOUR = 3600000;
 
-// The time passes first, because the keys came at its end.
-fn step(edit game: games.Game, time: Int, read letters: Text)
+// A new picture comes at least after this time. A window that changed its size during a pause
+// would else stay broken.
+const LONGEST_PICTURE = 1000;
+
+// A whole number of at most ten digits.
+fn parse_seed(read word: Text) -> Option<Int>
+  example parse_seed("2147483646") == (Option.Some { value: 2147483646 })
+  example parse_seed("-3") == (Option.Some { value: -3 })
+  example parse_seed("-") == Option.None
+  example parse_seed("") == Option.None
+  example parse_seed("1x") == Option.None
+  example parse_seed("99999999999999999999") == Option.None
+{
+  let is_negative = len(word) > 0 && byte_at(word, 0) == '-';
+  let start = match is_negative {
+    true => 1,
+    false => 0,
+  };
+  if len(word) == start || len(word) > start + 10 {
+    return Option.None;
+  }
+  var found = 0;
+  for i in start..len(word) {
+    let digit = byte_at(word, i) - '0';
+    if digit < 0 || digit > 9 {
+      return Option.None;
+    }
+    found = found * 10 + digit;
+  }
+  if is_negative {
+    found = -found;
+  }
+  return Option.Some { value: found };
+}
+
+// The milliseconds until the first key. The key does nothing else, but Q and an hour without a
+// key end the program. An arrow has more bytes, so the game must know what this one began.
+fn wait_for_seed(edit before: keys.Before) -> Option<Int>
+  effects Console
+{
+  var left = HOUR;
+  match wait_byte(edit left) {
+    Option.Some { value } => {
+      if keys.read_byte(edit before, value) != (Option.Some { value: keys.Key.Quit }) {
+        return Option.Some { value: HOUR - left };
+      }
+    }
+    Option.None => {}
+  }
+  return Option.None;
+}
+
+fn read_key(edit game: games.Game, byte: Int)
   requires games.is_valid(game)
   ensures games.is_valid(game)
-  example step(edit games.new(1), 20, "a d")
+  example read_key(edit games.new(1), 'p')
 {
-  games.pass(edit game, time);
-  for i in 0..len(letters) {
-    match keys.read_byte(edit game.before, byte_at(letters, i)) {
-      Option.Some { value } => {
-        games.press(edit game, value);
+  match keys.read_byte(edit game.before, byte) {
+    Option.Some { value } => {
+      games.press(edit game, value);
+    }
+    Option.None => {}
+  }
+}
+
+// Plays until the player leaves. `before` is what the key before the game began.
+fn play(seed: Int, before: keys.Before) -> games.Game
+  effects Console
+  ensures games.is_valid(result) && result.status == games.Status.Left
+{
+  var game = games.new(seed);
+  game.before = before;
+  while game.status != games.Status.Left {
+    write(screens.draw(game));
+    var time = games.wait(game);
+    if time > LONGEST_PICTURE {
+      time = LONGEST_PICTURE;
+    }
+    var left = time;
+    var byte = wait_byte(edit left);
+    // The time passes first, because the key came at its end.
+    games.pass(edit game, time - left);
+    // All keys that are there get one picture, so a slow terminal does not fall behind.
+    while byte != Option.None && game.status != games.Status.Left {
+      match byte {
+        Option.Some { value } => {
+          read_key(edit game, value);
+        }
+        Option.None => {}
       }
-      Option.None => {}
+      left = 0;
+      byte = wait_byte(edit left);
     }
-    if game.status == games.Status.Left {
-      return;
+    // Nobody can play after the end of the input.
+    if byte == Option.None && left > 0 {
+      game.status = games.Status.Left;
     }
   }
-}
-
-fn is_use(read args: List<Text>) -> Bool
-  example is_use(list []) == false
-  example is_use(list ["new"]) == false
-  example is_use(list ["step", "", "", ""])
-{
-  return len(args) == 2 && args[0] == "new" || len(args) == 4 && args[0] == "step";
-}
-
-fn next_game(read args: List<Text>) -> games.Game
-  errors states.StateError
-  requires is_use(args)
-  ensures games.is_valid(result)
-  example next_game(list ["new", "7"]) == games.new(7)
-  example next_game(list ["new", "x"]) fails states.StateError.Wrong
-  example next_game(list ["step", "x", "1", ""]) fails states.StateError.OtherText
-{
-  if args[0] == "new" {
-    return games.new(states.number(args[1], "seed")?);
-  }
-  var game = states.parse(args[1])?;
-  step(edit game, states.number(args[2], "time")?, args[3]);
   return game;
-}
-
-fn complain(read reason: Text, read detail: Text) -> Int
-  effects Console
-  ensures result == 1
-{
-  var out = copy(reason);
-  append(edit out, detail);
-  print_error(out);
-  return 1;
-}
-
-fn show(read game: games.Game) -> Int
-  effects Console
-  requires games.is_valid(game)
-{
-  if game.status == games.Status.Left {
-    write("Points ");
-    write(game.points);
-    write(", lines ");
-    write(game.lines);
-    write(", level ");
-    print(games.level(game.lines));
-    return ENDED;
-  }
-  print(games.wait(game));
-  print(states.show(game));
-  write(screens.draw(game));
-  return 0;
 }
 
 pub fn main(read args: List<Text>) -> Int
   effects Console
-  example main(list ["step", states.show(games.new(1)), "0", " q"]) == 3
-    prints "Points 36, lines 0, level 1\n"
-  example main(list ["step", "hello", "0", ""]) == 1
-    prints ""
-    prints_error "blocks: this is no state of this game\n"
-  example main(list ["new", "x"]) == 1 prints "" prints_error "blocks: wrong seed\n"
+  example main(list ["7"]) == 0
+  example main(list []) == 0
+  example main(list ["x"]) == 1 prints "" prints_error "blocks: the seed must be a number\n"
+  example main(list ["1", "2"]) == 1 prints "" prints_error "use: blocks [SEED]\n"
 {
-  if !is_use(args) {
-    return complain("use: blocks new SEED, or blocks step STATE MS KEYS", "");
+  if len(args) > 1 {
+    print_error("use: blocks [SEED]");
+    return 1;
   }
-  return run(args) catch {
-    states.StateError.OtherText => complain("blocks: this is no state of this game", ""),
-    states.StateError.Wrong { what } => complain("blocks: wrong ", what),
-    states.StateError.Impossible => complain("blocks: the rules cannot give this state", ""),
+  var seed = match len(args) == 1 {
+    true => parse_seed(args[0]),
+    false => Option.None,
   };
-}
-
-fn run(read args: List<Text>) -> Int
-  effects Console
-  errors states.StateError
-  requires is_use(args)
-{
-  let game = next_game(args)?;
-  return show(game);
+  if len(args) == 1 && seed == Option.None {
+    print_error("blocks: the seed must be a number");
+    return 1;
+  }
+  var before = keys.Before.Nothing;
+  write(screens.open());
+  if len(args) == 0 {
+    seed = wait_for_seed(edit before);
+  }
+  match seed {
+    Option.Some { value } => {
+      let game = play(value, before);
+      write(screens.close());
+      write("Points ");
+      write(game.points);
+      write(", lines ");
+      write(game.lines);
+      write(", level ");
+      print(games.level(game.lines));
+    }
+    Option.None => {
+      write(screens.close());
+    }
+  }
+  return 0;
 }

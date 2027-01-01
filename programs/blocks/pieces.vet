@@ -45,36 +45,6 @@ pub fn all_kinds() -> [Kind; KINDS]
   return [Kind.I, Kind.O, Kind.T, Kind.S, Kind.Z, Kind.J, Kind.L];
 }
 
-pub fn letter(kind: Kind) -> Int
-  ensures from_letter(result) == (Option.Some { value: kind })
-{
-  return match kind {
-    Kind.I => 'I',
-    Kind.O => 'O',
-    Kind.T => 'T',
-    Kind.S => 'S',
-    Kind.Z => 'Z',
-    Kind.J => 'J',
-    Kind.L => 'L',
-  };
-}
-
-pub fn from_letter(byte: Int) -> Option<Kind>
-  example from_letter('S') == (Option.Some { value: Kind.S })
-  example from_letter('s') == Option.None
-{
-  return match byte {
-    'I' => Option.Some { value: Kind.I },
-    'O' => Option.Some { value: Kind.O },
-    'T' => Option.Some { value: Kind.T },
-    'S' => Option.Some { value: Kind.S },
-    'Z' => Option.Some { value: Kind.Z },
-    'J' => Option.Some { value: Kind.J },
-    'L' => Option.Some { value: Kind.L },
-    _ => Option.None,
-  };
-}
-
 // The side of the square in which the piece turns.
 fn side(kind: Kind) -> Int
   ensures result >= 2 && result <= 4

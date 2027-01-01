@@ -1,5 +1,5 @@
 // The field with the blocks that lie in it. The piece that falls is not a part of it.
-// Used by: games.vet, states.vet and screens.vet.
+// Used by: games.vet and screens.vet.
 use pieces;
 
 pub const WIDTH = 10;
@@ -9,11 +9,6 @@ pub const SIZE = WIDTH * HEIGHT;
 // Row after row from the top. The type has always 200 cells, so no check is needed for that.
 pub struct Field {
   cells: [Option<pieces.Kind>; SIZE],
-}
-
-pub error FieldError {
-  WrongSize,
-  UnknownBlock,
 }
 
 pub fn empty() -> Field
@@ -177,48 +172,4 @@ pub fn clear_full(edit field: Field) -> Int
     field.cells[i] = Option.None;
   }
   return to + 1;
-}
-
-// One letter for each cell, and a dot for an empty one.
-pub fn show(field: Field) -> Text
-  ensures len(result) == SIZE
-{
-  var out = "";
-  for cell in field.cells {
-    match cell {
-      Option.Some { value } => {
-        push(edit out, pieces.letter(value));
-      }
-      Option.None => {
-        append(edit out, ".");
-      }
-    }
-  }
-  return out;
-}
-
-pub fn parse(read text: Text) -> Field
-  errors FieldError
-  ensures show(result) == text
-  example parse(show(almost_full(7))) == almost_full(7)
-  example parse("...") fails FieldError.WrongSize
-  example parse(show(empty())[0..199]) fails FieldError.WrongSize
-{
-  if len(text) != SIZE {
-    fail FieldError.WrongSize;
-  }
-  var field = empty();
-  for i in 0..SIZE {
-    if byte_at(text, i) != '.' {
-      match pieces.from_letter(byte_at(text, i)) {
-        Option.Some { value } => {
-          field.cells[i] = Option.Some { value: value };
-        }
-        Option.None => {
-          fail FieldError.UnknownBlock;
-        }
-      }
-    }
-  }
-  return field;
 }

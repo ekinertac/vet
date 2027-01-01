@@ -1,6 +1,8 @@
 // What the keys mean. A terminal sends one byte for a letter, and several for an arrow: 27, `[`
 // and a letter. They can come in two parts, so what came before is a value of its own.
-// Used by: games.vet, states.vet and main.vet.
+// Used by: games.vet and main.vet.
+//
+// A text that the player pastes comes between 27 `[200~` and 27 `[201~`, and means nothing.
 
 pub enum Key {
   Left,
@@ -17,10 +19,19 @@ pub enum Key {
 pub enum Before {
   Nothing,
   Escape,
-  Bracket,
+  // The digits after the bracket so far.
+  Bracket { number: Int },
+  Pasted,
+  // The mark at the end of a pasted text. The text itself has no 27.
+  PasteEnd,
 }
 
 const ESCAPE = 27;
+
+const PASTE = 200;
+
+// No command has a number with more digits.
+const MOST = 999;
 
 pub fn from_letter(byte: Int) -> Option<Key>
   example from_letter('a') == (Option.Some { value: Key.Left })
@@ -58,31 +69,70 @@ fn from_arrow(byte: Int) -> Option<Key>
   };
 }
 
-// Reads the next byte. An arrow with Shift has numbers between `[` and its letter.
+fn is_pasted(before: Before) -> Bool {
+  return before == Before.Pasted || before == Before.PasteEnd;
+}
+
+// The byte after `[` and maybe some digits. An arrow with Shift has `1;2` before its letter.
+fn after_bracket(number: Int, byte: Int) -> Before
+  example after_bracket(20, '0') == (Before.Bracket { number: 200 })
+  example after_bracket(200, '~') == Before.Pasted
+  example after_bracket(3, '~') == Before.Nothing
+  example after_bracket(1, ';') == (Before.Bracket { number: 1 })
+{
+  if byte == '~' && number == PASTE {
+    return Before.Pasted;
+  }
+  if byte < '0' || byte > '?' {
+    return Before.Nothing;
+  }
+  if byte > '9' || number < 0 || number > MOST {
+    return Before.Bracket { number: number };
+  }
+  return Before.Bracket { number: number * 10 + byte - '0' };
+}
+
+// Reads the next byte.
 pub fn read_byte(edit before: Before, byte: Int) -> Option<Key>
-  ensures byte != ESCAPE || before == Before.Escape
+  ensures byte != ESCAPE || is_pasted(before) || before == Before.Escape
+  ensures !is_pasted(old(before)) || result == Option.None
+  example read_byte(edit Before.Pasted, 'q') == Option.None
+  example read_byte(edit Before.PasteEnd, '~') == Option.None
   example read_byte(edit Before.Nothing, 'd') == (Option.Some { value: Key.Right })
   example read_byte(edit Before.Nothing, 27) == Option.None
   example read_byte(edit Before.Escape, '[') == Option.None
   example read_byte(edit Before.Escape, 'q') == (Option.Some { value: Key.Quit })
-  example read_byte(edit Before.Bracket, '2') == Option.None
-  example read_byte(edit Before.Bracket, 'D') == (Option.Some { value: Key.Left })
+  example read_byte(edit Before.Bracket { number: 0 }, '2') == Option.None
+  example read_byte(edit Before.Bracket { number: 0 }, 'D') == (Option.Some { value: Key.Left })
 {
   let last = before;
+  if is_pasted(last) {
+    if byte == ESCAPE {
+      before = Before.PasteEnd;
+    } else {
+      if last == Before.PasteEnd && byte == '~' {
+        before = Before.Nothing;
+      }
+    }
+    return Option.None;
+  }
   before = Before.Nothing;
   if byte == ESCAPE {
     before = Before.Escape;
     return Option.None;
   }
-  if last == Before.Bracket {
-    if byte >= '0' && byte <= '?' {
-      before = Before.Bracket;
+  match last {
+    Before.Bracket { number } => {
+      before = after_bracket(number, byte);
+      return from_arrow(byte);
     }
-    return from_arrow(byte);
-  }
-  if last == Before.Escape && (byte == '[' || byte == 'O') {
-    before = Before.Bracket;
-    return Option.None;
+    Before.Escape => {
+      if byte == '[' || byte == 'O' {
+        before = Before.Bracket { number: 0 };
+        return Option.None;
+      }
+    }
+    _ => {}
   }
   return from_letter(byte);
 }

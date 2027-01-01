@@ -53,7 +53,7 @@ Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve,
 
 ## What is missing
 
-- Packages. A program can have several files ([programs/ledger](programs/ledger) has five, and the game with falling blocks that you play with `programs/blocks/play.sh` has eight). A program gets its arguments and the standard input, and it writes to the standard output and the standard error. [programs/tools](programs/tools) has `wc`, `uniq`, `cut` and `grep` in Vet: they keep the whole standard input in memory, accept only valid UTF-8 and open no files, and `grep` finds fixed texts, not patterns.
+- Packages. A program can have several files ([programs/ledger](programs/ledger) has five, and the game with falling blocks that you play with `vet run --release programs/blocks/main.vet` has seven). A program gets its arguments and the standard input, all at once or key by key with `wait_byte`, and it writes to the standard output and the standard error. [programs/tools](programs/tools) has `wc`, `uniq`, `cut` and `grep` in Vet: they keep the whole standard input in memory, accept only valid UTF-8 and open no files, and `grep` finds fixed texts, not patterns.
 - `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
 - Tested on macOS only.
 

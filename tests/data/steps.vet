@@ -1,0 +1,159 @@
+// Steps of the game in `programs/blocks` from any state, for `tests/blocks.rs`, which copies this
+// file next to those of the game. The game itself has no text form of a state.
+//
+// Use: steps START (MS KEYS)..   START is a seed, or a state as this program prints it. Then
+//                                so many milliseconds pass and these keys come, again and again.
+//
+// The output: the milliseconds until the next picture, the state, and the picture. A state has 13
+// words: a letter for the status, the numbers since, points, lines and seed, the piece as a
+// letter, its turn, column and row, the next piece, the bag after a colon, and the 200 cells.
+//
+// Nothing here looks for mistakes in the arguments: the contracts of the game find the worst.
+use bags;
+use fields;
+use games;
+use keys;
+use pieces;
+use screens;
+
+// In the order of `pieces.all_kinds`.
+const LETTERS = "IOTSZJL";
+
+fn letter(wanted: pieces.Kind) -> Int {
+  for i in 0..pieces.KINDS {
+    if pieces.all_kinds()[i] == wanted {
+      return byte_at(LETTERS, i);
+    }
+  }
+  return '?';
+}
+
+fn kind(wanted: Int) -> pieces.Kind {
+  for i in 0..pieces.KINDS {
+    if byte_at(LETTERS, i) == wanted {
+      return pieces.all_kinds()[i];
+    }
+  }
+  return pieces.Kind.I;
+}
+
+fn number(read word: Text) -> Int {
+  var found = 0;
+  for i in 0..len(word) {
+    if byte_at(word, i) != '-' {
+      found = found * 10 + byte_at(word, i) - '0';
+    }
+  }
+  if len(word) > 0 && byte_at(word, 0) == '-' {
+    return -found;
+  }
+  return found;
+}
+
+fn words(read line: Text) -> List<Text> {
+  var found = list<Text> [];
+  var start = 0;
+  for i in 0..len(line) {
+    if byte_at(line, i) == ' ' {
+      push(edit found, copy(line[start..i]));
+      start = i + 1;
+    }
+  }
+  push(edit found, copy(line[start..len(line)]));
+  return found;
+}
+
+fn parse(read found: List<Text>) -> games.Game {
+  var field = fields.empty();
+  for i in 0..fields.SIZE {
+    if byte_at(found[11], i) != '.' {
+      field.cells[i] = Option.Some { value: kind(byte_at(found[11], i)) };
+    }
+  }
+  var kinds = list<pieces.Kind> [];
+  for i in 1..len(found[10]) {
+    push(edit kinds, kind(byte_at(found[10], i)));
+  }
+  return games.Game {
+    status: match found[0] {
+      "p" => games.Status.Playing,
+      "w" => games.Status.Paused,
+      "o" => games.Status.Over,
+      _ => games.Status.Left,
+    },
+    since: number(found[1]),
+    points: number(found[2]),
+    lines: number(found[3]),
+    bag: bags.Bag { seed: number(found[4]), kinds: take kinds },
+    piece: pieces.Piece {
+      kind: kind(byte_at(found[5], 0)),
+      turn: number(found[6]),
+      column: number(found[7]),
+      row: number(found[8]),
+    },
+    next: kind(byte_at(found[9], 0)),
+    before: keys.Before.Nothing,
+    field: field,
+  };
+}
+
+fn show(read game: games.Game) -> Text {
+  var out = match game.status {
+    games.Status.Playing => "p",
+    games.Status.Paused => "w",
+    games.Status.Over => "o",
+    games.Status.Left => "q",
+  };
+  for value in [game.since, game.points, game.lines, game.bag.seed] {
+    append(edit out, " ");
+    append(edit out, to_text(value));
+  }
+  append(edit out, " ");
+  push(edit out, letter(game.piece.kind));
+  for value in [game.piece.turn, game.piece.column, game.piece.row] {
+    append(edit out, " ");
+    append(edit out, to_text(value));
+  }
+  append(edit out, " ");
+  push(edit out, letter(game.next));
+  append(edit out, " :");
+  for item in game.bag.kinds {
+    push(edit out, letter(item));
+  }
+  append(edit out, " ");
+  for cell in game.field.cells {
+    match cell {
+      Option.Some { value } => {
+        push(edit out, letter(value));
+      }
+      Option.None => {
+        append(edit out, ".");
+      }
+    }
+  }
+  return out;
+}
+
+pub fn main(read args: List<Text>)
+  effects Console
+{
+  let found = words(args[0]);
+  var game = match len(found) > 1 {
+    true => parse(found),
+    false => games.new(number(args[0])),
+  };
+  for i in 0..len(args) / 2 {
+    games.pass(edit game, number(args[2 * i + 1]));
+    for at in 0..len(args[2 * i + 2]) {
+      match keys.read_byte(edit game.before, byte_at(args[2 * i + 2], at)) {
+        Option.Some { value } => {
+          games.press(edit game, value);
+        }
+        Option.None => {}
+      }
+    }
+  }
+  print(games.wait(game));
+  print(show(game));
+  write(screens.draw(game));
+}
