@@ -1037,17 +1037,95 @@ fn a_map_without_memory_is_a_bug() {
     }
 }
 
-/// A map in a parameter gets no generated inputs yet, and the user must see it.
+// ---------------------------------------------------------------- generated maps
+
+/// The input is small, the report says where the values come from, and the token repeats it.
 #[test]
-fn a_function_with_a_map_says_that_it_has_no_inputs() {
-    let code = "struct Bag {\n  counts: List<Map<Text, Int>>,\n}\n\nfn f(read bag: Bag) -> Int\n  example f(Bag { counts: list [map [\"a\": 1]] }) == 1\n{\n  return bag.counts[0][\"a\"];\n}\n";
-    let out = checked("no-inputs", code);
-    assert!(out.contains("note N002: `f` has a map in its parameters, and `vet check` generates no maps yet, so only examples test it\n"), "{out}");
-    let dir = folder("no-token");
-    std::fs::write(dir.join("t.vet"), code).expect("writable");
-    std::fs::write(dir.join("u.vet"), "fn f(n: Int) -> Int {\n  return 1 / n;\n}\n").expect("writable");
-    let other = end(&vet(&dir, &["check", "u.vet"])).0;
-    let token = other.split("--replay ").nth(1).and_then(|t| t.split_whitespace().next()).expect("a token");
-    let (_, err, code) = end(&vet(&dir, &["check", "t.f", "--replay", token]));
-    assert_eq!((err.as_str(), code), ("vet: cannot use this replay token: `f` has a map in its parameters, and `vet check` generates no maps yet, so no token can be for it\n", 2));
+fn a_bug_with_a_generated_map_is_small() {
+    for (i, (code, lines)) in [
+        ("fn f(read m: Map<Text, Int>, read key: Text) -> Int {\n  return m[key];\n}\n", "error R018: the key \"\" is not in the map
+  at        t.f, line 2: m[key]
+  value     key = \"\"
+  value     len(m) = 0
+  value     m = map []
+  created   t.f, generated input
+  blame     f
+  fix       add `requires has(m, key)` to `f`, or use `get(m, key)`, which gives an `Option`\n"),
+        // The key must be in the map, and no number but this one shows the bug.
+        ("fn f(take m: Map<Text, Int>, read key: Text) -> Int {\n  if has(m, key) {\n    return 10 / (m[key] - 7);\n  }\n  return 0;\n}\n", "error R002: division by zero: 10 / (m[key] - 7)
+  at        t.f, line 3: 10 / (m[key] - 7)
+  value     m[key] - 7 = 0
+  value     m = map [\"\": 7]
+  value     key = \"\"
+  created   t.f, line 3: return 10 / (m[key] - 7)
+  blame     f
+  fix       check `m[key] - 7 != 0` before the division\n"),
+        // The value of a key that the input has.
+        ("fn f(edit m: Map<Int, Int>, n: Int) -> Int {\n  if has(m, n) {\n    let size = m[n];\n    return 1 / size;\n  }\n  return 0;\n}\n", "error R002: division by zero: 1 / size
+  at        t.f, line 4: 1 / size
+  value     size = 0
+  value     m (input of f) = map [0: 0]
+  value     n = 0
+  created   t.f, generated input
+  blame     f
+  fix       check `size != 0` before the division\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("small-{i}");
+        let out = checked(&name, code);
+        assert!(out.starts_with(lines), "{out}");
+        let dir = folder(&format!("{name}-again"));
+        std::fs::write(dir.join("t.vet"), code).expect("writable");
+        let token = out.split("--replay ").nth(1).and_then(|t| t.split_whitespace().next()).expect("a token");
+        let (again, err, _) = end(&vet(&dir, &["check", "t.f", "--replay", token]));
+        assert!(again.starts_with(lines), "{again}{err}");
+    }
+}
+
+/// The advice to add a `requires` is right: with it, nothing is wrong any more. The key is only
+/// named in a `requires` if the caller can know it.
+#[test]
+fn a_requires_for_a_missing_key_works() {
+    for (i, (code, rule)) in [
+        ("fn f(read m: Map<Text, Int>, read key: Text) -> Int#\n{\n  return m[key];\n}\n", "has(m, key)"),
+        ("fn f(read m: Map<Text, Int>) -> Int#\n  requires len(m) > 1\n{\n  return m[\"a\"];\n}\n", "has(m, \"a\")"),
+        ("struct Shop {\n  prices: Map<Int, Int>,\n  best: Int,\n}\n\nfn f(read shop: Shop) -> Int#\n{\n  return shop.prices[shop.best];\n}\n", "has(shop.prices, shop.best)"),
+        ("fn f(read m: Map<Text, Int>, read key: Text) -> Int#\n  requires m[key] > 0\n{\n  return m[key];\n}\n", "has(m, key)"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = checked(&format!("requires-{i}"), &code.replace('#', ""));
+        assert!(out.contains("error R018") && out.contains(&format!("  fix       add `requires {rule}` ")), "{out}");
+        let out = checked(&format!("required-{i}"), &code.replace('#', &format!("\n  requires {rule}")));
+        assert!(out.ends_with(": no problems\n"), "{out}");
+    }
+    let out = checked("requires-not", "fn f(read m: Map<Int, Int>, n: Int) -> Int {\n  return m[n % 100];\n}\n");
+    assert!(out.contains("  fix       check `has(m, n % 100)` before this access, or use"), "{out}");
+}
+
+/// A map that grows for ever is no bug but a run without an end, as for a list. Maps with few
+/// possible keys end.
+#[test]
+fn a_map_that_only_grows_does_not_finish() {
+    let out = checked("grows", "fn f(edit m: Map<Int, Int>) {\n  var n = 0;\n  while true {\n    insert(edit m, n, n);\n    n = n + 1;\n  }\n}\n\nfn g(edit m: Map<Bool, Int>, on: Bool) {\n  insert(edit m, on, 1);\n}\n");
+    assert!(out.starts_with("note N001: 20 of 20 inputs did not finish in 100000 steps;") && out.ends_with("checked 2 functions with 270 inputs: no errors\n"), "{out}");
+}
+
+/// The same seed gives the same output, with each number of jobs.
+#[test]
+fn jobs_and_maps() {
+    let functions = |i: usize| format!("fn f{i}(edit m: Map<Text, Int>, read words: List<Text>, n: Int) -> Int {{\n  for word in words {{\n    m[word] = m[word] + {i};\n  }}\n  return n / (len(m) - {});\n}}\n\n", i % 4);
+    let dir = folder("jobs");
+    std::fs::write(dir.join("t.vet"), (0..12).map(functions).collect::<String>()).expect("writable");
+    let run = |args: &[&str]| end(&vet(&dir, &[&["check", "t.vet"], args].concat())).0;
+    for seed in ["0", "7"] {
+        let one = run(&["--seed", seed, "--jobs", "1"]);
+        assert!(one.contains("error R018") && one.contains("error R002"), "{one}");
+        for jobs in ["2", "5", "16"] {
+            assert_eq!(run(&["--seed", seed, "--jobs", jobs]), one, "{jobs} jobs");
+        }
+    }
 }

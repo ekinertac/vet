@@ -47,11 +47,12 @@
 use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
-use crate::inputs::{decode, encode, has_map, has_owned_input, is_wide, no_map_inputs, seed_for, shrink, Inputs, Literals, Range, Rng};
+use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, entered_by, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
 use crate::own::changes;
+use crate::map::Entries;
 use crate::parallel;
 use crate::remember::{Ran, Store};
 use crate::report::{line_mark, target, Created, Kept, OutputLine, Report, Severity, Stream};
@@ -59,7 +60,7 @@ use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The limit for one run. `docs/reference.md` names it.
 pub const STEPS: u64 = 100_000;
@@ -409,12 +410,6 @@ impl Checker<'_> {
     /// Runs the inputs of one function and returns how many ran.
     fn generated(&self, func: u32, mut inputs: Inputs, found: &mut Vec<Found>) -> u64 {
         let f = self.func(func);
-        if has_map(self.p, func) {
-            let mut report = self.note("N002", func, f.span, format!("{}, so only examples test it", no_map_inputs(&f.name)));
-            report.fix = f.examples.is_empty().then(|| "add an `example` for each case that matters".to_string());
-            found.push(self.found(report, func, false));
-            return 0;
-        }
         // Without parameters and keys, each run is the same.
         let has_input = !f.params.is_empty() || f.waits;
         let mut bugs: Vec<Report> = vec![];
@@ -591,13 +586,15 @@ impl Checker<'_> {
             TExprKind::Int(n) => Some(n),
             _ => None,
         }).collect();
-        (0..self.func(func).params.len()).map(|i| {
+        self.func(func).params.iter().enumerate().map(|(i, l)| {
             let (mut ran, mut left) = (false, MOST_EXPERIMENTS);
+            // No experiment gives a map another key, so the same bug each time does not clear it.
+            let has_map = self.p.inside(l.ty).iter().any(|ty| self.p.map_parts(*ty).is_some());
             for n in 0..leaf_count(&args[i]).min(MOST_LEAVES) {
                 let Some(old) = leaf(&args[i], n) else { continue };
                 for new in alternatives(old, &literals) {
                     if left == 0 {
-                        return ran.then_some(false);
+                        return (ran && !has_map).then_some(false);
                     }
                     left -= 1;
                     let mut changed = args.to_vec();
@@ -609,7 +606,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            ran.then_some(false)
+            (ran && !has_map).then_some(false)
         }).collect()
     }
 
@@ -978,11 +975,6 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
             })
         }
         "R018" => {
-            let in_contract = |map: &str, key: &str| match place {
-                Place::Contract => Some(format!("check `has({map}, {key})` before it in this clause, with `&&` or `||`")),
-                Place::Example => Some(format!("correct the example so that `has({map}, {key})` holds")),
-                Place::Body => None,
-            };
             let read = exprs_at(p, report.at).find_map(|e| if let TExprKind::Key { base, key } = e.kind { Some((base, key)) } else { None });
             if let Some((base, key)) = read {
                 let (map, key_text) = (text(base), text(key));
@@ -990,7 +982,17 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
                 if !changes(p, key, false).is_empty() || !changes(p, base, false).is_empty() || p.makes_value(base) {
                     return Some(format!("write `get({map}, {key_text})` and use `match`, which has a case for a missing key"));
                 }
-                return Some(in_contract(&map, &key_text).unwrap_or_else(|| format!("check `has({map}, {key_text})` before this access, or use `get({map}, {key_text})`, which gives an `Option`")));
+                // As for an index: a calculated key can be wrong itself.
+                let is_plain = is_param_path(p, func, base) && (is_constant(p, key) || is_param_path(p, func, key)) && may_help(&[base, key]);
+                let rule = format!("has({map}, {key_text})");
+                let or_get = format!("or use `get({map}, {key_text})`, which gives an `Option`");
+                return Some(match place {
+                    Place::Body if is_plain => format!("add `requires {rule}` to `{name}`, {or_get}"),
+                    Place::Contract if is_plain => format!("add `requires {rule}` above this clause"),
+                    Place::Contract => format!("check `{rule}` before it in this clause, with `&&` or `||`"),
+                    Place::Example => format!("correct the example so that `{rule}` holds"),
+                    Place::Body => format!("check `{rule}` before this access, {or_get}"),
+                });
             }
             let (target, n) = changed_place(p, report.at)?;
             let StepKind::Key(key) = target.steps[n].kind else { return None };
@@ -1498,11 +1500,11 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
 }
 
 /// How many numbers, booleans and texts a value holds, in the order of `with_leaf`. A list
-/// counts too, before its elements, because its length can matter. A map has none yet: no
-/// generated input holds one.
+/// counts too, before its elements, because its length can matter. A map counts like a list of
+/// its values. Its keys do not count: another key can be equal to one that is there.
 fn leaf_count(v: &Value) -> usize {
     match v {
-        Value::Map(..) => 0,
+        Value::Map(map, _) => 1 + map.iter().map(|(_, v)| leaf_count(v)).sum::<usize>(),
         Value::List(items, _) => 1 + items.as_slice().iter().map(leaf_count).sum::<usize>(),
         Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => 1,
         Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => parts.iter().map(leaf_count).sum(),
@@ -1510,33 +1512,30 @@ fn leaf_count(v: &Value) -> usize {
     }
 }
 
-/// The number, boolean, text or list with this position inside a value.
-fn leaf(v: &Value, n: usize) -> Option<&Value> {
-    match v {
-        Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => (n == 0).then_some(v),
-        Value::List(..) if n == 0 => Some(v),
-        Value::List(..) | Value::Array(_) | Value::Struct(_) | Value::Enum { .. } => {
-            let mut n = n - usize::from(matches!(v, Value::List(..)));
-            for part in v.parts() {
-                let size = leaf_count(part);
-                if n < size {
-                    return leaf(part, n);
-                }
-                n -= size;
-            }
-            None
+/// The number, boolean, text, list or map with this position inside a value.
+fn leaf(v: &Value, mut n: usize) -> Option<&Value> {
+    let parts: Vec<&Value> = match v {
+        Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) | Value::List(..) | Value::Map(..) if n == 0 => return Some(v),
+        Value::Map(map, _) => map.iter().map(|(_, v)| v).collect(),
+        _ => v.parts().iter().collect(),
+    };
+    n -= usize::from(matches!(v, Value::List(..) | Value::Map(..)));
+    for part in parts {
+        let size = leaf_count(part);
+        if n < size {
+            return leaf(part, n);
         }
-        Value::Map(..) | Value::Unit => None,
+        n -= size;
     }
+    None
 }
 
-/// The value with one number, boolean, text or list replaced.
+/// The value with one number, boolean, text, list or map replaced.
 fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
-    let rebuild = |parts: &[Value]| {
+    let rebuild = |parts: &mut dyn Iterator<Item = &Value>| {
         // The number of the first leaf of the part.
-        let mut first = usize::from(matches!(v, Value::List(..)));
+        let mut first = usize::from(matches!(v, Value::List(..) | Value::Map(..)));
         parts
-            .iter()
             .map(|part| {
                 let size = leaf_count(part);
                 let out = if (first..first + size).contains(&n) { with_leaf(part, n - first, new) } else { part.clone() };
@@ -1547,12 +1546,16 @@ fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
     };
     match v {
         Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => new.clone(),
-        Value::List(..) if n == 0 => new.clone(),
-        Value::List(items, made) => Value::List(Items::new(rebuild(items.as_slice())), *made),
-        Value::Array(parts) => Value::Array(rebuild(parts)),
-        Value::Struct(parts) => Value::Struct(rebuild(parts)),
-        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: rebuild(fields) },
-        Value::Map(..) | Value::Unit => v.clone(),
+        Value::List(..) | Value::Map(..) if n == 0 => new.clone(),
+        Value::List(items, made) => Value::List(Items::new(rebuild(&mut items.as_slice().iter())), *made),
+        Value::Map(map, made) => {
+            let values = rebuild(&mut map.iter().map(|(_, v)| v));
+            Value::Map(Arc::new(Entries::new(map.iter().zip(values).flat_map(|((key, _), v)| [key.clone(), v]).collect())), *made)
+        }
+        Value::Array(parts) => Value::Array(rebuild(&mut parts.iter())),
+        Value::Struct(parts) => Value::Struct(rebuild(&mut parts.iter())),
+        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: rebuild(&mut fields.iter()) },
+        Value::Unit => v.clone(),
     }
 }
 
@@ -1587,6 +1590,11 @@ fn alternatives(v: &Value, literals: &[i64]) -> Vec<Value> {
             [] => vec![],
             all @ [rest @ .., last] => [[all, std::slice::from_ref(last)].concat(), vec![], rest.to_vec()].into_iter().map(|x| Value::List(Items::new(x), NOWHERE)).collect(),
         },
+        // None, and one less. One more needs a key that is not there.
+        Value::Map(map, _) if !map.is_empty() => {
+            let entries: Vec<Value> = map.iter().flat_map(|(key, v)| [key.clone(), v.clone()]).collect();
+            [vec![], entries[..entries.len() - 2].to_vec()].into_iter().map(|x| Value::Map(Arc::new(Entries::new(x)), NOWHERE)).collect()
+        }
         _ => vec![],
     }
 }

@@ -969,13 +969,13 @@ impl Program {
         self.is_owned(ty) && !self.inside(ty).iter().any(|ty| matches!(self.types.get(*ty as usize), Some(Ty::Text | Ty::List { .. } | Ty::Map { .. })))
     }
 
-    /// Whether a value of this type can have a list inside. No type contains itself, so
-    /// this ends.
-    pub fn holds_list(&self, ty: TyId) -> bool {
-        let any = |fields: &[FieldDef]| fields.iter().any(|f| self.holds_list(f.ty));
+    /// Whether a value of this type can have a list or a map inside, so that the type does not
+    /// limit its size. No type contains itself, so this ends.
+    pub fn can_grow(&self, ty: TyId) -> bool {
+        let any = |fields: &[FieldDef]| fields.iter().any(|f| self.can_grow(f.ty));
         match self.types[ty as usize] {
-            Ty::List { .. } => true,
-            Ty::Array { elem, .. } => self.holds_list(elem),
+            Ty::List { .. } | Ty::Map { .. } => true,
+            Ty::Array { elem, .. } => self.can_grow(elem),
             Ty::Struct(s) => any(&self.structs[s as usize].fields),
             Ty::Enum(e) | Ty::Error(e) => self.enums[e as usize].variants.iter().any(|v| any(&v.fields)),
             _ => false,

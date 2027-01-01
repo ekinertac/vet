@@ -4,8 +4,8 @@
 //
 // Called by: `verify.rs`, `skip.rs` (`Literals`, which its index keeps), and the tests that
 // compare the interpreter with native code (Task 8).
-// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`, `remember.rs`
-// (numbers in an index), and `keys.rs` for the value that a function with `wait_byte` has
+// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`, `map.rs`,
+// `remember.rs` (numbers in an index), and `keys.rs` for the value that a function with `wait_byte` has
 // behind its arguments.
 //
 // Constraints:
@@ -32,6 +32,11 @@
 //   empty lists after that. Copies count too.
 // - Texts and lists are drawn before the numbers, because a number is often a position in
 //   one of them.
+// - A map has as many entries as a list has elements. Independent keys are almost never equal, so
+//   about half of the values with the type of a key are a key of this input, and a third of the
+//   keys are such a value (`known_key`, `key`). Without a map in the parameters this draws nothing.
+// - Only `Entries` makes a map, so equal keys meet. Nothing here waits for a new key: an enum has
+//   few. No map here has a hole, so the entry `i` is at `2 * i` and `2 * i + 1` in `Value::parts`.
 // - A generated Float is finite and inside the 32-bit range in both ranges. A nan
 //   or 1e300 would break nearly every `to_int` and every contract on a Float, as
 //   the 64-bit limits do for `a + b`. For overflow there is a warning; for these
@@ -44,9 +49,11 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::keys;
 use crate::lexer::Span;
+use crate::map::Entries;
 use crate::remember::{self, write_small};
 use crate::typed::*;
 use crate::value::{Chars, Items, Value, NOWHERE};
@@ -69,6 +76,10 @@ fn text(t: String) -> Value {
 
 fn list(items: Vec<Value>) -> Value {
     Value::List(Items::new(items), NOWHERE)
+}
+
+fn map(entries: Entries) -> Value {
+    Value::Map(Arc::new(entries), NOWHERE)
 }
 
 /// SplitMix64: small, fast, and good for any seed.
@@ -195,20 +206,21 @@ pub struct Literals<'a> {
 /// The most bytes of a text literal that is used as an input. A longer one is a message.
 const LONGEST_LITERAL: usize = 20;
 
-/// Whether a parameter is or holds a text or a list.
+/// Whether a parameter is or holds a text, a list or a map.
 pub fn has_owned_input(p: &Program, func: u32) -> bool {
     p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty))
 }
 
-/// Whether a parameter is or holds a map. Nothing here makes, shrinks or encodes maps yet, so
-/// such a function gets no inputs.
-pub(crate) fn has_map(p: &Program, func: u32) -> bool {
-    p.funcs[func as usize].params.iter().any(|l| p.inside(l.ty).iter().any(|ty| p.map_parts(*ty).is_some()))
-}
-
-/// What a note and the error for a token say about a function with `has_map`.
-pub(crate) fn no_map_inputs(name: &str) -> String {
-    format!("`{name}` has a map in its parameters, and `vet check` generates no maps yet")
+/// The types of the keys of all maps in these types, and the types inside those keys.
+fn key_types(p: &Program, types: impl Iterator<Item = TyId>) -> Vec<TyId> {
+    let mut found = vec![];
+    for ty in types.filter(|ty| p.is_owned(*ty)) {
+        let keys = p.inside(ty).into_iter().filter_map(|ty| p.map_parts(ty));
+        found.extend(keys.flat_map(|(key, _)| p.inside(key)));
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// The texts and characters of each function. A character literal is an Int in the typed
@@ -353,6 +365,7 @@ pub fn draw(p: &Program, ty: TyId, range: Range, rng: &mut Rng) -> Value {
     let turns = [rng.below(1 << 32) as usize; 3];
     let mut inputs = Inputs::with(p, (pool.clone(), words.clone()), (pool, words), &[], Rng::new(rng.next()));
     inputs.turns = turns;
+    inputs.key_types = key_types(p, [ty].into_iter());
     inputs.value(ty, range)
 }
 
@@ -381,13 +394,35 @@ pub struct Inputs<'a> {
     /// The lengths of the texts and lists of this input so far, and some of its texts.
     lengths: Vec<i64>,
     texts: Vec<String>,
-    /// How many lists are around the value.
+    /// How many lists and maps are around the value.
     depth: u32,
+    /// See `key_types`. Empty for a function without a map, and then the next three stay empty.
+    key_types: Vec<TyId>,
+    /// The keys of this input so far and what is inside them, and other values of `key_types`.
+    keys: Vec<(TyId, Value)>,
+    others: Vec<(TyId, Value)>,
+    /// The value is a part of a key.
+    is_in_key: bool,
     rng: Rng,
 }
 
-/// The values in one input after which every list is empty.
+/// The values in one input after which every list and map is empty.
 const MOST_VALUES: u32 = 5_000;
+
+/// The most values in `Inputs::keys` and in `Inputs::others`, because each choice looks at all.
+const MOST_KNOWN: usize = 64;
+
+/// Adds a value to `Inputs::keys` or `Inputs::others`. The fields of a key count too: a function
+/// can get `x` and `y` and look for `Point { x: x, y: y }`.
+fn add_known(p: &Program, known: &mut Vec<(TyId, Value)>, ty: TyId, v: &Value) {
+    if known.len() >= MOST_KNOWN {
+        return;
+    }
+    known.push((ty, v.clone()));
+    if let Ty::Struct(s) = p.types[ty as usize] {
+        p.structs[s as usize].fields.iter().zip(v.parts()).for_each(|(f, v)| add_known(p, known, f.ty, v));
+    }
+}
 
 /// The most texts of one input that later ones can repeat.
 const MOST_TEXTS: usize = 8;
@@ -398,6 +433,12 @@ const LONGEST_FROM_LITERAL: i64 = 100;
 /// Ordinary characters of names, numbers, lines and options. `é` has two bytes, which shows
 /// a program that takes bytes for characters.
 const COMMON: [char; 16] = ['a', 'a', 'b', 'z', 'A', 'Z', '0', '1', '9', ' ', ' ', '\n', '\t', '-', ',', 'é'];
+
+/// One of the values of this type, if there is one.
+fn pick_known(rng: &mut Rng, known: &[(TyId, Value)], ty: TyId) -> Option<Value> {
+    let found: Vec<&Value> = known.iter().filter(|(t, _)| *t == ty).map(|(_, v)| v).collect();
+    (!found.is_empty()).then(|| rng.pick(&found).clone())
+}
 
 /// The first number, text or variant that differs decides.
 fn order(a: &Value, b: &Value) -> Ordering {
@@ -411,7 +452,7 @@ fn order(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// Every Int of a value in order, without those in lists.
+/// Every Int of a value in order, without those in lists and maps.
 fn ints_of<'v>(v: &'v mut Value, out: &mut Vec<&'v mut i64>) {
     match v {
         Value::Int(n, _) => out.push(n),
@@ -433,7 +474,8 @@ impl<'a> Inputs<'a> {
         own.sort();
         near.sort();
         near_words.sort();
-        Inputs::with(p, (own, words), (near, near_words), examples, rng)
+        let key_types = key_types(p, p.funcs[func as usize].params.iter().map(|l| l.ty));
+        Inputs { key_types, ..Inputs::with(p, (own, words), (near, near_words), examples, rng) }
     }
 
     fn with(p: &'a Program, own: (Pool, Words<'a>), near: (Pool, Words<'a>), examples: &'a [Vec<Value>], rng: Rng) -> Inputs<'a> {
@@ -452,6 +494,10 @@ impl<'a> Inputs<'a> {
             lengths: vec![],
             texts: vec![],
             depth: 0,
+            key_types: vec![],
+            keys: vec![],
+            others: vec![],
+            is_in_key: false,
             rng,
         }
     }
@@ -482,6 +528,8 @@ impl<'a> Inputs<'a> {
         self.made = 0;
         self.lengths.clear();
         self.texts.clear();
+        self.keys.clear();
+        self.others.clear();
         let params = &self.p.funcs[func as usize].params;
         if !self.examples.is_empty() && self.rng.below(5) == 0 {
             return self.variant(params, range);
@@ -490,7 +538,7 @@ impl<'a> Inputs<'a> {
         for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| self.p.is_owned(l.ty)) {
             *arg = self.value(l.ty, range);
         }
-        let shared = if is_related && self.rng.below(3) < 2 { Some(self.number(range)) } else { None };
+        let shared = if is_related && self.rng.below(3) < 2 { Some(self.shared_number(range)) } else { None };
         for (arg, l) in args.iter_mut().zip(params).filter(|(_, l)| !self.p.is_owned(l.ty)) {
             *arg = match shared {
                 Some(n) if l.ty == INT => int(n),
@@ -500,8 +548,16 @@ impl<'a> Inputs<'a> {
         args
     }
 
-    /// An Int that can depend on the texts and lists of this input: a position in one of
-    /// them, or a character of a text. Without a text or a list it is `int`.
+    /// The number of all Int parameters in many related inputs. It is often a key too.
+    fn shared_number(&mut self, range: Range) -> i64 {
+        match self.known_key(INT) {
+            Some(Value::Int(n, _)) => n,
+            _ => self.number(range),
+        }
+    }
+
+    /// An Int that can depend on the texts, lists and maps of this input: a position in one of
+    /// them, or a character of a text. Without any of these it is `int`.
     fn number(&mut self, range: Range) -> i64 {
         if self.lengths.is_empty() {
             return self.int(range);
@@ -531,14 +587,18 @@ impl<'a> Inputs<'a> {
     fn variant(&mut self, params: &[Local], range: Range) -> Vec<Value> {
         let mut args = self.examples[self.turn % self.examples.len()].clone();
         self.turn += 1;
-        for arg in &args {
+        for (arg, l) in args.iter().zip(params) {
             match arg {
                 Value::Text(t, _) => {
                     self.lengths.push(t.as_str().len() as i64);
                     self.texts.push(t.as_str().to_string());
                 }
                 Value::List(items, _) => self.lengths.push(items.as_slice().len() as i64),
+                Value::Map(map, _) => self.lengths.push(map.len() as i64),
                 _ => {}
+            }
+            if !self.key_types.is_empty() {
+                self.find_known(arg, l.ty);
             }
         }
         for _ in 0..1 + self.rng.below(2) {
@@ -548,8 +608,33 @@ impl<'a> Inputs<'a> {
         args
     }
 
+    /// Adds the keys and the other values of `key_types` in a value to those of this input.
+    fn find_known(&mut self, v: &Value, ty: TyId) {
+        if self.key_types.contains(&ty) {
+            add_known(self.p, &mut self.others, ty, v);
+        }
+        let p = self.p;
+        let fields: &[FieldDef] = match (v, p.types[ty as usize]) {
+            (Value::Map(map, _), Ty::Map { key, value }) => {
+                for (k, v) in map.iter() {
+                    add_known(p, &mut self.keys, key, k);
+                    self.find_known(v, value);
+                }
+                return;
+            }
+            (_, Ty::List { elem } | Ty::Array { elem, .. }) => return v.parts().iter().for_each(|v| self.find_known(v, elem)),
+            (_, Ty::Struct(s)) => &p.structs[s as usize].fields,
+            (Value::Enum { variant, .. }, Ty::Enum(e) | Ty::Error(e)) => &p.enums[e as usize].variants[*variant as usize].fields,
+            _ => return,
+        };
+        fields.iter().zip(v.parts()).for_each(|(f, v)| self.find_known(v, f.ty));
+    }
+
     /// The value with one change at a random place inside it.
     fn varied(&mut self, v: &Value, ty: TyId, range: Range) -> Value {
+        if let Some(key) = self.known_key(ty) {
+            return key;
+        }
         let mut parts = v.parts().to_vec();
         let at = self.rng.below(parts.len().max(1) as u64) as usize;
         match (v, self.p.types[ty as usize]) {
@@ -575,6 +660,29 @@ impl<'a> Inputs<'a> {
                 }
                 list(parts)
             }
+            (Value::Map(entries, _), Ty::Map { key, value }) => {
+                let mut entries: Vec<(Value, Value)> = entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let at = at / 2;
+                match self.rng.below(8) {
+                    0 | 1 => {
+                        let entry = (self.key(key, self.keys.len(), range), self.value(value, range));
+                        entries.insert(self.rng.below(entries.len() as u64 + 1) as usize, entry);
+                    }
+                    _ if entries.is_empty() => {}
+                    2 => entries.truncate(at),
+                    3 => {
+                        entries.remove(at);
+                    }
+                    // Only the order changes.
+                    4 => {
+                        let entry = entries.remove(at);
+                        entries.push(entry);
+                    }
+                    5 => entries[at].0 = self.key(key, self.keys.len(), range),
+                    _ => entries[at].1 = self.varied(&entries[at].1, value, range),
+                }
+                map(Entries::new(entries.into_iter().flat_map(|(k, v)| [k, v]).collect()))
+            }
             (Value::Array(_), Ty::Array { elem, .. }) => {
                 parts[at] = self.varied(&parts[at], elem, range);
                 Value::Array(parts)
@@ -593,6 +701,17 @@ impl<'a> Inputs<'a> {
 
     fn value(&mut self, ty: TyId, range: Range) -> Value {
         self.made += 1;
+        if let Some(key) = self.known_key(ty) {
+            return key;
+        }
+        let v = self.new_value(ty, range);
+        if !self.is_in_key && self.key_types.contains(&ty) {
+            add_known(self.p, &mut self.others, ty, &v);
+        }
+        v
+    }
+
+    fn new_value(&mut self, ty: TyId, range: Range) -> Value {
         match self.p.types[ty as usize] {
             Ty::Int if self.is_related => {
                 let repeats = !self.earlier.is_empty() && self.rng.below(2) == 0;
@@ -619,9 +738,87 @@ impl<'a> Inputs<'a> {
                 }
                 text(t)
             }
-            Ty::Map { .. } => unreachable!("`has_map` keeps such a function out"),
+            Ty::Map { key, value } => map(self.entries(key, value, range)),
             Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         }
+    }
+
+    // ------------------------------------------------------------ maps
+
+    /// Draws more keys than it needs, and never more than that: an enum can have fewer. So a map
+    /// with such keys often has all of them, which is a case of its own.
+    fn entries(&mut self, key: TyId, value: TyId, range: Range) -> Entries {
+        let mut entries = Entries::default();
+        if self.made > MOST_VALUES {
+            return entries;
+        }
+        let len = self.list_len(range);
+        let before = self.keys.len();
+        self.depth += 1;
+        // All keys come first, because a value can name one, as in a map from each node to the next.
+        let mut keys = Entries::default();
+        for _ in 0..2 * len {
+            if keys.len() == len || self.made > MOST_VALUES {
+                break;
+            }
+            let k = self.key(key, before, range);
+            if keys.insert(k.clone(), Value::Unit) {
+                add_known(self.p, &mut self.keys, key, &k);
+            }
+        }
+        for (k, _) in keys.iter() {
+            if self.made > MOST_VALUES {
+                break;
+            }
+            entries.insert(k.clone(), self.value(value, range));
+        }
+        self.depth -= 1;
+        self.lengths.push(entries.len() as i64);
+        entries
+    }
+
+    /// A third of the keys are another value of this input, such as a word of a list. Some are
+    /// a key of an earlier map, one of the first `before` in `keys`, or a literal: `m["total"]`
+    /// needs exactly this key.
+    fn key(&mut self, ty: TyId, before: usize, range: Range) -> Value {
+        self.made += 1;
+        let found = match self.rng.below(6) {
+            0 | 1 => pick_known(&mut self.rng, &self.others, ty),
+            2 => pick_known(&mut self.rng, &self.keys[..before], ty),
+            3 => self.literal_key(ty, range),
+            _ => None,
+        };
+        found.unwrap_or_else(|| {
+            self.is_in_key = true;
+            let key = self.new_value(ty, range);
+            self.is_in_key = false;
+            key
+        })
+    }
+
+    fn literal_key(&mut self, ty: TyId, range: Range) -> Option<Value> {
+        match self.p.types[ty as usize] {
+            Ty::Text if !self.near_words.texts.is_empty() => Some(text(self.literal().to_string())),
+            Ty::Int => {
+                let fits = |n: &i64| range == Range::Full || if range == Range::Tiny { n.unsigned_abs() <= TINY as u64 } else { is_small(*n) };
+                let own: Vec<i64> = self.own.ints.iter().copied().filter(fits).collect();
+                (!own.is_empty()).then(|| int(self.rng.pick(&own)))
+            }
+            _ => None,
+        }
+    }
+
+    /// In half of the cases a key of this input, or a part of one, if there is one of this type.
+    /// The other half tests what happens without the key.
+    fn known_key(&mut self, ty: TyId) -> Option<Value> {
+        if self.keys.is_empty() || !self.key_types.contains(&ty) || self.rng.below(2) == 0 {
+            return None;
+        }
+        let key = pick_known(&mut self.rng, &self.keys, ty)?;
+        if let (true, Value::Int(n, _)) = (self.is_related, &key) {
+            self.earlier.push(*n);
+        }
+        Some(key)
     }
 
     // ------------------------------------------------------------ texts
@@ -836,7 +1033,7 @@ impl<'a> Inputs<'a> {
             0 => {
                 let start = self.made;
                 let one = self.value(elem, range);
-                if !self.p.holds_list(elem) {
+                if !self.p.can_grow(elem) {
                     return vec![one; len as usize];
                 }
                 // Copies of copies have no limit, so they count like new values.
@@ -966,10 +1163,10 @@ fn zero(p: &Program, ty: TyId) -> Value {
         Ty::Bool => bool_value(false),
         Ty::Array { elem, len } => Value::Array(vec![zero(p, elem); len as usize]),
         Ty::List { .. } => list(vec![]),
+        Ty::Map { .. } => map(Entries::default()),
         Ty::Struct(s) => Value::Struct(fields(&p.structs[s as usize].fields)),
         Ty::Enum(e) | Ty::Error(e) => Value::Enum { variant: 0, fields: fields(&p.enums[e as usize].variants[0].fields) },
         Ty::Text => text(String::new()),
-        Ty::Map { .. } => unreachable!("`has_map` keeps such a function out"),
         Ty::Unit => Value::Unit,
         Ty::Param(_) => unreachable!("no parameter has this type"),
     }
@@ -983,6 +1180,7 @@ fn is_zero(v: &Value) -> bool {
         Value::Bool(b, _) => !b,
         Value::Text(t, _) => t.as_str().is_empty(),
         Value::List(items, _) => items.as_slice().is_empty(),
+        Value::Map(entries, _) => entries.is_empty(),
         Value::Enum { variant, .. } if *variant != 0 => false,
         _ => v.parts().iter().all(is_zero),
     }
@@ -1007,7 +1205,7 @@ pub fn shrink(p: &Program, func: u32, mut args: Vec<Value>, fails: &mut dyn FnMu
 
 fn shrink_arguments(p: &Program, func: u32, args: Vec<Value>, fails: &mut dyn FnMut(&[Value]) -> bool) -> Vec<Value> {
     let params = &p.funcs[func as usize].params;
-    let mut s = Shrinker { p, args, fails, left: ATTEMPTS, changed: false };
+    let mut s = Shrinker { p, args, fails, left: ATTEMPTS, changed: false, is_in_key: false };
     // A smaller second argument can allow a smaller first one, so go round again.
     loop {
         s.changed = false;
@@ -1044,24 +1242,35 @@ fn int_paths(v: &Value, path: &mut Vec<usize>, skipped: &[usize], out: &mut Vec<
     }
 }
 
-/// The value with another character in place of `old` in each text.
-fn with_character(v: &Value, old: char, new: char) -> Value {
-    let all = |parts: &[Value]| parts.iter().map(|v| with_character(v, old, new)).collect();
-    match v {
-        Value::Text(t, _) => text(t.as_str().chars().map(|c| if c == old { new } else { c }).collect()),
-        Value::List(items, _) => list(all(items.as_slice())),
-        Value::Array(parts) => Value::Array(all(parts)),
-        Value::Struct(parts) => Value::Struct(all(parts)),
-        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields) },
-        _ => v.clone(),
+/// The value with what `new` gives in place of each part for which it gives something. `None` if
+/// a map would get two equal keys: then an entry would be lost, and a place behind it would be
+/// wrong.
+fn replaced(v: &Value, new: &mut dyn FnMut(&Value) -> Option<Value>) -> Option<Value> {
+    if let Some(new) = new(v) {
+        return Some(new);
     }
+    let mut all = |parts: &[Value]| parts.iter().map(|v| replaced(v, new)).collect::<Option<Vec<_>>>();
+    Some(match v {
+        Value::List(items, _) => list(all(items.as_slice())?),
+        Value::Map(entries, _) => map(distinct(all(entries.slots())?)?),
+        Value::Array(parts) => Value::Array(all(parts)?),
+        Value::Struct(parts) => Value::Struct(all(parts)?),
+        Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields)? },
+        _ => v.clone(),
+    })
 }
 
-/// The elements of a list or the characters of a text.
+/// The map with these keys, each before its value. `None` if two keys are equal.
+fn distinct(slots: Vec<Value>) -> Option<Entries> {
+    let count = slots.len() / 2;
+    Some(Entries::new(slots)).filter(|entries| entries.len() == count)
+}
+
+/// The elements of a list, the entries of a map or the characters of a text.
 fn units(v: &Value) -> usize {
     match v {
         Value::Text(t, _) => t.as_str().chars().count(),
-        _ => v.parts().len(),
+        _ => length(v),
     }
 }
 
@@ -1069,12 +1278,40 @@ fn units(v: &Value) -> usize {
 fn length(v: &Value) -> usize {
     match v {
         Value::Text(t, _) => t.as_str().len(),
+        Value::Map(entries, _) => entries.len(),
         _ => v.parts().len(),
     }
 }
 
-/// A list or a text without `count` elements or characters from `at` on, and the first and
-/// last position of the cut as an index of Vet. `None` if nothing or everything would go.
+/// The parts of a value in the order of `Value::parts`, to change them. In a map only the values
+/// can change like this: for a key there is `put`.
+fn parts_mut(v: &mut Value) -> &mut [Value] {
+    match v {
+        Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => v,
+        Value::List(items, _) => items.change(),
+        Value::Map(entries, _) => Arc::make_mut(entries).slots_mut(),
+        other => unreachable!("no parts in {other:?}"),
+    }
+}
+
+/// Puts a value in the place with this path and returns the old one. `None` if a map would get two
+/// equal keys, and then nothing changes.
+fn put(v: &mut Value, path: &[usize], new: Value) -> Option<Value> {
+    let Some((i, rest)) = path.split_first() else { return Some(std::mem::replace(v, new)) };
+    match v {
+        // A key has a place in the index of the map too, so the map is made again.
+        Value::Map(entries, _) if i % 2 == 0 => {
+            let mut slots = entries.slots().to_vec();
+            let old = put(&mut slots[*i], rest, new)?;
+            *entries = Arc::new(distinct(slots)?);
+            Some(old)
+        }
+        _ => put(&mut parts_mut(v)[*i], rest, new),
+    }
+}
+
+/// A list, a map or a text without `count` elements, entries or characters from `at` on, and the
+/// first and last position of the cut as an index of Vet. `None` if nothing or everything would go.
 fn cut(v: &Value, at: usize, count: usize) -> Option<(Value, i64, i64)> {
     let end = units(v).min(at + count);
     if at >= end || end - at == units(v) {
@@ -1086,7 +1323,9 @@ fn cut(v: &Value, at: usize, count: usize) -> Option<(Value, i64, i64)> {
         let (from, to) = (byte(at), byte(end));
         return Some((text(format!("{}{}", &t[..from], &t[to..])), from as i64, to as i64));
     }
-    Some((list([&v.parts()[..at], &v.parts()[end..]].concat()), at as i64, end as i64))
+    let without = |from: usize, to: usize| [&v.parts()[..from], &v.parts()[to..]].concat();
+    let new = if let Value::Map(..) = v { map(Entries::new(without(2 * at, 2 * end))) } else { list(without(at, end)) };
+    Some((new, at as i64, end as i64))
 }
 
 struct Shrinker<'a, 'f> {
@@ -1095,16 +1334,24 @@ struct Shrinker<'a, 'f> {
     fails: &'f mut dyn FnMut(&[Value]) -> bool,
     left: u32,
     changed: bool,
+    /// The value that gets smaller is a key of a map, or a part of one.
+    is_in_key: bool,
 }
 
 impl Shrinker<'_, '_> {
     /// The value at a path: the number of the argument, then of a part, and so on.
-    fn at(&mut self, path: &[usize]) -> &mut Value {
-        path[1..].iter().fold(&mut self.args[path[0]], |v, i| match v {
-            Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => &mut v[*i],
-            Value::List(items, _) => &mut items.change()[*i],
-            other => unreachable!("no parts in {other:?}"),
-        })
+    fn at(&self, path: &[usize]) -> &Value {
+        path[1..].iter().fold(&self.args[path[0]], |v, i| &v.parts()[*i])
+    }
+
+    /// See `put`.
+    fn put(&mut self, path: &[usize], new: Value) -> Option<Value> {
+        put(&mut self.args[path[0]], &path[1..], new)
+    }
+
+    /// The elements of the array or list at a path, or the keys and values of the map there.
+    fn parts_at(&mut self, path: &[usize]) -> &mut [Value] {
+        parts_mut(path[1..].iter().fold(&mut self.args[path[0]], |v, i| &mut parts_mut(v)[*i]))
     }
 
     fn still_fails(&mut self) -> bool {
@@ -1119,10 +1366,32 @@ impl Shrinker<'_, '_> {
 
     /// Puts a value in place and keeps it if the bug is still there.
     fn attempt(&mut self, path: &[usize], new: Value) -> bool {
-        let old = std::mem::replace(self.at(path), new);
+        let Some(old) = self.put(path, new.clone()) else { return false };
+        if self.still_fails() {
+            return true;
+        }
+        // In a key, this finds no other equal one: the map was right with it.
+        self.put(path, old.clone());
+        self.everywhere(&old, &new)
+    }
+
+    /// For a key: tries the new value in all places that have the old one. A bug that needs a key
+    /// of the map as another argument too is lost when only one of both changes.
+    fn everywhere(&mut self, old: &Value, new: &Value) -> bool {
+        if !self.is_in_key {
+            return false;
+        }
+        let mut count = 0;
+        let changed: Option<Vec<Value>> = self.args.iter().map(|v| replaced(v, &mut |v| {
+            let is_old = v.same(old);
+            count += usize::from(is_old);
+            is_old.then(|| new.clone())
+        })).collect();
+        let Some(changed) = changed.filter(|_| count > 1) else { return false };
+        let before = std::mem::replace(&mut self.args, changed);
         let fails = self.still_fails();
         if !fails {
-            *self.at(path) = old;
+            self.args = before;
         }
         fails
     }
@@ -1131,15 +1400,9 @@ impl Shrinker<'_, '_> {
         if self.left == 0 || is_zero(self.at(path)) {
             return;
         }
-        match self.at(path) {
-            Value::Int(n, _) => {
-                let n = *n;
-                return self.number(n, |s, n| s.attempt(path, int(n)));
-            }
-            Value::Float(f, _) => {
-                let f = *f;
-                return self.float(path, f);
-            }
+        match *self.at(path) {
+            Value::Int(n, _) => return self.number(n, |s, n| s.attempt(path, int(n))),
+            Value::Float(f, _) => return self.float(path, f),
             _ => {}
         }
         if self.attempt(path, zero(self.p, ty)) {
@@ -1150,11 +1413,24 @@ impl Shrinker<'_, '_> {
                 self.shorten(path);
                 self.plain_characters(path);
             }
-            Ty::Array { elem, len } => self.elements(path, elem, 0, len as usize),
+            Ty::Array { elem, len } => self.elements(path, elem, &(0..len as usize).collect::<Vec<_>>()),
             Ty::List { elem } => {
                 self.shorten(path);
-                let len = self.items(path).len();
-                self.elements(path, elem, 0, len);
+                let places: Vec<usize> = (0..length(self.at(path))).collect();
+                self.elements(path, elem, &places);
+            }
+            Ty::Map { key, value } => {
+                self.shorten(path);
+                let keys: Vec<usize> = (0..length(self.at(path))).map(|i| 2 * i).collect();
+                self.elements(path, value, &keys.iter().map(|i| i + 1).collect::<Vec<_>>());
+                // One after the other, because no two can become zero.
+                self.is_in_key = true;
+                for i in keys {
+                    path.push(i);
+                    self.value(path, key);
+                    path.pop();
+                }
+                self.is_in_key = false;
             }
             Ty::Struct(s) => self.fields(path, &self.p.structs[s as usize].fields),
             Ty::Enum(e) | Ty::Error(e) => {
@@ -1172,8 +1448,8 @@ impl Shrinker<'_, '_> {
         }
     }
 
-    /// Leaves out what the bug does not need: half of the text or list, then quarters, down
-    /// to single characters or elements, at each place.
+    /// Leaves out what the bug does not need: half of the text, list or map, then quarters, down
+    /// to single characters, elements or entries, at each place.
     fn shorten(&mut self, path: &[usize]) {
         let mut size = units(self.at(path)) / 2;
         while size > 0 {
@@ -1196,7 +1472,9 @@ impl Shrinker<'_, '_> {
         let old = self.args.clone();
         let whole = self.at(path).clone();
         let Some((new, from, to)) = cut(&whole, at, count) else { return false };
-        *self.at(path) = new;
+        if self.put(path, new.clone()).is_none() {
+            return false;
+        }
         if self.still_fails() {
             return true;
         }
@@ -1210,8 +1488,7 @@ impl Shrinker<'_, '_> {
         for p in ints {
             let n = self.int_at(&p);
             if n >= to {
-                *self.at(&p) = int(n - (to - from));
-                is_moved = true;
+                is_moved |= self.put(&p, int(n - (to - from))).is_some();
             }
         }
         if is_moved && self.still_fails() {
@@ -1229,7 +1506,7 @@ impl Shrinker<'_, '_> {
             return true;
         }
         self.args = old;
-        false
+        self.everywhere(&whole, &new)
     }
 
     /// Puts `a` in place of each character that the bug does not need, so that the others
@@ -1253,18 +1530,23 @@ impl Shrinker<'_, '_> {
             if self.attempt(path, with("a")) || bytes > 1 && self.attempt(path, with(&"a".repeat(bytes))) {
                 continue;
             }
-            let all = self.args.clone();
-            self.args.iter_mut().for_each(|v| *v = with_character(v, c, 'a'));
-            if !self.still_fails() {
-                self.args = all;
-                if bytes > 2 {
-                    self.attempt(path, with("é"));
+            let plain = |v: &Value| if let Value::Text(t, _) = v { Some(text(t.as_str().chars().map(|x| if x == c { 'a' } else { x }).collect())) } else { None };
+            let changed: Option<Vec<Value>> = self.args.iter().map(|v| replaced(v, &mut |v| plain(v))).collect();
+            let fails = changed.is_some_and(|changed| {
+                let all = std::mem::replace(&mut self.args, changed);
+                let fails = self.still_fails();
+                if !fails {
+                    self.args = all;
                 }
+                fails
+            });
+            if !fails && bytes > 2 {
+                self.attempt(path, with("é"));
             }
         }
     }
 
-    fn characters(&mut self, path: &[usize]) -> Vec<char> {
+    fn characters(&self, path: &[usize]) -> Vec<char> {
         let Value::Text(t, _) = self.at(path) else { unreachable!("a text") };
         t.as_str().chars().collect()
     }
@@ -1277,41 +1559,34 @@ impl Shrinker<'_, '_> {
         }
     }
 
-    /// Sets halves of the array or list to zero, then quarters, down to one element. With
-    /// one try for each element, a long array would use up all tries.
-    fn elements(&mut self, path: &mut Vec<usize>, elem: TyId, from: usize, to: usize) {
-        if to - from == 1 {
-            path.push(from);
+    /// Sets half of these places in the array, list or map to zero, then quarters, down to one.
+    /// With one try for each element, a long array would use up all tries.
+    fn elements(&mut self, path: &mut Vec<usize>, elem: TyId, places: &[usize]) {
+        if let [place] = places {
+            path.push(*place);
             self.value(path, elem);
             path.pop();
             return;
         }
-        let middle = from + (to - from) / 2;
-        for (from, to) in [(from, middle), (middle, to)] {
+        let (first, second) = places.split_at(places.len() / 2);
+        for half in [first, second] {
             if self.left == 0 {
                 return;
             }
             let zero = zero(self.p, elem);
-            let items = self.items(path);
-            if items[from..to].iter().all(is_zero) {
+            let items = self.parts_at(path);
+            if half.iter().all(|i| is_zero(&items[*i])) {
                 continue;
             }
-            if to - from > 1 {
-                let old: Vec<Value> = items[from..to].iter_mut().map(|v| std::mem::replace(v, zero.clone())).collect();
+            if half.len() > 1 {
+                let old: Vec<Value> = half.iter().map(|i| std::mem::replace(&mut items[*i], zero.clone())).collect();
                 if self.still_fails() {
                     continue;
                 }
-                self.items(path)[from..to].clone_from_slice(&old);
+                let items = self.parts_at(path);
+                half.iter().zip(old).for_each(|(i, old)| items[*i] = old);
             }
-            self.elements(path, elem, from, to);
-        }
-    }
-
-    fn items(&mut self, path: &[usize]) -> &mut Vec<Value> {
-        match self.at(path) {
-            Value::Array(items) => items,
-            Value::List(items, _) => items.change(),
-            other => unreachable!("not an array or a list: {other:?}"),
+            self.elements(path, elem, half);
         }
     }
 
@@ -1333,14 +1608,12 @@ impl Shrinker<'_, '_> {
                 }
                 let smaller = if a.unsigned_abs() < b.unsigned_abs() { a } else { b };
                 self.number(smaller, |s, n| {
-                    let (old_a, old_b) = (s.int_at(first), s.int_at(second));
+                    let old = s.args.clone();
                     let by = smaller - n;
-                    *s.at(first) = int(a - by);
-                    *s.at(second) = int(b - by);
-                    let fails = s.still_fails();
+                    let is_right = s.put(first, int(a - by)).is_some() && s.put(second, int(b - by)).is_some();
+                    let fails = is_right && s.still_fails();
                     if !fails {
-                        *s.at(first) = int(old_a);
-                        *s.at(second) = int(old_b);
+                        s.args = old;
                     }
                     fails
                 });
@@ -1348,7 +1621,7 @@ impl Shrinker<'_, '_> {
         }
     }
 
-    fn int_at(&mut self, path: &[usize]) -> i64 {
+    fn int_at(&self, path: &[usize]) -> i64 {
         match self.at(path) {
             Value::Int(n, _) => *n,
             other => unreachable!("not an Int: {other:?}"),
@@ -1405,7 +1678,7 @@ impl Shrinker<'_, '_> {
 
 const PREFIX: &str = "r1_";
 
-/// The most bytes of one text, and the most elements of all lists, in a token. `vet check`
+/// The most bytes of one text, and the most elements of all lists and maps, in a token. `vet check`
 /// never makes so many.
 const LONGEST: u64 = 10_000;
 
@@ -1458,6 +1731,13 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
             describe(p, elem, seen, out);
             out.push(']');
         }
+        Ty::Map { key, value } => {
+            out.push_str("map[");
+            describe(p, key, seen, out);
+            out.push(':');
+            describe(p, value, seen, out);
+            out.push(']');
+        }
         Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => {
             // Without its file: a token must not depend on the file where a check starts.
             out.push_str(&p.stored_type_name(ty));
@@ -1485,8 +1765,10 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
 
 /// An Int is a zigzag varint, a Float is 01 and 8 bytes, `true` is 01, an enum is the
 /// number of its variant and then its fields, and a text or a list is a varint with the
-/// number of its bytes or elements and then these. The zero of both is the empty one. Any number of zeros in a row
-/// is 00 and a varint count; no other value begins with 00.
+/// number of its bytes or elements and then these. A map is the number of its entries, and then
+/// each key and its value in the order of the map, because a loop shows it. The zero of these three
+/// is the empty one. Any number of zeros in a row is 00 and a varint count; no other value begins
+/// with 00.
 struct Writer {
     bytes: Vec<u8>,
     /// Zeros that are not written yet.
@@ -1548,7 +1830,11 @@ impl Writer {
                     self.varint(*variant as u64);
                 }
             }
-            Value::Map(..) => unreachable!("`has_map` keeps such a function out"),
+            Value::Map(entries, _) => {
+                if !self.is_zero(entries.is_empty()) {
+                    self.varint(entries.len() as u64);
+                }
+            }
             Value::Array(_) | Value::Struct(_) | Value::Unit => {}
         }
         v.parts().iter().for_each(|v| self.value(v));
@@ -1568,9 +1854,6 @@ pub fn encode(p: &Program, func: u32, args: &[Value]) -> String {
 pub fn decode(p: &Program, func: u32, token: &str) -> Result<Vec<Value>, String> {
     let bytes = token_bytes(token)?;
     let f = &p.funcs[func as usize];
-    if has_map(p, func) {
-        return Err(format!("{}, so no token can be for it", no_map_inputs(&f.name)));
-    }
     if bytes[..2] != types_hash(p, func) {
         return Err(format!("the parameters of `{}` changed after this token was made; run `vet check` without `--replay` to get a new one", f.name));
     }
@@ -1609,7 +1892,7 @@ struct Reader<'a> {
     bytes: &'a [u8],
     /// Zeros of the current run that are not used yet.
     zeros: u64,
-    /// The elements of all lists so far.
+    /// The elements of all lists and the entries of all maps so far.
     elements: u64,
 }
 
@@ -1694,16 +1977,24 @@ impl Reader<'_> {
             }
             Ty::List { .. } if self.zero()? => list(vec![]),
             Ty::List { elem } => {
-                let count = self.varint()?;
-                self.elements = self.elements.saturating_add(count);
-                if self.elements > LONGEST {
-                    return Err(format!("it holds lists with {} elements, and the limit is {LONGEST}", self.elements));
-                }
+                let count = self.count()?;
                 let mut items = vec![];
                 for _ in 0..count {
                     items.push(self.value(elem)?);
                 }
                 list(items)
+            }
+            Ty::Map { .. } if self.zero()? => map(Entries::default()),
+            Ty::Map { key, value } => {
+                let count = self.count()?;
+                let mut entries = Entries::default();
+                for _ in 0..count {
+                    let (key, value) = (self.value(key)?, self.value(value)?);
+                    if !entries.insert(key, value) {
+                        return Err("it holds a map with two equal keys".to_string());
+                    }
+                }
+                map(entries)
             }
             Ty::Struct(s) => Value::Struct(self.fields(&self.p.structs[s as usize].fields)?),
             Ty::Enum(e) | Ty::Error(e) => {
@@ -1716,9 +2007,18 @@ impl Reader<'_> {
             }
             Ty::Text if self.zero()? => text(String::new()),
             Ty::Text => text(self.text()?),
-            Ty::Map { .. } => unreachable!("`decode` refuses such a function"),
             Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         })
+    }
+
+    /// The number of elements of a list or entries of a map, which all have one limit together.
+    fn count(&mut self) -> Result<u64, String> {
+        let count = self.varint()?;
+        self.elements = self.elements.saturating_add(count);
+        if self.elements > LONGEST {
+            return Err(format!("it holds lists and maps with {} elements, and the limit is {LONGEST}", self.elements));
+        }
+        Ok(count)
     }
 
     fn text(&mut self) -> Result<String, String> {
@@ -1805,6 +2105,15 @@ mod tests {
             ("read a: List<Int>", huge.to_vec(), "the limit is 10000"),
             // 200 lists with 100 elements.
             ("read a: List<List<Int>>", [&[0xc8, 0x01][..], &[[100, 0, 100]; 200].concat()].concat(), "the limit is 10000"),
+            ("read a: Map<Int, Int>", vec![2, 4, 6, 4, 8], "two equal keys"),
+            // Behind the end of the bytes, all values are zero.
+            ("read a: Map<Text, Int>", vec![2], "two equal keys"),
+            ("read a: Map<Bool, Int>", vec![3, 1, 2, 0, 2], "two equal keys"),
+            ("read a: Map<Int, Int>", vec![2, 4, 6, 8, 0x80], "not complete"),
+            ("read a: Map<Int, Int>", vec![1, 4, 6, 8], "more values"),
+            ("read a: Map<Bool, Int>", vec![1, 2, 6], "needs 00 or 01"),
+            ("read a: Map<Int, Int>", huge.to_vec(), "the limit is 10000"),
+            ("read a: List<Map<Int, Int>>", vec![1, 0x90, 0x4e], "the limit is 10000"),
         ] {
             let e = read(params, &bytes).expect_err(params);
             assert!(e.contains(message), "{params} {bytes:?}: {e}");
@@ -1864,6 +2173,211 @@ mod tests {
             let args = inputs.args(0, Range::Small, false);
             assert!(args[0].full_size() < 100_000, "{}", args[0].full_size());
             assert!(decode(&p, 0, &encode(&p, 0, &args)).is_ok());
+        }
+    }
+
+    fn checked(source: &str) -> Program {
+        crate::types::check_types(&crate::parser::parse(&Source::new("t.vet", source)).unwrap()).unwrap()
+    }
+
+    /// The inputs that `vet check` makes for the first function with the seeds 1 to 20: 200 small
+    /// ones and 50 with all numbers for each seed, half of them related.
+    fn usual_inputs(p: &Program) -> Vec<Vec<Value>> {
+        let literals = Literals::new(p);
+        let rounds = |seed: u64| {
+            let mut inputs = Inputs::new(p, &literals, 0, &[], Rng::new(seed_for(seed, "f")));
+            (1..=250).map(|n| inputs.args(0, if n <= 200 { Range::Small } else { Range::Full }, n % 2 == 0)).collect::<Vec<_>>()
+        };
+        (1..=20).flat_map(rounds).collect()
+    }
+
+    fn entries_of(v: &Value) -> &Entries {
+        let Value::Map(entries, _) = v else { panic!("no map: {v:?}") };
+        entries
+    }
+
+    const KEYED: &str = "enum Color {\n  Red,\n  Green,\n  Blue,\n}\nstruct Point {\n  x: Int,\n  y: Int,\n}\n";
+
+    /// A bug can need the key in the map, or not in it. Each row has the least and the most share
+    /// of inputs with the key, in percent, and where the key comes from.
+    #[test]
+    fn a_key_is_often_in_the_map() {
+        let arg = |args: &[Value], i: usize| args[i].clone();
+        let none = |_: &[Value], _: usize| text("total".to_string());
+        let point = |args: &[Value], i: usize| Value::Struct(args[i..i + 2].to_vec());
+        let first = |args: &[Value], i: usize| args[i].parts().first().cloned().unwrap_or(text("?".to_string()));
+        type From<'k> = &'k dyn Fn(&[Value], usize) -> Value;
+        for (params, body, map, key, from, least, most) in [
+            ("read m: Map<Text, Int>, read key: Text", "", 0, 1, &arg as From, 35, 65),
+            ("read key: Text, take m: Map<Text, Int>", "", 1, 0, &arg, 35, 75),
+            ("read m: Map<Int, Int>, key: Int", "", 0, 1, &arg, 35, 65),
+            ("key: Int, edit m: Map<Int, Int>", "", 1, 0, &arg, 35, 65),
+            ("read m: Map<Int, Int>, key: Int, other: Int", "", 0, 2, &arg, 35, 65),
+            ("read m: Map<Point, Int>, key: Point", "", 0, 1, &arg, 35, 65),
+            ("read m: Map<Color, Int>, key: Color", "", 0, 1, &arg, 50, 90),
+            ("read m: Map<Bool, Int>, key: Bool", "", 0, 1, &arg, 50, 90),
+            ("read m: Map<Text, Int>, read words: List<Text>", "", 0, 1, &first, 30, 65),
+            ("read m: Map<Point, Int>, x: Int, y: Int", "", 0, 1, &point, 8, 65),
+            ("read m: Map<Text, Int>", "  if has(m, \"total\") {\n    return;\n  }\n", 0, 0, &none, 8, 65),
+        ] {
+            let p = checked(&format!("fn f({params}) {{\n{body}}}\n{KEYED}"));
+            let all = usual_inputs(&p);
+            let found = all.iter().filter(|args| entries_of(&args[map]).get(&from(args, key)).is_some()).count();
+            let share = 100.0 * found as f64 / all.len() as f64;
+            println!("{share:.1} percent: {params}");
+            assert!(share >= f64::from(least) && share <= f64::from(most), "{share:.1} percent: {params}");
+        }
+    }
+
+    /// Maps of each size, also with keys that have only a few values, and a token that keeps the
+    /// order.
+    #[test]
+    fn maps_as_inputs() {
+        let same_order = |a: &Value, b: &Value| a.parts().iter().zip(b.parts()).all(|(a, b)| a.same(b));
+        for (params, sizes) in [
+            ("read m: Map<Int, Int>", 13),
+            ("edit m: Map<Text, Text>", 13),
+            ("take m: Map<Point, List<Int>>", 13),
+            ("read m: Map<Color, Map<Bool, Text>>", 4),
+            ("read m: Map<Bool, Float>", 3),
+        ] {
+            let p = checked(&format!("fn f({params}) {{\n}}\n{KEYED}"));
+            let mut count = vec![0; 13];
+            for args in usual_inputs(&p) {
+                let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
+                assert!(args[0].same(&back[0]) && same_order(&args[0], &back[0]), "{args:?} {back:?}");
+                count[entries_of(&args[0]).len()] += 1;
+            }
+            assert!(count[..sizes].iter().all(|n| *n > 10) && count[sizes..].iter().all(|n| *n == 0), "{params}: {count:?}");
+        }
+        // A map inside each kind of type.
+        let p = checked("enum E {\n  A,\n  B { m: Map<Int, Int> },\n}\nstruct S {\n  m: Map<Text, Int>,\n  e: E,\n}\nfn f(read a: List<S>, read b: [Map<Int, Bool>; 2], read c: Map<Int, Option<S>>) {\n}\n");
+        for args in usual_inputs(&p) {
+            let back = decode(&p, 0, &encode(&p, 0, &args)).unwrap();
+            assert!(args.iter().zip(&back).all(|(a, b)| a.same(b)), "{args:?} {back:?}");
+        }
+    }
+
+    /// Two maps with the same entries are equal for Vet, but not for a loop.
+    #[test]
+    fn a_token_has_the_order_and_the_types_of_a_map() {
+        let numbers = |n: &[i64]| vec![map(Entries::new(n.iter().map(|n| int(*n)).collect()))];
+        let p = checked("fn f(read m: Map<Int, Int>) {\n}\n");
+        let (a, b) = (encode(&p, 0, &numbers(&[3, 4, 1, 2])), encode(&p, 0, &numbers(&[1, 2, 3, 4])));
+        assert_ne!(a, b);
+        let with = |types: &str, params: &str| checked(&format!("{types}fn f({params}) {{\n}}\n"));
+        let point = "struct P {\n  x: Int,\n  y: Int,\n}\n";
+        let old = with(point, "read m: Map<P, Int>");
+        let token = encode(&old, 0, &[map(Entries::default())]);
+        assert!(decode(&old, 0, &token).is_ok());
+        for (types, params) in [
+            ("struct P {\n  y: Int,\n  x: Int,\n}\n", "read m: Map<P, Int>"),
+            (point, "read m: Map<P, Bool>"),
+            (point, "read m: Map<Int, P>"),
+            (point, "read m: List<P>"),
+        ] {
+            let e = decode(&with(types, params), 0, &token).expect_err(params);
+            assert!(e.contains("the parameters of `f` changed"), "{params}: {e}");
+        }
+    }
+
+    /// Without a limit, each level would make the input larger.
+    #[test]
+    fn deep_maps_stay_small() {
+        for deep in [format!("{}Int{}", "Map<Int, ".repeat(60), ">".repeat(60)), format!("{}Int{}", "[Map<Bool, ".repeat(5), ">; 100]".repeat(5))] {
+            let p = program(&format!("read a: {deep}"));
+            let literals = Literals::new(&p);
+            let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(5));
+            for _ in 0..100 {
+                let args = inputs.args(0, Range::Small, false);
+                assert!(args[0].full_size() < 200_000, "{}", args[0].full_size());
+                assert!(decode(&p, 0, &encode(&p, 0, &args)).is_ok());
+            }
+        }
+    }
+
+    /// Variants of an example have its keys, and sometimes one entry less, one more, another
+    /// order or another value.
+    #[test]
+    fn a_map_of_an_example_is_varied() {
+        let p = checked("fn f(read m: Map<Text, Int>, read key: Text) {\n}\n");
+        let literals = Literals::new(&p);
+        let word = |t: &str| text(t.to_string());
+        let old = Entries::new(vec![word("tea"), int(300), word("milk"), int(120), word("rice"), int(90)]);
+        let examples = vec![vec![map(old.clone()), word("coffee")]];
+        let mut inputs = Inputs::new(&p, &literals, 0, &examples, Rng::new(1));
+        let mut seen = [0; 5];
+        for _ in 0..4000 {
+            let args = inputs.args(0, Range::Small, false);
+            let m = entries_of(&args[0]);
+            let kept = old.iter().filter(|(k, _)| m.get(k).is_some()).count();
+            let is_same = m.same(&old);
+            seen[0] += usize::from(kept == 2 && m.len() == 2);
+            seen[1] += usize::from(kept == 3 && m.len() == 4);
+            seen[2] += usize::from(is_same && !m.slots().iter().zip(old.slots()).all(|(a, b)| a.same(b)));
+            seen[3] += usize::from(kept == 3 && m.len() == 3 && !is_same);
+            seen[4] += usize::from(is_same && old.get(&args[1]).is_some());
+        }
+        assert!(seen.iter().all(|n| *n > 20), "{seen:?}");
+    }
+
+    /// First fewer entries, then simple values and keys, and never two equal keys.
+    #[test]
+    fn maps_get_smaller() {
+        let p = checked(&format!("fn f(read m: Map<Int, Text>, key: Int) {{\n}}\n{KEYED}"));
+        let numbered = |n: &[i64]| map(Entries::new(n.iter().flat_map(|n| [int(*n), text(format!("v{n}"))]).collect()));
+        let keys = |v: &Value| entries_of(v).iter().map(|(k, _)| if let Value::Int(n, _) = k { *n } else { panic!() }).collect::<Vec<_>>();
+        let args = || vec![numbered(&[90, -4, 17, 2_000_000, 33]), int(17)];
+        // Two entries: one key can be 0, and then the other one cannot.
+        let small = shrink(&p, 0, args(), &mut |args| entries_of(&args[0]).len() > 1);
+        assert_eq!((keys(&small[0]), is_zero(&small[1])), (vec![0, 1], true), "{small:?}");
+        assert!(entries_of(&small[0]).iter().all(|(_, v)| is_zero(v)), "{small:?}");
+        // The key and the argument change together.
+        let has_key = |args: &[Value]| entries_of(&args[0]).get(&args[1]).is_some();
+        let small = shrink(&p, 0, args(), &mut |args| has_key(args));
+        assert_eq!((keys(&small[0]), is_zero(&small[1])), (vec![0], true), "{small:?}");
+        // The key is not the last one.
+        let is_last = |args: &[Value]| entries_of(&args[0]).iter().last().is_some_and(|(k, _)| k.same(&args[1]));
+        let small = shrink(&p, 0, args(), &mut |args| has_key(args) && !is_last(args));
+        assert!(keys(&small[0]).len() == 2 && has_key(&small) && keys(&small[0]).iter().all(|n| n.abs() < 2), "{small:?}");
+
+        let p = checked(&format!("fn f(take m: Map<Point, Map<Text, Int>>, p: Point, read words: List<Text>) {{\n}}\n{KEYED}"));
+        let point = |x: i64, y: i64| Value::Struct(vec![int(x), int(y)]);
+        let inner = |word: &str| map(Entries::new(vec![text(word.to_string()), int(5), text("other".to_string()), int(-7)]));
+        let all = vec![map(Entries::new(vec![point(3, 9), inner("tea"), point(3, 8), inner("milk")])), point(3, 8), list(vec![text("x".to_string()), text("milk".to_string())])];
+        let word_is_there = |args: &[Value]| entries_of(&args[0]).get(&args[1]).is_some_and(|m| args[2].parts().iter().any(|w| entries_of(m).get(w).is_some()));
+        let small = shrink(&p, 0, all, &mut |args| word_is_there(args));
+        let want = [map(Entries::new(vec![point(0, 0), map(Entries::new(vec![text(String::new()), int(0)]))])), point(0, 0), list(vec![text(String::new())])];
+        assert!(small.iter().zip(&want).all(|(a, b)| a.same(b)), "{small:?}");
+    }
+
+    /// Each rule keeps its bug while the input gets smaller, with maps in each place, and no path
+    /// leads into an entry that is gone.
+    #[test]
+    fn random_maps_get_smaller() {
+        let p = checked(&format!("struct S {{\n  m: Map<Point, Int>,\n  n: Int,\n}}\nfn f(read a: Map<Text, Int>, read t: Text, read s: List<S>, n: Int, read b: Map<Int, Map<Color, Text>>, edit c: Map<Text, Text>) {{\n}}\n{KEYED}"));
+        fn keys(v: &Value, is_right: &mut bool) -> usize {
+            if let Value::Map(entries, _) = v {
+                *is_right &= v.parts().len() == 2 * entries.len() && entries.iter().all(|(k, v)| entries.get(k).is_some_and(|found| std::ptr::eq(found, v)));
+            }
+            v.parts().iter().map(|v| keys(v, is_right)).sum::<usize>() + if let Value::Map(entries, _) = v { entries.len() } else { 0 }
+        }
+        let sum = |v: &Value| -> i64 { fn sum(v: &Value) -> i64 { if let Value::Int(n, _) = v { n % 1000 } else { v.parts().iter().map(sum).sum() } } sum(v) };
+        for (i, args) in usual_inputs(&p).into_iter().step_by(7).enumerate() {
+            let rule = |args: &[Value]| match i % 5 {
+                0 => entries_of(&args[0]).get(&args[1]).is_some(),
+                1 => args.iter().map(sum).sum::<i64>() % 7 == 3,
+                2 => args.iter().map(|v| keys(v, &mut true)).sum::<usize>() % 5 == 4,
+                3 => entries_of(&args[0]).iter().any(|(k, _)| entries_of(&args[5]).get(k).is_some()),
+                _ => args.iter().map(Value::text_bytes).sum::<usize>() % 9 == 5,
+            };
+            if rule(&args) {
+                let small = shrink(&p, 0, args, &mut |args| rule(args));
+                let mut is_right = true;
+                small.iter().for_each(|v| _ = keys(v, &mut is_right));
+                assert!(rule(&small) && is_right, "{small:?}");
+                assert!(decode(&p, 0, &encode(&p, 0, &small)).unwrap().iter().zip(&small).all(|(a, b)| a.same(b)), "{small:?}");
+            }
         }
     }
 
