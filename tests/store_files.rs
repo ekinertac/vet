@@ -558,6 +558,29 @@ fn another_file_behind_a_prefix_that_prints() {
     assert!(printed.out.contains("mid.g, line") && !printed.out.contains("main.f, line"), "{}", printed.out);
 }
 
+/// The same with an error that `g` does not declare, and with four files that stay out, so that
+/// `main.vet` is surely not checked.
+#[test]
+fn another_file_behind_a_prefix_that_fails() {
+    let pad = "pub fn pad(n: Int) -> Int {\n  return n % 3;\n}\n";
+    for (i, call) in ["l.step(n)", "l.step(n)?"].iter().enumerate() {
+        // Both files stay in the program. One that is gone would be a reason of its own.
+        let mid = "use a as l;\nuse b as r;\n\npub fn g(n: Int) -> Int {\n  return l.step(n);\n}\n\npub fn h(n: Int) -> Int {\n  return g(n) + r.step(n) catch {\n    r.Bad.Low => 0,\n  };\n}\n";
+        let files = [
+            // Without an overflow, because a report would be one more reason to check `main.vet`.
+            ("a.vet", "pub fn step(n: Int) -> Int {\n  return n % 5;\n}\n"),
+            ("b.vet", "pub error Bad {\n  Low,\n}\n\npub fn step(n: Int) -> Int\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 5;\n}\n"),
+            ("p.vet", pad), ("q.vet", pad), ("r.vet", pad),
+            ("mid.vet", mid),
+            ("main.vet", "use mid;\nuse p;\nuse q;\nuse r;\n\nfn f(n: Int) -> Int {\n  return mid.g(n) + p.pad(n) + q.pad(n) + r.pad(n);\n}\n\nfn k(n: Int) -> Int {\n  return mid.h(n);\n}\n"),
+        ];
+        let ([_, files], printed) = after(&format!("fails-{i}"), &files, &[("mid.vet", "use a as l;\nuse b as r;", "use b as l;\nuse a as r;"), ("mid.vet", "l.step(n)", call)]);
+        assert!(printed.out.contains("error C00") && printed.out.contains("mid.g, line") && !printed.out.contains("main."), "{}", printed.out);
+        let expected = if i == 0 { some(&["mid.vet"]) } else { some(&["mid.vet", "main.vet"]) };
+        assert_eq!(files, expected, "only a new text of `g` reaches `main.vet`");
+    }
+}
+
 /// A message for a wrong name in `main.vet` also reads the files behind the used ones.
 #[test]
 fn a_mistake_reads_files_that_did_not_change() {

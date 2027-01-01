@@ -193,6 +193,10 @@ Since 2027-01-01, files that a change does not reach are not parsed and not chec
 | mistake in the body | 10 | 23 | 46 |
 | nothing | 3 | 5 | 23 |
 
+The 354 is a single check, maybe with the search of macOS for malware. In 14 checks in turns with the version before, the first check of this program had a median of 159 ms, and 168 ms before.
+
+These programs have no types or functions with type parameters. Their copies have a limit of 10,000 for the whole program, and the index only has an upper bound for the count, which grows with each check by the copies in the files that were read. At the limit, one check looks at all files and counts again. With 100 copies in these files, this is about one check in 100.
+
 A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
 
 | Part | Time |
@@ -207,7 +211,7 @@ A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the
 | put the reports together, and write the index | 8 |
 | free the memory | 3 |
 
-Almost half is the runs. Four of the 11 functions call 8 others in each of their 250 runs. One of them needs about 33 ms when it runs alone, and one function runs on one core. Inputs on several cores, or a faster interpreter, would make this part shorter.
+Almost half is the runs. In the two smaller programs they are more: 52 of 62 ms and 57 of 85 ms, also measured once. Four of the 11 functions call 8 others in each of their 250 runs. One of them needs about 33 ms when it runs alone, and one function runs on one core. Inputs on several cores, or a faster interpreter, would make this part shorter.
 
 The signature costs more, because about 40 files are complete then, and they use the declarations of 738 others.
 

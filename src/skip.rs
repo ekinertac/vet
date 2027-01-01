@@ -248,7 +248,7 @@ impl<'a> OldItem<'a> {
         let names = pairs(r)?;
         let func = match r.byte()? {
             0 => None,
-            kind => Some(OldFunc { has_examples: kind & 2 != 0, key: r.hash()?, result: Some(r.sized()?).filter(|_| kind & 4 != 0), entered: pairs(r)?, literals: r.sized()? }),
+            kind => Some(OldFunc { has_examples: kind & 2 != 0, key: r.hash()?, result: (kind & 4 != 0).then_some(r.sized()?), entered: pairs(r)?, literals: r.sized()? }),
         };
         Some(OldItem { name, own, hash, names, func })
     }
