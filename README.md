@@ -1,6 +1,21 @@
-# Vet
+<a href="https://ekinertac.github.io/vet/"><img src="docs/images/banner.png" alt="Vet. Say what must be true." width="100%"></a>
 
-A small, strict programming language for AI agents. `vet check` runs every function with generated inputs and reports each bug it finds with the input, the place, the function to correct and a suggested fix. Programs compile to C and then to native code. Website: [ekinertac.github.io/vet](https://ekinertac.github.io/vet/).
+Vet is a small, strict programming language for AI agents. You write in the signature what must be true. `vet check` runs each function with generated inputs and reports the input that breaks it. Programs become native code through C.
+
+[Website](https://ekinertac.github.io/vet/) · [Language reference](docs/reference.md) · [Measurements](bench/RESULTS.md) · [Design](docs/design.md)
+
+This function compiles. What is wrong with it?
+
+```rust
+fn win_rate(wins: Int, losses: Int) -> Int
+  requires wins >= 0 && wins <= 10000
+  requires losses >= 0 && losses <= 10000
+  ensures result >= 0 && result <= 100
+{
+  let games = wins + losses;
+  return wins * 100 / games;
+}
+```
 
 ```text
 $ target/release/vet check programs/bugs/06_win_rate.vet
@@ -18,38 +33,27 @@ error R002: division by zero: wins * 100 / games
 
 ## Setup
 
-You need Rust and Clang.
+You need macOS, Rust and Clang.
 
-```text
-cargo build --release
+```sh
+git clone https://github.com/ekinertac/vet && cd vet && cargo build --release
 target/release/vet check programs/bugs/06_win_rate.vet
 ```
 
-## Language
+## The language
 
-[docs/reference.md](docs/reference.md) is the complete language in about 4,000 words. It is written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+- **Promises in the signature.** `requires`, `ensures` and `example` stand above the body. Optimized programs still check the contracts of `pub` functions, and each overflow and index.
+- **Nothing in secret.** A function that prints or fails says so: `effects Console`, `errors OrderError`.
+- **No garbage collector and no lifetimes.** `read` looks, `edit` changes the value of the caller, `take` becomes the owner.
+- **One layout.** `vet fmt` has no options.
 
-## Results
+[docs/reference.md](docs/reference.md) is the complete language in about 4,000 words, written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
 
-**Bugs.** `programs/bugs` has 32 programs with one planted bug each. The first 20 were written before the generator was tuned. The first run found 19, with an older generator that did not yet repeat a number within one input. The other 12 (21 to 32) work on lists and texts. All 12 were written before any of them ran, and none was changed to suit the checker. `vet check` found all 12, with each of the seeds 1 to 20. A bug counts as found only if the report has the expected code and names the function with the bug. The one missed bug needs one exact number out of 2^64. We planted these bugs ourselves, and each of the 12 shows with an empty list, an empty text or a short list.
+## After a change
 
-Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`, `cut` and `grep`, and `vet check` finds 20 with every seed, 19 of them through an `example`. It finds one more with about half of the seeds. Before the examples of `main` could state the output, it found 13. We wrote these output examples before we ran a bug against them. Two more examples of `cut` came later, and these numbers do not include them. A second set of 20 bugs, also in the lexer that is written in Vet, went from 2 to 9, but the same author wrote these bugs and the examples. In an earlier test of the lexer, `vet check` found 5 of 12, all of them through an `example`. A bug that only gives a wrong result is invisible when no contract and no example says what the right result is.
+An agent changes code all day and waits after each change. Vet reads, checks and builds only what the change reaches.
 
-**Speed.** Time of Vet divided by the time of Rust, both with overflow checks, on an Apple M4. The target is at most 1.10, and 1.25 for the last three programs, which work with lists and texts.
-
-| Program | Ratio | |
-| --- | --- | --- |
-| fib | 0.97 | equal within the noise |
-| sieve | 1.03 | 1.32 before the program changed to a list part, as in Rust |
-| nbody | 0.95 | |
-| mandelbrot | 0.99 | |
-| sort | 0.97 | the same instructions in the inner loop |
-| words | 0.99 | equal |
-| lexer | 1.18 | 1.24 without the work of the system, close to the target |
-
-Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve, it has one more instruction for each element. The method, the reasons and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
-
-**After a change.** Median time after a change in one function that 10 others use. The programs are generated, with the same functions in both languages, and Cargo has the faster of one crate and many crates. `cargo check` only looks for compile errors, and `vet check` also runs what the change reaches with generated inputs.
+<img src="docs/images/after-a-change.png" alt="One change in a million lines: vet check 0.10 seconds, cargo check 7.38, vet run 0.06, cargo run 9.54" width="100%">
 
 | Lines | `vet check` | `cargo check` | `vet run` | `cargo run` |
 | --- | --- | --- | --- | --- |
@@ -57,15 +61,35 @@ Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve,
 | 100,000 | 70 ms | 704 ms | 34 ms | 1,243 ms |
 | 1,000,000 | 99 ms | 7,381 ms | 57 ms | 9,544 ms |
 
-The first `vet run` of a million lines takes 32 seconds. Its build files need about 630 MB. Other programs share 200 MB.
+Median time after a change in one function that 10 others use, on an Apple M4. The programs are generated, with the same functions in both languages, and Cargo has the faster of one crate and many crates. `cargo check` only looks for compile errors, and `vet check` also runs what the change reaches with generated inputs. The first `vet run` of a million lines takes 32 seconds.
 
-**Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A second benchmark tests functions with hidden inputs. Its first step, only in Rust and Python, found no bug in 30 sessions, so it could not show a difference either. See [docs/benchmark.md](docs/benchmark.md). A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
+## Speed of programs
 
-## What is missing
+Time of Vet divided by the time of Rust, both with overflow checks. Less than 1 means that Vet is faster.
 
-- Packages. A program can have several files ([programs/ledger](programs/ledger) has five, and the game with falling blocks that you play with `vet run --release programs/blocks/main.vet` has seven). A program gets its arguments and the standard input, all at once or key by key with `wait_byte`, and it writes to the standard output and the standard error. [programs/tools](programs/tools) has `wc`, `uniq`, `cut` and `grep` in Vet: they keep the whole standard input in memory, accept only valid UTF-8 and open no files, and `grep` finds fixed texts, not patterns.
-- `vet check` tries about 250 inputs for each function, so no report does not mean no bug. It does not find bugs that need `nan`, `inf` or a huge float.
-- Tested on macOS only.
+| nbody | fib | sort | words | mandelbrot | sieve | lexer |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.95 | 0.97 | 0.97 | 0.99 | 0.99 | 1.03 | 1.18 |
+
+Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve, it has one more instruction for each element. The method and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Programs in Vet
+
+<img src="docs/images/falling-blocks.png" alt="The falling blocks game in a terminal" width="360" align="right">
+
+- [programs/blocks](programs/blocks): a game with falling blocks for the terminal. Play it with `target/release/vet run --release programs/blocks/main.vet`.
+- [programs/tools](programs/tools): small versions of `wc`, `uniq`, `cut` and `grep`. They read the standard input and open no files, and `grep` finds fixed texts, not patterns.
+- [programs/ledger](programs/ledger): a program with five files.
+- [compiler](compiler): the lexer of Vet, written in Vet. The rest of the compiler is still in Rust and moves over step by step.
+
+<br clear="right">
+
+## What it does not do
+
+- **No proof that it helps agents.** In a small test, one model solved the same tasks in Vet, Rust and Python. Vet had no advantage and used about twice as many output tokens as Rust. [docs/benchmark.md](docs/benchmark.md)
+- **It does not find every bug.** `vet check` found 31 of 32 planted bugs in small programs, but only 20 of 29 in longer ones. A wrong result stays invisible when no contract and no example says what is right. [docs/bugs.md](docs/bugs.md)
+- **No packages, files, network or threads yet.** The [issues](https://github.com/ekinertac/vet/issues) have the plan.
+- **Tested on macOS only.**
 
 ## License
 

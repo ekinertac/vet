@@ -1,6 +1,6 @@
 # Vet Core (Milestone 1) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+This plan is done. It stays here because it explains why the first version looks as it does.
 
 **Goal:** A `vet` command that formats, checks, runs and builds single-file Vet programs, and finds runtime bugs with generated inputs.
 

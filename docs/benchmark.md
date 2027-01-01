@@ -2,6 +2,12 @@
 
 Status: approved 2026-12-29. It replaces the plan to run all 20 tasks of the first agent benchmark, because a pilot showed that those tasks are too easy and give `vet check` nothing to test.
 
+## The first benchmark
+
+The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run.
+
+The rest of this page is the second benchmark.
+
 ## Question
 
 How many bugs remain in a function when the model says that it is finished?

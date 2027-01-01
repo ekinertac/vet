@@ -1,6 +1,6 @@
 # Ownership, Lists, Text and Generics (Milestone 2, Part 2) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+This plan is done. It stays here because the source files refer to its rules, O1 to O13.
 
 **Goal:** Vet programs can hold and change text and lists of any type, without a garbage collector, a leak or undefined behaviour.
 

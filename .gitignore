@@ -5,6 +5,8 @@
 __pycache__
 
 # mkdown artifacts (auto-managed)
+docs/plan.html
+docs/bugs.html
 docs/plan-ownership.html
 docs/milestone-2.html
 agents/fixtures/basket/task.html
