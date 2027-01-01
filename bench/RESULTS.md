@@ -158,6 +158,54 @@ The load was higher than for the other tables, so compare only inside a row. The
 
 Only `vet check` is measured. Other systems than macOS keep the allocator of Rust.
 
+## Time from a change to the first line for a program with many files
+
+Measured on 2027-01-01 with `python3 bench/files.py run` and `python3 bench/files.py rust --run 10000 100000`, on the same computer. It is the program of the last section: files of about 500 lines in folders of 50. The numbers are the median in milliseconds of 10 runs, from the start of the command to the first line that the program prints. Each first build is a single run with an empty cache. `before` is the version that read all files for each `vet run`.
+
+| Change | 10,631 lines | before | 109,728 lines | before | 1,103,696 lines | before |
+| --- | --- | --- | --- | --- | --- | --- |
+| first build | 688 | 506 | 3,361 | 3,231 | 34,430 | 36,780 |
+| body of a function that 10 others reach | 31 | 43 | 36 | 215 | 63 | 35,018 |
+| a new line | 31 | 43 | 35 | 216 | 64 | 39,603 |
+| signature of a function with 20 callers | 101 | 91 | 143 | 280 | 181 | 44,413 |
+| mistake in the body | 8 | 11 | 16 | 89 | 49 | 1,010 |
+| nothing | 5 | 23 | 8 | 191 | 42 | 43,281 |
+
+Before, a million lines needed more than the 200 MB of the cache, so each run built many parts again. With a larger limit, that version needed about 5,400 ms for each of these rows, except for the mistake. The four slow values of that column are single runs.
+
+| Command | 10,324 lines, one crate | 3 crates | 106,348 lines, one crate | 6 crates |
+| --- | --- | --- | --- | --- |
+| first `cargo run` | 915 | 815 | 4,808 | 4,569 |
+| body | 399 | 444 | 1,243 | 1,279 |
+| a new line | 406 | 444 | 1,276 | 1,348 |
+| signature | 438 | 507 | 1,316 | 1,539 |
+| mistake | 85 | 85 | 532 | 173 |
+| nothing | 149 | 149 | 195 | 186 |
+
+Where the time of `vet run` goes after a changed body, in milliseconds, measured inside the compiler. Medians of 11 runs. Before the first row, the process starts and reads the start file, and that takes a few milliseconds more:
+
+| Part | 10,631 lines | 109,728 lines | 1,103,696 lines |
+| --- | --- | --- | --- |
+| look for Clang, read the index (7 MB for the largest) | 0.4 | 0.7 | 6.5 |
+| ask the disk about all files | 0.2 | 2.0 | 17.7 |
+| parse and check the small program, and look for the other parts | 0.2 | 2.1 | 7.9 |
+| write the C text of one file | 0.3 | 2.8 | 5.8 |
+| Clang for one part, and write the index | 15.3 | 26.6 | 26.7 |
+| read and link the new part, and fill in all addresses | 0.2 | 0.8 | 10.2 |
+
+The image of the largest program has 300 MB. Several threads read it while the other steps run, so it has no row.
+
+How to read this:
+
+- The load average of the last minute was 14 at the start for Vet, 13 for Rust, and 3 for `before`. Two other runs of Vet, which started with 8 and with 5, gave 40, 56 and 68 ms, and 30, 35 and 96 ms for the body.
+- About 170 ms of each Rust row with a change are the search of macOS for malware in the new program file, as above.
+- The first builds were measured again in turns with the version before, because one run says little: 475 and 470 ms for 10,631 lines (9 runs), 3,679 and 3,649 ms for 109,728 lines (3 runs), and 163 and 159 ms for a program of 4 lines (9 runs).
+- A new signature makes about 20 parts new in each of the three programs, and Clang needs most of that time. So the smallest program did not get faster: 101 and 91 ms are from runs with a different load.
+- When the cache does not fit, all this does not help. With a limit of 200 MB, each run of the largest program took 41 s or more.
+- A change that makes more than 64 parts and more than one of 16 new also writes a new image. That takes about 30 ms more for 109,728 lines, and about 400 ms more for 1,103,696 lines.
+- The largest program needs 330 MB of memory when it starts, because all its code is in memory.
+- When the files are not in the memory of the system, for example after other work, the same run waits for the disk. On a busy computer we saw 1 s, and once 8 s, for the largest program.
+
 ## Time of `vet check` after a change
 
 Measured on 2026-12-30 with `python3 bench/edit.py check`, on the same computer and with the same programs and changes as above. It is the time of the whole command, from its start to its end. `vet check` remembers the results of functions that did not change, and `no store` turns that off with an empty `VET_CACHE`. The numbers are the best and the median in milliseconds, of 10 runs for a body, a new line and nothing, and of 3 runs for the others.
