@@ -31,6 +31,7 @@
 //   Both have `a` and `len`, so the code for an index is the same. A part of a list or an
 //   array is a `V` too, and so is a run, the `[T]` of an `edit` parameter. Only through a run
 //   does code write to the elements. It owns nothing: the list or array of the caller does.
+// - A map is an `MN`, and a look at one is its place. `emit_map.rs` writes everything for it.
 // - All other owned types are arrays, structs and enums with one of these somewhere inside,
 //   laid out as the plain ones. A look is the place itself, which goes to a function as a
 //   pointer. `freeN` and `copyN` do the work for type N.
@@ -49,7 +50,7 @@
 //   list. `edit xs[0]` is such a pointer, and C018 refuses each `edit` or `take` of `xs` next
 //   to it. A name that looks at an owned element has a copy of its pointers, and the list
 //   cannot change in that case.
-// - Only this file and `Emitter::type_name` know how an owned type looks in C.
+// - Only this file, `emit_map.rs` and `Emitter::type_name` know how an owned type looks in C.
 
 use crate::emit_c::{sized, Emitter, NUMBER};
 use crate::lexer::Span;
@@ -117,7 +118,7 @@ impl Emitter<'_> {
         self.copy_with(ty, looked, &site)
     }
 
-    fn copy_with(&self, ty: TyId, looked: &str, site: &str) -> String {
+    pub(crate) fn copy_with(&self, ty: TyId, looked: &str, site: &str) -> String {
         if ty == TEXT { format!("vet_copy_text({looked}, {site})") } else { format!("copy{ty}({}, {site})", self.arg(ty, looked)) }
     }
 
@@ -133,6 +134,14 @@ impl Emitter<'_> {
     pub(crate) fn owner_functions(&mut self, ty: TyId) {
         let x = self.param_place(ty, "x");
         let list = self.p.list_elem(ty);
+        if self.p.map_parts(ty).is_some() {
+            self.open(&format!("{} {{", self.free_signature(ty)));
+            self.map_free(ty, &x);
+            self.close("}");
+            self.open(&format!("{} {{", self.copy_signature(ty)));
+            self.map_copy(ty, &x);
+            return self.close("}");
+        }
         self.open(&format!("{} {{", self.free_signature(ty)));
         self.owned_parts(ty, &x, &|e, part, path| e.free_value(part, &format!("{x}{path}")));
         if list.is_some() {
@@ -188,7 +197,7 @@ impl Emitter<'_> {
                 self.line("default: break;");
                 self.close("}");
             }
-            _ => unreachable!("a text has no parts, and other types are plain"),
+            _ => unreachable!("a text has no parts, a map has its own code, and other types are plain"),
         }
     }
 
@@ -331,9 +340,10 @@ impl Emitter<'_> {
         }
     }
 
-    /// Whether the expression is a path through the elements of a list.
+    /// Whether the expression is a path through the elements of a list or the values of a map.
     pub(crate) fn is_in_list(&self, id: ExprId) -> bool {
         match self.p.exprs[id as usize].kind {
+            TExprKind::Key { .. } => true,
             TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => self.p.list_elem(self.p.exprs[base as usize].ty).is_some() || self.is_in_list(base),
             _ => false,
         }
@@ -459,7 +469,7 @@ impl Emitter<'_> {
     pub(crate) fn is_inside_owned(&self, id: ExprId) -> bool {
         let e = &self.p.exprs[id as usize];
         match e.kind {
-            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => !self.p.is_owned(e.ty) && (self.p.is_owned(self.p.exprs[base as usize].ty) || self.is_inside_owned(base)),
+            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Key { base, .. } => !self.p.is_owned(e.ty) && (self.p.is_owned(self.p.exprs[base as usize].ty) || self.is_inside_owned(base)),
             _ => false,
         }
     }

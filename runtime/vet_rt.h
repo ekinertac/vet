@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
@@ -726,6 +727,165 @@ VET_INLINE int64_t vet_len_text(vet_str s) {
   return vet_len((int64_t)s.size);
 }
 
+// ---------------------------------------------------------------- map
+
+// What all types of maps share. `src/emit_map.rs` writes the functions that know the types of the
+// keys and the values.
+//
+// The struct of a map has `cap`, `a`, `used`, `len` and `mask`. `a` points to the entries in the
+// order in which their keys were added. `used` counts them with the ones that were removed (the
+// holes), and `len` without them. All memory of a map is one block:
+//
+//   bits of the holes | slots | entries
+//
+// so the slots and the bits are found from `a`, in front of it. A slot is 0 or has the hash of a key
+// in its upper half and the number of the entry + 1 in its lower half. The slot of a key is the
+// first free one from the place that its hash names. So a search ends at the first 0. The number
+// of slots is `mask + 1`, a power of two, and at most three quarters of them are in use.
+//
+// A map without memory has `cap` 0, and `a` points behind one slot that is always 0, so a search
+// needs no special case.
+static const uint64_t vet_no_keys[2] = {0, 0};
+
+// Random for each run of the program. Without it, somebody who knows this file could send a
+// program many keys with the same hash, and each search would look at all of them. No output
+// depends on it, because only the order of the entries can be seen.
+static uint64_t vet_seed[2];
+
+static void vet_start_maps(void) {
+  // Without random numbers from the system, the program still works.
+  if (getentropy(vet_seed, sizeof vet_seed) != 0) vet_seed[0] = (uint64_t)time(NULL);
+  // Not even, or the product would lose bits.
+  vet_seed[1] |= 1;
+}
+
+VET_INLINE uint64_t *vet_slots(const void *a, uint64_t mask) {
+  return (uint64_t *)a - mask - 1;
+}
+
+VET_INLINE bool vet_is_hole(const void *a, uint64_t mask, int64_t entry) {
+  return vet_slots(a, mask)[-1 - entry / 64] >> (entry % 64) & 1;
+}
+
+static size_t vet_hole_words(uint64_t mask) {
+  return (size_t)(mask / 64 + 1);
+}
+
+// The start of the block, for `vet_free`.
+static void *vet_map_block(void *a, uint64_t mask) {
+  return vet_slots(a, mask) - vet_hole_words(mask);
+}
+
+VET_INLINE int64_t vet_map_cap(uint64_t mask) {
+  return (int64_t)((mask + 1) / 4 * 3);
+}
+
+// The smallest `mask` for `len` entries.
+static uint64_t vet_map_mask(int64_t len) {
+  uint64_t mask = 7;
+  while (vet_map_cap(mask) < len) mask = mask * 2 + 1;
+  return mask;
+}
+
+// Memory for a map with entries of `size` bytes. Returns the place of the entries.
+// shortcut: a slot has 32 bits for the number of the entry, so a map has at most 3,221,225,472
+// entries, which need more than 48 GB. A program that wants more stops with R008.
+static void *vet_alloc_map(uint64_t mask, size_t size, const vet_site *site) {
+  size_t words = vet_hole_words(mask) + (size_t)mask + 1;
+  bool is_possible = mask <= UINT32_MAX;
+  uint64_t *block = vet_alloc(is_possible ? words * sizeof(uint64_t) + (size_t)vet_map_cap(mask) * size : SIZE_MAX, site);
+  memset(block, 0, words * sizeof(uint64_t));
+  return block + words;
+}
+
+// Gives a new entry its slot.
+VET_INLINE void vet_put_key(void *a, uint64_t mask, uint32_t hash, int64_t entry) {
+  uint64_t *slots = vet_slots(a, mask);
+  uint64_t at = hash & mask;
+  while (slots[at] != 0) at = (at + 1) & mask;
+  slots[at] = (uint64_t)hash << 32 | (uint64_t)(entry + 1);
+}
+
+// The entry `from` is now the entry `to`. Only its slot is touched, because the map can have many
+// more slots than entries.
+static void vet_move_key(void *a, uint64_t mask, uint32_t hash, int64_t from, int64_t to) {
+  uint64_t *slots = vet_slots(a, mask);
+  uint64_t at = hash & mask;
+  while ((slots[at] & UINT32_MAX) != (uint64_t)(from + 1)) at = (at + 1) & mask;
+  slots[at] = (uint64_t)hash << 32 | (uint64_t)(to + 1);
+}
+
+// None of the first `used` entries is a hole any more.
+static void vet_clear_holes(void *a, uint64_t mask, int64_t used) {
+  size_t words = (size_t)(used / 64 + 1);
+  memset(vet_slots(a, mask) - words, 0, words * sizeof(uint64_t));
+}
+
+// Makes an entry a hole. The slots behind its slot move back, so that no search ends too early.
+static void vet_drop_key(void *a, uint64_t mask, uint32_t hash, int64_t entry) {
+  uint64_t *slots = vet_slots(a, mask);
+  slots[-1 - entry / 64] |= (uint64_t)1 << (entry % 64);
+  uint64_t free = hash & mask;
+  while ((slots[free] & UINT32_MAX) != (uint64_t)(entry + 1)) free = (free + 1) & mask;
+  for (uint64_t at = (free + 1) & mask; slots[at] != 0; at = (at + 1) & mask) {
+    uint64_t wanted = slots[at] >> 32 & mask;
+    // Its search starts between `free` and `at`, without `free`, so it does not need this place.
+    if (((at - wanted) & mask) < ((at - free) & mask)) continue;
+    slots[free] = slots[at];
+    free = at;
+  }
+  slots[free] = 0;
+}
+
+// One step of a hash: all bits of the product count, folded to 64.
+VET_INLINE uint64_t vet_mix(uint64_t a, uint64_t b) {
+  __uint128_t product = (__uint128_t)a * b;
+  return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+
+VET_INLINE uint64_t vet_hash_start(void) {
+  return vet_seed[0];
+}
+
+VET_INLINE uint64_t vet_hash_int(uint64_t hash, uint64_t n) {
+  return vet_mix(hash ^ n, vet_seed[1]);
+}
+
+VET_INLINE uint64_t vet_read_8(const uint8_t *from) {
+  uint64_t out;
+  memcpy(&out, from, 8);
+  return out;
+}
+
+VET_INLINE uint64_t vet_read_4(const uint8_t *from) {
+  uint32_t out;
+  memcpy(&out, from, 4);
+  return out;
+}
+
+// 16 bytes in each step. The last one can read some bytes a second time.
+static uint64_t vet_hash_text(uint64_t hash, vet_str s) {
+  const uint8_t *at = s.text;
+  size_t left = s.size;
+  uint64_t a = 0, b = 0;
+  hash ^= (uint64_t)s.size;
+  while (left > 16) {
+    hash = vet_mix(vet_read_8(at) ^ vet_seed[1], vet_read_8(at + 8) ^ hash);
+    at += 16;
+    left -= 16;
+  }
+  if (left >= 8) {
+    a = vet_read_8(at);
+    b = vet_read_8(at + left - 8);
+  } else if (left >= 4) {
+    a = vet_read_4(at);
+    b = vet_read_4(at + left - 4);
+  } else if (left > 0) {
+    a = (uint64_t)at[0] << 16 | (uint64_t)at[left / 2] << 8 | at[left - 1];
+  }
+  return vet_mix(vet_mix(a ^ vet_seed[1], b ^ hash), vet_seed[1] ^ hash);
+}
+
 // The fixed parts of the report of `t[from..to]` or `byte_at(t, from)`. Both can stop for
 // more than one reason, and all messages have numbers, so the messages are here. `at` is
 // the line with the place. `from`, `to` and `len` are the starts of value lines, as in
@@ -1318,6 +1478,7 @@ static void *vet_thread(void *unused) {
 
 static int vet_start(void (*start)(void)) {
   vet_main = start;
+  vet_start_maps();
   vet_out_by_line = isatty(1);
   // A closed pipe is then an error of `write`.
   signal(SIGPIPE, SIG_IGN);

@@ -223,6 +223,7 @@ impl Stable {
         let text = match p.types[ty as usize] {
             Ty::Array { elem, len } => format!("[{}; {len}]", part(elem)),
             Ty::List { elem } => format!("List<{}>", part(elem)),
+            Ty::Map { key, value } => format!("Map<{}, {}>", part(key), part(value)),
             Ty::Struct(s) => declared(p.structs[s as usize].plain_name(), p.structs[s as usize].span),
             Ty::Enum(e) | Ty::Error(e) => declared(p.enums[e as usize].plain_name(), p.enums[e as usize].span),
             _ => p.stored_type_name(ty),
@@ -244,10 +245,10 @@ impl Stable {
         }
         let number = number.parse::<u32>().ok()?;
         let (hashes, is_own) = match word {
-            "T" | "L" | "V" => (&self.types, false),
+            "T" | "L" | "V" | "M" | "E" => (&self.types, false),
             // A `show` with more behind its number is written into the part that needs it.
             "show" if !rest.is_empty() => (&self.types, false),
-            "eq" | "show" | "free" | "copy" | "grow" | "push" | "insert" | "remove" => (&self.types, self.declared_in.get(number as usize)?.is_none()),
+            "eq" | "show" | "free" | "copy" | "grow" | "push" | "insert" | "remove" | "hash" | "find" | "pack" => (&self.types, self.declared_in.get(number as usize)?.is_none()),
             "R" => (&self.funcs, false),
             "q" => (&self.funcs, number >= self.copies),
             _ => return None,

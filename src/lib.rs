@@ -33,6 +33,7 @@ pub mod value;
 pub mod verify;
 
 pub mod emit_c;
+mod emit_map;
 mod emit_own;
 pub mod native;
 

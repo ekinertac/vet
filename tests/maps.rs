@@ -9,8 +9,9 @@
 // - `mistake` and `right` look only at the checker. The statements stand on line 1 of `main`.
 // - Texts that are keys or values are made with `to_text` or `copy` where memory matters, because
 //   a literal owns none.
-// - `random_maps` compares both engines and a plain model in this file, with programs that are
-//   made here. A new operation needs an arm in `Op`, in `write` and in `Model::apply`.
+// - `random_maps` compares both engines and a plain model in this file. The Vet program `RANDOM` and
+//   `Model::run` do the same operations with the same random numbers, so a new operation needs an
+//   arm in both. `VET_MAP_SEEDS=2000 cargo test --release --test maps random_maps` runs longer.
 
 mod common;
 
@@ -19,7 +20,9 @@ use vet::format::format;
 use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
+use vet::stack::on_big_stack;
 use vet::types::check_types;
+use vet::value::{Chars, Items, Value, NOWHERE};
 
 // ---------------------------------------------------------------- the checker
 
@@ -297,6 +300,569 @@ fn a_report_cuts_a_long_map() {
     let entries = |from: i64| (from..from + 10).map(|n| format!("{n}: \"v{n}\"")).collect::<Vec<_>>().join(", ");
     let out = checked("long", &format!("fn f() -> Map<Int, Text>\n  example f() == map [{}]\n{{\n  return map [{}];\n}}\n", entries(1), entries(0)));
     assert!(out.contains("  value     f() = map [0: \"v0\", 1: \"v1\", 2: \"v2\", 3: \"v3\", 4: \"v4\", 5: \"v5\", 6: \"v6\", 7: \"v7\", ... 2 more]\n"), "{out}");
+}
+
+// ---------------------------------------------------------------- both engines
+
+/// The output of `main` with this body, which both engines must give.
+fn prints(name: &str, functions: &str, body: &str) -> String {
+    let (out, err) = assert_same(name, &format!("{functions}{}", main_with(body)));
+    assert_eq!(err, "", "{name}");
+    out
+}
+
+const SHOW: &str = "\
+fn show(read m: Map<Text, Int>)
+  effects Console
+{
+  for key in m {
+    write(key);
+    write(\"=\");
+    write(m[key]);
+    write(\" \");
+  }
+  print(len(m));
+}
+";
+
+#[test]
+fn words_are_counted_in_their_order() {
+    let count = "fn count_words(read words: List<Text>) -> Map<Text, Int>\n  example count_words(list [\"a\", \"b\", \"a\"]) == map [\"a\": 2, \"b\": 1]\n{\n  var counts = map<Text, Int> [];\n  for word in words {\n    if has(counts, word) {\n      counts[word] = counts[word] + 1;\n    } else {\n      insert(edit counts, copy(word), 1);\n    }\n  }\n  return counts;\n}\n";
+    let out = prints("words", &format!("{SHOW}{count}"), "  show(count_words(list [\"to\", \"be\", \"or\", \"not\", \"to\", \"be\"]));\n  show(count_words(list []));");
+    assert_eq!(out, "to=2 be=2 or=1 not=1 4\n0\n");
+}
+
+/// M2: an old key keeps its place, and one that comes back goes to the end.
+#[test]
+fn the_order_is_the_one_of_the_first_insert() {
+    let out = prints(
+        "order",
+        SHOW,
+        "  var m = map [to_text(1): 1, to_text(2): 2, to_text(3): 3];\n  insert(edit m, to_text(1), 10);\n  show(m);\n  let gone = remove(edit m, \"2\");\n  print(gone == (Option.Some { value: 2 }));\n  \
+         show(m);\n  insert(edit m, to_text(2), 20);\n  show(m);\n  print(remove(edit m, \"9\") == Option.None);\n  remove(edit m, \"1\");\n  remove(edit m, \"2\");\n  remove(edit m, \"3\");\n  show(m);\n  \
+         insert(edit m, to_text(7), 7);\n  show(m);\n  let n = 4;\n  show(map [to_text(n): 1, to_text(5): 2, to_text(n): 3]);",
+    );
+    assert_eq!(out, "1=10 2=2 3=3 3\ntrue\n1=10 3=3 2\n1=10 3=3 2=20 3\ntrue\n0\n7=7 1\n4=3 5=2 2\n");
+}
+
+#[test]
+fn equal_maps_have_the_same_entries() {
+    let out = prints(
+        "equal",
+        "",
+        "  let a = map [1: to_text(1), 2: to_text(2)];\n  var b = map [2: to_text(2), 1: to_text(1)];\n  print(a == b);\n  insert(edit b, 3, \"\");\n  print(a == b);\n  remove(edit b, 1);\n  print(a == b);\n  \
+         insert(edit b, 1, to_text(1));\n  remove(edit b, 3);\n  print(a == b && b == a);\n  b[1] = \"x\";\n  print(a != b);\n  let nan = 0.0 / 0.0;\n  let c = map [1: nan];\n  print(c == c);\n  print(map<Int, Int> [] == map<Int, Int> []);\n  \
+         print(map [1: map [2: 3]] == map [1: map [2: 3]]);",
+    );
+    assert_eq!(out, "true\nfalse\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n");
+}
+
+#[test]
+fn each_type_of_key_is_found() {
+    let types = "enum Color {\n  Red,\n  Blue,\n}\n\nstruct Name {\n  first: Text,\n  last: Text,\n}\n\nstruct Key {\n  n: Int,\n  ok: Bool,\n  color: Color,\n  name: Name,\n}\n\n\
+        fn key(n: Int) -> Key {\n  let color = match n % 2 {\n    0 => Color.Red,\n    _ => Color.Blue,\n  };\n  return Key { n: n / 4, ok: n % 4 > 1, color: color, name: Name { first: to_text(n % 3), last: \"b\" } };\n}\n";
+    let out = prints(
+        "keys",
+        types,
+        "  var m = map<Key, Int> [];\n  for i in 0..500 {\n    insert(edit m, key(i), i);\n  }\n  print(len(m));\n  var sum = 0;\n  for i in 0..500 {\n    sum = sum + m[key(i)] - i;\n  }\n  print(sum);\n  \
+         var last = -1;\n  var right = 0;\n  for k in m {\n    if m[k] > last && k == key(m[k]) {\n      right = right + 1;\n    }\n    last = m[k];\n  }\n  print(right);\n  \
+         let colors = map [Color.Blue: 1, Color.Red: 2];\n  print(colors[Color.Red]);\n  let bools = map [true: 1, false: 2];\n  print(bools[1 > 2]);\n  \
+         let ends = map [-9223372036854775808: 1, 9223372036854775807: 2, 0: 3, -1: 4];\n  for k in ends {\n    print(k);\n  }\n  print(ends[-1]);\n  \
+         let names = map [Name { first: \"ab\", last: \"c\" }: 1, Name { first: \"a\", last: \"bc\" }: 2];\n  print(names[Name { first: \"a\", last: \"bc\" }]);",
+    );
+    assert_eq!(out, "500\n0\n500\n2\n2\n-9223372036854775808\n9223372036854775807\n0\n-1\n4\n2\n");
+}
+
+/// Texts of each length up to some steps of the hash, which differ in one byte.
+#[test]
+fn texts_of_each_length_are_found() {
+    let out = prints(
+        "lengths",
+        "fn word(size: Int, at: Int) -> Text {\n  var t = \"\";\n  for i in 0..size {\n    push(edit t, match i == at {\n      true => 'b',\n      false => 'a',\n    });\n  }\n  return t;\n}\n",
+        "  var m = map<Text, Int> [];\n  for size in 0..70 {\n    for at in 0..size + 1 {\n      insert(edit m, word(size, at), size * 100 + at);\n    }\n  }\n  print(len(m));\n  var wrong = 0;\n  \
+         for size in 0..70 {\n    for at in 0..size + 1 {\n      if get(m, word(size, at)) != (Option.Some { value: size * 100 + at }) {\n        wrong = wrong + 1;\n      }\n    }\n  }\n  print(wrong);\n  \
+         let long = word(40, 3);\n  print(m[long[0..20]]);\n  print(has(m, long[4..6]));",
+    );
+    assert_eq!(out, "2485\n0\n2003\ntrue\n");
+}
+
+/// M11: a map that always gets new keys and loses old ones stays small, and each change stays fast.
+/// `VET_LIMIT` stops a program that asks for one large block.
+#[test]
+fn keys_that_come_and_go_need_no_more_memory() {
+    let code = main_with(
+        "  var m = map<Int, Text> [];\n  for i in 0..300000 {\n    insert(edit m, i, to_text(i));\n    if i >= 100 {\n      remove(edit m, i - 100);\n    }\n  }\n  print(len(m));\n  var sum = 0;\n  for k in m {\n    sum = sum + k;\n  }\n  print(sum);\n  \
+         for i in 0..100000 {\n    insert(edit m, -1, \"\");\n    remove(edit m, -1);\n    for k in m {\n      sum = sum + 1;\n      break;\n    }\n  }\n  print(sum);",
+    );
+    let program = build("churn", &code, "-DVET_LIMIT=20000");
+    let start = std::time::Instant::now();
+    assert_eq!(ends(&program, &[], b""), ("100\n29994950\n30094950\n".to_string(), String::new(), 0));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+
+    // Once large and then small: a change must not look at the memory of the large one.
+    let code = main_with(
+        "  var m = map<Int, Int> [];\n  for i in 0..1000000 {\n    insert(edit m, i, i);\n  }\n  for i in 0..999990 {\n    remove(edit m, i);\n  }\n  for i in 0..1000000 {\n    insert(edit m, -1 - i, i);\n    remove(edit m, -1 - i);\n  }\n  var copies = 0;\n  for i in 0..10000 {\n    let other = copy(m);\n    copies = copies + len(other);\n  }\n  print(copies);",
+    );
+    let program = build("shrunk", &code, "");
+    let start = std::time::Instant::now();
+    assert_eq!(ends(&program, &[], b""), ("100000\n".to_string(), String::new(), 0));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// Each way in which a key or a value with memory ends.
+#[test]
+fn keys_and_values_are_freed_once() {
+    let functions = "error E {\n  Stop,\n}\n\nstruct User {\n  name: Text,\n  tags: Map<Text, List<Text>>,\n}\n\nfn user(n: Int) -> User {\n  return User { name: to_text(n), tags: map [to_text(n): list [to_text(n), to_text(n + 1)], copy(\"x\"): list []] };\n}\n\n\
+        fn risky(n: Int) -> Text\n  errors E\n{\n  if n > 2 {\n    fail E.Stop;\n  }\n  return to_text(n);\n}\n\n\
+        fn made(n: Int) -> Map<Text, Text>\n  errors E\n{\n  return map [to_text(1): risky(1)?, risky(n)?: to_text(2), to_text(3): risky(n + 1)?];\n}\n\n\
+        fn first(take m: Map<Text, User>) -> Text {\n  for key in m {\n    if len(m[key].tags) == 2 {\n      return copy(key);\n    }\n  }\n  return \"none\";\n}\n\n\
+        fn change(edit m: Map<Text, User>) -> Int\n  errors E\n{\n  for key in m {\n    append(edit m[key].name, \"!\");\n    push(edit m[key].tags[\"x\"], risky(len(m[key].tags[\"x\"]))?);\n    m[key].tags[\"x\"] = list [to_text(5), risky(len(m))?];\n  }\n  return len(m);\n}\n";
+    let out = prints(
+        "freed",
+        functions,
+        "  var users = map<Text, User> [];\n  for i in 0..40 {\n    insert(edit users, to_text(i % 20), user(i));\n  }\n  print(len(users));\n  users[\"3\"] = user(7);\n  \
+         print(users[\"3\"].tags[\"7\"][1]);\n  match remove(edit users, \"5\") {\n    Option.Some { value } => {\n      print(value.name);\n    }\n    Option.None => {\n      print(\"no\");\n    }\n  }\n  \
+         remove(edit users, \"6\");\n  remove(edit users, \"none\");\n  match get(users, \"7\") {\n    Option.Some { value } => {\n      print(value.name);\n    }\n    Option.None => {\n    }\n  }\n  \
+         let kept = copy(users);\n  for i in 0..18 {\n    remove(edit users, to_text(i));\n  }\n  print(len(users));\n  print(len(kept));\n  print(kept == users);\n  \
+         print(change(edit users) catch {\n    E.Stop => -1,\n  });\n  print(users[\"19\"].name);\n  print(users[\"19\"].tags[\"x\"][0]);\n  \
+         print(first(take kept));\n  print(first(map<Text, User> []));\n  for n in 0..4 {\n    let m = made(n) catch {\n      E.Stop => map [\"failed\": to_text(n)],\n    };\n    print(len(m));\n  }\n  \
+         users = map [\"new\": user(1)];\n  print(len(users));\n  print(len(map [to_text(1): user(3)]));\n  print(copy(get(map [1: to_text(66)], 1)) == (Option.Some { value: \"66\" }));",
+    );
+    assert_eq!(out, "20\n8\n25\n27\n2\n18\nfalse\n2\n39!\n5\n0\nnone\n3\n2\n1\n1\n1\n1\ntrue\n");
+}
+
+#[test]
+fn values_change_in_their_place() {
+    let functions = "struct Point {\n  x: Int,\n  y: Int,\n}\n\nfn add(edit n: Int, more: Int) -> Int {\n  n = n + more;\n  return n;\n}\n\nfn sort(edit items: [Int]) {\n  swap(edit items, 0, 1);\n}\n\npub fn total(read m: Map<Text, Int>, edit log: Map<Int, Int>) -> Int\n  requires len(m) > 0\n  ensures len(log) == old(len(log)) + 1\n  ensures old(copy(log)) != log\n{\n  var sum = 0;\n  for k in m {\n    sum = sum + m[k];\n  }\n  insert(edit log, len(log), sum);\n  return sum;\n}\n";
+    let out = prints(
+        "places",
+        functions,
+        "  var m = map [1: Point { x: 1, y: 2 }, 2: Point { x: 3, y: 4 }];\n  m[2].y = m[1].x + m[2].y * 10;\n  print(m[2].y);\n  print(add(edit m[1].x, 5) + m[1].x);\n  \
+         var lists = map [\"a\": list [1, 2, 3]];\n  sort(edit lists[\"a\"][1..3]);\n  swap(edit lists[\"a\"], 0, 2);\n  print(lists[\"a\"][0] * 100 + lists[\"a\"][1] * 10 + lists[\"a\"][2]);\n  \
+         var tables = map [1: [0; 5]];\n  for i in 0..5 {\n    tables[1][i] = i * i;\n  }\n  print(tables[1][4]);\n  var deep = map [1: map [2: map [3: 4]]];\n  deep[1][2][3] = deep[1][2][3] + 1;\n  insert(edit deep[1], 9, map [3: 7]);\n  print(deep[1][2][3] + deep[1][9][3]);\n  \
+         var log = map<Int, Int> [];\n  print(total(map [\"a\": 5, \"b\": 6], edit log) + total(map [\"a\": 1], edit log));\n  print(log[0] * 100 + log[1]);\n  var all = list [map [1: 1], map [1: 2]];\n  all[1][1] = 7;\n  push(edit all, map [1: 3]);\n  swap(edit all, 0, 2);\n  print(all[0][1] * 100 + all[1][1] * 10 + all[2][1]);",
+    );
+    assert_eq!(out, "41\n12\n231\n16\n12\n12\n1101\n371\n");
+}
+
+/// M4 in a function with a type parameter, where the value always counts as owned.
+#[test]
+fn a_value_can_have_any_type() {
+    let functions = "fn value_or<V>(read m: Map<Text, V>, read key: Text, take other: V) -> V {\n  return match get(m, key) {\n    Option.Some { value } => copy(value),\n    Option.None => take other,\n  };\n}\n\nfn index<V>(take items: List<V>) -> Map<Int, V> {\n  var out = map<Int, V> [];\n  for item in items {\n    insert(edit out, len(out), copy(item));\n  }\n  return out;\n}\n\nfn turn<V>(read m: Map<Int, V>) -> Map<Int, V> {\n  var out = map<Int, V> [];\n  for k in m {\n    insert(edit out, 0 - k, copy(m[k]));\n  }\n  return out;\n}\n";
+    let out = prints(
+        "any",
+        functions,
+        "  print(value_or(map [\"a\": 1], \"a\", 2) + value_or(map [\"a\": 1], \"b\", 2));\n  print(value_or(map [\"a\": to_text(5)], \"a\", \"\"));\n  print(value_or(map<Text, Text> [], \"a\", to_text(6)));\n  \
+         let m = turn(index(list [to_text(7), to_text(8)]));\n  print(m[-1]);\n  let n = turn(index(list [[1, 2], [3, 4]]));\n  print(n[-1][0]);\n  print(get(n, 5) == Option.None);",
+    );
+    assert_eq!(out, "3\n5\n6\n8\n3\ntrue\n");
+}
+
+/// The engines stop at the same bug, and the first one wins.
+#[test]
+fn both_engines_report_the_same_bug() {
+    let functions = "enum Color {\n  Red,\n  Blue,\n}\n\nstruct Key {\n  color: Color,\n  name: Text,\n  n: Int,\n}\n\nfn zero() -> Int {\n  return 0;\n}\n\nfn made(n: Int) -> Map<Int, Int> {\n  return map [n: n];\n}\n";
+    for (i, (body, start)) in [
+        ("let m = map [\"a\": 1]; let k = to_text(12); print(m[k]);", "error R018: the key \"12\" is not in the map\n  at        t.main, line 22: m[k]\n  value     k = \"12\"\n  value     len(m) = 1\n  blame     main\n"),
+        ("let m = map [5: 1]; print(m[7]);", "error R018: the key 7 is not in the map\n  at        t.main, line 22: m[7]\n  value     len(m) = 1\n  blame     main\n"),
+        ("var m = map [5: 1]; let n = zero(); m[n] = 1 / n;", "error R018: the key 0"),
+        ("var m = map [0: 1]; let n = zero(); m[n] = 1 / n;", "error R002"),
+        ("var m = map [0: list [1]]; let n = zero(); m[1 / n][9] = 1;", "error R002"),
+        ("var m = map [0: list [1]]; let n = zero(); m[n][n + 9] = 1 / n;", "error R003: index 9 is outside a list of length 1"),
+        ("var m = map [0: list [1]]; m[3][9] = 1;", "error R018: the key 3"),
+        ("var m = map [1: 2]; let n = zero(); insert(edit m, 1 / n, m[7]);", "error R002"),
+        ("var m = map [1: 2]; insert(edit m, 3, m[7]);", "error R018: the key 7"),
+        ("let m = map [1: made(1)[2], 2: 1 / zero()]; print(len(m));", "error R018: the key 2 is not in the map\n  at        t.main, line 22: made(1)[2]\n  value     len(made(1)) = 1\n"),
+        ("let m = map [Key { color: Color.Red, name: \"a\", n: 1 }: 1]; print(m[Key { color: Color.Blue, name: \"b\", n: 2 }]);", "error R018: the key Key { color: Color.Blue, name: \"b\", n: 2 } is not in the map\n"),
+        ("let m = map [1: 1, 0: 2]; print(m[len(m)]);", "error R018: the key 2 is not in the map\n  at        t.main, line 22: m[len(m)]\n  value     len(m) = 2\n  blame     main\n"),
+        ("var m = map [1: list [1]]; push(edit m[zero()], 3);", "error R018: the key 0"),
+        ("let m = map [true: 1]; print(m[false]);", "error R018: the key false"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err = report(&format!("bug-{i}"), &format!("{functions}{}", main_with(&format!("  {body} print(len(m));"))));
+        assert!(err.starts_with(start), "{body}\n{err}\n{start}");
+    }
+    // A contract shows a map as `vet check` does.
+    let err = report("broken-contract", &format!("pub fn f(read m: Map<Text, Option<Int>>) -> Int\n  requires len(m) == 0\n{{\n  return 1;\n}}\n{}", main_with("  var m = map<Text, Option<Int>> [];\n  for i in 0..12 {\n    insert(edit m, to_text(i), Option.Some { value: i });\n  }\n  remove(edit m, \"1\");\n  print(f(m));")));
+    assert!(err.contains("  value     m = map [\"0\": Option.Some { value: 0 }, \"2\": Option.Some { value: 2 }, ") && err.contains("\"8\": Option.Some { value: 8 }, ... 3 more]\n"), "{err}");
+}
+
+/// Programs that differ only in a type of a map, one after the other with one cache. `vet run` must not take a
+/// part of the one before, and `vet check` no result.
+#[test]
+fn a_cache_knows_the_types_of_a_map() {
+    let dir = folder("map-cache");
+    let code = |key: &str, value: &str, a: &str, v: &str| {
+        format!("struct A {{\n  n: Int,\n}}\n\nstruct B {{\n  n: Int,\n}}\n\nfn size(read m: Map<{key}, {value}>) -> Int\n  example size(map [{a}: {v}]) == 1\n{{\n  return len(m);\n}}\n\npub fn main()\n  effects Console\n{{\n  let m = map [{a}: {v}];\n  print(size(m));\n  print(m[{a}] == {v});\n  print(has(m, {a}));\n}}\n")
+    };
+    let all = [("Int", "Int", "1", "2"), ("Text", "Int", "\"1\"", "2"), ("Int", "Text", "1", "\"2\""), ("A", "Int", "A { n: 1 }", "2"), ("B", "Int", "B { n: 1 }", "2"), ("Bool", "A", "true", "(A { n: 1 })"), ("Bool", "B", "true", "(B { n: 1 })"), ("Int", "Int", "1", "2")];
+    for (key, value, a, v) in all {
+        std::fs::write(dir.join("t.vet"), code(key, value, a, v)).expect("writable");
+        for args in BUILDS {
+            assert_eq!(end(&vet(&dir, args)), ("1\ntrue\ntrue\n".to_string(), String::new(), 0), "{key} {value}");
+        }
+        let (out, err, code) = end(&vet(&dir, &["check", "t.vet"]));
+        assert!(code == 0 && err.is_empty(), "{key} {value}: {out}{err}");
+    }
+    // A wrong example is found, although the one before, with another type, was right.
+    std::fs::write(dir.join("t.vet"), code("Int", "Bool", "1", "true").replace("== 1\n{", "== 2\n{")).expect("writable");
+    let (out, _, code) = end(&vet(&dir, &["check", "t.vet"]));
+    assert!(code == 1 && out.contains("size(map [1: true]) == 2"), "{out}");
+}
+
+/// Two files have a `Key`. Both are keys of maps in a third one, which also uses a map of a file.
+#[test]
+fn keys_of_two_files_stay_apart() {
+    let dir = folder("map-files");
+    let file = |name: &str, code: &str| std::fs::write(dir.join(name), code).expect("writable");
+    file("a.vet", "pub struct Key {\n  n: Int,\n}\n\npub fn counted<V>(read m: Map<Key, V>) -> Map<Int, Int> {\n  var out = map<Int, Int> [];\n  for k in m {\n    insert(edit out, k.n, len(m));\n  }\n  return out;\n}\n");
+    file("b.vet", "pub enum Kind {\n  Low,\n  High,\n}\n\npub struct Key {\n  name: Text,\n  kind: Kind,\n}\n\npub fn all() -> Map<Key, Text> {\n  return map [Key { name: \"x\", kind: Kind.Low }: to_text(1), Key { name: \"x\", kind: Kind.High }: to_text(2)];\n}\n");
+    let main = |key: &str| {
+        format!("use a;\nuse b;\n\nfn last(read m: Map<b.Key, Text>) -> Text {{\n  var out = \"\";\n  for k in m {{\n    out = copy(m[k]);\n  }}\n  return out;\n}}\n\npub fn main()\n  effects Console\n{{\n  let m = map [a.Key {{ n: 4 }}: 1, a.Key {{ n: 5 }}: 2];\n  let all = b.all();\n  print(m[a.Key {{ n: 5 }}]);\n  print(a.counted(m)[4]);\n  print(last(all));\n  print(all[b.Key {{ name: \"x\", kind: b.Kind.{key} }}]);\n  print(all[b.Key {{ name: \"y\", kind: b.Kind.Low }}]);\n}}\n")
+    };
+    for (key, n) in [("Low", 1), ("High", 2)] {
+        file("main.vet", &main(key));
+        let want = interpreted(&dir, "main.vet", vec![]).expect("the program finishes");
+        assert_eq!(want.0, format!("2\n2\n2\n{n}\n"));
+        assert!(want.1.starts_with("error R018: the key b.Key { name: \"y\", kind: b.Kind.Low } is not in the map\n"), "{}", want.1);
+        for args in [&["run", "main.vet"][..], &["run", "--release", "main.vet"]] {
+            assert_eq!(end(&vet(&dir, args)), want);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- random operations
+
+/// `KEY` and `VALUE` are replaced by types, and the functions for them stand in `RANDOM_KEYS` and
+/// `RANDOM_VALUES`.
+const RANDOM: &str = "\
+struct Random {
+  state: Int,
+}
+
+fn next(edit r: Random, n: Int) -> Int {
+  r.state = (r.state * 1103515245 + 12345) % 2147483648;
+  return r.state / 65536 % n;
+}
+
+fn number(read t: Text) -> Int {
+  var n = 0;
+  for i in 0..len(t) {
+    n = n * 10 + byte_at(t, i) - 48;
+  }
+  return n;
+}
+
+fn write_all(read m: Map<KEY, VALUE>)
+  effects Console
+{
+  for k in m {
+    write(show_key(k));
+    write(\"=\");
+    write(show_value(m[k]));
+    write(\" \");
+  }
+  print(len(m));
+}
+
+fn run(seed: Int, count: Int, keys: Int, bug: Int)
+  effects Console
+{
+  var r = Random { state: seed };
+  var a = map<KEY, VALUE> [];
+  var b = map<KEY, VALUE> [];
+  for i in 0..count {
+    // The map grows for some time and then shrinks.
+    let more = i * 5 / count % 2 == 0;
+    let n = next(edit r, keys);
+    let op = next(edit r, 40);
+    if op < 10 || op < 20 && more {
+      insert(edit a, key(n), made(i));
+    } else if op < 20 {
+      match remove(edit a, key(n)) {
+        Option.Some { value } => {
+          print(show_value(value));
+        }
+        Option.None => {
+          print(\"none\");
+        }
+      }
+    } else if op < 23 {
+      match get(a, key(n)) {
+        Option.Some { value } => {
+          print(show_value(value));
+        }
+        Option.None => {
+          print(\"no\");
+        }
+      }
+    } else if op < 26 {
+      if has(a, key(n)) {
+        touch(edit a[key(n)]);
+      } else {
+        print(len(a));
+      }
+    } else if op < 28 {
+      if has(a, key(n)) {
+        a[key(n)] = made(0 - i);
+      }
+    } else if op < 30 {
+      for k in a {
+        if next(edit r, 3) == 0 {
+          touch(edit a[k]);
+        }
+        if next(edit r, 30) == 0 {
+          print(show_key(k));
+          break;
+        }
+      }
+    } else if op < 31 {
+      write_all(a);
+    } else if op < 32 {
+      b = copy(a);
+    } else if op < 33 {
+      let c = copy(b);
+      b = copy(a);
+      a = take c;
+    } else if op < 36 {
+      print(a == b);
+      print(b != copy(a));
+    } else if op < 38 {
+      // The same entries in another order.
+      var c = map<KEY, VALUE> [];
+      for k in a {
+        if k != key(n) {
+          insert(edit c, OWN_KEY(k), OWN_VALUE(a[k]));
+        }
+      }
+      match get(a, key(n)) {
+        Option.Some { value } => {
+          insert(edit c, key(n), OWN_VALUE(value));
+        }
+        Option.None => {
+        }
+      }
+      print(c == a);
+      a = take c;
+    } else if op < 39 {
+      let c = map [key(n): made(1), key(n / 2): made(2), key(0): made(3)];
+      write_all(c);
+    } else if bug == 1 && i > count / 2 {
+      touch(edit a[key(n)]);
+    }
+  }
+  write_all(a);
+  write_all(b);
+}
+
+pub fn main(read args: List<Text>)
+  effects Console
+{
+  for seed in number(args[0])..number(args[1]) {
+    print(seed);
+    run(seed, number(args[2]), number(args[3]), number(args[4]));
+  }
+}
+";
+
+/// A type of keys: its name, its functions, and how the program shows the key with a number.
+const RANDOM_KEYS: [(&str, &str, fn(i64) -> String); 3] = [
+    ("Int", "fn key(n: Int) -> Int {\n  return n * 4294967296 - 5;\n}\n\nfn show_key(n: Int) -> Text {\n  return to_text(n);\n}\n", |n| (n * 4294967296 - 5).to_string()),
+    ("Text", "fn key(n: Int) -> Text {\n  return to_text(n * n * n * n * n);\n}\n\nfn show_key(read t: Text) -> Text {\n  return copy(t);\n}\n", |n| n.pow(5).to_string()),
+    (
+        "Name",
+        "enum Kind {\n  Low,\n  Middle,\n  High,\n}\n\nstruct Name {\n  kind: Kind,\n  text: Text,\n  ok: Bool,\n}\n\nfn key(n: Int) -> Name {\n  let kind = match n % 3 {\n    0 => Kind.Low,\n    1 => Kind.Middle,\n    _ => Kind.High,\n  };\n  return Name { kind: kind, text: to_text(n / 6), ok: n / 3 % 2 == 0 };\n}\n\n\
+         fn show_key(read k: Name) -> Text {\n  var t = copy(k.text);\n  append(edit t, match k.kind {\n    Kind.Low => \"l\",\n    Kind.Middle => \"m\",\n    Kind.High => \"h\",\n  });\n  if k.ok {\n    append(edit t, \"+\");\n  }\n  return t;\n}\n",
+        |n| format!("{}{}{}", n / 6, ["l", "m", "h"][n as usize % 3], if n / 3 % 2 == 0 { "+" } else { "" }),
+    ),
+];
+
+/// A type of values. The model of one is a list: what `made` got, and then one number for each `touch`.
+const RANDOM_VALUES: [(&str, &str, fn(&[i64]) -> String); 2] = [
+    ("Int", "fn made(n: Int) -> Int {\n  return n;\n}\n\nfn show_value(n: Int) -> Text {\n  return to_text(n);\n}\n\nfn touch(edit n: Int) {\n  n = n + 1;\n}\n", |v| (v[0] + v.len() as i64 - 1).to_string()),
+    (
+        "List<Text>",
+        "fn made(n: Int) -> List<Text> {\n  return list [to_text(n)];\n}\n\nfn show_value(read items: List<Text>) -> Text {\n  var t = \"\";\n  for item in items {\n    append(edit t, item);\n    append(edit t, \",\");\n  }\n  return t;\n}\n\nfn touch(edit items: List<Text>) {\n  push(edit items, to_text(len(items)));\n}\n",
+        |v| v.iter().map(|n| format!("{n},")).collect(),
+    ),
+];
+
+/// A map as a list of its entries, with the numbers of the keys.
+type Model = Vec<(i64, Vec<i64>)>;
+
+struct Run {
+    state: i64,
+    out: String,
+    key: fn(i64) -> String,
+    value: fn(&[i64]) -> String,
+    operations: u64,
+}
+
+impl Run {
+    fn next(&mut self, n: i64) -> i64 {
+        self.state = (self.state * 1103515245 + 12345) % 2147483648;
+        self.state / 65536 % n
+    }
+
+    fn print(&mut self, text: impl std::fmt::Display) {
+        self.out += &format!("{text}\n");
+    }
+
+    fn write_all(&mut self, m: &Model) {
+        for (k, v) in m {
+            self.out += &format!("{}={} ", (self.key)(*k), (self.value)(v));
+        }
+        self.print(m.len());
+    }
+
+    /// Values are equal when their texts are. With `Int`, 1 and a touch are 2.
+    fn same(&self, a: &Model, b: &Model) -> bool {
+        a.len() == b.len() && a.iter().all(|(k, v)| b.iter().any(|(l, w)| k == l && (self.value)(v) == (self.value)(w)))
+    }
+
+    /// As `run` in `RANDOM`. Returns false at a bug.
+    fn run(&mut self, count: i64, keys: i64, bug: i64) -> bool {
+        let (mut a, mut b): (Model, Model) = (vec![], vec![]);
+        fn put(m: &mut Model, n: i64, v: i64) {
+            match m.iter_mut().find(|(k, _)| *k == n) {
+                Some((_, old)) => *old = vec![v],
+                None => m.push((n, vec![v])),
+            }
+        }
+        for i in 0..count {
+            self.operations += 1;
+            let more = i * 5 / count % 2 == 0;
+            let (n, op) = (self.next(keys), self.next(40));
+            let at = a.iter().position(|(k, _)| *k == n);
+            let touch = |v: &mut Vec<i64>| v.push(v.len() as i64);
+            match (op, at) {
+                (..10, _) => put(&mut a, n, i),
+                (..20, _) if more => put(&mut a, n, i),
+                (..20, Some(at)) => {
+                    let (_, v) = a.remove(at);
+                    self.print((self.value)(&v));
+                }
+                (..20, None) => self.print("none"),
+                (..23, Some(at)) => self.print((self.value)(&a[at].1)),
+                (..23, None) => self.print("no"),
+                (..26, Some(at)) => touch(&mut a[at].1),
+                (..26, None) => self.print(a.len()),
+                (..28, Some(at)) => a[at].1 = vec![-i],
+                (..28, None) => {}
+                (..30, _) => {
+                    for (k, v) in &mut a {
+                        if self.next(3) == 0 {
+                            touch(v);
+                        }
+                        if self.next(30) == 0 {
+                            self.print((self.key)(*k));
+                            break;
+                        }
+                    }
+                }
+                (30, _) => self.write_all(&a),
+                (31, _) => b = a.clone(),
+                (32, _) => std::mem::swap(&mut a, &mut b),
+                (..36, _) => {
+                    let same = self.same(&a, &b);
+                    self.print(same);
+                    self.print(!same);
+                }
+                (..38, _) => {
+                    if let Some(at) = at {
+                        let entry = a.remove(at);
+                        a.push(entry);
+                    }
+                    self.print(true);
+                }
+                (38, _) => {
+                    let mut c = vec![];
+                    put(&mut c, n, 1);
+                    put(&mut c, n / 2, 2);
+                    put(&mut c, 0, 3);
+                    self.write_all(&c);
+                }
+                (_, Some(at)) if bug == 1 && i > count / 2 => touch(&mut a[at].1),
+                (_, None) if bug == 1 && i > count / 2 => return false,
+                _ => {}
+            }
+        }
+        self.write_all(&a);
+        self.write_all(&b);
+        true
+    }
+}
+
+/// Both engines against the model: few keys, so that they meet, and many, so that maps grow and shrink.
+#[test]
+fn random_maps() {
+    let seeds: i64 = std::env::var("VET_MAP_SEEDS").map_or(24, |n| n.parse().expect("a number"));
+    let all: Vec<(usize, usize)> = (0..RANDOM_KEYS.len()).flat_map(|k| (0..RANDOM_VALUES.len()).map(move |v| (k, v))).collect();
+    let (compared, bugs) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+    for_all(&all, |&(k, v)| {
+        let ((key, key_code, show_key), (value, value_code, show_value)) = (RANDOM_KEYS[k], RANDOM_VALUES[v]);
+        // A plain value is copied without `copy`, and the checker refuses the word there.
+        let own = |ty: &str| if ty == "Int" { "" } else { "copy" };
+        let main = RANDOM.replace("OWN_KEY", own(key)).replace("OWN_VALUE", own(value)).replace("KEY", key).replace("VALUE", value);
+        let code = format!("{main}\n{key_code}\n{value_code}");
+        let program_file = build(&format!("random-{k}-{v}"), &code, "");
+        let src = Source::new("t.vet", &code);
+        let p = on_big_stack(|| strip(&program(&src))).expect("a thread");
+        // Seeds, operations of each, keys, and whether a missing key may end the program.
+        let mut runs = vec![];
+        for from in (0..seeds).step_by(8) {
+            runs.push([from, from + 8, 300, 2 + from % 11, 0]);
+            runs.push([from, from + 2, 1500, 300, 0]);
+            runs.push([from, from + 1, 200, 8, 1]);
+        }
+        for (i, run) in runs.iter().enumerate() {
+            let [from, to, count, keys, bug] = *run;
+            let mut model = Run { state: 0, out: String::new(), key: show_key, value: show_value, operations: 0 };
+            let mut is_done = true;
+            for seed in from..to {
+                model.print(seed);
+                model.state = seed;
+                is_done = model.run(count, keys, bug);
+            }
+            let args: Vec<String> = run.iter().map(i64::to_string).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let native = ends(&program_file, &args, b"");
+            let values = Value::List(Items::new(args.iter().map(|a| Value::Text(Chars::new(a.to_string()), NOWHERE)).collect()), NOWHERE);
+            let want = on_big_stack(|| expected(&p, &src, index_of(&p, "main"), vec![values], 1_000_000_000).expect("the program finishes")).expect("a thread");
+            assert!(want.0 == model.out, "the interpreter and the model differ for {key}, {value} and {args:?}");
+            assert!(native == want, "native code and the interpreter differ for {key}, {value} and {args:?}:\n{}\n{}", native.1, want.1);
+            assert_eq!((is_done, want.2), (!want.1.starts_with("error R018"), if is_done { 0 } else { 101 }), "{}", want.1);
+            bugs.fetch_add(!is_done as u64, std::sync::atomic::Ordering::Relaxed);
+            compared.fetch_add(model.operations, std::sync::atomic::Ordering::Relaxed);
+            // A quick build takes another way through the parts.
+            if i < 3 {
+                let quick = end(&vet(program_file.parent().expect("a folder"), &[&["run", "t.vet"], &args[..]].concat()));
+                assert!(quick == want, "a quick build differs for {key}, {value} and {args:?}");
+            }
+        }
+    });
+    let (compared, bugs) = (compared.into_inner(), bugs.into_inner());
+    println!("{compared} operations, {bugs} missing keys");
+    assert!(bugs > 0);
+}
+
+/// A map without memory for its entries is R008, at the place that wanted it.
+#[test]
+fn a_map_without_memory_is_a_bug() {
+    for (i, (body, at)) in [
+        ("  var m = map<Int, Int> [];\n  while true {\n    insert(edit m, len(m), 1);\n  }", "insert(edit m, len(m), 1)"),
+        ("  let m = map [1: [0; 3000]];\n  print(len(m));", "map [1: [0; 3000]]"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program_file = build(&format!("no-memory-{i}"), &main_with(&format!("  print(0);\n{body}")), "-DVET_LIMIT=100000");
+        let (_, err, code) = ends(&program_file, &[], b"");
+        assert_eq!(code, 101);
+        assert!(err.starts_with("error R008: the program needs more memory than it can get\n") && err.contains(&format!(": {at}\n")), "{err}");
+    }
 }
 
 /// A map in a parameter gets no generated inputs yet, and the user must see it.

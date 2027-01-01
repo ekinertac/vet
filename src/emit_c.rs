@@ -4,7 +4,7 @@
 // quick build, and tests.
 // Depends on: `typed.rs` (input), `report.rs` (the fixed text of bug reports),
 // `interp.rs` and `value.rs` for the text of values, `rules.rs` for `children`,
-// `emit_own.rs` for everything that frees or copies owned values, and
+// `emit_own.rs` for everything that frees or copies owned values, `emit_map.rs` for maps, and
 // `runtime/vet_rt.h`, which is copied to the front of the output. The interpreter
 // is the reference: results, output, order and bug reports must be the same.
 //
@@ -49,6 +49,7 @@
 //   v3_NAME       local with the number 3, so equal names in two blocks stay apart
 //   o3            the same for the value of an `old(..)`, which has no name
 //   L7, V5        the list with the type number 7, and a look at a list of type 5
+//   M7, E7        the map with the type number 7, and one entry of it
 //   T5, T5_NAME   type 5 of the program; R2_NAME is the result of a function that
 //                 can fail: `tag` 0 and `ok`, or `tag` N+1 and `eN` for its error N
 //   t3, s3        temporary, and site: the fixed text of the report of an operation
@@ -57,7 +58,7 @@
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned, `grow7`, `push7`, `insert7` and `remove7` for
-//                 a list. `show5_1` is `show5` for the reports of file 1, which has its own
+//                 a list. A map also has `hash7`, `find7` and `pack7`. `show5_1` is `show5` for the reports of file 1, which has its own
 //                 way to write the names of types (`show_name`)
 //
 // Constraints:
@@ -246,7 +247,7 @@ fn op_name(op: BinOp) -> &'static str {
     }
 }
 
-fn value_line(name: &str) -> String {
+pub(crate) fn value_line(name: &str) -> String {
     format!("  value     {name} = ")
 }
 
@@ -266,6 +267,10 @@ impl<'a> Emitter<'a> {
         if !self.has_functions(ty) {
             return;
         }
+        // `eqN` of a map needs them.
+        if self.p.map_parts(ty).is_some() {
+            self.map_functions(ty);
+        }
         self.equality(ty);
         if !self.depends_on_file(ty) {
             self.show_function(ty);
@@ -278,7 +283,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The declarations for `type_code`, without the functions of lists, which stand before all
+    /// The declarations for `type_code`, without the functions of lists and maps, which stand before all
     /// of their users.
     pub(crate) fn type_prototypes(&mut self, ty: TyId) -> String {
         if !self.has_functions(ty) {
@@ -327,7 +332,7 @@ impl<'a> Emitter<'a> {
         self.line(text);
     }
 
-    fn number(&mut self) -> u32 {
+    pub(crate) fn number(&mut self) -> u32 {
         self.next += 1;
         self.next
     }
@@ -450,6 +455,11 @@ impl<'a> Emitter<'a> {
                 // In the order of `vet_text`, which the runtime explains.
                 format!("  int64_t cap;\n  {} *a;\n  int64_t len;\n", self.type_name(elem))
             }
+            Ty::Map { key, value } => {
+                self.define(key, done, out);
+                self.define(value, done, out);
+                self.map_body(ty, out)
+            }
             Ty::Struct(s) => fields(&p.structs[s as usize].fields, "  ", done, out),
             Ty::Enum(e) | Ty::Error(e) => {
                 let mut variants = String::new();
@@ -467,7 +477,7 @@ impl<'a> Emitter<'a> {
 
     /// A C condition that is true when both values are the same. An owned value comes
     /// from `look` or `look_at`.
-    fn same(&mut self, ty: TyId, a: &str, b: &str) -> String {
+    pub(crate) fn same(&mut self, ty: TyId, a: &str, b: &str) -> String {
         if ty == TEXT {
             return format!("vet_eq_text({a}, {b})");
         }
@@ -490,7 +500,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// `eqN`: `==` of Vet for arrays, lists, structs and enums. Not `memcmp`, because of
+    /// `eqN`: `==` of Vet for arrays, lists, maps, structs and enums. Not `memcmp`, because of
     /// nan, -0.0, gaps, and the unused bytes of a variant.
     fn equality(&mut self, ty: TyId) {
         let p = self.p;
@@ -515,6 +525,7 @@ impl<'a> Emitter<'a> {
                 self.line(&format!("if (!({same})) return false;"));
                 self.close("}");
             }
+            Ty::Map { .. } => self.map_equality(ty, &x, &y),
             Ty::Struct(s) => fields(self, &p.structs[s as usize].fields, ""),
             Ty::Enum(e) | Ty::Error(e) => {
                 self.line(&format!("if ({x}.tag != {y}.tag) return false;"));
@@ -537,7 +548,7 @@ impl<'a> Emitter<'a> {
     /// The statement that writes a value into a bug report. `left` is a C pointer to
     /// the count of numbers that the text can still show. An owned value comes from
     /// `look` or `look_at`.
-    fn show(&mut self, ty: TyId, value: &str, left: &str) -> String {
+    pub(crate) fn show(&mut self, ty: TyId, value: &str, left: &str) -> String {
         match self.p.types[ty as usize] {
             Ty::Int => format!("vet_err_int({value}); vet_shown({left});"),
             Ty::Float => format!("vet_err_float({value}); vet_shown({left});"),
@@ -628,6 +639,7 @@ impl<'a> Emitter<'a> {
                 self.close("}");
                 self.line("vet_err(\"]\", 1);");
             }
+            Ty::Map { .. } => self.map_show(ty, &x),
             Ty::Struct(s) => {
                 let def = &p.structs[s as usize];
                 fields(self, &p.name_for(viewer, def.span, def.plain_name()), &def.fields, "");
@@ -1206,6 +1218,12 @@ impl<'a> Emitter<'a> {
                 // list or the array (C018). So no round needs a check of the index.
                 let looked = self.look(*items);
                 let ty = p.exprs[*items as usize].ty;
+                if p.map_parts(ty).is_some() {
+                    let name = self.local(*local);
+                    self.open_keys(ty, &looked, &name);
+                    self.loop_body(body, exit_frees);
+                    return self.free_down_to(alive);
+                }
                 let (list, (elem, len)) = if let Some(elem) = p.list_elem(ty) {
                     let list = format!("t{}", self.number());
                     self.line(&format!("V{elem} {list} = {looked};"));
@@ -1390,7 +1408,7 @@ impl<'a> Emitter<'a> {
                     let i = self.index(index, ty, &target, &name, step.span);
                     let _ = write!(target, ".a[{i}]");
                 }
-                StepKind::Key(_) => todo!("maps in C"),
+                StepKind::Key(key) => target = self.map_value(key, ty, &target, &name, step.span),
                 StepKind::Part(from, to) => target = self.window((&target, ty, &name), from, to, step.span),
             }
             ty = step.ty;
@@ -1418,7 +1436,7 @@ impl<'a> Emitter<'a> {
         let value = self.value(value);
         self.given(&value);
         self.frees(frees);
-        if is_owned && place.steps.iter().any(|s| matches!(s.kind, StepKind::Index(_))) {
+        if is_owned && place.steps.iter().any(|s| matches!(s.kind, StepKind::Index(_) | StepKind::Key(_))) {
             self.free_value(ty, &target);
         }
         // Clang warns about `x = x`.
@@ -1751,7 +1769,13 @@ impl<'a> Emitter<'a> {
             TExprKind::Text(text) => format!("vet_literal({})", sized(text)),
             TExprKind::List(items) => self.list(e.ty, items, e.span),
             TExprKind::ListRepeat { elem, count } => self.repeated_list(id, *elem, *count),
-            TExprKind::Map(_) | TExprKind::Key { .. } => todo!("maps in C"),
+            TExprKind::Map(entries) => self.map(e.ty, entries, e.span),
+            TExprKind::Key { base, key } => {
+                let place = self.whole(*base);
+                let name = self.text(self.span(*base));
+                let path = self.map_value(*key, p.exprs[*base as usize].ty, &place, &name, e.span);
+                self.settled(id, path)
+            }
             // The variable keeps its bytes in C, but `own.rs` lets nothing use it now.
             TExprKind::Take(x) => {
                 let place = self.value(*x);
@@ -1829,6 +1853,9 @@ impl<'a> Emitter<'a> {
                         self.close("}");
                         return option;
                     }
+                    if matches!(func, Builtin::MapInsert | Builtin::MapRemove) {
+                        return self.change_map(id, *func, &place, ty, &args[1..]);
+                    }
                     if let Some(elem) = p.list_elem(ty) {
                         let name = self.text(changed.span);
                         return self.change_list(id, *func, (&place, ty, elem, &name), &args[1..]);
@@ -1846,10 +1873,13 @@ impl<'a> Emitter<'a> {
                     self.line(&line);
                     return String::new();
                 }
+                if matches!(func, Builtin::Get | Builtin::Has) {
+                    return self.look_in_map(id, *func, args);
+                }
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Get | Builtin::Has => todo!("maps in C"),
+                    Builtin::Get | Builtin::Has => unreachable!("`look_in_map` writes them"),
                     Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::MapInsert | Builtin::MapRemove | Builtin::Swap | Builtin::WaitByte => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
@@ -1882,7 +1912,7 @@ impl<'a> Emitter<'a> {
                         self.line(&format!("vet_{start}_{name}({v});"));
                         String::new()
                     }
-                    Builtin::Len if p.list_elem(ty).is_some() => self.temp(INT, &format!("vet_len(({v}).len)")),
+                    Builtin::Len if p.list_elem(ty).is_some() || p.map_parts(ty).is_some() => self.temp(INT, &format!("vet_len(({v}).len)")),
                     Builtin::Len => {
                         let Ty::Array { len, .. } = p.types[ty as usize] else { unreachable!("only an array has `len`") };
                         int_text(len as i64)
