@@ -453,6 +453,130 @@ fn a_change_runs_only_the_functions_that_it_reaches() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The types of the keys and values of `MAPS`, and what it knows about them. `price` needs the text
+/// "zebra" as a key.
+const KINDS: &str = "\
+pub enum Kind {
+  Low,
+  High,
+}
+
+pub struct Key {
+  kind: Kind,
+  name: Text,
+}
+
+pub struct Price {
+  cents: Int,
+  count: Int,
+}
+
+pub fn price(read m: Map<Key, Price>, read key: Key) -> Int
+  requires has(m, key)
+{
+  if key.name == \"zebra\" {
+    return 0;
+  }
+  return 1;
+}
+
+pub fn start() -> Map<Key, Price> {
+  return map [Key { kind: Kind.Low, name: \"a\" }: Price { cents: 1, count: 2 }, Key { kind: Kind.High, name: \"b\" }: Price { cents: 3, count: 4 }];
+}
+";
+
+/// `weigh` depends on the order of its entries. Its sum is 77005 for the map in the example of
+/// `passes`, and only a small change of this map gives 77004.
+const MAPS: &str = "\
+use kinds;
+
+fn kinds_of(read m: Map<kinds.Kind, Int>) -> Int {
+  return 10 / (len(m) - 3);
+}
+
+fn cost(read m: Map<kinds.Key, kinds.Price>, read key: kinds.Key) -> Int {
+  if !has(m, key) || m[key].cents != 7 {
+    return 0;
+  }
+  return 10 / m[key].count;
+}
+
+fn share(read m: Map<kinds.Key, kinds.Price>, read key: kinds.Key) -> Int {
+  if has(m, key) {
+    return 1 / kinds.price(m, key);
+  }
+  return 0;
+}
+
+fn first_price(n: Int) -> Int {
+  let m = kinds.start();
+  for key in m {
+    return 10 / (m[key].cents - 3);
+  }
+  return n;
+}
+
+fn weigh(read m: Map<Text, Int>) -> Int {
+  var sum = 0;
+  for key in m {
+    sum = (sum * 31 + m[key]) % 100003;
+  }
+  return 10 / (sum - 77004);
+}
+
+fn passes(n: Int) -> Int
+  example passes(0) == 0
+{
+  if n != 0 {
+    return n;
+  }
+  return weigh(map [\"x\": 80, \"y\": 4, \"z\": 1]);
+}
+";
+
+/// Each fact of another file, or of another function, that a result with a map depends on. All of
+/// these changes also change what the check prints, so an old result would be wrong.
+#[test]
+fn facts_about_maps_are_in_the_keys() {
+    let files: Texts = [("kinds.vet", KINDS), ("main.vet", MAPS)].into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
+    let cases: &[Case] = &[
+        ("the order of the fields of a key", &[("kinds.vet", "  kind: Kind,\n  name: Text,", "  name: Text,\n  kind: Kind,")], &["kinds.price", "kinds.start", "main.cost", "main.share", "main.first_price"]),
+        ("a field more in a key", &[("kinds.vet", "  name: Text,", "  name: Text,\n  on: Bool,"), ("kinds.vet", "name: \"a\"", "name: \"a\", on: true"), ("kinds.vet", "name: \"b\"", "name: \"b\", on: true")], &["kinds.price", "kinds.start", "main.cost", "main.share", "main.first_price"]),
+        ("a variant more in a key", &[("kinds.vet", "  High,", "  High,\n  Top,")], &["kinds.price", "kinds.start", "main.kinds_of", "main.cost", "main.share", "main.first_price"]),
+        ("the order of the fields of a value", &[("kinds.vet", "  cents: Int,\n  count: Int,", "  count: Int,\n  cents: Int,")], &["kinds.price", "kinds.start", "main.cost", "main.share", "main.first_price"]),
+        ("a literal that is a key", &[("kinds.vet", "zebra", "horse")], &["kinds.price", "main.share"]),
+        ("a contract about a key", &[("kinds.vet", "requires has(m, key)", "requires has(m, key) && len(m) > 1")], &["kinds.price", "main.share"]),
+        ("the order of a map that a function makes", &[("kinds.vet", "cents: 1", "cents: 9"), ("kinds.vet", "cents: 3", "cents: 1"), ("kinds.vet", "cents: 9", "cents: 3")], &["kinds.start", "main.first_price"]),
+        ("the order of a map from an example", &[("main.vet", "\"x\": 80, \"y\": 4, \"z\": 1", "\"z\": 1, \"x\": 80, \"y\": 4")], &["main.weigh", "main.passes"]),
+    ];
+    let mut wrong = vec![];
+    for (what, changes, again) in cases {
+        let mut f = Folder::new("maps");
+        f.write(&files);
+        let (ran, before) = f.check("main.vet", options(), false);
+        assert_eq!(ran.len(), 8, "{what}: the first check\n{}", before.out);
+        f.write(&changed(&files, changes));
+        let (ran, after) = f.check("main.vet", options(), false);
+        assert!(!after.out.contains("error C"), "{what}: {}", after.out);
+        if ran != *again || before.out == after.out {
+            wrong.push(format!("{what}: {ran:?} and not {again:?}\n{}", after.out));
+        }
+        assert_eq!(f.ran(), [""; 0], "{what}: the second check");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Both functions are remembered, and the file with the literal is not read: its key comes from the
+/// index.
+#[test]
+fn a_map_has_the_keys_of_a_file_that_is_not_checked() {
+    let part = "pub fn rare(read m: Map<Text, Int>) -> Int {\n  if has(m, \"zebra\") {\n    return 0;\n  }\n  return 1;\n}\n";
+    let main = "use part;\n\nfn f(read m: Map<Text, Int>) -> Int {\n  return 1 / part.rare(m);\n}\n";
+    let ([_, files], printed) = after("map-keys", &[("part.vet", part), ("main.vet", main)], &[("main.vet", "1 / ", "2 / ")]);
+    assert_eq!(files, some(&["main.vet"]));
+    assert!(printed.out.contains("m = map [\"zebra\": 0]"), "{}", printed.out);
+}
+
 /// What changes, and the files that are checked completely. The others stay as the index has them.
 const COMPLETE: &[Case] = &[
     ("nothing", &[], &[]),

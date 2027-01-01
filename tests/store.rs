@@ -647,6 +647,74 @@ fn odd(n: Int) -> Bool {
 }
 ";
 
+/// Maps in parameters, results and examples, with a struct and a text as keys.
+const PANTRY: &str = "\
+const FIRST = 7;
+
+enum Shelf {
+  Top,
+  Low,
+}
+
+struct Place {
+  shelf: Shelf,
+  row: Int,
+}
+
+fn count(read names: List<Text>) -> Map<Text, Int>
+  example count(list [\"rice\", \"tea\", \"rice\"]) == map [\"tea\": 1, \"rice\": 2]
+{
+  var counts = map<Text, Int> [];
+  for name in names {
+    if has(counts, name) {
+      counts[name] = counts[name] + 1;
+    } else {
+      insert(edit counts, copy(name), 1);
+    }
+  }
+  return counts;
+}
+
+fn most(read counts: Map<Text, Int>) -> Int
+  ensures result >= 0
+{
+  var best = 0;
+  for name in counts {
+    if counts[name] > best {
+      best = counts[name];
+    }
+  }
+  return best;
+}
+
+fn room(read used: Map<Place, Text>, place: Place) -> Int
+  requires place.row < 9
+{
+  if has(used, place) {
+    return 10 / (place.row - FIRST);
+  }
+  return len(used);
+}
+
+fn put(edit used: Map<Place, Text>, place: Place, read name: Text)
+  ensures len(used) == old(len(used)) + 1
+  example put(edit map [Place { shelf: Shelf.Top, row: 1 }: \"tea\"], Place { shelf: Shelf.Low, row: 1 }, \"rice\")
+{
+  insert(edit used, place, copy(name));
+}
+
+fn take_out(edit counts: Map<Text, Int>, read name: Text) -> Int {
+  return match remove(edit counts, name) {
+    Option.Some { value } => 10 / (value + 1),
+    Option.None => most(counts) / 2,
+  };
+}
+
+fn all(read names: List<Text>) -> Int {
+  return 10 / (most(count(names)) - 2);
+}
+";
+
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -788,10 +856,10 @@ impl Changes {
 #[test]
 fn random_changes_print_the_same() {
     let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().expect("a number"));
-    let (count, seed) = (number("VET_CHANGES", 240), number("VET_SEED", 1));
+    let (count, seed) = (number("VET_CHANGES", 300), number("VET_SEED", 1));
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("a program of the repository");
-    let programs = [SHOP.to_string(), MARKET.to_string(), read("programs/bugs/27_initial.vet"), read("programs/bugs/06_win_rate.vet")];
+    let programs = [SHOP.to_string(), MARKET.to_string(), read("programs/bugs/27_initial.vet"), read("programs/bugs/06_win_rate.vet"), PANTRY.to_string()];
     let kinds = std::sync::Mutex::new(BTreeMap::<&str, [usize; 3]>::new());
     let ran = std::sync::Mutex::new([0; 3]);
     std::thread::scope(|scope| {
