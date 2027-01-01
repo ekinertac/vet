@@ -142,6 +142,22 @@ How to read this:
 - The programs are generated: nine templates for functions, with random choices, extra statements and numbers. A real program has fewer equal shapes.
 - A quick program calculates more slowly. `vet run` needs 1.3 s for `fib` and 1.8 s for Mandelbrot from the first table with the sizes in the files, and `vet run --release` 0.6 s for each, with its build. For a long calculation, `--release` is faster in total.
 
+## The memory of the compiler
+
+All times of `vet check` and `vet run` below and above are from before 2027-01-01 or from that morning, when the compiler still used the default memory zone of macOS. That zone can give one block to two owners, so the compiler now has free lists for each thread over a zone of its own (`src/memory.rs`). It is also faster. The three ways in turns on 2027-01-01, with a load average between 13 and 20, as medians of 20 runs (100 for `cut.vet`, 5 for the first check):
+
+| `vet check` | default zone | own zone alone | with free lists |
+| --- | --- | --- | --- |
+| `programs/blocks/main.vet`, 10 workers | 269 ms | 313 ms | 235 ms |
+| `programs/blocks/main.vet`, 1 worker | 1,544 ms | 1,889 ms | 1,396 ms |
+| `programs/tools/cut.vet` | 15.4 ms | 16.4 ms | 13.1 ms |
+| 109,728 lines in 206 files, no store | 2,603 ms | 3,006 ms | 2,278 ms |
+| the same, body of a function that 10 others reach | 102 ms | 117 ms | 87 ms |
+
+The load was higher than for the other tables, so compare only inside a row. The processor time fell by 9 to 26 percent against the default zone. The peak memory of the five rows is between 16 percent lower and the same. For 1,103,696 lines without a store it was 1,078 and 1,033 MB with the default zone, and 1,122 and 1,081 MB with free lists.
+
+Only `vet check` is measured. Other systems than macOS keep the allocator of Rust.
+
 ## Time of `vet check` after a change
 
 Measured on 2026-12-30 with `python3 bench/edit.py check`, on the same computer and with the same programs and changes as above. It is the time of the whole command, from its start to its end. `vet check` remembers the results of functions that did not change, and `no store` turns that off with an empty `VET_CACHE`. The numbers are the best and the median in milliseconds, of 10 runs for a body, a new line and nothing, and of 3 runs for the others.
