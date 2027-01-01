@@ -1,0 +1,18 @@
+// fixed: see bugs/38_cheapest.vet
+// Finds the product with the lowest price. The first one wins if several cost the same.
+fn cheapest(read prices: Map<Text, Int>) -> Text
+  requires len(prices) > 0
+  ensures has(prices, result)
+  example cheapest(map ["tea": 300, "milk": 120]) == "milk"
+  example cheapest(map ["tea": 300, "milk": 300]) == "tea"
+{
+  var best = "";
+  var is_first = true;
+  for product in prices {
+    if is_first || prices[product] < prices[best] {
+      best = copy(product);
+      is_first = false;
+    }
+  }
+  return best;
+}

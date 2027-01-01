@@ -16,7 +16,7 @@ use std::process::Command;
 
 /// The code each planted bug must be reported with. `20_rare_id` needs one id out
 /// of 2^64 and is expected to be missed; the table states the code it would have.
-const EXPECTED: [(&str, &str); 32] = [
+const EXPECTED: [(&str, &str); 38] = [
     ("01_board_cell.vet", "R003"),
     ("02_largest_jump.vet", "R003"),
     ("03_ring_queue.vet", "R003"),
@@ -51,11 +51,20 @@ const EXPECTED: [(&str, &str); 32] = [
     ("30_undo.vet", "R012"),
     ("31_fields.vet", "R013"),
     ("32_move_song.vet", "R003"),
+    // The third set (33 to 38) works on maps. It was written before `vet check` could generate
+    // a map, and before any of it ran.
+    ("33_cart_total.vet", "R018"),
+    ("34_count_votes.vet", "R013"),
+    ("35_sell.vet", "R013"),
+    ("36_recent_files.vet", "R013"),
+    ("37_visitors.vet", "R013"),
+    ("38_cheapest.vet", "R013"),
 ];
 
-/// How many of the 12 bugs of the second set (21 to 32) `vet check` finds today. A later
+/// Each set: its first program, the first one behind it, and how many bugs `vet check` must find.
+/// The first set has the aim of milestone 1. The others have what it finds today, and a later
 /// change may only raise it.
-const FOUND_IN_SECOND_SET: usize = 12;
+const SETS: [(&str, &str, usize); 3] = [("01", "21", 16), ("21", "33", 12), ("33", "99", 0)];
 
 fn files(dir: &str) -> Vec<PathBuf> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs").join(dir);
@@ -118,7 +127,7 @@ fn function_range(source: &str, line: usize) -> (usize, usize) {
 #[test]
 fn finds_the_planted_bugs() {
     let bugs = files("bugs");
-    assert_eq!(bugs.len(), 32, "32 planted bugs");
+    assert_eq!(bugs.len(), EXPECTED.len(), "each planted bug is in the table");
     let mut missed = Vec::new();
     for path in &bugs {
         let name = path.file_name().expect("a name").to_string_lossy().into_owned();
@@ -129,19 +138,19 @@ fn finds_the_planted_bugs() {
             missed.push(name);
         }
     }
-    let missed_first = missed.iter().filter(|n| n.as_str() < "21").count();
-    let missed_second = missed.len() - missed_first;
-    let found_first = 20 - missed_first;
-    let found_second = 12 - missed_second;
-    println!("found {found_first} of 20 and {found_second} of 12; missed: {missed:?}");
-    assert!(found_first >= 16, "found {found_first} of the first 20; missed: {missed:?}");
-    assert!(found_second >= FOUND_IN_SECOND_SET, "found {found_second} of the second 12; missed: {missed:?}");
+    for (from, to, least) in SETS {
+        let is_in = |name: &str| (from..to).contains(&name);
+        let all = EXPECTED.iter().filter(|(name, _)| is_in(name)).count();
+        let found = all - missed.iter().filter(|name| is_in(name)).count();
+        println!("from {from}: found {found} of {all}");
+        assert!(found >= least, "found {found} of {all} from {from} on; missed: {missed:?}");
+    }
 }
 
 #[test]
 fn fixed_versions_are_clean() {
     let fixed = files("fixed");
-    assert_eq!(fixed.len(), 32, "32 fixed programs");
+    assert_eq!(fixed.len(), EXPECTED.len(), "one for each bug");
     let mut dirty = Vec::new();
     for path in &fixed {
         let (code, text) = run(path, &[]);

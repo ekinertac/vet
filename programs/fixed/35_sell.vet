@@ -1,0 +1,26 @@
+// fixed: see bugs/35_sell.vet
+// The stock of a shop has the count of each product. A product that is sold out is not in it.
+fn is_stock(read stock: Map<Text, Int>) -> Bool {
+  for product in stock {
+    if stock[product] <= 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn sell(edit stock: Map<Text, Int>, read product: Text, count: Int)
+  requires is_stock(stock) && count > 0
+  ensures is_stock(stock)
+  example sell(edit map ["tea": 5], "tea", 2)
+  example sell(edit map ["tea": 5], "milk", 2)
+{
+  if !has(stock, product) || stock[product] < count {
+    return;
+  }
+  if stock[product] == count {
+    remove(edit stock, product);
+    return;
+  }
+  stock[product] = stock[product] - count;
+}

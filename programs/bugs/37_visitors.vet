@@ -1,0 +1,19 @@
+// bug: line 10
+// Counts the visits of each visitor. Returns how many visitors there are now.
+fn add_visit(edit visits: Map<Int, Int>, visitor: Int) -> Int
+  requires visitor > 0
+  ensures result == len(visits)
+  ensures has(visits, visitor)
+  example add_visit(edit map [7: 1], 7) == 1
+  example add_visit(edit map [7: 1, 9: 4], 9) == 2
+{
+  let visitors = len(visits);
+  if has(visits, visitor) {
+    if visits[visitor] < 1000000 {
+      visits[visitor] = visits[visitor] + 1;
+    }
+  } else {
+    insert(edit visits, visitor, 1);
+  }
+  return visitors;
+}

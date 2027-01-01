@@ -1,0 +1,24 @@
+// bug: line 20
+// Counts the votes for each name.
+fn sum_of(read counts: Map<Text, Int>) -> Int {
+  var sum = 0;
+  for name in counts {
+    sum = sum + counts[name];
+  }
+  return sum;
+}
+
+fn count_votes(read votes: List<Text>) -> Map<Text, Int>
+  ensures sum_of(result) == len(votes)
+  example count_votes(list []) == map []
+{
+  var counts = map<Text, Int> [];
+  for name in votes {
+    if has(counts, name) {
+      counts[name] = counts[name] + 1;
+    } else {
+      insert(edit counts, copy(name), 0);
+    }
+  }
+  return counts;
+}

@@ -1,0 +1,19 @@
+// fixed: see bugs/36_recent_files.vet
+// The files that were opened, with the line of the cursor. The file that was opened last is at the end.
+fn is_last(read files: Map<Text, Int>, read name: Text) -> Bool {
+  var is_it = false;
+  for file in files {
+    is_it = file == name;
+  }
+  return is_it;
+}
+
+fn open_file(edit files: Map<Text, Int>, read name: Text, line: Int)
+  ensures is_last(files, name)
+  example open_file(edit map ["a.txt": 4], "b.txt", 1)
+  example open_file(edit map<Text, Int> [], "a.txt", 1)
+{
+  // A key that is there keeps its place, so it has to go first.
+  remove(edit files, name);
+  insert(edit files, copy(name), line);
+}

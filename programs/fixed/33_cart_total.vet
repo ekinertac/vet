@@ -1,0 +1,26 @@
+// fixed: see bugs/33_cart_total.vet
+// The price of a cart. `prices` has the cents of each product that the shop sells.
+fn are_prices(read prices: Map<Text, Int>) -> Bool {
+  for product in prices {
+    if prices[product] < 0 || prices[product] > 1000000 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn cart_total(read prices: Map<Text, Int>, read cart: List<Text>) -> Int
+  requires are_prices(prices)
+  ensures result >= 0
+  example cart_total(map ["tea": 300, "milk": 120], list ["tea", "tea", "milk"]) == 720
+  example cart_total(map ["tea": 300], list []) == 0
+{
+  var total = 0;
+  for product in cart {
+    // A product can leave the shop while it is in a cart.
+    if has(prices, product) {
+      total = total + prices[product];
+    }
+  }
+  return total;
+}
