@@ -1,4 +1,4 @@
-// Speed test: counts 2,000,000 numbers in a map with about 430,000 keys, removes half of the keys, and
+// Speed test: counts 2,000,000 numbers in a map with about 490,000 keys, removes half of the keys, and
 // adds up the rest. Measures a map that is larger than the fast memory of the processor: its
 // growth, `has`, `m[key]`, `insert`, `remove` and a loop over the keys. The Rust version is
 // mapnumbers.rs with the `HashMap` of the standard library, and run.py compares both.

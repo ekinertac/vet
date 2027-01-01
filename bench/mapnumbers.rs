@@ -1,4 +1,4 @@
-// Speed test: counts 2,000,000 numbers in a `HashMap` with about 430,000 keys, removes half of the keys,
+// Speed test: counts 2,000,000 numbers in a `HashMap` with about 490,000 keys, removes half of the keys,
 // and adds up the rest. Measures a map that is larger than the fast memory of the processor: its
 // growth, `get_mut`, `insert`, `remove` and a loop over the entries. The Vet version is
 // mapnumbers.vet, and run.py compares both.

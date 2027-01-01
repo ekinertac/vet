@@ -1,6 +1,6 @@
 # Speed of Vet compared with Rust
 
-A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is faster. The target is at most 1.10 for the first four programs and at most 1.25 for the three with lists and texts. **All seven reach it, but the lexer is close to the limit: 1.18 in wall time, and 1.24 in the time of the program alone, without the work of the system.** Rust is also faster in the sieve (1.04).
+A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is faster. The target is at most 1.10 for the first four programs and at most 1.25 for the three with lists and texts. **All seven reach it, and the two with maps do too, but the lexer is close to the limit: 1.18 in wall time, and 1.24 in the time of the program alone, without the work of the system.** Rust is also faster in the sieve (1.04).
 
 ## Result
 
@@ -15,6 +15,20 @@ A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is fas
 | sort | 0.347, 0.356 | 0.97 | 0.335, 0.345 | 0.97 | 1388.4, 1427.0 | 0.97 | 1391.9, 1429.4 | 0.97 |
 | words | 0.321, 0.325 | 0.99 | 0.313, 0.318 | 0.98 | 1283.6, 1287.7 | 1.00 | 1288.9, 1303.7 | 0.99 |
 | lexer | 0.317, 0.269 | **1.18** | 0.220, 0.177 | **1.24** | 1165.7, 1001.2 | **1.16** | 1259.0, 1056.5 | **1.19** |
+
+## Maps
+
+2027-01-02, the commit that added `mapwords` and `mapnumbers`, 10 runs of each program. The target is at most 1.25. Other programs used the computer at the same time (load average about 5), and the spread of `mapnumbers` stayed over 1.15 in all three measurements, so its second digit is not sure. The wall ratio was between 0.84 and 0.88 in all measurements of this compiler with a load below 8.
+
+| Program | Median wall time in s, Vet and Rust | Ratio | Median user time in s, Vet and Rust | Ratio | Lowest cycles in millions, Vet and Rust | Ratio | Median cycles in millions, Vet and Rust | Ratio |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| mapwords | 0.194, 0.222 | 0.88 | 0.182, 0.210 | 0.87 | 726.2, 847.6 | 0.86 | 732.5, 853.2 | 0.86 |
+| mapnumbers | 0.274, 0.323 | 0.85 | 0.258, 0.304 | 0.85 | 947.3, 1101.8 | 0.86 | 1003.9, 1185.1 | 0.85 |
+
+- **mapwords:** the same kind of text as in `words`, counted in a map, ten times. About half of the cycles of the Vet program, 360 of 725 million, make the text.
+- **mapnumbers:** counts 2,000,000 numbers in a map with about 490,000 keys, removes half of the keys, and adds up the rest, five times.
+- **Vet is faster because of its hash and not because of its map.** The `HashMap` of the library uses SipHash 1-3, which is made to resist somebody who chooses keys with equal hashes. Vet uses a faster hash, a multiplication of 64 by 64 bits, with a random start for each run. Nobody has proved as much about it. We tried the Rust programs with a hash like the one of Vet, but with a fixed start. Then `mapwords` is equal (786 million cycles on both sides), and in `mapnumbers` Rust is much faster: 600 million cycles, and Vet 965, as the median of 10 runs. A search in Vet reads a slot and then an entry, which are two places in memory, and the `HashMap` of Rust has both close together. This is the price for the order of the keys, and it only counts for maps that are larger than the fast memory.
+- A Vet program writes `if has(m, k) { m[k] = m[k] + 1; }`, which has three searches, and Rust has one with `get_mut`. Clang knows that a search changes nothing, so it does only the first one. Without that, the lowest cycles of `mapwords` were 899 million, not 796, in two measurements one after the other on a busy computer.
 
 ## The three programs with lists and texts
 
@@ -84,8 +98,8 @@ The first measurement was on 2026-12-27, with rustc 1.100.1. The numbers are rat
 
 ## Limits
 
-- These are seven small programs on one machine. `bench/kernels` has five more, also against C.
-- The Rust versions of `sort`, `words` and `lexer` use no `sort` and no `HashMap` of the library. With them, a Rust program would be shorter and perhaps faster, and Vet has nothing like them.
+- These are nine small programs on one machine. `bench/kernels` has five more, also against C.
+- The Rust versions of `sort`, `words` and `lexer` use no `sort` and no `HashMap` of the library. With them, a Rust program would be shorter and perhaps faster. Vet has no `sort`, and its maps came later than these programs.
 - The two compilers use different versions of LLVM. A part of each difference can come from that and not from the language.
 - `-mllvm` options are internal to Clang. A future version can remove this one, and then every build fails until we change the flag.
 
