@@ -1,8 +1,8 @@
 // Shares independent work between threads and returns the results in the order of
 // the items, so the number of threads cannot change what a caller prints.
 //
-// Called by: `verify.rs`, with one item for each function, and `parts.rs` and `quick.rs`, with
-// one item for each part of a quick build.
+// Called by: `verify.rs`, with one item for each function, `parts.rs` and `quick.rs`, with
+// one item for each part of a quick build, and `load.rs`, with one for each MB of an image.
 // Depends on: nothing.
 //
 // Constraints:

@@ -133,13 +133,13 @@ fn a_second_run_starts_no_clang() {
     // The version, the runtime and at least two parts.
     assert!((4..=20).contains(&first), "{first} starts");
     assert_eq!(f.run(&chain()), (printed(&format!("{CHAIN}\n")), 0));
-    // A comment changes no code. The lines stand only in the last part.
+    // A comment changes no code. The lines stand only in the last part of their file.
     let (got, starts) = f.run(&format!("// A new line.\n{}", chain()));
     assert_eq!((got, starts), (printed(&format!("{CHAIN}\n")), 1));
 }
 
 /// Each change builds the parts that it must, and no others. The number on the right is the
-/// most that can be right: the part of the function, the last part with the lines, and the
+/// most that can be right: the part of the function, the part with the lines of the file, and the
 /// neighbour of a new or a removed boundary.
 #[test]
 fn a_change_builds_only_its_parts() {
@@ -332,6 +332,126 @@ fn a_variable_for_another_system_changes_nothing() {
         assert_eq!(end(&c.output().expect("vet runs")), printed(""), "{args:?}");
         assert_eq!(end(&Command::new(f.dir.join("t")).output().expect("it starts")), want, "{args:?}");
     }
+}
+
+// ---------------------------------------------------------------- the image
+
+/// 1,000 functions, each the double of the last one and more, without large numbers. That is more
+/// than the 64 parts without which there is no image. `numbers` are in the functions, and the last
+/// one is called with an argument of the program.
+fn large(numbers: impl Fn(usize) -> usize) -> String {
+    let mut code = "struct Row {\n  name: Text,\n  n: Int,\n}\n\nfn g0(n: Int) -> Int {\n  return n;\n}\n\n".to_string();
+    for i in 1..=1000 {
+        let _ = match i % 10 {
+            4 => writeln!(code, "fn g{i}(n: Int) -> Int {{\n  let rows = list [Row {{ name: to_text(n), n: {} }}];\n  return (rows[0].n + g{}(n)) % 1000;\n}}\n", numbers(i), i - 1),
+            _ => writeln!(code, "fn g{i}(n: Int) -> Int {{\n  return (g{}(n) * 2 + {}) % 1000;\n}}\n", i - 1, numbers(i)),
+        };
+    }
+    code + "fn down(n: Int) -> Int {\n  return down(n + 1) + 1;\n}\n\npub fn main(read args: List<Text>)\n  effects Console\n{\n  if len(args) > 0 {\n    print(down(1));\n  }\n  print(g1000(1));\n}\n"
+}
+
+/// What `large` prints.
+fn sum(numbers: impl Fn(usize) -> usize) -> End {
+    let n = (1..=1000).fold(1, |n, i| (if i % 10 == 4 { n } else { n * 2 } + numbers(i)) % 1000);
+    printed(&format!("{n}\n"))
+}
+
+impl Folder {
+    /// The image, which is much larger than each part.
+    fn image(&self) -> Option<PathBuf> {
+        self.entries().into_iter().find(|e| std::fs::read(e).expect("readable").starts_with(&0x1000_0000_0000u64.to_le_bytes()))
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn an_image_and_the_parts_that_changed() {
+    let f = Folder::new("image");
+    let first = |i: usize| i;
+    let (got, all) = f.run(&large(first));
+    assert_eq!(got, sum(first));
+    assert!(all > 70, "{all}");
+    let image = f.image().expect("more than 64 parts");
+    let bytes = std::fs::read(&image).expect("readable");
+    // Its parts are not needed any more.
+    for entry in f.entries().iter().filter(|e| **e != image && std::fs::metadata(e).expect("there").len() > 2000) {
+        std::fs::remove_file(entry).expect("it is ours");
+    }
+    assert_eq!(f.run(&large(first)), (sum(first), 0));
+    // One after the other, and back. The image stays as it was.
+    for changed in [500, 504, 1, 1000] {
+        let other = |i: usize| if i == changed { i + 7 } else { i };
+        assert_eq!(f.run(&large(other)), (sum(other), 1), "{changed}");
+        assert_eq!(f.run(&large(other)), (sum(other), 0), "{changed}");
+        assert_eq!(f.run(&large(first)), (sum(first), 0), "{changed}");
+    }
+    assert!(std::fs::read(&image).expect("readable") == bytes);
+    // The names of functions come from the image too, and from a new part.
+    for code in [large(first), large(first).replace("down(n + 1) + 1", "down(n + 1) + 2")] {
+        std::fs::write(f.dir.join("t.vet"), code).expect("writable");
+        let got = end(&f.command(&["run", "t.vet", "x"]).output().expect("vet runs"));
+        assert!(got.1.contains("error R006") && got.1.contains("t.down, line 4111"), "{got:?}");
+    }
+    // Most parts are new.
+    let second = |i: usize| i * 3;
+    let (got, starts) = f.run(&large(second));
+    assert_eq!(got, sum(second));
+    assert!(starts > 64, "{starts}");
+    assert_eq!(f.image(), Some(image.clone()));
+    assert!(std::fs::read(&image).expect("readable") != bytes);
+    assert_eq!(f.run(&large(second)), (sum(second), 0));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn an_image_that_is_damaged_or_of_another_program() {
+    let f = Folder::new("image-damage");
+    let first = |i: usize| i;
+    f.run(&large(first));
+    let image = f.image().expect("more than 64 parts");
+    let whole = std::fs::read(&image).expect("readable");
+    let middle = whole.len() / 2;
+    let mut one_bit = whole.clone();
+    one_bit[middle] ^= 1;
+    for damaged in [vec![], whole[..middle].to_vec(), vec![0; whole.len()], one_bit, [&whole[..], b"x"].concat()] {
+        std::fs::write(&image, damaged).expect("writable");
+        assert_eq!(f.run(&large(first)), (sum(first), 0));
+        // It was made again from the parts.
+        assert!(std::fs::read(&image).expect("readable") == whole);
+    }
+    let second = |i: usize| i * 3;
+    f.run(&large(second));
+    // Right, but for the program of before.
+    std::fs::write(&image, &whole).expect("writable");
+    assert_eq!(f.run(&large(second)), (sum(second), 0));
+    assert!(std::fs::read(&image).expect("readable") != whole);
+    std::fs::remove_file(&image).expect("it is ours");
+    std::fs::create_dir(&image).expect("writable");
+    assert_eq!(f.run(&large(second)), (sum(second), 0));
+    std::fs::remove_dir(&image).expect("it is ours");
+}
+
+/// Two that write the image and others that read it.
+#[test]
+fn an_image_for_many_at_the_same_time() {
+    let f = Folder::new("image-together");
+    let numbers = [1, 3, 5].map(|k| move |i: usize| i * k);
+    numbers.iter().for_each(|n| assert_eq!(f.run(&large(n)).0, sum(n)));
+    for round in 0..4 {
+        let running: Vec<_> = (0..6).map(|i| {
+            // The same path, so the same image. Each reads its text before the next one is there.
+            std::fs::write(f.dir.join("t.vet"), large(numbers[(round + i) % 3])).expect("writable");
+            let child = f.command(&["run", "t.vet"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
+            std::thread::sleep(Duration::from_millis(30));
+            child
+        }).collect();
+        let want = numbers.map(sum);
+        for child in running {
+            let got = end(&child.wait_with_output().expect("it ends"));
+            assert!(want.contains(&got), "{got:?}");
+        }
+    }
+    assert_eq!(f.run(&large(numbers[1])), (sum(numbers[1]), 0));
 }
 
 // ---------------------------------------------------------------- a cache that does not work

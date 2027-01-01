@@ -1,10 +1,10 @@
 // A folder with results that cost time, for all projects of one user. A name is a hash of
 // everything that the result depends on, so an entry is never out of date. The index of
-// `remember.rs` is the exception: its name says only which file it is for, and it has a key for
-// each result inside.
+// `remember.rs` and the image of `load.rs` are the exceptions: their names say only which file they
+// are for, and they have a key for each result inside.
 //
-// Called by: `quick.rs`, for the parts of a program, and `remember.rs`, for the results of
-// `vet check`. Depends on: the file system only.
+// Called by: `quick.rs`, for the parts of a program and its image, and `remember.rs`, for the
+// results of `vet check`. Depends on: the file system only.
 //
 // Where: always in a subfolder `vet-cache`, of `VET_CACHE`, or else of `~/Library/Caches` on
 // macOS and `~/.cache` elsewhere. It can be deleted at any time. An empty `VET_CACHE` means no
@@ -19,7 +19,8 @@
 // - An entry goes to a temporary file and then gets its name in one step. So several `vet` can
 //   work at the same time, and a kill leaves no half entry under a real name.
 // - The file begins with a hash of its name and its content. After a power failure a file can
-//   have the right size and wrong bytes, and those would run as code.
+//   have the right size and wrong bytes, and those would run as code. An entry of `put_pieces`
+//   has check values of its own.
 // - Vet runs what is in here. So the folder must belong to the user, and nobody else may
 //   write to it or replace it. Otherwise there is no cache.
 // - The oldest entries go away when all together are larger than the limit. `get` renews the
@@ -125,32 +126,45 @@ impl Cache {
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let path = self.folder.as_ref()?.join(format!("{key}{ENTRY}"));
-        let mut bytes = std::fs::read(&path).ok()?;
+        let mut file = self.get_file(key)?;
+        let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |data| data.len() as usize));
+        file.read_to_end(&mut bytes).ok()?;
         if bytes.len() < HEAD || !bytes.starts_with(MAGIC) || bytes[MAGIC.len()..HEAD] != check_value(key, &bytes[HEAD..]) {
             // Damaged. The next `put` replaces it.
             return None;
-        }
-        if path.metadata().is_ok_and(|data| is_old(&data)) {
-            let _ = File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
         }
         bytes.drain(..HEAD);
         Some(bytes)
     }
 
+    /// The file of an entry from `put_pieces`. The caller must find damage itself.
+    pub fn get_file(&self, key: &str) -> Option<File> {
+        let file = File::open(self.folder.as_ref()?.join(format!("{key}{ENTRY}"))).ok()?;
+        if file.metadata().is_ok_and(|data| is_old(&data)) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Some(file)
+    }
+
     pub fn put(&self, key: &str, content: &[u8]) {
+        self.put_pieces(key, &[MAGIC, &check_value(key, content), content]);
+    }
+
+    /// Whether an entry of this size leaves enough room for others.
+    pub fn has_room_for(&self, bytes: usize) -> bool {
+        self.is_open() && bytes as u64 <= self.limit / 4
+    }
+
+    /// An entry without the head of `put`, for a large one that several threads read.
+    pub fn put_pieces(&self, key: &str, pieces: &[&[u8]]) {
         let Some(folder) = &self.folder else { return };
         let temporary = folder.join(format!("{}-{}{TEMPORARY}", std::process::id(), self.next.fetch_add(1, Ordering::Relaxed)));
-        let written = private().create(true).truncate(true).open(&temporary).and_then(|mut file| {
-            file.write_all(MAGIC)?;
-            file.write_all(&check_value(key, content))?;
-            file.write_all(content)
-        });
+        let written = private().create(true).truncate(true).open(&temporary).and_then(|mut file| pieces.iter().try_for_each(|piece| file.write_all(piece)));
         if written.and_then(|()| std::fs::rename(&temporary, folder.join(format!("{key}{ENTRY}")))).is_err() {
             let _ = std::fs::remove_file(&temporary);
             return;
         }
-        let size = on_disk((HEAD + content.len()) as u64);
+        let size = on_disk(pieces.iter().map(|piece| piece.len() as u64).sum());
         // Not only at the end: a build that is killed must not leave much that nobody counted.
         if self.added.fetch_add(size, Ordering::Relaxed) + size > self.limit / 20 {
             self.clean();
