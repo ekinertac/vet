@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-# Time of `vet check` after a change in a program with many files, and of `cargo check` and
-# `cargo run` for the same program in Rust.
+# Time of `vet check` and `vet run` after a change in a program with many files, and of `cargo check`
+# and `cargo run` for the same program in Rust. For `run`, it is the time until the program
+# writes its first line.
 #
 # Called by: a person, with
 #   python3 bench/files.py check [LINES...]        default 10000 100000 1000000
+#   python3 bench/files.py run [LINES...]          default 10000 100000 1000000
 #   python3 bench/files.py rust [--run] [LINES...] default 10000 100000
 #   python3 bench/files.py write vet|crate|crates LINES FOLDER
 # Depends on: `edit.py` (the templates of the functions), target/release/vet, `cargo` for Rust,
@@ -31,6 +33,7 @@
 # Exit code: 1 if a program does not work or an output is wrong, and 0 for each result.
 
 import os
+import pty
 import random
 import shutil
 import subprocess
@@ -291,6 +294,29 @@ def timed(command, folder, env):
     return (time.perf_counter() - start) * 1000, done
 
 
+def until_start(command, folder, env):
+    """Milliseconds until the first byte of output, and the result with all output as `stdout`.
+
+    The output goes to a terminal, because a Vet program writes each line at once only there. What
+    an error prints goes to the same place, so after a mistake this is the time of the report."""
+    main, other = pty.openpty()
+    start = time.perf_counter()
+    process = subprocess.Popen(command, cwd=folder, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=other, stderr=other)
+    os.close(other)
+    first, output = None, b""
+    while True:
+        try:
+            part = os.read(main, 1 << 16)
+        except OSError:
+            break
+        if not part:
+            break
+        first = first or (time.perf_counter() - start) * 1000
+        output += part
+    os.close(main)
+    return first, subprocess.CompletedProcess(command, process.wait(), output, b"")
+
+
 def show(kind, times, more=""):
     print(f"  {kind:12}{len(times):4}{min(times):9.0f}{median(times):9.0f}{more}", flush=True)
 
@@ -325,6 +351,32 @@ def check(sizes, base):
         shutil.rmtree(folder)
 
 
+def run(sizes, base):
+    for size in sizes:
+        folder, program = base / f"run{size}", Program(size)
+        files, lines = program.write("vet", folder)
+        print(f"{lines} lines in {files} files, until the first line of output")
+        store = {"VET_CACHE": str(folder / "cache")}
+        command = [VET, "run", "main.vet"]
+        first, done = until_start(command, folder, store)
+        if done.returncode != 0:
+            sys.exit(f"the program has mistakes\n{done.stdout.decode()[:3000]}")
+        show("first", [first])
+        for kind in KINDS:
+            times = []
+            while len(times) < RUNS + 1 and sum(times) < ENOUGH:
+                program.alter(kind)
+                program.write("vet", folder)
+                times.append(until_start(command, folder, store)[0])
+            show(kind, times[1:] or times)
+            # A build of everything takes most of a minute for the largest program, so there only once.
+            if lines < 500_000 or kind == KINDS[-1]:
+                with_cache, without = [until_start(command, folder, env)[1] for env in (store, {"VET_CACHE": ""})]
+                if (with_cache.returncode, with_cache.stdout) != (without.returncode, without.stdout):
+                    sys.exit(f"the output with a cache differs after `{kind}`")
+        shutil.rmtree(folder)
+
+
 def rust(sizes, base, runs_it):
     for size in sizes:
         for form in ("crate", "crates"):
@@ -334,7 +386,8 @@ def rust(sizes, base, runs_it):
             env = {"CARGO_TARGET_DIR": str(folder / "target"), "CARGO_INCREMENTAL": "1"}
             for word in ["check", "run"] if runs_it else ["check"]:
                 command = ["cargo", word, "--quiet", "--offline"]
-                first, done = timed(command, folder, env)
+                timed_by = until_start if word == "run" else timed
+                first, done = timed_by(command, folder, env)
                 if done.returncode != 0:
                     sys.exit(f"cargo {word} failed\n{done.stderr.decode()[:3000]}")
                 show(f"{word} first", [first])
@@ -343,7 +396,7 @@ def rust(sizes, base, runs_it):
                     while len(times) < RUNS + 1 and sum(times) < ENOUGH:
                         program.alter(kind)
                         program.write(form, folder)
-                        times.append(timed(command, folder, env)[0])
+                        times.append(timed_by(command, folder, env)[0])
                     show(f"{word} {kind}", times[1:] or times)
             shutil.rmtree(folder)
 
@@ -353,14 +406,16 @@ def main():
     if args[:1] == ["write"] and len(args) == 4:
         print(*Program(int(args[2])).write(args[1], Path(args[3])))
         return
-    if args[:1] not in (["check"], ["rust"]):
-        sys.exit("usage: files.py check [LINES...] | rust [--run] [LINES...] | write vet|crate|crates LINES FOLDER")
+    if args[:1] not in (["check"], ["run"], ["rust"]):
+        sys.exit("usage: files.py check [LINES...] | run [LINES...] | rust [--run] [LINES...] | write vet|crate|crates LINES FOLDER")
     sizes = [int(a) for a in args[1:] if a != "--run"]
     base = Path(tempfile.mkdtemp(prefix="vet-files-"))
     load()
     try:
         if args[0] == "check":
             check(sizes or [10_000, 100_000, 1_000_000], base)
+        elif args[0] == "run":
+            run(sizes or [10_000, 100_000, 1_000_000], base)
         else:
             rust(sizes or [10_000, 100_000], base, "--run" in args)
     finally:
