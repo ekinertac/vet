@@ -181,6 +181,18 @@ fn the_time_passes_and_comes_back() {
     }
 }
 
+/// Each look at this clock is 0.4 ms later than the one before, so each call needs 0.8 ms. Ten
+/// calls need 8 ms, and not 0.
+#[test]
+fn many_fast_keys_do_not_slow_the_clock() {
+    let dir = folder("clock-header");
+    let header = dir.join("fake.h");
+    std::fs::write(&header, "#include <time.h>\nstatic int fake_clock(clockid_t id, struct timespec *now) {\n  static long calls;\n  now->tv_sec = 5 + 0 * id;\n  now->tv_nsec = 400000 * ++calls;\n  return 0;\n}\n#define clock_gettime fake_clock\n").expect("writable");
+    let code = "fn main()\n  effects Console\n{\n  var left = 1000;\n  for i in 0..10 {\n    let byte = wait_byte(edit left);\n  }\n  print(left);\n}\n";
+    let program = build("clock", code, &format!("-include {}", header.display()));
+    assert_eq!(ends(&program, &[], b"0123456789").0, "992\n");
+}
+
 // ---------------------------------------------------------------- a terminal
 
 /// Waits for keys and ends in the way that the key names.
