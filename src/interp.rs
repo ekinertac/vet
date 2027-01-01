@@ -2070,7 +2070,7 @@ mod tests {
         let text = format!("fn f() -> Int {{\n{body}\n}}\n");
         let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
         let mut out = String::new();
-        let mut m = Machine { p: &p, out: &mut out, keys: Keys::default(), errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![], seen: None };
+        let mut m = Machine { p: &p, out: &mut out, keys: Keys::default(), errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![], seen: None, entered: None };
         let start = m.enter(0, None);
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");

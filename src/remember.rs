@@ -340,6 +340,15 @@ pub(crate) fn write_number(n: u32, out: &mut Vec<u8>) {
     out.extend(n.to_le_bytes());
 }
 
+/// One byte for a number below 128, and up to ten for the others.
+pub(crate) fn write_small(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
 /// A text of 4 GiB does not fit into the source or into a report.
 pub(crate) fn write_text(text: &str, out: &mut Vec<u8>) {
     write_number(text.len() as u32, out);
@@ -425,6 +434,18 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn number(&mut self) -> Option<u32> {
         self.bytes(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    pub(crate) fn small(&mut self) -> Option<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()? as u64;
+            n |= (byte & 127) << shift;
+            if byte < 128 {
+                return Some(n);
+            }
+        }
+        None
     }
 
     pub(crate) fn long(&mut self) -> Option<u64> {
@@ -537,10 +558,6 @@ impl<'a> Index<'a> {
         Index { entries, places }
     }
 
-    pub(crate) fn has(&self, keys: [u128; 2]) -> bool {
-        keys.iter().any(|key| self.places.contains_key(key))
-    }
-
     /// The first of the two entries that `read` accepts. If only the first one counted, one that
     /// does not fit would hide the other, and the function would run in each check.
     fn find(&self, keys: [u128; 2], read: impl Fn(&'a [u8]) -> Option<Ran>) -> Option<(Ran, (u128, &'a [u8]))> {
@@ -561,7 +578,10 @@ pub(crate) struct Outcome<'a> {
 /// The result of each function in `funcs`, from `old` or from `run`.
 pub(crate) fn find_or_run<'a>(p: &Program, funcs: &[u32], keys: &[[u128; 2]], old: &Index<'a>, jobs: usize, run: impl Fn(u32) -> Ran + Sync) -> Vec<Outcome<'a>> {
     let (starts, size) = (p.function_starts(), p.text.len() as u32);
-    parallel::map(jobs, funcs.len(), |i| {
+    // The last ones call the others, so they take the longest. If one of them began when the others
+    // are done, all would wait for it.
+    let mut outcomes = parallel::map(jobs, funcs.len(), |i| {
+        let i = funcs.len() - 1 - i;
         let (func, keys) = (funcs[i], keys[i]);
         if let Some((result, (key, bytes))) = old.find(keys, |bytes| Reader(bytes).result(func, &starts, size)) {
             return Outcome { result, key, bytes: Some(Cow::Borrowed(bytes)), entered: None };
@@ -569,7 +589,9 @@ pub(crate) fn find_or_run<'a>(p: &Program, funcs: &[u32], keys: &[[u128; 2]], ol
         let (result, entered) = entered_by(p, || run(func));
         let bytes = write_result(&result).map(Cow::Owned);
         Outcome { key: keys[usize::from(!result.0.is_empty())], result, bytes, entered: Some(entered) }
-    })
+    });
+    outcomes.reverse();
+    outcomes
 }
 
 /// Each result once, at most `most` of them, and none with a key in `is_there`.

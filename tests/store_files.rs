@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use common::{end, folder, vet_command};
 use vet::cache::Cache;
@@ -289,6 +290,53 @@ impl Folder {
         self.files = files.clone();
     }
 
+    /// The same with other ways to write a file, so that its stamp says little about its text.
+    fn write_somehow(&mut self, files: &Texts, rng: &mut Rng) {
+        let mut plain = Texts::new();
+        for (name, text) in files {
+            let is_new = self.files.get(name) != Some(text);
+            let path = self.dir.join(name);
+            let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let Some(time) = time.filter(|_| is_new && rng.below(2) == 0) else {
+                plain.insert(name.clone(), if is_new { text.clone() } else { self.files[name].clone() });
+                continue;
+            };
+            match rng.below(3) {
+                // The time of the old text.
+                0 => {
+                    std::fs::write(&path, text).expect("writable");
+                    set_time(&path, time);
+                }
+                // Another file with the same name and time.
+                1 => {
+                    let other = self.dir.join("other.txt");
+                    std::fs::write(&other, text).expect("writable");
+                    set_time(&other, time);
+                    std::fs::rename(&other, &path).expect("writable");
+                }
+                // A link. Later changes go through it.
+                _ => {
+                    let other = self.dir.join(format!("real-{}.txt", rng.next()));
+                    std::fs::write(&other, text).expect("writable");
+                    std::fs::remove_file(&path).expect("it is there");
+                    std::os::unix::fs::symlink(&other, &path).expect("links work here");
+                }
+            }
+            self.files.insert(name.clone(), text.clone());
+            plain.insert(name.clone(), text.clone());
+        }
+        self.write(&plain);
+        // A new time on an old text, also one that is still to come.
+        for name in files.keys() {
+            let now = std::time::SystemTime::now();
+            match rng.below(36) {
+                0 => set_time(&self.dir.join(name), now + Duration::from_secs(3600)),
+                1 | 2 => set_time(&self.dir.join(name), now),
+                _ => {}
+            }
+        }
+    }
+
     fn cache(&self) -> Cache {
         Cache::at(Some(self.dir.join("cache")), 100 << 20)
     }
@@ -318,6 +366,10 @@ impl Folder {
     fn ran(&self) -> Vec<String> {
         self.check("main.vet", options(), false).0
     }
+}
+
+fn set_time(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(time)).expect("a file");
 }
 
 fn options() -> CheckOptions {
@@ -421,6 +473,172 @@ fn only_files_that_a_change_reaches_are_checked() {
         assert!(f.work(options()).files.is_some(), "{what}: back");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Writes a program, checks it twice, changes it, and checks it again. Returns the files that the
+/// last two checks looked at, and what the last one prints.
+fn after(name: &str, files: &[(&str, &str)], changes: &[(&str, &str, &str)]) -> ([Option<Vec<String>>; 2], Printed) {
+    let mut f = Folder::new(name);
+    let files: Texts = files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    f.write(&files);
+    let printed = f.check("main.vet", options(), false).1;
+    assert!(!printed.out.contains("error C"), "{}", printed.out);
+    let same = f.work(options()).files;
+    f.write(&changed(&files, changes));
+    let (work, printed) = f.check_all("main.vet", options(), false);
+    ([same, work.files], printed)
+}
+
+fn some(files: &[&str]) -> Option<Vec<String>> {
+    Some(files.iter().map(|f| f.to_string()).collect())
+}
+
+/// A report from an example, and one whose fix adds a `use` line, have no form in the index.
+#[test]
+fn a_file_with_a_report_that_has_no_form_is_checked_each_time() {
+    let broken = "pub fn one(n: Int) -> Int\n  example one(1) == 3\n{\n  return n % 5;\n}\n";
+    let main = "use part;\n\nfn f(n: Int) -> Int {\n  return part.one(n);\n}\n";
+    let ([same, after_change], printed) = after("broken", &[("part.vet", broken), ("main.vet", main)], &[("main.vet", "(n);", "(n) + 1;")]);
+    assert_eq!((same, after_change), (some(&["part.vet"]), some(&["part.vet", "main.vet"])));
+    assert!(printed.out.contains("R004") || printed.out.contains("example"), "{}", printed.out);
+
+    let part = "pub struct Token {\n  size: Int,\n}\n\npub fn token(n: Int) -> Token {\n  return Token { size: n };\n}\n";
+    let mid = "use part;\n\npub fn made(n: Int) -> part.Token {\n  return part.token(n);\n}\n\npub fn size(token: part.Token) -> Int\n  requires token != part.token(5)\n{\n  return token.size;\n}\n";
+    let main = "use mid;\n\nfn f(n: Int) -> Int {\n  return mid.size(mid.made(n));\n}\n";
+    let ([same, _], printed) = after("top", &[("part.vet", part), ("mid.vet", mid), ("main.vet", main)], &[("part.vet", "size: n }", "size: n + 0 }")]);
+    assert_eq!(same, some(&["main.vet"]));
+    assert!(printed.out.contains("and add `use part;` at the top"), "{}", printed.out);
+}
+
+/// The inputs of `f` have the texts of the functions that it calls, also those of an example. The
+/// file of these is not checked, and it has no examples in the small program.
+#[test]
+fn inputs_have_the_texts_of_a_file_that_is_not_checked() {
+    let by_bytes = "len(t) == 5 && byte_at(t, 0) == 122 && byte_at(t, 1) == 101 && byte_at(t, 2) == 98 && byte_at(t, 3) == 114 && byte_at(t, 4) == 97";
+    for (i, (example, test)) in [("", "t == \"zebra\""), ("\n  example rare(\"zebra\") == 0", by_bytes)].iter().enumerate() {
+        let part = format!("pub fn rare(read t: Text) -> Int{example}\n{{\n  if {test} {{\n    return 0;\n  }}\n  return 1;\n}}\n");
+        let main = "use part;\n\nfn f(read t: Text) -> Int {\n  return 1 / part.rare(t);\n}\n";
+        let ([_, files], printed) = after(&format!("texts-{i}"), &[("part.vet", &part), ("main.vet", main)], &[("main.vet", "1 / ", "2 / ")]);
+        assert_eq!(files, some(&["main.vet"]));
+        assert!(printed.out.contains("t = \"zebra\""), "{i}\n{}", printed.out);
+    }
+}
+
+/// The report in `user.vet` names `far/count.vet`, which shows as `count` until `near.vet` also
+/// uses another file with this name. Nothing that `user.vet` names changes.
+#[test]
+fn a_report_with_another_name_for_a_file_is_made_again() {
+    let files = [
+        ("far/count.vet", "pub fn low(n: Int) -> Int {\n  return n % 5;\n}\n"),
+        ("count.vet", "pub fn one(n: Int) -> Int {\n  return n % 3;\n}\n"),
+        ("near.vet", "use far/count;\n\npub fn size(n: Int) -> Int\n  requires count.low(n) != 1\n{\n  return n % 7;\n}\n\npub fn other(n: Int) -> Int {\n  return n % 2;\n}\n"),
+        ("user.vet", "use near;\n\npub fn f(n: Int) -> Int {\n  return near.size(n);\n}\n"),
+        ("main.vet", "use user;\n\nfn g(n: Int) -> Int {\n  if n == 2 {\n    return user.f(7);\n  }\n  return n;\n}\n"),
+    ];
+    let ([same, files], printed) = after("names", &files, &[("far/count.vet", "pub fn low", "use ../count as c;\n\nfn more(n: Int) -> Int {\n  return c.one(n);\n}\n\npub fn low")]);
+    assert_eq!(same, some(&["user.vet"]), "its fix has no form in the index\n{}", printed.out);
+    assert!(files.is_some_and(|f| f.contains(&"user.vet".to_string())));
+}
+
+/// A message for a wrong name in `main.vet` also reads the files behind the used ones.
+#[test]
+fn a_mistake_reads_files_that_did_not_change() {
+    let mut f = Folder::new("mistakes");
+    f.write(&shop());
+    f.ran();
+    for (wrong, message) in [
+        ("mid.size(n)", "passes nothing on"),
+        ("mid.LIMIT", "passes nothing on"),
+        ("mid.share(n)", "passes nothing on"),
+        ("mid.nothing(n)", "unknown function `mid.nothing`"),
+        ("mid.even(n)", "`even` is private in"),
+        ("mid.price_of(1.5)", "expected `Int`, found `Float`"),
+        ("mid.weigh(mid.pair(n), 2)", "mid.weigh"),
+        ("mid.pair(n).sizes", "sizes"),
+        ("words.last(list [1.5])", "Float"),
+        ("words.last(3)", "expected `List<T>`, found `Int`"),
+        ("num.size(n)", "num"),
+        ("true", "Bool"),
+    ] {
+        f.write(&changed(&shop(), &[("main.vet", "mid.both(n) + ", &format!("{wrong} + "))]));
+        let (work, printed) = f.check_all("main.vet", options(), false);
+        assert!(printed.out.contains("error C") && printed.out.contains(message), "{wrong}\n{}", printed.out);
+        // `words.vet` has a broken example. The parser finds a wrong prefix before that counts.
+        let files = if wrong.starts_with("num") { some(&["main.vet"]) } else { some(&["words.vet", "main.vet"]) };
+        assert_eq!(work.files, files, "{wrong}");
+    }
+    // The index still has the right program.
+    f.write(&shop());
+    assert_eq!(f.ran(), [""; 0]);
+}
+
+/// `is_even` without `pub` is nothing for other files, but a contract shows it.
+#[test]
+fn a_private_function_in_a_contract_is_a_declaration() {
+    let part = "pub fn is_even(n: Int) -> Bool {\n  return n % 2 == 0;\n}\n\npub fn half(n: Int) -> Int\n  requires is_even(n)\n{\n  return n / 2;\n}\n";
+    let main = "use part;\n\nfn f(n: Int) -> Int\n  requires part.is_even(n)\n{\n  return part.half(n);\n}\n";
+    let (_, printed) = after("private", &[("part.vet", part), ("main.vet", main)], &[("part.vet", "pub fn is_even", "fn is_even")]);
+    assert!(printed.out.contains("error C023"), "{}", printed.out);
+    // And with only the contract as a user.
+    let main = "use part;\n\nfn f(n: Int) -> Int {\n  return part.half(n * 2);\n}\n";
+    let (_, printed) = after("private-2", &[("part.vet", part), ("main.vet", main)], &[("part.vet", "pub fn is_even", "fn is_even")]);
+    assert!(printed.out.contains("error C023"), "{}", printed.out);
+}
+
+/// The stamp of a text says little if somebody sets the times, and a link has none of its own.
+#[test]
+fn a_new_text_is_never_taken_for_the_old_one() {
+    let part = |n: u32| format!("pub fn one(n: Int) -> Int {{\n  return 10 / (n - {n});\n}}\n");
+    let mut f = Folder::new("stamps");
+    let main = "use part;\n\nfn f(n: Int) -> Int {\n  return part.one(n) % 5;\n}\n".to_string();
+    f.write(&[("part.vet".to_string(), part(1)), ("main.vet".to_string(), main)].into());
+    let path = f.dir.join("part.vet");
+    let other = f.dir.join("other.vet");
+    let set = |f: &mut Folder, n: u32, write: &dyn Fn(&str)| {
+        write(&part(n));
+        f.files.insert("part.vet".to_string(), part(n));
+        let (work, printed) = f.check_all("main.vet", options(), false);
+        assert!(printed.out.contains(&format!("n = {n}\n")), "{n}\n{}", printed.out);
+        work.files
+    };
+    set(&mut f, 1, &|_| ());
+    let time = std::fs::metadata(&path).and_then(|m| m.modified()).expect("a file");
+    let all = some(&["part.vet", "main.vet"]);
+    // As long as the old text, and with its time.
+    assert_eq!(set(&mut f, 2, &|text| { std::fs::write(&path, text).expect("writable"); set_time(&path, time) }), all);
+    // Another file with this name and this time.
+    assert_eq!(set(&mut f, 3, &|text| { std::fs::write(&other, text).expect("writable"); set_time(&other, time); std::fs::rename(&other, &path).expect("writable") }), all);
+    // The old text with another time.
+    assert_eq!(set(&mut f, 3, &|_| set_time(&path, time + Duration::from_secs(5))), some(&[]));
+    // A link, another text behind it, and the link to another file.
+    let link = |to: &Path| { std::fs::remove_file(&path).expect("it is there"); std::os::unix::fs::symlink(to, &path).expect("links work here") };
+    assert_eq!(set(&mut f, 4, &|text| { std::fs::write(&other, text).expect("writable"); link(&other) }), all);
+    assert_eq!(set(&mut f, 5, &|text| std::fs::write(&other, text).expect("writable")), all);
+    let third = f.dir.join("third.vet");
+    assert_eq!(set(&mut f, 6, &|text| { std::fs::write(&third, text).expect("writable"); link(&third) }), all);
+    // Two names for one file.
+    let two = "use part;\nuse third;\n\nfn f(n: Int) -> Int {\n  return part.one(n) % third.one(n + 1);\n}\n".to_string();
+    f.write(&[("part.vet".to_string(), part(6)), ("main.vet".to_string(), two)].into());
+    f.ran();
+    set(&mut f, 7, &|text| std::fs::write(&third, text).expect("writable"));
+}
+
+/// The index counts the copies of types and functions only from above. Before the limit of a
+/// program could be reached, a check counts all of them again.
+#[test]
+fn the_count_of_copies_does_not_stay_too_high() {
+    let types: String = (0..700).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect();
+    let calls: String = (0..700).map(|i| format!("    sum = sum + part.size(list [S{i} {{ n: {i} }}]);\n")).collect();
+    let main = |n: usize| format!("use part;\n\n{types}\nfn f(n: Int) -> Int {{\n  var sum = {n};\n  if n == 3 {{\n{calls}  }}\n  return sum;\n}}\n");
+    let part = "pub fn size<T>(read items: List<T>) -> Int {\n  return len(items);\n}\n";
+    let mut f = Folder::new("copies");
+    let ways: Vec<bool> = (0..20).map(|n| {
+        f.write(&[("part.vet".to_string(), part.to_string()), ("main.vet".to_string(), main(n))].into());
+        let (work, printed) = f.check_all("main.vet", options(), false);
+        assert_eq!(printed.code, 0, "{}", printed.out);
+        work.files.is_some()
+    }).collect();
+    assert!(!ways[0] && ways[1] && ways[2..].contains(&false) && ways.iter().filter(|w| **w).count() > 12, "{ways:?}");
 }
 
 /// The name `l` leads to another file, and no text of a function changes.
@@ -605,6 +823,50 @@ fn other_ways_to_ask() {
 
 // ---------------------------------------------------------------- random changes
 
+/// Only `rarely(4)` comes to the bodies of two other files. `first` is there for each call with
+/// other types, and it calls a function that no other file can see.
+const RARE: &str = "\
+use base/num;
+use words as w;
+
+pub fn rarely(n: Int) -> Int {
+  if n != 4 {
+    return 0;
+  }
+  return num.size(n) + w.sum_of(\"ab\");
+}
+
+fn start(n: Int) -> Int {
+  return n % 2;
+}
+
+pub fn first<T>(read items: List<T>) -> T
+  requires len(items) > 1
+{
+  return copy(items[start(len(items))]);
+}
+";
+
+/// The program of the random test. It has a long way through files with one small thing each, so
+/// that a few changes are not most of the program.
+fn random_shop() -> Texts {
+    let mut files = changed(&shop(), &[
+        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\n"),
+        ("main.vet", "fn alone", "fn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn alone"),
+    ]);
+    files.insert("deep/rare.vet".to_string(), RARE.replace("use ", "use ../"));
+    for (name, text) in [
+        ("way/a.vet", "use ../base/num;\n\npub fn first(n: Int) -> Int {\n  return num.size(n) + 1;\n}\n"),
+        ("way/b.vet", "use a;\n\npub fn second(n: Int) -> Int\n  ensures result < a.first(6) + 1\n{\n  return a.first(n + 1);\n}\n"),
+        ("way/c.vet", "use b;\n\npub fn third(n: Int) -> Int {\n  return 20 / b.second(n);\n}\n"),
+        ("way/d.vet", "use ../right/part as r;\n\npub struct Pair {\n  token: r.Token,\n  n: Int,\n}\n\npub fn made(n: Int) -> Pair {\n  return Pair { token: r.token(n), n: n % 50 };\n}\n\npub fn fourth(pair: Pair) -> Int\n  requires pair.n > 0 - 51\n{\n  return 10 / (pair.token.size - pair.n);\n}\n"),
+        ("way/e.vet", "pub const FAR = 5;\n"),
+    ] {
+        files.insert(name.to_string(), text.to_string());
+    }
+    files
+}
+
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -675,7 +937,7 @@ impl Changes {
         let uses = Changes::lines(text, 0, text.len(), &["use "]);
         let function = self.pick(&functions);
         let of_function = || function.clone().map(|(f, _, from, to)| (f, from, to));
-        Some(match self.below(40) {
+        Some(match self.below(46) {
             0..=4 => {
                 let (_, from, to) = of_function()?;
                 ("body", with(self.number(text, from, to)?))
@@ -855,6 +1117,40 @@ impl Changes {
                 let at = self.below(text.len());
                 ("syntax", with(format!("{}{}", text.get(..at)?, text.get(at + 1..)?)))
             }
+            36..=38 => {
+                // A wrong type, a name that is not there, or one that is maybe in a file behind the
+                // used one. The message for it reads the declarations of these files.
+                let (_, from, to) = of_function()?;
+                let other = self.pick(&names)?;
+                let far = self.pick(&decls(&files[&other]))?.0;
+                let used = self.pick(&uses).and_then(|(a, b)| text[a..b].trim_end().trim_end_matches(';').rsplit(['/', ' ']).next());
+                let wrong = match (self.below(3), used) {
+                    (0, _) => "1.5".to_string(),
+                    (1, _) | (_, None) => format!("{far}_"),
+                    (_, Some(used)) => format!("{used}.{far}"),
+                };
+                let places: Vec<usize> = text[from..to].match_indices("return ").map(|(i, _)| from + i + 7).collect();
+                let at = self.pick(&places)?;
+                ("mistake", with(format!("{}{wrong} + {}", &text[..at], &text[at..])))
+            }
+            39 => {
+                let (_, from, to) = of_function()?;
+                let (at, _) = self.pick(&Changes::lines(text, from, to, &["  return"]))?;
+                ("effect", with(format!("{}  print(1);\n{}", &text[..at], &text[at..])))
+            }
+            40 => {
+                // A used file gets a `use` line for its user.
+                let folder = |name: &str| name.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
+                let stem = name.strip_suffix(".vet")?;
+                let used: Vec<String> = names.iter().filter(|other| {
+                    let path = to_path(&folder(&name), other.trim_end_matches(".vet"));
+                    text.contains(&format!("use {path};")) || text.contains(&format!("use {path} as"))
+                }).cloned().collect();
+                let used = self.pick(&used)?;
+                let mut files = files.clone();
+                files.get_mut(&used)?.insert_str(0, &format!("use {} as back;\n", to_path(&folder(&used), stem)));
+                ("circle", files)
+            }
             _ => {
                 let old = self.pick(&self.history.clone())?;
                 // One file of then, or all of them.
@@ -879,14 +1175,15 @@ fn to_path(folder: &str, stem: &str) -> String {
 }
 
 /// `vet check` as a command of another folder, with a path of its own, against one without a
-/// store. Returns what it prints.
+/// store. Returns what it prints. The index is only for one of these paths at a time, so the usual
+/// one has a store of its own.
 fn by_command(f: &Folder, step: usize) -> String {
     let (dir, file) = [("", "main.vet"), ("left", "../main.vet"), ("", "left/../main.vet"), ("right", ".././main.vet"), ("", "./main.vet")][step % 5];
     let dir = f.dir.join(dir);
     let args = ["check", file, "--json"];
     let args = &args[..2 + step / 5 % 2];
     let run = |cache: &Path| end(&vet_command(&dir, args).env("VET_CACHE", cache).output().expect("vet runs"));
-    let (with, without) = (run(&f.dir.join("cache")), run(Path::new("")));
+    let (with, without) = (run(&f.dir.join(if step == 0 { "cache-of-command" } else { "cache" })), run(Path::new("")));
     assert!(with == without, "with the store:\n{}{}\n\nwithout it:\n{}{}\n\n{:#?}", with.0, with.1, without.0, without.1, f.files);
     with.0
 }
@@ -896,7 +1193,8 @@ fn random_changes_print_the_same() {
     let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().expect("a number"));
     let (count, seed) = (number("VET_CHANGES", 1600), number("VET_SEED", 1));
     let kinds = Mutex::new(BTreeMap::<&str, [usize; 3]>::new());
-    let ran = Mutex::new([0; 3]);
+    // Right ones, functions that ran, all of them, and those that did not check every file.
+    let ran = Mutex::new([0; 4]);
     const WORKERS: usize = 4;
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -908,32 +1206,38 @@ fn random_changes_print_the_same() {
                 }
                 let mut changes = Changes { rng: Rng::new((seed * 100 + worker) as u64), count: 0, history: vec![] };
                 // The last program without a compile error, and how many had one since.
-                let (mut right, mut broken) = (shop(), 0);
+                let (mut right, mut broken) = (random_shop(), 0);
                 f.write(&right);
                 f.check("main.vet", options(), false);
                 for step in 0..count / WORKERS {
                     if step % 40 == 39 {
-                        right = shop();
+                        right = random_shop();
                         broken = 0;
                         changes.history.clear();
                         f.write(&right);
                     }
+                    // Sometimes nothing checks the program between two changes.
+                    let is_checked = changes.below(5) > 0;
                     // A mistake stays for some steps, so that changes meet it.
                     let from = if broken > 2 { right.clone() } else { f.files.clone() };
                     let (kind, new) = (0..500).find_map(|_| changes.one(&from).filter(|(_, new)| *new != from)).expect("one of many kinds has a place");
-                    f.write(&new);
+                    f.write_somehow(&new, &mut changes.rng);
+                    if !is_checked {
+                        continue;
+                    }
                     let start = if changes.below(8) == 0 { "tool.vet" } else { "main.vet" };
                     let mut opts = options();
-                    opts.seed = u64::from(changes.below(8) == 0);
+                    opts.seed = u64::from(changes.below(20) == 0);
                     if changes.below(10) == 0 {
                         let all: Vec<String> = decls(&new[start]).into_iter().filter(|d| d.1).map(|d| d.0).collect();
                         opts.only = changes.pick(&all);
                     }
                     let is_all = opts.only.is_none() && opts.seed == 0;
-                    let (again, printed) = f.check(start, opts, changes.below(4) == 0);
+                    let (work, printed) = f.check_all(start, opts, changes.below(4) == 0);
+                    let again = work.ran;
                     // Often from the folder itself: then a file can be shown as a prefix of others.
                     if changes.below(3) == 0 {
-                        by_command(&f, if step % 2 == 0 { 0 } else { step });
+                        by_command(&f, if step % 6 == 0 { step + 1 } else { 0 });
                     }
                     let is_right = !printed.out.contains("error C") && !printed.out.contains("\"code\":\"C") && printed.code != 2;
                     if is_right {
@@ -954,12 +1258,14 @@ fn random_changes_print_the_same() {
                         ran[1] += again.len();
                     }
                     ran[2] += 1;
+                    ran[3] += usize::from(work.files.is_some());
                 }
             });
         }
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
-    println!("{} changes, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[0], ran[1]);
-    // About a third is right, and most functions stay remembered.
-    assert!(ran[0] * 4 > ran[2] && ran[1] < ran[0] * 8 && ran[1] > 0, "{kinds:?} {ran:?}");
+    println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
+    // About a third is right, most functions stay remembered, and about half of the checks do not
+    // look at all files.
+    assert!(ran[0] * 4 > ran[2] && ran[1] < ran[0] * 8 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
 }

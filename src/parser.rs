@@ -16,7 +16,8 @@
 //   name takes it too. Only `own_part` and `types.rs` look at the two parts. A new name and a
 //   field have no file before them (`NamePlace::Plain`).
 // - One tree has the items of all files. `parse_file` adds a file behind those before it, and
-//   the places in it are places in the text of the whole program.
+//   the places in it are places in the text of the whole program. `files.rs` does the two steps
+//   of it alone: `read_tokens` for several files at the same time, and then `add_tokens`.
 // - `where` is a name too, and starts a clause only where a clause can start. `prints` and
 //   `prints_error` are words only behind the expression of an `example`.
 // - `Name <` starts types only if the matching `>` stands before a `.` or a `{`, which can
@@ -61,7 +62,7 @@
 use std::cell::Cell;
 
 use crate::ast::*;
-use crate::files::{alone, Near};
+use crate::files::{alone, Near, Use};
 use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
@@ -417,6 +418,8 @@ struct Parser<'a> {
     /// Only `use` lines stand before this place.
     is_header: bool,
     near: Near,
+    /// See `add_tokens`.
+    has_body: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 /// One text without the files that it uses.
@@ -440,24 +443,47 @@ pub(crate) fn parse_file(ast: &mut Ast, src: &Source) -> Vec<Report> {
 }
 
 fn add_file(ast: &mut Ast, src: &Source) -> (Vec<Comment>, Vec<Report>) {
-    let mut lexed = lex(src);
     let file = ast.files.last().expect("the caller added this file");
-    let (start, near) = (file.start, file.near.clone());
-    let prefixes: Vec<String> = file.uses.iter().map(|u| u.prefix.clone()).collect();
+    let mut tokens = read_tokens(src, &file.uses, file.start);
+    let comments = std::mem::take(&mut tokens.comments);
+    (comments, add_tokens(ast, tokens, None))
+}
+
+/// The tokens of one file, in their places in the text of all files. Each file can have them from
+/// another thread. Only the tree grows one file after the other.
+pub(crate) struct Tokens {
+    tokens: Vec<Token>,
+    comments: Vec<Comment>,
+    error: Option<Report>,
+    prefixes: Vec<String>,
+    end: u32,
+}
+
+/// `uses` are the `use` lines of this file, and `start` is its place.
+pub(crate) fn read_tokens(src: &Source, uses: &[Use], start: u32) -> Tokens {
+    let mut lexed = lex(src);
+    let prefixes: Vec<String> = uses.iter().map(|u| u.prefix.clone()).collect();
     if start > 0 {
         let error = lexed.error.iter_mut().map(|e| &mut e.at);
         for span in lexed.tokens.iter_mut().map(|t| &mut t.span).chain(error) {
             *span = Span { start: span.start + start, end: span.end + start };
         }
     }
-    let end = start + src.text.len() as u32;
-    let tokens = joined(lexed.tokens, &prefixes);
-    if let (Some(file), false) = (ast.files.last_mut(), prefixes.is_empty()) {
+    Tokens { tokens: joined(lexed.tokens, &prefixes), comments: lexed.comments, error: lexed.error, prefixes, end: start + src.text.len() as u32 }
+}
+
+/// The same as `parse_file` from the tokens. With `has_body`, a function without type parameters
+/// that it refuses gets an empty body, and nothing looks at what stands there.
+pub(crate) fn add_tokens(ast: &mut Ast, tokens: Tokens, has_body: Option<&dyn Fn(&str) -> bool>) -> Vec<Report> {
+    let Tokens { tokens, error, prefixes, end, .. } = tokens;
+    let file = ast.files.last_mut().expect("the caller added this file");
+    let near = file.near.clone();
+    if !prefixes.is_empty() {
         let names = tokens.iter().filter_map(|t| if let T::Ident(name) = &t.kind { name.split_once('.') } else { None });
         let named: std::collections::HashSet<&str> = names.map(|(prefix, _)| prefix).collect();
         file.uses.iter_mut().for_each(|u| u.is_used = named.contains(u.prefix.as_str()));
     }
-    let mut reports = items(ast, &tokens, &prefixes, end, lexed.error.as_ref(), &near);
+    let mut reports = items(ast, &tokens, &prefixes, end, error.as_ref(), &near, has_body);
     if !reports.is_empty() {
         // A wrong or late `use` line also names a file. Without this, each `lexer.lex(x)` in
         // the file would be one more mistake.
@@ -465,15 +491,16 @@ fn add_file(ast: &mut Ast, src: &Source) -> (Vec<Comment>, Vec<Report>) {
         if more.iter().any(|name| !prefixes.contains(name)) {
             let all = [prefixes, more].concat();
             let tokens = joined(tokens, &all);
-            reports = items(ast, &tokens, &all, end, lexed.error.as_ref(), &near);
+            reports = items(ast, &tokens, &all, end, error.as_ref(), &near, has_body);
         }
     }
-    (lexed.comments, reports)
+    reports
 }
 
 /// The items behind each other, and the reports. After a report the tree is not complete.
-fn items(ast: &mut Ast, tokens: &[Token], prefixes: &[String], end: u32, error: Option<&Report>, near: &Near) -> Vec<Report> {
+fn items(ast: &mut Ast, tokens: &[Token], prefixes: &[String], end: u32, error: Option<&Report>, near: &Near, has_body: Option<&dyn Fn(&str) -> bool>) -> Vec<Report> {
     let mut p = Parser {
+        has_body,
         toks: tokens,
         pos: 0,
         eof: Span { start: end, end },
@@ -514,7 +541,7 @@ fn items(ast: &mut Ast, tokens: &[Token], prefixes: &[String], end: u32, error: 
 
 /// The tokens with one name for each `lexer.lex`. Then a name of another file can stand where
 /// any name can, and only the type checker looks inside. The span can hold spaces and a comment.
-fn joined(tokens: Vec<Token>, prefixes: &[String]) -> Vec<Token> {
+fn joined(mut tokens: Vec<Token>, prefixes: &[String]) -> Vec<Token> {
     if prefixes.is_empty() {
         return tokens;
     }
@@ -529,7 +556,9 @@ fn joined(tokens: Vec<Token>, prefixes: &[String]) -> Vec<Token> {
                 continue;
             }
         }
-        out.push(tokens[n].clone());
+        // Nothing looks back at this one.
+        let Token { kind, span } = &mut tokens[n];
+        out.push(Token { kind: std::mem::replace(kind, T::Dot), span: *span });
         n += 1;
     }
     out
@@ -1486,8 +1515,27 @@ impl<'a> Parser<'a> {
             r
         })?;
         let clauses = self.clauses()?;
-        let body = self.block()?;
+        let is_empty = type_params.is_empty() && self.has_body.is_some_and(|has_body| !has_body(&name.name));
+        let body = if is_empty { self.skipped_block()? } else { self.block()? };
         Ok(FnDecl { is_pub, name, type_params, params, ret, clauses, body, span: self.span_from(start) })
+    }
+
+    /// Goes to the end of a block that was right before.
+    fn skipped_block(&mut self) -> R<Block> {
+        let start = self.start();
+        let mut level = 0;
+        loop {
+            match self.peek() {
+                Some(T::LBrace) => level += 1,
+                Some(T::RBrace) => level -= 1,
+                Some(_) => {}
+                None => return Err(self.expected("`}`")),
+            }
+            self.pos += 1;
+            if level == 0 {
+                return Ok(Block { stmts: vec![], span: self.span_from(start) });
+            }
+        }
     }
 
     fn params_and_result(&mut self) -> R<(Vec<Param>, Option<TypeId>)> {

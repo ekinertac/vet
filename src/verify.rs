@@ -170,7 +170,9 @@ pub fn results(p: &Program, opts: &CheckOptions, store: Option<&Store>) -> Resul
     let mut found: Vec<Found> = of_examples.into_iter().filter(|f| funcs.contains(&f.func)).collect();
     let mut inputs = 0;
     if !opts.examples_only {
-        let run = runner(p, opts, &calls);
+        // Only when a function runs, because they need a look at the whole program.
+        let literals = OnceLock::new();
+        let run = runner(p, opts, &calls, || literals.get_or_init(|| Literals::new(p)));
         let results = match store {
             Some(store) => store.results(p, funcs.clone(), opts.seed, &calls, opts.jobs, run),
             None => parallel::map(opts.jobs, functions, |i| run(funcs.start + i as u32)),
@@ -206,14 +208,12 @@ pub(crate) fn run_examples(p: &Program, opts: &CheckOptions, funcs: &[u32]) -> E
 
 /// What a function finds with its generated inputs. `remember.rs` has a key with everything that this
 /// depends on.
-pub(crate) fn runner<'a>(p: &'a Program, opts: &CheckOptions, calls: &'a [Vec<Vec<Value>>]) -> impl Fn(u32) -> Ran + Sync + 'a {
+pub(crate) fn runner<'a>(p: &'a Program, opts: &CheckOptions, calls: &'a [Vec<Vec<Value>>], literals: impl Fn() -> &'a Literals<'a> + Sync + 'a) -> impl Fn(u32) -> Ran + Sync + 'a {
     let (c, seed) = (Checker { p, seed: Some(opts.seed) }, opts.seed);
-    // Only when a function runs, because they need a look at the whole program.
-    let literals = OnceLock::new();
     move |func| {
         let mut found = vec![];
         let rng = Rng::new(seed_for(seed, &p.funcs[func as usize].name));
-        let ran = c.generated(func, Inputs::new(p, literals.get_or_init(|| Literals::new(p)), func, &calls[func as usize], rng), &mut found);
+        let ran = c.generated(func, Inputs::new(p, literals(), func, &calls[func as usize], rng), &mut found);
         (found, ran)
     }
 }

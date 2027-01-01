@@ -4,8 +4,8 @@
 // Called by: `cli.rs` (`load`), `skip.rs` (`Files`: a tree with only a part of the files),
 // `uses.rs`, `parser.rs` and `types.rs` (`Near`, for a fix that names a file), `report.rs` and the
 // checker (`File`), and tests.
-// Depends on: `uses.rs` for the lines, `lexer.rs` (`Source`), `parser.rs` (`parse_file`),
-// `cache.rs` (`hash`).
+// Depends on: `uses.rs` for the lines, `lexer.rs` (`Source`), `parser.rs` (the tree of
+// each file), `cache.rs` (`hash`), `parallel.rs`.
 // Reports C022: a file in `use` is missing, or files use each other in a circle.
 //
 // Constraints:
@@ -26,7 +26,8 @@
 use crate::ast::{Ast, Clause, Item};
 use crate::cache::hash;
 use crate::lexer::{Source, Span};
-use crate::parser::parse_file;
+use crate::parallel;
+use crate::parser::{add_tokens, parse_file, read_tokens};
 use crate::report::Report;
 use crate::types::similar;
 use crate::uses::{header, last_part, Line};
@@ -106,6 +107,11 @@ impl Folders {
 
     /// Whether the file of `use path;` in the folder `dir` exists with exactly this name.
     fn has(&mut self, dir: &Path, path: &str) -> bool {
+        self.has_name(dir, path) && dir.join(format!("{path}.vet")).is_file()
+    }
+
+    /// The same, but it can also be a folder or a link to nothing.
+    fn has_name(&mut self, dir: &Path, path: &str) -> bool {
         let mut dir = dir.to_path_buf();
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -116,7 +122,7 @@ impl Folders {
             }
             dir.push(name);
         }
-        dir.is_file()
+        true
     }
 }
 
@@ -180,7 +186,11 @@ impl Loading {
     }
 }
 
+/// The text that is worth one more thread for its tokens: about 1 ms of work.
+const BYTES_FOR_A_THREAD: usize = 100_000;
+
 /// How much of a file goes into the tree.
+#[derive(PartialEq)]
 pub(crate) enum Want {
     /// Its name and its `use` lines.
     Names,
@@ -240,23 +250,32 @@ type FileId = (u64, u64);
 #[cfg(not(unix))]
 type FileId = PathBuf;
 
+/// What is at a path. The system is asked only once, because that is most of the time for a program
+/// with thousands of files.
+struct Found {
+    id: FileId,
+    is_file: bool,
+    stamp: Option<Stamp>,
+}
+
 #[cfg(unix)]
-fn look(path: &Path) -> Option<(FileId, Option<Stamp>)> {
+fn look(path: &Path) -> Option<Found> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
     let time = |seconds: i64, more: i64| seconds.saturating_mul(1_000_000_000).saturating_add(more);
     let id = (m.dev(), m.ino());
-    Some((id, Some(Stamp { id, size: m.len(), modified: time(m.mtime(), m.mtime_nsec()), changed: time(m.ctime(), m.ctime_nsec()) })))
+    Some(Found { id, is_file: m.is_file(), stamp: Some(Stamp { id, size: m.len(), modified: time(m.mtime(), m.mtime_nsec()), changed: time(m.ctime(), m.ctime_nsec()) }) })
 }
 
 /// Elsewhere every text is read, because nothing here is surely new after a change.
 #[cfg(not(unix))]
-fn look(path: &Path) -> Option<(FileId, Option<Stamp>)> {
-    std::fs::canonicalize(path).ok().map(|id| (id, None))
+fn look(path: &Path) -> Option<Found> {
+    let id = std::fs::canonicalize(path).ok()?;
+    Some(Found { is_file: id.is_file(), id, stamp: None })
 }
 
 fn file_id(path: &Path) -> Option<FileId> {
-    look(path).map(|(id, _)| id)
+    look(path).map(|found| found.id)
 }
 
 /// Whether the file could not change any more with the same stamp, if it is read from now on.
@@ -276,7 +295,7 @@ pub(crate) fn load_from(start: Loading) -> (Source, Result<Ast, Vec<Report>>) {
     if start.is_alone() {
         return start.parse_alone();
     }
-    Files::follow(start, None).parse(&|_| &Want::All)
+    Files::follow(start, None).parse(&|_| &Want::All, 1)
 }
 
 /// The file `name` with these bytes as its text.
@@ -419,12 +438,12 @@ impl<'a> Files<'a> {
         if let Some(known) = self.by_name.get(&name) {
             return Ok(*known);
         }
-        if !self.folders.has(&from.dir, path) {
-            return Err(Kind::Missing { fix: self.fix_for_missing(file, line) });
-        }
         // Before the text is read: a change in between gives another stamp the next time.
-        let (id, stamp) = look(Path::new(&name)).map_or((None, None), |(id, stamp)| (Some(id), stamp));
-        let found = match id.as_ref().and_then(|id| self.by_id.get(id)) {
+        let there = Some(&from.dir).filter(|dir| self.folders.has_name(dir, path)).and_then(|_| look(Path::new(&name)));
+        let Some(Found { id, stamp, .. }) = there.filter(|there| there.is_file) else {
+            return Err(Kind::Missing { fix: self.fix_for_missing(file, line) });
+        };
+        let found = match self.by_id.get(&id) {
             Some(known) => *known,
             None => {
                 let new = self.text_of(&name, stamp).map_err(|e| Kind::Unreadable(format!("cannot read {name}: {e}")))?;
@@ -433,7 +452,7 @@ impl<'a> Files<'a> {
             }
         };
         self.by_name.insert(name, found);
-        self.by_id.extend(id.map(|id| (id, found)));
+        self.by_id.insert(id, found);
         Ok(found)
     }
 
@@ -501,8 +520,8 @@ impl<'a> Files<'a> {
     }
 
     /// Gives each file its place, and parses the files in this order, each one as far as `want`
-    /// says. More than the names needs the text, see `fetch`.
-    pub(crate) fn parse<'w>(&self, want: &dyn Fn(usize) -> &'w Want) -> (Source, Result<Ast, Vec<Report>>) {
+    /// says. More than the names needs the text, see `fetch`. At most `jobs` threads read the tokens.
+    pub(crate) fn parse<'w>(&self, want: &(dyn Fn(usize) -> &'w Want + Sync), jobs: usize) -> (Source, Result<Ast, Vec<Report>>) {
         let mut src = Source::empty(&self.all.last().expect("the start file").name);
         let (mut parts, mut starts) = (vec![], vec![]);
         for (i, file) in self.all.iter().enumerate() {
@@ -511,12 +530,16 @@ impl<'a> Files<'a> {
             starts.push(src.add(&part));
             parts.push(part);
         }
+        let all_uses: Vec<Vec<Use>> = self.all.iter().zip(&starts).map(|(f, start)| uses_of(&f.lines, *start)).collect();
+        let with_text: Vec<usize> = (0..parts.len()).filter(|i| self.all[*i].broken.is_none() && !matches!(want(*i), Want::Names)).collect();
+        // A thread costs more than a short text.
+        let jobs = jobs.min(src.text.len() / BYTES_FOR_A_THREAD + 1);
+        let mut tokens = parallel::map(jobs, with_text.len(), |n| read_tokens(&parts[with_text[n]], &all_uses[with_text[n]], starts[with_text[n]])).into_iter();
         let mut reports = vec![];
         let mut ast = Ast { text: src.text.clone(), ..Ast::default() };
-        for (i, (f, part)) in self.all.iter().zip(&parts).enumerate() {
+        for (i, (f, mut uses)) in self.all.iter().zip(all_uses).enumerate() {
             let start = starts[i];
             reports.extend(self.mistakes.iter().filter(|m| m.file == i).map(|m| self.report(m, &starts, &src)));
-            let mut uses = uses_of(&f.lines, start);
             for (line, found) in uses.iter_mut().zip(&f.found) {
                 line.file = found.map(|f| f as u32);
                 if let Want::Names = want(i) {
@@ -526,14 +549,15 @@ impl<'a> Files<'a> {
             }
             ast.files.push(File { name: f.name.clone(), start, near: Near(Some(f.dir.clone())), uses });
             let first = ast.items.len();
+            let mut tokens = || tokens.next().expect("one for each text");
             match (&f.broken, want(i)) {
                 (Some(report), _) => reports.push(Report { at: Span { start, end: start }, ..report.clone() }),
                 (None, Want::Names) => {}
-                (None, Want::All) => reports.extend(parse_file(&mut ast, part)),
+                (None, Want::All) => reports.extend(add_tokens(&mut ast, tokens(), None)),
                 (None, Want::Declarations(bodies)) => {
-                    reports.extend(parse_file(&mut ast, part));
+                    reports.extend(add_tokens(&mut ast, tokens(), Some(&|name| bodies.contains(&short(name)))));
                     let Ast { items, stubs, .. } = &mut ast;
-                    items[first..].iter_mut().for_each(|item| without_body(item, bodies, stubs));
+                    items[first..].iter_mut().for_each(|item| to_declaration(item, bodies, stubs));
                 }
             }
         }
@@ -569,11 +593,11 @@ impl<'a> Files<'a> {
 
 /// What is left of a declaration that another file needs. A call checks the body of a function with
 /// type parameters again, so that stays.
-fn without_body(item: &mut Item, bodies: &HashSet<u32>, stubs: &mut HashSet<u32>) {
+fn to_declaration(item: &mut Item, bodies: &HashSet<u32>, stubs: &mut HashSet<u32>) {
     let Item::Fn(f) = item else { return };
     f.clauses.retain(|c| !matches!(c, Clause::Example { .. }));
     if f.type_params.is_empty() && !bodies.contains(&short(&f.name.name)) {
-        f.body.stmts.clear();
+        // `add_tokens` has left out the body.
         stubs.insert(f.name.span.start);
     }
 }
@@ -623,4 +647,57 @@ fn shown_path(dir: &Path, path: &str, known: &mut HashSet<(PathBuf, usize)>) -> 
     // Behind a link to a folder, `..` leads somewhere else.
     let path = if file_id(&short).is_some_and(|id| Some(id) == file_id(&raw)) { short } else { raw };
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tests/store_files.rs` makes `SETTLED` zero, so it sees nothing of this.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamp_is_only_enough_some_time_after_the_last_change() {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("after 1970").as_nanos() as i64;
+        let ago = |modified: i64, changed: i64| Stamp { id: (1, 2), size: 3, modified: now - modified * 1_000_000, changed: now - changed * 1_000_000 };
+        assert!(settled(&ago(60_000, 60_000)));
+        for (modified, changed) in [(0, 0), (1_500, 60_000), (60_000, 1_500), (-3_600_000, 60_000), (60_000, -3_600_000)] {
+            assert!(!settled(&ago(modified, changed)), "{modified} {changed}");
+        }
+    }
+
+    /// The `use` lines come from the head alone when the text is not read.
+    #[test]
+    fn the_head_of_a_text_has_the_same_lines() {
+        for text in ["", "fn f() { }\n", "// use a;\nuse b;\n", "use a; // one\nuse b/c as d;\n\n// use e;\nfn f() { }\nuse g;\n", "use a;\nuse b\n;use c;", "\n\n  use a;use b;"] {
+            let file = read_text("t.vet", text.into());
+            let head = file.head().expect("it has a text");
+            let lines = |text: &str| header(text).iter().map(|l| (l.start, l.end, l.path.clone(), l.prefix().to_string())).collect::<Vec<_>>();
+            assert_eq!(lines(head), lines(text), "{text:?}");
+        }
+    }
+
+    /// The text changes after the search asked for its stamp, and before something needs it.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_that_is_not_the_known_one_is_found_again() {
+        let dir = std::env::temp_dir().join(format!("vet-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("writable");
+        for (name, text) in [("a.vet", "pub fn a() { }\n"), ("b.vet", "use a;\n")] {
+            std::fs::write(dir.join(name), text).expect("writable");
+        }
+        let name = dir.join("main.vet").display().to_string();
+        std::fs::write(&name, "use b;\n").expect("writable");
+        let old = |_: &Stamp| Some(Known { head: String::new(), hash: hash_of("pub fn old() { }\n") });
+        let start = || read_text(&name, "use b;\n".into());
+        let mut files = Files::follow(start(), Some(&old));
+        // The old text of `b.vet` has no `use` line, so `a.vet` is not there yet.
+        assert_eq!(files.all.len(), 2);
+        assert!(!files.fetch(0) && files.fetch(1));
+        let files = files.again();
+        let texts: Vec<_> = files.all.iter().map(|f| f.text.as_deref().expect("it was read")).collect();
+        assert_eq!(texts, ["pub fn a() { }\n", "use a;\n", "use b;\n"]);
+        let right = |_: &Stamp| Some(Known { head: String::new(), hash: hash_of("use a;\n") });
+        assert!(Files::follow(start(), Some(&right)).fetch(0));
+        std::fs::remove_dir_all(&dir).expect("it is there");
+    }
 }

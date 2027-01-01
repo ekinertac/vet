@@ -2,10 +2,11 @@
 // form of arguments that show a bug, and the replay token that holds arguments
 // as text.
 //
-// Called by: `verify.rs`, and the tests that compare the interpreter with native
-// code (Task 8).
-// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`, and `keys.rs` for
-// the value that a function with `wait_byte` has behind its arguments.
+// Called by: `verify.rs`, `skip.rs` (`Literals`, which its index keeps), and the tests that
+// compare the interpreter with native code (Task 8).
+// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`, `remember.rs`
+// (numbers in an index), and `keys.rs` for the value that a function with `wait_byte` has
+// behind its arguments.
 //
 // Constraints:
 // - The same program and seed give the same values on every computer. So there is
@@ -46,6 +47,7 @@ use std::collections::BTreeSet;
 
 use crate::keys;
 use crate::lexer::Span;
+use crate::remember::{self, write_small};
 use crate::typed::*;
 use crate::value::{Chars, Items, Value, NOWHERE};
 
@@ -278,6 +280,41 @@ impl<'a> Literals<'a> {
         let mut words = words(p);
         words.iter_mut().for_each(Words::sort);
         Literals { own, words, limits: limits(p), called: called(p) }
+    }
+
+    /// The declared functions that this one calls itself.
+    pub(crate) fn called_by(&self, func: u32) -> Vec<u32> {
+        self.called[func as usize].iter().copied().collect()
+    }
+
+    /// The literals of one function for an index, so that its source is not needed again.
+    pub(crate) fn write(&self, func: u32) -> Vec<u8> {
+        let (Pool { ints, floats }, Words { texts, chars }) = (&self.own[func as usize], &self.words[func as usize]);
+        let mut out = vec![];
+        write_small(ints.len() as u64, &mut out);
+        // Also -1 is a small number.
+        ints.iter().for_each(|n| write_small((n << 1 ^ n >> 63) as u64, &mut out));
+        write_small(floats.len() as u64, &mut out);
+        floats.iter().for_each(|f| out.extend(f.to_bits().to_le_bytes()));
+        write_small(chars.len() as u64, &mut out);
+        chars.iter().for_each(|c| write_small(u64::from(*c), &mut out));
+        write_small(texts.len() as u64, &mut out);
+        for text in texts {
+            write_small(text.len() as u64, &mut out);
+            out.extend(text.as_bytes());
+        }
+        out
+    }
+
+    /// Gives a function what `write` wrote. `None` if this cannot be right.
+    pub(crate) fn read(&mut self, func: u32, bytes: &'a [u8]) -> Option<()> {
+        let mut r = remember::Reader(bytes);
+        let ints = (0..r.small()?).map(|_| r.small().map(|n| (n >> 1) as i64 ^ -((n & 1) as i64))).collect::<Option<_>>()?;
+        let floats = (0..r.small()?).map(|_| r.long().map(f64::from_bits)).collect::<Option<_>>()?;
+        let chars = (0..r.small()?).map(|_| r.small().and_then(|c| char::from_u32(u32::try_from(c).ok()?))).collect::<Option<_>>()?;
+        let texts = (0..r.small()?).map(|_| r.small().and_then(|size| std::str::from_utf8(r.bytes(size as usize)?).ok())).collect::<Option<_>>()?;
+        (self.own[func as usize], self.words[func as usize]) = (Pool { ints, floats }, Words { texts, chars });
+        r.0.is_empty().then_some(())
     }
 }
 
