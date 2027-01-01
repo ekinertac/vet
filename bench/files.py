@@ -473,8 +473,8 @@ def rust(sizes, base, runs_it):
 
 
 def blood_settings(cache):
-    """Settings of Blood: everything that it writes goes to `cache`, and it uses no network."""
-    return {"BLOOD_CACHE_DIR": str(cache), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
+    """Settings of Blood: everything that it writes goes to `cache` or next to it, and it uses no network."""
+    return {"BLOOD_CACHE_DIR": str(cache), "TMPDIR": str(cache.parent), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
 
 
 def blood(sizes, base, words):

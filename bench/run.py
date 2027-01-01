@@ -78,8 +78,8 @@ def build_blood(names):
         package = base / "package"
         package.mkdir()
         (package / "package.blood").write_text('Package { name: "bench" }\n')
-        # Nothing goes to the home folder, and it uses no network.
-        env = {"BLOOD_CACHE_DIR": str(base / "cache"), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
+        # All that it writes goes to this folder, and it uses no network.
+        env = {"BLOOD_CACHE_DIR": str(base / "cache"), "TMPDIR": str(base),"BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
         for name in names:
             shutil.copy(ROOT / "bench" / f"{name}.blood", package)
         for name in names:
