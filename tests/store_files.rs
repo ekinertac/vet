@@ -674,13 +674,13 @@ fn an_error_with_the_text_of_another_one() {
 }
 
 /// A `use` line of `m.vet` leads to a function that can fail, and `main.vet` has a new call of a
-/// function two files behind it. `m.f` has a mistake now, but the new call is right.
+/// function two files behind it. `m.e` has a mistake now, but the new call is right.
 #[test]
 fn a_new_caller_behind_a_changed_use_line() {
     let files = with_pads(&[
         ("left.vet", "pub fn step(n: Int) -> Int {\n  return n % 5;\n}\n"),
         ("right.vet", "pub error Bad {\n  Low,\n}\n\npub fn step(n: Int) -> Int\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 5;\n}\n"),
-        ("m.vet", "use left as l;\n\npub fn f(n: Int) -> Int {\n  return l.step(n);\n}\n"),
+        ("m.vet", "use left as l;\n\nfn e(n: Int) -> Int {\n  return l.step(n);\n}\n\npub fn f(n: Int) -> Int {\n  return e(n);\n}\n"),
         ("u.vet", "use m;\n\npub fn g(n: Int) -> Int {\n  return m.f(n);\n}\n\npub fn other(n: Int) -> Int {\n  return n % 4;\n}\n"),
         ("main.vet", "use u;\nuse left;\nuse right;\n\nfn a(n: Int) -> Int {\n  return left.step(n) + u.other(n);\n}\n\nfn b(n: Int) -> Int\n  errors right.Bad\n{\n  return right.step(n)?;\n}\n"),
     ]);
@@ -689,7 +689,7 @@ fn a_new_caller_behind_a_changed_use_line() {
         let new = format!("fn c(n: Int) -> Int\n  errors right.Bad\n{{\n  return u.g(n){mark};\n}}\n\nfn a(");
         let ([same, _], printed) = after(&format!("caller-{i}"), &files, &[("m.vet", "use left", "use right"), ("main.vet", "fn a(", &new)]);
         assert_eq!(same, some(&[]));
-        assert!(printed.out.contains("m.f, line") && !printed.out.contains("cannot fail") && !printed.out.contains("error C008"), "{}", printed.out);
+        assert!(printed.out.contains("m.e, line") && !printed.out.contains("cannot fail") && !printed.out.contains("error C008"), "{}", printed.out);
     }
 }
 
@@ -1098,7 +1098,7 @@ fn random_shop() -> Texts {
         ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
         ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n"),
         // Here no declaration has the prefix, so only the body says what changed.
-        ("way/g.vet", "use old as p;\n\npub fn low(n: Int) -> Int {\n  return p.step(n);\n}\n"),
+        ("way/g.vet", "use old as p;\n\nfn lower(n: Int) -> Int {\n  return p.step(n);\n}\n\npub fn low(n: Int) -> Int {\n  return lower(n);\n}\n"),
         // With the two files exchanged, `caught` divides by zero.
         ("way/h.vet", "use new as x;\nuse old as y;\n\npub fn made(n: Int) -> Int\n  errors x.Bad, y.Bad\n{\n  if n < 0 {\n    return y.hard(n)?;\n  }\n  return x.hard(n)?;\n}\n"),
         ("way/u.vet", "use f;\nuse g;\nuse h;\nuse old;\nuse new;\n\npub fn caught(n: Int) -> Int {\n  return h.made(n) catch {\n    old.Bad.Low => 10 / (n % 9 - 4),\n    new.Bad.Low => 0,\n  };\n}\n\npub fn is_made(n: Int) -> Bool {\n  return f.made(n) == (old.Item { n: 3 });\n}\n\npub fn low_of(n: Int) -> Int {\n  return g.low(n);\n}\n"),
