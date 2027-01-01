@@ -165,7 +165,7 @@ checked 8 functions with 2000 inputs: no problems</pre>
 <span class="p">}</span></pre>
   </article>
 </div>
-<div class="facts"><span>No garbage collector, no lifetimes</span><span>250 inputs for each function</span><span>Native code through C</span><span>A reference of 4,000 words</span></div>
+<div class="facts"><span>No garbage collector, no lifetimes</span><span>250 inputs for each function</span><span>Native code through C</span><span>A reference of 4,600 words</span></div>
 
 <div class="book">
 <aside class="toc"><ol><li><a href="#signature">Signatures</a></li><li><a href="#check">Checking</a></li><li><a href="#blame">Blame</a></li><li><a href="#errors">Errors and effects</a></li><li><a href="#ownership">Ownership</a></li><li><a href="#release">Optimized programs</a></li><li><a href="#change">After a change</a></li><li><a href="#speed">Speed</a></li><li><a href="#rust">Vet and Rust</a></li><li><a href="#reference">Reference</a></li><li><a href="#self">Vet in Vet</a></li><li><a href="#status">Status</a></li></ol></aside>
@@ -313,7 +313,7 @@ checked 8 functions with 2000 inputs: no problems</pre>
 
 <section id="reference">
   <h2>You can read all of it before lunch.</h2>
-  <p><a href="https://github.com/ekinertac/vet/blob/master/docs/reference.md">The reference</a> has about 4,000 words. It is complete: if a feature is not in the text, Vet does not have it. An agent keeps it in its context next to the task. A test runs each sample through the real tool.</p>
+  <p><a href="https://github.com/ekinertac/vet/blob/master/docs/reference.md">The reference</a> has about 4,600 words. It is complete: if a feature is not in the text, Vet does not have it. An agent keeps it in its context next to the task. A test runs each sample through the real tool.</p>
 </section>
 
 <section id="self">
@@ -336,7 +336,7 @@ checked 13 functions with 3001 inputs: no problems
   <p>There is no ready program to download: you build Vet from its <a href="https://github.com/ekinertac/vet">source</a>, with Rust and Clang, and only macOS is tested. <code>vet check</code> tries about 250 inputs for each function and misses rare cases. No report does not mean no bug.</p>
   <ol class="road">
     <li><h3>Core, done</h3><p>Contracts, errors, generated inputs, native code.</p></li>
-    <li><h3>Memory, in progress</h3><p>Text, lists, ownership, generics and several files work. Maps are next.</p></li>
+    <li><h3>Memory, in progress</h3><p>Text, lists, maps, ownership, generics and several files work. Value limits as types are next.</p></li>
     <li><h3>Effects</h3><p>Files, clock and randomness, each with a fake version for checks.</p></li>
     <li><h3>Agent tools</h3><p>Show, replace and find callers by name. Packages.</p></li>
     <li><h3>Wider use</h3><p>Tasks, WebAssembly, model checking.</p></li>

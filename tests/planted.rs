@@ -64,7 +64,7 @@ const EXPECTED: [(&str, &str); 38] = [
 /// Each set: its first program, the first one behind it, and how many bugs `vet check` must find.
 /// The first set has the aim of milestone 1. The others have what it finds today, and a later
 /// change may only raise it.
-const SETS: [(&str, &str, usize); 3] = [("01", "21", 16), ("21", "33", 12), ("33", "99", 0)];
+const SETS: [(&str, &str, usize); 3] = [("01", "21", 16), ("21", "33", 12), ("33", "99", 6)];
 
 fn files(dir: &str) -> Vec<PathBuf> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs").join(dir);

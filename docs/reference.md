@@ -101,8 +101,8 @@ total
 - A pattern binds a field under its own or a new name: `Kind.Bulk { percent_off: p }`.
 - `print` takes one value. For two: `write(a); print(b);`. The function and each caller need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`.
-- More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
-- Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap wait_byte List Option`. A function or a parameter cannot have the name `old`.
+- More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list map`.
+- Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap wait_byte get has List Map Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
 
@@ -114,13 +114,14 @@ total
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number or a constant, and at least 1. |
 | `List<T>` | Elements of one type, any number: `list [1, 2]`, or `list [0; n]` for `n` zeros. Empty: `list<Int> []`. |
+| `Map<K, V>` | A value for each key: `map ["a": 1]`. See Maps. |
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
 - All values are copied on assignment, in calls and on return, except owned ones: see Text.
 - One type can use at most 1 MiB: 131,072 `Int` or 1,048,576 `Bool`. A type cannot contain itself. Keep the values in a list and store an index.
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
-- `Option.None` and `list []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
+- `Option.None`, `list []` and `map []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
 
 ## Types with type parameters
 
@@ -148,7 +149,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 
 ## Text
 
-A `Text` or a `List` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
+A `Text`, `List` or `Map` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
 
 ```vet
 fn is_short(read name: Text) -> Bool {
@@ -178,7 +179,7 @@ pub fn main()
 - After `take name`, the variable is gone (C017) until a `var` gets a new value, also in the next round of a loop.
 - `t[from..to]` is a **part**: its bytes or elements `from` to `to - 1`, not copied. A part of an array is a list: `board[0..len(board)]`. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
 - `for x in items { .. }` goes over a list, an array, a part, or the characters of a text. `items` cannot change in the loop (C018), and an owned `x` only looks. To change elements, use `for i in 0..len(items)`. A character has 1 to 4 bytes: for byte positions, use `byte_at(t, i)`.
-- After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list.
+- After `take user.name`, only the other fields can be used, until `user.name = "Ada";`. An element cannot be taken: use `copy(users[0])`, or `remove` for a list or map.
 - `match state { State.Named { name } => .. }` only looks, so `name` cannot be given away and `state` cannot change in that case. After `match take state`, on a new value and in `catch`, you own `name` and can write `take name`: `match take o { Option.Some { value } => take value, Option.None => "" }`. The other way is `Option.Some { value: take t }`.
 - Plain types have no `read`, `take` or `copy`. An owned value cannot be repeated (`[""; 3]`, `list [""; n]`): write each element, or `push` to a list in a loop. Instead of `t[i]` and `+`, use `byte_at` and `append`.
 
@@ -245,6 +246,31 @@ fn sort<T>(edit items: [T])
 
 - The caller writes `sort(edit scores)` or `sort(edit scores[2..5])`. Inside, `items` starts at 0 and works like a list with a fixed length: `push`, `pop`, `insert`, `remove` and `items = ..` are C021 and need `edit items: List<T>`.
 
+## Maps
+
+```vet
+fn count_words(read words: List<Text>) -> Map<Text, Int>
+  example count_words(list ["a", "b", "a"]) == map ["a": 2, "b": 1]
+{
+  var counts = map<Text, Int> [];
+  for word in words {
+    if has(counts, word) {
+      counts[word] = counts[word] + 1;
+    } else {
+      insert(edit counts, copy(word), 1);
+    }
+  }
+  return counts;
+}
+```
+
+- A key is an `Int`, `Bool`, `Text`, enum without fields, or struct of these. A type parameter can only be the value.
+- `m[key]` needs a key that is there. A missing one is R018, also in `m[key] = 1`: only `insert` adds one.
+- `insert` keeps its key, so an owned one needs `copy(word)`. The others only look: `has(m, line[0..2])`.
+- An owned value from `get` only looks. To keep it: `copy(get(m, key))`.
+- `for key in m` goes in the order of adding. The loop can change `m[key]`, but to add or remove keys, loop over `copy(m)`. There is no `for key, value in m`.
+- `==` ignores the order.
+
 ## Functions with type parameters
 
 ```vet
@@ -294,7 +320,7 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 | `print(x)` | A line with one `Int`, `Float`, `Bool` or text. A `Float` shows as `1.0` or `1e17`. |
 | `write(x)` | As `print`, without a newline |
 | `print_error(x)` | As `print`, on stderr |
-| `len(x)` | `Int`: the elements of an array or list, or the bytes of a text |
+| `len(x)` | `Int`: the elements of an array or list, the keys of a map, or the bytes of a text |
 | `byte_at(t, i)` | `Int`: the byte at position `i` of a text |
 | `copy(x)` | A new owned value with the same content |
 | `append(edit a, b)` | No result. Adds the text `b` to the end of `a`. |
@@ -302,6 +328,10 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 | `pop(edit xs)` | `Option<T>`: takes the last element out of a list |
 | `insert(edit xs, i, y)` | No result. `y` becomes element `i`, from 0 to `len(xs)`. |
 | `remove(edit xs, i)` | `T`: takes element `i` out. The next ones move. |
+| `has(m, k)` | `Bool`: the map has the key `k` |
+| `get(m, k)` | `Option<V>`: the value of `k` |
+| `insert(edit m, k, v)` | No result. Adds `k` at the end, or replaces its value. |
+| `remove(edit m, k)` | `Option<V>`: takes the key and its value out |
 | `swap(edit xs, i, j)` | No result. Elements `i` and `j` of a list or array change places. |
 | `wait_byte(edit left)` | `Option<Int>`: the next byte of the standard input |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as in `print` |

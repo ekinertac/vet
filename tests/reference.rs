@@ -191,7 +191,11 @@ fn refused_forms_are_named_and_refused() {
         ("`^`", "print(1 ^ 2);", "C001"),
         ("`<<`", "print(1 << 2);", "C001"),
         ("`+=`", "x += 1;", "C001"),
-        ("fail catch list`", "let list = 1;", "C001"),
+        ("fail catch list map`", "let list = 1;", "C001"),
+        ("fail catch list map`", "let map = 1;", "C001"),
+        ("wait_byte get has List Map Option`", "let get = 1;", "C010"),
+        ("wait_byte get has List Map Option`", "let has = 1;", "C010"),
+        ("no `for key, value in m`", "let m = map [1: 2];\n  for key, value in m {\n  }", "C001"),
         ("`write print_error copy push pop insert", "let write = 1;", "C010"),
         ("For two: `write(a); print(b);`", "print(x, x);", "C003"),
     ] {
@@ -262,5 +266,5 @@ fn all_codes_are_in_the_table() {
 #[test]
 fn reference_is_short() {
     let words = reference().split_whitespace().count();
-    assert!(words <= 4390, "the reference has {words} words, the limit is 4,390");
+    assert!(words <= 4640, "the reference has {words} words, the limit is 4,640");
 }

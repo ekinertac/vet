@@ -87,7 +87,8 @@ fn write_token(edit out: Text, read source: Text, token: Token)
 
 - `Map<K, V>` keeps the order in which keys were added, so a program prints the same in the interpreter and in native code, on every computer.
 - Keys are `Int`, `Bool`, `Text`, enums without payload, and structs of these.
-- `get` returns an `Option`.
+- `get` returns an `Option`. `m[key]` needs a key that is there: a missing one is a bug with its own code, also in `m[key] = value`. Only `insert` adds a key.
+- A loop goes over the keys. It can change the values, but not add or remove keys.
 
 ## Value limits as types
 
@@ -107,6 +108,7 @@ type Month = Int where self >= 1 && self <= 12;
 ## What `vet check` does with all this
 
 - It generates texts and lists of different lengths, with empty ones and equal elements, and shrinks them.
+- It generates maps too. A key that the function gets is in the map in about half of the inputs, because independent keys are almost never equal.
 - `created` still names the operation that made a wrong value, also inside a list.
 - It reports a program that uses more than a fixed amount of memory as "not finished".
 

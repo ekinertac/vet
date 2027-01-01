@@ -47,7 +47,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 - **No garbage collector and no lifetimes.** `read` looks, `edit` changes the value of the caller, `take` becomes the owner.
 - **One layout.** `vet fmt` has no options.
 
-[docs/reference.md](docs/reference.md) is the complete language in about 4,000 words, written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+[docs/reference.md](docs/reference.md) is the complete language in about 4,600 words, written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
 
 ## After a change
 
@@ -87,7 +87,7 @@ Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve,
 ## What it does not do
 
 - **No proof that it helps agents.** In a small test, one model solved the same tasks in Vet, Rust and Python. Vet had no advantage and used about twice as many output tokens as Rust. [docs/benchmark.md](docs/benchmark.md)
-- **It does not find every bug.** `vet check` found 31 of 32 planted bugs in small programs, but only 20 of 29 in longer ones. A wrong result stays invisible when no contract and no example says what is right. [docs/bugs.md](docs/bugs.md)
+- **It does not find every bug.** `vet check` found 37 of 38 planted bugs in small programs, but only 20 of 29 in longer ones. A wrong result stays invisible when no contract and no example says what is right. [docs/bugs.md](docs/bugs.md)
 - **No packages, files, network or threads yet.** The [issues](https://github.com/ekinertac/vet/issues) have the plan.
 - **Tested on macOS only.**
 

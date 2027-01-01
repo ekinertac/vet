@@ -24,11 +24,6 @@ error LexError {
   BadCharacter { start: Int },
 }
 
-struct Count {
-  word: Text,
-  times: Int,
-}
-
 fn is_digit(byte: Int) -> Bool {
   return byte >= '0' && byte <= '9';
 }
@@ -157,25 +152,13 @@ pub fn lex(read source: Text) -> Lexed {
   return out;
 }
 
-fn find(read counts: List<Count>, read word: Text) -> Option<Int> {
-  for i in 0..len(counts) {
-    if counts[i].word == word {
-      return Option.Some { value: i };
-    }
-  }
-  return Option.None;
-}
-
-fn add(edit counts: List<Count>, read word: Text)
-  ensures len(counts) > 0
+fn add(edit counts: Map<Text, Int>, read word: Text)
+  ensures has(counts, word)
 {
-  match find(counts, word) {
-    Option.Some { value } => {
-      counts[value].times = counts[value].times + 1;
-    }
-    Option.None => {
-      push(edit counts, Count { word: copy(word), times: 1 });
-    }
+  if has(counts, word) {
+    counts[word] = counts[word] + 1;
+  } else {
+    insert(edit counts, copy(word), 1);
   }
 }
 
@@ -187,16 +170,15 @@ pub fn main()
   print(len(lexed.tokens));
   print(len(lexed.comments));
   print(lexed.problem);
-  var counts = list<Count> [];
+  var counts = map<Text, Int> [];
   for token in lexed.tokens {
     if token.kind == Kind.Name {
       add(edit counts, source[token.start..token.end]);
     }
   }
-  for item in counts {
-    var line = copy(item.word);
-    append(edit line, " ");
-    append(edit line, to_text(item.times));
-    print(line);
+  for word in counts {
+    write(word);
+    write(" ");
+    print(counts[word]);
   }
 }

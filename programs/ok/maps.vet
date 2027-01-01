@@ -1,0 +1,121 @@
+// Maps that count, group and look up: the books of a small library, and who has them.
+
+enum Shelf {
+  Novels,
+  Science,
+}
+
+struct Place {
+  shelf: Shelf,
+  number: Int,
+}
+
+struct Library {
+  titles: Map<Place, Text>,
+  lent: Map<Text, List<Text>>,
+}
+
+error LibraryError {
+  NoBook,
+}
+
+fn title_at(read library: Library, place: Place) -> Text
+  errors LibraryError
+{
+  return match get(library.titles, place) {
+    Option.Some { value } => copy(value),
+    Option.None => fail LibraryError.NoBook,
+  };
+}
+
+// Adds the book to the list of the reader. The first book of a reader starts the list.
+fn lend(edit lent: Map<Text, List<Text>>, read reader: Text, take title: Text)
+  ensures has(lent, reader) && len(lent[reader]) > 0
+  example lend(edit map ["Ada": list ["Emma"]], "Ada", "Dune")
+{
+  if !has(lent, reader) {
+    insert(edit lent, copy(reader), list []);
+  }
+  push(edit lent[reader], take title);
+}
+
+fn give_back(edit lent: Map<Text, List<Text>>, read reader: Text) -> Int
+  ensures !has(lent, reader)
+  example give_back(edit map ["Ada": list ["Emma", "Dune"]], "Ada") == 2
+  example give_back(edit map ["Ada": list ["Emma"]], "Bob") == 0
+{
+  return match remove(edit lent, reader) {
+    Option.Some { value } => len(value),
+    Option.None => 0,
+  };
+}
+
+fn count_by_shelf(read titles: Map<Place, Text>) -> Map<Shelf, Int> {
+  var counts = map [Shelf.Novels: 0, Shelf.Science: 0];
+  for place in titles {
+    counts[place.shelf] = counts[place.shelf] + 1;
+  }
+  return counts;
+}
+
+// Each day passes for all readers. The keys stay, so the loop can change the values.
+fn next_day(edit days: Map<Text, Int>)
+  requires all_small(days)
+  ensures len(days) == old(len(days))
+{
+  for reader in days {
+    days[reader] = days[reader] + 1;
+  }
+}
+
+fn all_small(read days: Map<Text, Int>) -> Bool {
+  for reader in days {
+    if days[reader] < 0 || days[reader] > 1000 {
+      return false;
+    }
+  }
+  return true;
+}
+
+pub fn main()
+  effects Console
+{
+  let emma = Place { shelf: Shelf.Novels, number: 1 };
+  let dune = Place { shelf: Shelf.Novels, number: 2 };
+  let light = Place { shelf: Shelf.Science, number: 1 };
+  var library = Library { titles: map [emma: "Emma", dune: "Dune", light: "Light"], lent: map [] };
+  for place in list [light, emma, Place { shelf: Shelf.Science, number: 9 }] {
+    let title = title_at(library, place) catch {
+      LibraryError.NoBook => "",
+    };
+    if title == "" {
+      print("no book");
+    } else {
+      lend(edit library.lent, "Ada", take title);
+    }
+  }
+  lend(edit library.lent, "Bob", "Dune");
+  for reader in library.lent {
+    write(reader);
+    for title in library.lent[reader] {
+      write(" ");
+      write(title);
+    }
+    print("");
+  }
+  print(give_back(edit library.lent, "Ada"));
+  print(len(library.lent));
+  let counts = count_by_shelf(library.titles);
+  print(counts[Shelf.Novels]);
+  // The order says nothing about equality, but a loop shows it.
+  print(counts == map [Shelf.Science: 1, Shelf.Novels: 2]);
+  var days = map ["Bob": 3, "Ada": 0];
+  next_day(edit days);
+  remove(edit days, "Bob");
+  insert(edit days, "Bob", 9);
+  for reader in days {
+    write(reader);
+    write(" ");
+    print(days[reader]);
+  }
+}
