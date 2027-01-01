@@ -144,7 +144,7 @@ How to read this:
 
 ## The memory of the compiler
 
-All times of `vet check` and `vet run` below and above, except in the first table of the next section, are from before 2027-01-01 or from that morning, when the compiler still used the default memory zone of macOS. That zone can give one block to two owners, so the compiler now has free lists for each thread over a zone of its own (`src/memory.rs`). It is also faster. The three ways in turns on 2027-01-01, with a load average between 13 and 20, as medians of 20 runs (100 for `cut.vet`, 5 for the first check):
+All times of `vet check` and `vet run` below and above, except in the first table of the next section and in the table `with the new memory` at the end, are from before 2027-01-01 or from that morning, when the compiler still used the default memory zone of macOS. That zone can give one block to two owners, so the compiler now has free lists for each thread over a zone of its own (`src/memory.rs`). It is also faster. The three ways in turns on 2027-01-01, with a load average between 13 and 20, as medians of 20 runs (100 for `cut.vet`, 5 for the first check):
 
 | `vet check` | default zone | own zone alone | with free lists |
 | --- | --- | --- | --- |
@@ -181,6 +181,17 @@ Both versions have the memory of the section above. For a million lines, `before
 | signature | 438 | 507 | 1,316 | 1,539 |
 | mistake | 85 | 85 | 532 | 173 |
 | nothing | 149 | 149 | 195 | 186 |
+
+And with about 1,070,000 lines of Rust, measured alone later on that day, with a load average between 4 and 10. The body and a new line are one run with one crate, and the median of 2 runs with 42 crates. Each signature is one run:
+
+| Command | one crate | 42 crates |
+| --- | --- | --- |
+| first `cargo run` | 52,672 | 38,868 |
+| body | 15,851 | 9,544 |
+| a new line | 15,468 | 9,648 |
+| signature | 18,453 | 10,172 |
+| mistake | 6,093 | 171 |
+| nothing | 732 | 800 |
 
 Where the time of `vet run` goes after a changed body, in milliseconds, measured inside the compiler with its old memory. Medians of 11 runs. Before the first row, the process starts and reads the start file, and that takes a few milliseconds more:
 
@@ -259,9 +270,23 @@ Since 2027-01-01, files that a change does not reach are not parsed and not chec
 
 The 354 is a single check, maybe with the search of macOS for malware. In 14 checks in turns with the version before, the first check of this program had a median of 159 ms, and 168 ms before.
 
+With the new memory of the compiler, measured alone later on that day, with a load average of 4 at the start and 10 at the end:
+
+| Change | 10,631 lines in 23 files | 109,728 lines in 206 files | 1,103,696 lines in 2,042 files |
+| --- | --- | --- | --- |
+| no store | 150 | 1,335 | 13,159 |
+| first check, with an empty store | 348 | 1,355 | 13,855 |
+| body of a function that 10 others reach | 49 | 70 | 99 |
+| a new line | 51 | 68 | 108 |
+| signature of a function with 20 callers | 75 | 194 | 341 |
+| mistake in the body | 10 | 20 | 39 |
+| nothing | 4 | 5 | 20 |
+
+Cargo was measured again after it with a million lines, 2 runs each: `cargo check` took 8,765 ms after a changed body with one crate and 7,381 ms with 42 crates.
+
 These programs have no types or functions with type parameters. The whole program can have 10,000 copies of types and 10,000 of functions. The index only has an upper bound for each of the two counts, which grows with each check by the copies in the files that were read. At the limit, one check looks at all files and counts again. With 100 copies in these files, this is about one check in 100.
 
-A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. Two more runs on the same day, after some corrections and with a load average between 7 and 18, gave 54, 95 and 112 ms, and 55, 80 and 118 ms. The signature took 82, 254 and 442 ms in the first of these, and the mistake 11, 24 and 60 ms. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
+With the old memory, a second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. Two more runs on the same day, after some corrections and with a load average between 7 and 18, gave 54, 95 and 112 ms, and 55, 80 and 118 ms. The signature took 82, 254 and 442 ms in the first of these, and the mistake 11, 24 and 60 ms. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. With the old memory, the body misses them. With the new one, only the 70 ms do. Where its time goes with the old memory in the largest program, in milliseconds, measured once inside the compiler:
 
 | Part | Time |
 | --- | --- |

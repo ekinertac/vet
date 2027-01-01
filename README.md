@@ -49,6 +49,16 @@ Longer programs show the weak side. We planted 29 bugs in the three tools `uniq`
 
 Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve, it has one more instruction for each element. The method, the reasons and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
 
+**After a change.** Median time after a change in one function that 10 others use. The programs are generated, with the same functions in both languages, and Cargo has the faster of one crate and many crates. `cargo check` only looks for compile errors, and `vet check` also runs what the change reaches with generated inputs.
+
+| Lines | `vet check` | `cargo check` | `vet run` | `cargo run` |
+| --- | --- | --- | --- | --- |
+| 10,000 | 49 ms | 103 ms | 31 ms | 399 ms |
+| 100,000 | 70 ms | 704 ms | 34 ms | 1,243 ms |
+| 1,000,000 | 99 ms | 7,381 ms | 57 ms | 9,544 ms |
+
+The first `vet run` of a million lines takes 32 seconds. Its build files need about 630 MB. Other programs share 200 MB.
+
 **Agents.** The question behind Vet is whether an agent needs fewer attempts than in Rust or Python. There is no answer yet. `agents/run.py` gives one model the same tasks in the three languages. A pilot with the four hardest of the 20 tasks showed no advantage for Vet: 10 of 12 sessions were correct at the first attempt, and the other two failed for reasons that have nothing to do with the language. Vet used about twice as many output tokens as Rust. These tasks were too easy, so the other 16 did not run. A second benchmark tests functions with hidden inputs. Its first step, only in Rust and Python, found no bug in 30 sessions, so it could not show a difference either. See [docs/benchmark.md](docs/benchmark.md). A Vet session is not equal in one way: it carries the language reference, about 5,500 more input tokens for each reply of the model.
 
 ## What is missing

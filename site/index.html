@@ -168,7 +168,7 @@ checked 8 functions with 2000 inputs: no problems</pre>
 <div class="facts"><span>No garbage collector, no lifetimes</span><span>250 inputs for each function</span><span>Native code through C</span><span>A reference of 4,000 words</span></div>
 
 <div class="book">
-<aside class="toc"><ol><li><a href="#signature">Signatures</a></li><li><a href="#check">Checking</a></li><li><a href="#blame">Blame</a></li><li><a href="#errors">Errors and effects</a></li><li><a href="#ownership">Ownership</a></li><li><a href="#release">Optimized programs</a></li><li><a href="#speed">Speed</a></li><li><a href="#rust">Vet and Rust</a></li><li><a href="#reference">Reference</a></li><li><a href="#self">Vet in Vet</a></li><li><a href="#status">Status</a></li></ol></aside>
+<aside class="toc"><ol><li><a href="#signature">Signatures</a></li><li><a href="#check">Checking</a></li><li><a href="#blame">Blame</a></li><li><a href="#errors">Errors and effects</a></li><li><a href="#ownership">Ownership</a></li><li><a href="#release">Optimized programs</a></li><li><a href="#change">After a change</a></li><li><a href="#speed">Speed</a></li><li><a href="#rust">Vet and Rust</a></li><li><a href="#reference">Reference</a></li><li><a href="#self">Vet in Vet</a></li><li><a href="#status">Status</a></li></ol></aside>
 <div>
 
 <section id="signature">
@@ -273,6 +273,18 @@ checked 8 functions with 2000 inputs: no problems</pre>
 -223372036854775807</pre></div></div>
 </section>
 
+<section id="change">
+  <h2>A million lines, one change, an answer in 0.1 seconds.</h2>
+  <p>An agent changes code hundreds of times a day and waits each time. So Vet reads, checks and builds only what a change reaches. This is the time after a change in one function that ten others use.</p>
+  <div class="scroll"><table><thead><tr><th>Lines</th><th>vet check</th><th>cargo check</th><th>vet run</th><th>cargo run</th></tr></thead><tbody>
+    <tr><th>10,000</th><td><b>49 ms</b></td><td>103 ms</td><td><b>31 ms</b></td><td>399 ms</td></tr>
+    <tr><th>100,000</th><td><b>70 ms</b></td><td>704 ms</td><td><b>34 ms</b></td><td>1,243 ms</td></tr>
+    <tr><th>1,000,000</th><td><b>99 ms</b></td><td>7,381 ms</td><td><b>57 ms</b></td><td>9,544 ms</td></tr>
+  </tbody></table></div>
+  <p><code>cargo check</code> only looks for compile errors. <code>vet check</code> also runs the changed functions, and all that use them, with generated inputs. A mistake that does not compile shows after 39 ms in the largest program.</p>
+  <p>The programs are generated, with the same functions in both languages. Rust is one crate or many, and the table has the faster one. About 170 ms of each <code>cargo run</code> are macOS, which looks for malware in the new file. The first <code>vet run</code> of a million lines takes 32 seconds, and a first <code>cargo run</code> 39. A change that much of the program depends on takes longer in both.</p>
+</section>
+
 <section id="speed">
   <h2>Six of seven programs are within 3% of Rust, or faster.</h2>
   <p>Both compilers have overflow checks on. Rust is faster in two: a little in the sieve, and clearly in the lexer, where Vet has more checks. Mac mini with Apple M4, median of 10 runs.</p>
@@ -285,7 +297,6 @@ checked 8 functions with 2000 inputs: no problems</pre>
     <tr><th>sieve</th><td class="gauge"><i class="slow" style="width:87%"></i></td><td>1.03</td><td>0.165 s</td><td>0.160 s</td></tr>
     <tr><th>lexer</th><td class="gauge"><i class="slow" style="width:100%"></i></td><td>1.18</td><td>0.317 s</td><td>0.269 s</td></tr>
   </tbody></table>
-  <p>A change is fast too. In a program of 1,141 lines, change one function, and <code>vet run</code> prints its first line 49 milliseconds later. It builds only what changed, without the slow optimizations.</p>
   <p>On 95 MB of text, <code>wc.vet</code> needs 0.10 seconds and the <code>wc</code> of macOS 0.19 seconds, with the same results. The macOS tool can do more. <code>vet check</code> needs about 0.2 seconds for 1,000 functions with 10 cores.</p>
 </section>
 
