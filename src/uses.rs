@@ -132,7 +132,11 @@ impl InChain {
 /// The file that these names mean, with at least one name behind it. `own` is the text of
 /// `file`, where they stand.
 pub fn file_in_chain(parts: &[&str], file: &File, own: &str) -> Option<InChain> {
-    let ways = || (1..parts.len()).flat_map(|end| (0..end).map(move |start| (start, end)));
+    // Each way can ask the disk, and a chain of 1,500 names has a million ways: 36 seconds for a
+    // text that is wrong in any case. Without the limit, generated code could stop the check.
+    // shortcut: a path with more than 16 names gets no fix line
+    const MOST: usize = 16;
+    let ways = || (1..parts.len().min(MOST + 1)).flat_map(|end| (0..end).map(move |start| (start, end)));
     let rest = |end: usize| parts[end..].join(".");
     for (start, end) in ways() {
         let path = parts[start..end].join("/");

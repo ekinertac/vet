@@ -316,6 +316,19 @@ fn a_wrong_name_says_what_to_write() {
     });
 }
 
+/// The search for a file in a chain of names asks the disk. It once needed 36 seconds for the
+/// second chain here, because it tried each part of it.
+#[test]
+fn a_long_chain_is_searched_only_at_its_start() {
+    let f = |first: &str, names: usize| format!("fn f(n: Int) -> Int {{\n  return {first}{};\n}}\n", ".b".repeat(names));
+    let got = only("chain", &with_main(&f("text.words.split", 30)), "app/main.vet");
+    assert!(got[0] == "C002" && got[3].contains("add `use text/words;`"), "{got:?}");
+    let start = std::time::Instant::now();
+    let got = only("chain-long", &with_main(&f("a", 1_500)), "app/main.vet");
+    assert!(got[0] == "C001" && got[1].contains("chain"), "{got:?}");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
 /// C023: the fix changes the other file, and the report names it with its line.
 #[test]
 fn a_private_name_needs_pub_in_its_file() {
