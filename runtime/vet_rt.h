@@ -294,19 +294,33 @@ static void vet_err(const char *text, size_t size) {
   }
 }
 
+// A function that can call itself, maybe through others, with the end of its R006
+// report. `name` is the name in C.
+typedef struct {
+  const char *name;
+  vet_str end;
+} vet_recursive;
+
 #ifdef VET_QUICK
 // The number of a line would change the code of all later functions when a line is added. So in
 // a quick build the texts of the reports have a mark: the byte 1 three times, the name of a
 // group of functions, and a number that counts from the first line of the group.
-// `src/parts.rs` writes this table and the marks. No other text of a report has the byte 1,
-// but a text of `print_error` can have it.
+// `src/parts.rs` writes the marks and a table for each file, so a change in one file changes
+// nothing in another one. No other text of a report has the byte 1, but a text of `print_error`
+// can have it.
 enum { VET_GROUP_NAME = 16 };
 typedef struct {
   const char *name;
   int64_t line;
 } vet_group;
-extern const vet_group vet_groups[];
-extern const size_t vet_group_count;
+typedef struct {
+  const vet_group *groups;
+  size_t group_count;
+  const vet_recursive *recursives;
+  size_t recursive_count;
+} vet_table;
+extern const vet_table *const vet_tables[];
+extern const size_t vet_table_count;
 static bool vet_is_report;
 
 static void vet_err_int(int64_t n);
@@ -321,8 +335,11 @@ static void vet_err_str(vet_str s) {
     vet_err(s.text + from, at - from);
     const uint8_t *name = s.text + at + 3;
     int64_t line = 0;
-    for (size_t i = 0; i < vet_group_count; i++) {
-      if (memcmp(vet_groups[i].name, name, VET_GROUP_NAME) == 0) line = vet_groups[i].line;
+    for (size_t file = 0; file < vet_table_count; file++) {
+      const vet_table *table = vet_tables[file];
+      for (size_t i = 0; i < table->group_count; i++) {
+        if (memcmp(table->groups[i].name, name, VET_GROUP_NAME) == 0) line = table->groups[i].line;
+      }
     }
     int64_t more = 0;
     for (at += 3 + VET_GROUP_NAME; at < s.size && s.text[at] >= '0' && s.text[at] <= '9'; at++) more = more * 10 + (s.text[at] - '0');
@@ -1178,35 +1195,63 @@ static int64_t vet_wait_byte(int64_t *left, const vet_site *site) {
 #endif
 #define VET_GUARD ((size_t)1 << 28)
 
-// A function that can call itself, maybe through others, with the end of its R006
-// report. `name` is the name in C.
-typedef struct {
-  const char *name;
-  vet_str end;
-} vet_recursive;
-
-static const vet_recursive *vet_recursives;
-static size_t vet_recursive_count;
 static void (*vet_main)(void);
 static char *vet_guard;
 static char vet_signal_stack[1 << 18];
 
+static const vet_recursive *vet_recursive_named(const vet_recursive *rows, size_t count, const char *name) {
+  for (size_t i = 0; i < count; i++) {
+    size_t size = strlen(rows[i].name);
+    // Clang adds `.1` or `.specialized.1` to the name of a changed copy.
+    if (strncmp(name, rows[i].name, size) == 0 && (name[size] == 0 || name[size] == '.')) return &rows[i];
+  }
+  return NULL;
+}
+
+// `vet_only_recursive` is the recursive function of a program with just one.
+#ifdef VET_QUICK
+static const vet_recursive *vet_any_recursive(const char *name) {
+  const vet_recursive *found = NULL;
+  for (size_t file = 0; found == NULL && file < vet_table_count; file++) {
+    found = vet_recursive_named(vet_tables[file]->recursives, vet_tables[file]->recursive_count, name);
+  }
+  return found;
+}
+
+static const vet_recursive *vet_only_recursive(void) {
+  const vet_recursive *found = NULL;
+  for (size_t file = 0; file < vet_table_count; file++) {
+    size_t count = vet_tables[file]->recursive_count;
+    if (count > 1 || (count == 1 && found != NULL)) return NULL;
+    if (count == 1) found = vet_tables[file]->recursives;
+  }
+  return found;
+}
+#else
+static const vet_recursive *vet_recursives;
+static size_t vet_recursive_count;
+
+static const vet_recursive *vet_any_recursive(const char *name) {
+  return vet_recursive_named(vet_recursives, vet_recursive_count, name);
+}
+
+static const vet_recursive *vet_only_recursive(void) {
+  return vet_recursive_count == 1 ? vet_recursives : NULL;
+}
+#endif
+
 static const vet_recursive *vet_find_recursive(uintptr_t code) {
   Dl_info info;
   if (!dladdr((void *)code, &info) || info.dli_sname == NULL) return NULL;
-  for (size_t i = 0; i < vet_recursive_count; i++) {
-    size_t size = strlen(vet_recursives[i].name);
-    // Clang adds `.1` or `.specialized.1` to the name of a changed copy.
-    if (strncmp(info.dli_sname, vet_recursives[i].name, size) == 0 && (info.dli_sname[size] == 0 || info.dli_sname[size] == '.')) return &vet_recursives[i];
-  }
-  return NULL;
+  return vet_any_recursive(info.dli_sname);
 }
 
 // The recursive function that ran when the stack was full. Only macOS keeps the names
 // of static functions and a frame pointer in every function. Elsewhere the report
 // has a place only if the program has just one recursive function.
 static const vet_recursive *vet_running(const ucontext_t *context) {
-  if (vet_recursive_count == 1) return vet_recursives;
+  const vet_recursive *only = vet_only_recursive();
+  if (only != NULL) return only;
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__x86_64__))
 #if defined(__arm64__)
   uintptr_t code = __darwin_arm_thread_state64_get_pc(context->uc_mcontext->__ss);

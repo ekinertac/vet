@@ -97,10 +97,12 @@ pub fn emit_c(p: &Program, src: &Source) -> String {
     let types = e.types();
     let mut prototypes = String::new();
     for ty in 0..p.types.len() as TyId {
-        e.type_code(ty, &mut prototypes);
+        prototypes += &e.type_prototypes(ty);
+        e.type_code(ty);
     }
     for f in 0..p.funcs.len() as u32 {
-        e.func_code(f, &mut prototypes);
+        prototypes += &e.func_prototypes(f);
+        e.func_code(f);
     }
     let start = e.start();
     format!("{}\n{types}\n{prototypes}\n{}\n{}{start}", runtime(false), e.data, e.code)
@@ -132,8 +134,11 @@ pub(crate) struct Names {
     pub(crate) has_marks: bool,
     /// For each function, the name of its group of lines, and the first line of the group.
     pub(crate) lines: Vec<(String, u32)>,
-    /// For each function, its name in C.
+    /// For each declared function, its name in C. For a copy, only the start of it, because each
+    /// file has copies of its own (`Emitter::owner`).
     pub(crate) funcs: Vec<String>,
+    /// For each file, a hash of its path.
+    pub(crate) files: Vec<String>,
 }
 
 /// In the text of a quick build, this character, the name of a group of lines and a number
@@ -146,12 +151,15 @@ pub(crate) struct Emitter<'a> {
     src: &'a Source,
     /// Only for a quick build.
     names: Option<&'a Names>,
+    /// Only for a quick build: the file that this code is for. The source of a copy of a function
+    /// can stand in another one.
+    pub(crate) owner: u32,
     /// Constants and report functions, which stand before all functions.
     pub(crate) data: String,
     pub(crate) code: String,
     indent: usize,
     /// For new names.
-    next: u32,
+    pub(crate) next: u32,
     /// The function whose code is written now.
     pub(crate) func: u32,
     loops: Vec<OpenLoop>,
@@ -244,23 +252,25 @@ fn value_line(name: &str) -> String {
 
 impl<'a> Emitter<'a> {
     pub(crate) fn new(p: &'a Program, src: &'a Source, names: Option<&'a Names>) -> Emitter<'a> {
-        Emitter { p, src, names, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new() }
+        Emitter { p, src, names, owner: 0, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new() }
+    }
+
+    /// Whether the type has functions of its own. A type with a parameter has the size 0, and no
+    /// value has it.
+    fn has_functions(&self, ty: TyId) -> bool {
+        !self.is_simple(ty) && self.p.sizes[ty as usize] > 0
     }
 
     /// The functions that belong to a type, such as `eqN`. Nothing for a type without them.
-    pub(crate) fn type_code(&mut self, ty: TyId, prototypes: &mut String) {
-        // A type with a parameter has the size 0, and no value has it.
-        if self.is_simple(ty) || self.p.sizes[ty as usize] == 0 {
+    pub(crate) fn type_code(&mut self, ty: TyId) {
+        if !self.has_functions(ty) {
             return;
         }
-        let _ = writeln!(prototypes, "{};", self.equality_signature(ty));
         self.equality(ty);
         if !self.depends_on_file(ty) {
-            let _ = writeln!(prototypes, "{};", self.show_signature(ty));
             self.show_function(ty);
         }
         if self.p.is_owned(ty) {
-            let _ = writeln!(prototypes, "{};\n{};", self.free_signature(ty), self.copy_signature(ty));
             self.owner_functions(ty);
         }
         if let Some(elem) = self.p.list_elem(ty) {
@@ -268,15 +278,35 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The declarations for `type_code`, without the functions of lists, which stand before all
+    /// of their users.
+    pub(crate) fn type_prototypes(&mut self, ty: TyId) -> String {
+        if !self.has_functions(ty) {
+            return String::new();
+        }
+        let mut out = format!("{};\n", self.equality_signature(ty));
+        if !self.depends_on_file(ty) {
+            let _ = writeln!(out, "{};", self.show_signature(ty));
+        }
+        if self.p.is_owned(ty) {
+            let _ = writeln!(out, "{};\n{};", self.free_signature(ty), self.copy_signature(ty));
+        }
+        out
+    }
+
     /// The function `f` and the one that checks its `requires`.
-    pub(crate) fn func_code(&mut self, f: u32, prototypes: &mut String) {
+    pub(crate) fn func_code(&mut self, f: u32) {
         self.func = f;
         if self.has_requires(f) {
-            let _ = writeln!(prototypes, "{};", self.requires_signature(f));
             self.requires(f);
         }
-        let _ = writeln!(prototypes, "{};", self.signature(f));
         self.function(f);
+    }
+
+    /// The declarations for `func_code`.
+    pub(crate) fn func_prototypes(&mut self, f: u32) -> String {
+        let requires = if self.has_requires(f) { format!("{};\n", self.requires_signature(f)) } else { String::new() };
+        format!("{requires}{};\n", self.signature(f))
     }
 
     pub(crate) fn line(&mut self, text: &str) {
@@ -546,8 +576,8 @@ impl<'a> Emitter<'a> {
         match (self.depends_on_file(ty), self.names) {
             (false, _) => format!("show{ty}"),
             (true, None) => format!("show{ty}_{}", self.viewer()),
-            // A part has functions of one file only, and must not depend on the number of it.
-            (true, Some(_)) => format!("show{ty}_0"),
+            // A part must not depend on the number of a file.
+            (true, Some(names)) => format!("show{ty}_{}", names.files[self.viewer() as usize]),
         }
     }
 
@@ -918,10 +948,11 @@ impl<'a> Emitter<'a> {
     /// The copies of one function have the same name in the source, so theirs has a number. A
     /// function of another file than the first has the number of its file.
     fn function_name(&self, f: u32) -> String {
-        if let Some(names) = self.names {
-            return names.funcs[f as usize].clone();
-        }
         let func = &self.p.funcs[f as usize];
+        if let Some(names) = self.names {
+            let name = &names.funcs[f as usize];
+            return if f < self.p.declared { name.clone() } else { format!("{name}_{}_{}", names.files[self.owner as usize], func.name) };
+        }
         let file = self.p.file_at(func.span.start);
         match func.type_args.is_empty() {
             false => format!("g{f}_{}", func.name),
@@ -1058,7 +1089,7 @@ impl<'a> Emitter<'a> {
         std::mem::replace(&mut self.data, data) + &begin
     }
 
-    /// The table of recursive functions for R006, and `main`.
+    /// `main` and, in an optimized build, the table of recursive functions for R006.
     pub(crate) fn start(&mut self) -> String {
         let p = self.p;
         let Some(main) = p.main() else { return String::new() };
@@ -1067,15 +1098,8 @@ impl<'a> Emitter<'a> {
         let first = if out.is_empty() { "v_main" } else { "begin" };
         let has_args = p.funcs[main].params.iter().any(|l| l.ty != TEXT);
         let params = if has_args { "int argc, char **argv" } else { "void" };
-        let mut rows = vec![];
-        for (f, call) in self.recursive_calls() {
-            self.func = f;
-            // With several calls, the report cannot tell which one it was.
-            let at = call.unwrap_or(p.funcs[f as usize].span);
-            let head = self.head("R006", String::new(), at);
-            let end = format!("{}{}", head.split_once('\n').map_or("", |(_, rest)| rest), self.blame());
-            rows.push(format!("  {{\"{}\", {{{}}}}},\n", self.function_name(f), sized(&end)));
-        }
+        // In a quick build, each file has its own rows. See `parts.rs`.
+        let rows = if self.names.is_none() { self.recursive_rows() } else { vec![] };
         if !rows.is_empty() {
             let _ = write!(out, "static const vet_recursive recursive[] = {{\n{}}};\n", rows.concat());
             before = format!("  vet_recursives = recursive;\n  vet_recursive_count = {};\n", rows.len());
@@ -1086,67 +1110,39 @@ impl<'a> Emitter<'a> {
         format!("{out}int main({params}) {{\n{before}  return vet_start({first});\n}}\n")
     }
 
+    /// The rows for the functions of `calls` that can call themselves. Files never use each other in
+    /// a circle, so all calls of such a circle are in one file, or in copies that this file has.
+    pub(crate) fn recursive_rows(&mut self) -> Vec<String> {
+        let mut rows = vec![];
+        for (f, call) in self.recursive_calls() {
+            self.func = f;
+            // With several calls, the report cannot tell which one it was.
+            let at = call.unwrap_or(self.p.funcs[f as usize].span);
+            let head = self.head("R006", String::new(), at);
+            let end = format!("{}{}", head.split_once('\n').map_or("", |(_, rest)| rest), self.blame());
+            rows.push(format!("  {{\"{}\", {{{}}}}},\n", self.function_name(f), sized(&end)));
+        }
+        rows
+    }
+
     /// The functions that can call themselves, directly or through others. With the
     /// call that leads back, if there is only one in the function.
     fn recursive_calls(&self) -> Vec<(u32, Option<Span>)> {
-        let group = self.call_groups();
+        // Only the functions in `calls` count, because a quick build asks this for each file.
+        let mut funcs: Vec<u32> = self.calls.iter().flat_map(|(from, to, _)| [*from, *to]).collect();
+        funcs.sort_unstable();
+        funcs.dedup();
+        let place = |f: u32| funcs.binary_search(&f).expect("it is in `calls`") as u32;
+        let calls: Vec<(u32, u32)> = self.calls.iter().map(|(from, to, _)| (place(*from), place(*to))).collect();
+        let group = call_groups(funcs.len(), &calls);
         // For each function, how many of its calls lead back to it, and the first one.
-        let mut back: Vec<(u32, Option<Span>)> = vec![(0, None); self.p.funcs.len()];
-        for (from, _, span) in self.calls.iter().filter(|(from, to, _)| group[*from as usize] == group[*to as usize]) {
+        let mut back: Vec<(u32, Option<Span>)> = vec![(0, None); funcs.len()];
+        for ((from, _), (_, _, span)) in calls.iter().zip(&self.calls).filter(|((from, to), _)| group[*from as usize] == group[*to as usize]) {
             let (count, first) = &mut back[*from as usize];
             *count += 1;
             first.get_or_insert(*span);
         }
-        (0..).zip(back).filter(|(_, (count, _))| *count > 0).map(|(f, (count, first))| (f, first.filter(|_| count == 1))).collect()
-    }
-
-    /// A number for each function. Two have the same one if each can reach the other through
-    /// calls. This is Tarjan's algorithm, with a stack of its own, because a chain of calls can
-    /// be as long as the program.
-    fn call_groups(&self) -> Vec<u32> {
-        const NONE: u32 = u32::MAX;
-        let count = self.p.funcs.len();
-        let mut callees: Vec<Vec<u32>> = vec![vec![]; count];
-        for (from, to, _) in &self.calls {
-            callees[*from as usize].push(*to);
-        }
-        // `order` is when the walk came to a function, and `low` the earliest one that it can
-        // reach among those without a group.
-        let (mut order, mut low, mut group) = (vec![NONE; count], vec![0; count], vec![NONE; count]);
-        let mut next = 0;
-        let mut waiting: Vec<u32> = vec![];
-        for start in 0..count as u32 {
-            // A function and how many of its calls are done.
-            let mut open: Vec<(u32, usize)> = if order[start as usize] == NONE { vec![(start, 0)] } else { vec![] };
-            while let Some((f, done)) = open.pop() {
-                let i = f as usize;
-                if done == 0 {
-                    (order[i], low[i]) = (next, next);
-                    next += 1;
-                    waiting.push(f);
-                } else {
-                    // Back from the call before.
-                    let to = callees[i][done - 1] as usize;
-                    if group[to] == NONE {
-                        low[i] = low[i].min(low[to]);
-                    }
-                }
-                if let Some(to) = callees[i].get(done) {
-                    open.push((f, done + 1));
-                    if order[*to as usize] == NONE {
-                        open.push((*to, 0));
-                    }
-                } else if low[i] == order[i] {
-                    while let Some(member) = waiting.pop() {
-                        group[member as usize] = f;
-                        if member == f {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        group
+        funcs.into_iter().zip(back).filter(|(_, (count, _))| *count > 0).map(|(f, (count, first))| (f, first.filter(|_| count == 1))).collect()
     }
 
     // ------------------------------------------------------------ statements
@@ -2049,6 +2045,54 @@ impl<'a> Emitter<'a> {
         }
         Some(items.iter().map(|i| self.value(*i)).collect::<Vec<_>>().join(", "))
     }
+}
+
+/// A number for each of `count` functions. Two have the same one if each can reach the other through
+/// `calls`. This is Tarjan's algorithm, with a stack of its own, because a chain of calls can
+/// be as long as the program.
+fn call_groups(count: usize, calls: &[(u32, u32)]) -> Vec<u32> {
+    const NONE: u32 = u32::MAX;
+    let mut callees: Vec<Vec<u32>> = vec![vec![]; count];
+    for (from, to) in calls {
+        callees[*from as usize].push(*to);
+    }
+    // `order` is when the walk came to a function, and `low` the earliest one that it can
+    // reach among those without a group.
+    let (mut order, mut low, mut group) = (vec![NONE; count], vec![0; count], vec![NONE; count]);
+    let mut next = 0;
+    let mut waiting: Vec<u32> = vec![];
+    for start in 0..count as u32 {
+        // A function and how many of its calls are done.
+        let mut open: Vec<(u32, usize)> = if order[start as usize] == NONE { vec![(start, 0)] } else { vec![] };
+        while let Some((f, done)) = open.pop() {
+            let i = f as usize;
+            if done == 0 {
+                (order[i], low[i]) = (next, next);
+                next += 1;
+                waiting.push(f);
+            } else {
+                // Back from the call before.
+                let to = callees[i][done - 1] as usize;
+                if group[to] == NONE {
+                    low[i] = low[i].min(low[to]);
+                }
+            }
+            if let Some(to) = callees[i].get(done) {
+                open.push((f, done + 1));
+                if order[*to as usize] == NONE {
+                    open.push((*to, 0));
+                }
+            } else if low[i] == order[i] {
+                while let Some(member) = waiting.pop() {
+                    group[member as usize] = f;
+                    if member == f {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    group
 }
 
 /// The locals that the patterns inside an expression bind.

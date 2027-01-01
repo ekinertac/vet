@@ -895,16 +895,21 @@ impl Program {
         let mut seen = HashSet::from([ty]);
         let mut next = 0;
         while let Some(ty) = out.get(next) {
-            let parts: Vec<TyId> = match self.types.get(*ty as usize) {
-                Some(Ty::Array { elem, .. } | Ty::List { elem }) => vec![*elem],
-                Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().map(|f| f.ty).collect(),
-                Some(Ty::Enum(e) | Ty::Error(e)) => self.enums[*e as usize].variants.iter().flat_map(|v| &v.fields).map(|f| f.ty).collect(),
-                _ => vec![],
-            };
+            let parts = self.parts_of(*ty);
             out.extend(parts.into_iter().filter(|part| seen.insert(*part)));
             next += 1;
         }
         out
+    }
+
+    /// The types of the elements or fields of this type.
+    pub(crate) fn parts_of(&self, ty: TyId) -> Vec<TyId> {
+        match self.types.get(ty as usize) {
+            Some(Ty::Array { elem, .. } | Ty::List { elem }) => vec![*elem],
+            Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().map(|f| f.ty).collect(),
+            Some(Ty::Enum(e) | Ty::Error(e)) => self.enums[*e as usize].variants.iter().flat_map(|v| &v.fields).map(|f| f.ty).collect(),
+            _ => vec![],
+        }
     }
 
     /// The parameters that this type holds, as indexes into `Program::params`.
