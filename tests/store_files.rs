@@ -1010,13 +1010,48 @@ pub fn first<T>(read items: List<T>) -> T
 }
 ";
 
+/// Three files with the same names. The first two differ only in a body, and `step` of the third one
+/// can fail.
+const TWINS: [&str; 3] = ["way/old", "way/new", "way/rough"];
+
+fn twin(step: &str) -> String {
+    format!("pub struct Item {{\n  n: Int,\n}}\n\npub error Bad {{\n  Low,\n}}\n\npub fn step(n: Int) -> Int{step}\n}}\n")
+}
+
+/// `key` waits and `quiet` does not. Their signatures say the same.
+const KEY: &str = "\
+pub fn key(n: Int) -> Int
+  effects Console
+{
+  var left = n % 50 + 60;
+  match wait_byte(edit left) {
+    Option.Some { value } => {
+      return value;
+    }
+    Option.None => {}
+  }
+  return 0;
+}
+
+pub fn quiet(n: Int) -> Int
+  effects Console
+{
+  print(n);
+  return 7 - n % 3;
+}
+";
+
 /// The program of the random test. It has a long way through files with one small thing each, so
-/// that a few changes are not most of the program.
+/// that a few changes are not most of the program. Nobody calls `low_of` in `way/u.vet`.
 fn random_shop() -> Texts {
     let mut files = changed(&shop(), &[
-        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\n"),
-        ("main.vet", "fn alone", "fn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn alone"),
+        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\n"),
+        ("main.vet", "fn alone", "fn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn alone"),
     ]);
+    files.insert("way/key.vet".to_string(), KEY.to_string());
+    for (stem, step) in TWINS.iter().zip([" {\n  return n % 9;", " {\n  return n % 8;", "\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 7;"]) {
+        files.insert(format!("{stem}.vet"), twin(step));
+    }
     files.insert("deep/rare.vet".to_string(), RARE.replace("use ", "use ../"));
     for (name, text) in [
         ("way/a.vet", "use ../base/num;\n\npub fn first(n: Int) -> Int {\n  return num.size(n) + 1;\n}\n"),
@@ -1024,6 +1059,9 @@ fn random_shop() -> Texts {
         ("way/c.vet", "use b;\n\npub fn third(n: Int) -> Int {\n  return 20 / b.second(n);\n}\n"),
         ("way/d.vet", "use ../right/part as r;\n\npub struct Pair {\n  token: r.Token,\n  n: Int,\n}\n\npub fn made(n: Int) -> Pair {\n  return Pair { token: r.token(n), n: n % 50 };\n}\n\npub fn fourth(pair: Pair) -> Int\n  requires pair.n > 0 - 51\n{\n  return 10 / (pair.token.size - pair.n);\n}\n"),
         ("way/e.vet", "pub const FAR = 5;\n"),
+        ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
+        ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n\npub fn low(n: Int) -> Int {\n  return p.step(n);\n}\n"),
+        ("way/u.vet", "use f;\nuse old;\n\npub fn is_made(n: Int) -> Bool {\n  return f.made(n) == (old.Item { n: 3 });\n}\n\npub fn low_of(n: Int) -> Int {\n  return f.low(n);\n}\n"),
     ] {
         files.insert(name.to_string(), text.to_string());
     }
@@ -1086,6 +1124,22 @@ impl Changes {
         text[from..to].split_inclusive('\n').map(|line| { start += line.len(); (start - line.len(), start) }).filter(|(a, b)| words.iter().any(|w| text[*a..*b].starts_with(w))).collect()
     }
 
+    /// A new function in `user` that calls one of a used file, and that handles an error or not.
+    fn new_call(&mut self, files: &mut Texts, user: &str) -> Option<()> {
+        let text = files.get(user)?;
+        let folder = user.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let (a, b) = self.pick(&Changes::lines(text, 0, text.len(), &["use "]))?;
+        let path = text[a..b].split([' ', ';']).nth(1)?;
+        let prefix = text[a..b].trim_end().trim_end_matches(';').rsplit(['/', ' ']).next()?;
+        let used = files.iter().find(|(name, _)| to_path(folder, name.trim_end_matches(".vet")) == path)?.1;
+        let functions: Vec<String> = decls(used).into_iter().filter(|d| d.1 && used[d.2..].starts_with("pub ")).map(|d| d.0).collect();
+        let (function, n) = (self.pick(&functions)?, self.count);
+        let (errors, mark) = self.pick(&[("", ""), ("", "?"), ("\n  errors rough.Bad", ""), ("\n  errors rough.Bad", "?"), ("\n  effects Console", "")])?;
+        let call = format!("\nfn call_{n}(n: Int) -> Int{errors}\n{{\n  return {prefix}.{function}(n){mark};\n}}\n");
+        files.get_mut(user)?.push_str(&call);
+        Some(())
+    }
+
     /// One change of the files, right or not. `None` if this kind has no place.
     fn one(&mut self, files: &Texts) -> Option<(&'static str, Texts)> {
         self.count += 1;
@@ -1100,7 +1154,7 @@ impl Changes {
         let uses = Changes::lines(text, 0, text.len(), &["use "]);
         let function = self.pick(&functions);
         let of_function = || function.clone().map(|(f, _, from, to)| (f, from, to));
-        Some(match self.below(46) {
+        Some(match self.below(55) {
             0..=4 => {
                 let (_, from, to) = of_function()?;
                 ("body", with(self.number(text, from, to)?))
@@ -1314,6 +1368,39 @@ impl Changes {
                 files.get_mut(&used)?.insert_str(0, &format!("use {} as back;\n", to_path(&folder(&used), stem)));
                 ("circle", files)
             }
+            41..=44 => {
+                // Another file behind a prefix, with equal declarations or nearly so, and sometimes
+                // a new caller of what is behind it. The declarations of no other file change.
+                let user = self.pick(&["way/f.vet", "way/f.vet", "way/u.vet", "main.vet"])?;
+                let mut files = files.clone();
+                let text = files.get_mut(user)?;
+                let folder = user.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let (a, b) = self.pick(&Changes::lines(text, 0, text.len(), &["use "]))?;
+                let path = text[a..b].split([' ', ';']).nth(1)?;
+                let prefix = text[a..b].trim_end().trim_end_matches(';').rsplit(['/', ' ']).next()?;
+                let old = TWINS.iter().find(|stem| to_path(folder, stem) == path)?;
+                let new = self.pick(&TWINS).filter(|new| new != old)?;
+                let line = format!("use {} as {prefix};\n", to_path(folder, new));
+                text.replace_range(a..b, &line);
+                if self.below(2) == 0 {
+                    self.new_call(&mut files, "main.vet");
+                }
+                ("twin", files)
+            }
+            45..=47 => {
+                let mut files = files.clone();
+                let user = if self.below(2) == 0 { "main.vet" } else { &name };
+                self.new_call(&mut files, user)?;
+                ("new call", files)
+            }
+            48 | 49 => {
+                let changes = [("way/ask.vet", "key.key(", "key.quiet("), ("main.vet", "fn main()", "fn main(read input: Text)"), ("main.vet", "print(alone", "print(len(stdin));\n  print(alone")];
+                let (file, old, new) = self.pick(&changes)?;
+                let mut files = files.clone();
+                let text = files.get_mut(file)?;
+                *text = if text.contains(new) { text.replace(new, old) } else { text.replace(old, new) };
+                ("keys", files)
+            }
             _ => {
                 let old = self.pick(&self.history.clone())?;
                 // One file of then, or all of them.
@@ -1382,8 +1469,13 @@ fn random_changes_print_the_same() {
                     // Sometimes nothing checks the program between two changes.
                     let is_checked = changes.below(5) > 0;
                     // A mistake stays for some steps, so that changes meet it.
-                    let from = if broken > 2 { right.clone() } else { f.files.clone() };
-                    let (kind, new) = (0..500).find_map(|_| changes.one(&from).filter(|(_, new)| *new != from)).expect("one of many kinds has a place");
+                    let from = if broken > 1 { right.clone() } else { f.files.clone() };
+                    let mut change = |from: &Texts| (0..500).find_map(|_| changes.one(from).filter(|(_, new)| new != from)).expect("one of many kinds has a place");
+                    let (kind, mut new) = change(&from);
+                    // Two changes at once: one can be a mistake, and the other one behind it.
+                    if step % 5 == 0 {
+                        new = change(&new).1;
+                    }
                     f.write_somehow(&new, &mut changes.rng);
                     if !is_checked {
                         continue;
@@ -1428,7 +1520,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
-    // About a third is right, most functions stay remembered, and about half of the checks do not
-    // look at all files.
-    assert!(ran[0] * 4 > ran[2] && ran[1] < ran[0] * 8 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
+    // About a quarter is right, most of the 45 functions stay remembered, and about half of the
+    // checks do not look at all files.
+    assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 10&& ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
 }
