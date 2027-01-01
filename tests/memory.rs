@@ -146,7 +146,7 @@ fn zeroed_blocks_are_zero() {
                 unsafe {
                     // Else the optimizer knows that it is zero, and does not look.
                     let at = std::hint::black_box(alloc_zeroed(layout));
-                    assert!((0..size).all(|i| *at.add(i) == 0), "{layout:?}");
+                    assert!(at as usize % align == 0 && (0..size).all(|i| *at.add(i) == 0), "{layout:?}");
                     at.write_bytes(0xff, size);
                     dealloc(std::hint::black_box(at), layout);
                 }

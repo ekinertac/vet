@@ -26,9 +26,14 @@
 // - The size at a free must be the size at the allocation. Rust promises that, and C does not.
 //   So memory from here must never go to `free` of C code or back. `load.rs` shares none.
 // - Nothing here may use the allocator of Rust, such as a `Mutex`, which has a `Box` on macOS.
-// - Small blocks never go back to the zone. shortcut: a thread that only allocates, next to one
-//   that only frees, would need new memory for ever. Here the one that frees is the caller of
-//   `parallel::map`, which ends soon. Give a part of a long list to the shelf if this changes.
+// - Small blocks never go back to the zone. shortcut: if one thread only allocates and another one
+//   only frees, each round needs new memory. `parallel::map` is such a case: its workers make the
+//   results, and its caller frees them into its own lists, where no later worker finds them. With
+//   large results, 1,000 calls of `map` in one process took 3 GB. A command of `vet` makes a few
+//   calls and ends. A program that stays, such as a server or a watch mode, must first give a part
+//   of a long list to the shelf.
+// - `END` can be registered inside an allocation only because the Rust library keeps its list of
+//   destructors in the allocator of the system (read in Rust 1.101).
 
 #![cfg(target_os = "macos")]
 
@@ -75,6 +80,10 @@ fn make_zone() -> *mut c_void {
     // SAFETY: a new zone that nobody else knows is not in use, so the second one can go away.
     unsafe {
         let new = malloc_create_zone(0, 0);
+        if new.is_null() {
+            // No memory at the start of the program. The C library would use the null.
+            std::process::abort();
+        }
         match ZONE.compare_exchange(null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => new,
             Err(first) => {
