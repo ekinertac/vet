@@ -1,0 +1,60 @@
+// Speed test: counts 2,000,000 numbers in a map with about 430,000 keys, removes half of the keys, and
+// adds up the rest. Measures a map that is larger than the fast memory of the processor: its
+// growth, `has`, `m[key]`, `insert`, `remove` and a loop over the keys. The Rust version is
+// mapnumbers.rs with the `HashMap` of the standard library, and run.py compares both.
+//
+// Each round has other numbers, so no round can use the result of an earlier one.
+const NUMBERS = 2000000;
+const KEYS = 500000;
+
+// The next number of a simple random formula, from 0 to 32767. The low bits of the seed
+// repeat too soon, so they are not used.
+fn next_random(edit seed: Int) -> Int
+  requires seed >= 0 && seed < 2147483648
+  ensures result >= 0 && result < 32768
+{
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed / 65536;
+}
+
+fn count_numbers(edit seed: Int) -> Map<Int, Int>
+  requires seed >= 0 && seed < 2147483648
+{
+  var counts = map<Int, Int> [];
+  for i in 0..NUMBERS {
+    let high = next_random(edit seed) * 32768;
+    let n = (high + next_random(edit seed)) % KEYS * 1000003;
+    if has(counts, n) {
+      counts[n] = counts[n] + 1;
+    } else {
+      insert(edit counts, n, 1);
+    }
+  }
+  return counts;
+}
+
+pub fn main()
+  effects Console
+{
+  var seed = 1;
+  for round in 0..5 {
+    var counts = count_numbers(edit seed);
+    print(len(counts));
+    var removed = 0;
+    for i in 0..KEYS / 2 {
+      match remove(edit counts, i * 2 * 1000003) {
+        Option.Some { value } => {
+          removed = removed + value;
+        }
+        Option.None => {
+        }
+      }
+    }
+    print(removed);
+    var sum = 0;
+    for n in counts {
+      sum = sum + n / 1000003 * counts[n];
+    }
+    print(sum);
+  }
+}

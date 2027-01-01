@@ -86,13 +86,15 @@ impl Emitter<'_> {
             format!("hash{ty}({})", e.arg(key, &looked))
         };
 
-        self.open(&format!("static uint32_t hash{ty}({look}) {{"));
+        // `if has(m, k) { m[k] = m[k] + 1; }` has three searches for one entry. `pure` tells Clang that a
+        // search changes nothing, so it does the first one only. It cannot see this for the loop.
+        self.open(&format!("static __attribute__((pure)) uint32_t hash{ty}({look}) {{"));
         self.line("uint64_t h = vet_hash_start();");
         self.hash_parts(key, &k);
         self.line("return (uint32_t)h;");
         self.close("}");
 
-        self.open(&format!("static int64_t find{ty}(const M{ty} *m, {look}, uint32_t hash) {{"));
+        self.open(&format!("static __attribute__((pure)) int64_t find{ty}(const M{ty} *m, {look}, uint32_t hash) {{"));
         self.line("const uint64_t *slots = vet_slots(m->a, m->mask);");
         self.open("for (uint64_t at = hash & m->mask; slots[at] != 0; at = (at + 1) & m->mask) {");
         self.line("if (slots[at] >> 32 != hash) continue;");

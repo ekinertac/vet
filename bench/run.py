@@ -33,9 +33,9 @@ import time
 from pathlib import Path
 from statistics import median
 
-# The highest ratio for each program. The programs with lists and texts have more room,
+# The highest ratio for each program. The programs with lists, texts and maps have more room,
 # because each language has its own code for them.
-TARGETS = {"fib": 1.10, "sieve": 1.10, "nbody": 1.10, "mandelbrot": 1.10, "sort": 1.25, "words": 1.25, "lexer": 1.25}
+TARGETS = {"fib": 1.10, "sieve": 1.10, "nbody": 1.10, "mandelbrot": 1.10, "sort": 1.25, "words": 1.25, "lexer": 1.25, "mapwords": 1.25, "mapnumbers": 1.25}
 RUNS = 10
 NOISY = 1.15
 RUST_FLAGS = ["-C", "opt-level=3", "-C", "overflow-checks=on"]

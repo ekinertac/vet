@@ -17,6 +17,7 @@ mod common;
 
 use common::*;
 use vet::format::format;
+use vet::interp::{call_counted, Limits, MAX_DEPTH};
 use vet::lexer::Source;
 use vet::parser::parse;
 use vet::report::Report;
@@ -398,6 +399,17 @@ fn keys_that_come_and_go_need_no_more_memory() {
     let start = std::time::Instant::now();
     assert_eq!(ends(&program, &[], b""), ("100\n29994950\n30094950\n".to_string(), String::new(), 0));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+
+    // The interpreter counts its work, and each change has the same price there.
+    let price = |rounds: usize| {
+        let code = code.replace("0..300000", &format!("0..{rounds}"));
+        let src = Source::new("t.vet", &code);
+        let p = common::program(&src);
+        call_counted(&p, index_of(&p, "main"), vec![], &Limits { steps: 100_000_000, depth: MAX_DEPTH }, &mut String::new()).steps
+    };
+    let (short, long) = (price(10_000), price(40_000));
+    let (first, rest) = ((long - short) / 30_000, short / 110_000);
+    assert!(first < 100 && rest < 100, "{first} and {rest} steps for one round");
 
     // Once large and then small: a change must not look at the memory of the large one.
     let code = main_with(

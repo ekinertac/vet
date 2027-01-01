@@ -272,7 +272,7 @@ fn ok_programs_match_interpreter() {
     });
 }
 
-/// The speed tests with lists and texts, with small sizes, because the interpreter is slow.
+/// The speed tests with lists, texts and maps, with small sizes, because the interpreter is slow.
 /// `bench/run.py` compares the full ones only with Rust.
 #[test]
 fn speed_programs_match_interpreter() {
@@ -280,11 +280,13 @@ fn speed_programs_match_interpreter() {
         ("sort", include_str!("../bench/sort.vet"), "const COUNT = 2000000;", "const COUNT = 2000;", 12),
         ("words", include_str!("../bench/words.vet"), "const SIZE = 4000000;", "const SIZE = 2000;", 105),
         ("lexer", include_str!("../bench/lexer.vet"), "const SIZE = 8000000;", "const SIZE = 1000;", 92),
+        ("mapwords", include_str!("../bench/mapwords.vet"), "const SIZE = 4000000;", "const SIZE = 2000;", 210),
+        ("mapnumbers", include_str!("../bench/mapnumbers.vet"), "const NUMBERS = 2000000;", "const NUMBERS = 2000;", 15),
     ];
     for_all(&programs, |(name, code, size, small, lines)| {
         assert_eq!(code.matches(size).count(), 1, "{name} has no `{size}`");
-        // The 5,000 words of each round are most of the steps.
-        let code = code.replace(size, small).replace("const WORDS = 5000;", "const WORDS = 500;");
+        // The 5,000 words or 500,000 keys of each round are most of the steps.
+        let code = code.replace(size, small).replace("const WORDS = 5000;", "const WORDS = 500;").replace("const KEYS = 500000;", "const KEYS = 500;");
         let (out, err) = assert_same(name, &code);
         assert_eq!((out.lines().count(), err.as_str()), (*lines, ""), "{name}");
     });
