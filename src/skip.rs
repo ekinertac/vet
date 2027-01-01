@@ -34,7 +34,8 @@
 // that can be in a file far behind. Such a name is a prefix of this file or the path of the type
 // (`Program::name_for`), and both are in the first two points. It must never depend on the other
 // files behind this one, because nothing here looks at them. But the declarations count with each
-// space (`facts`), and each part must still be finished (`Maker`).
+// space, and those of a file with type parameters with all its `use` lines (`facts`). And each part
+// must still be finished (`Maker`).
 //
 // Constraints:
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
@@ -174,7 +175,7 @@ struct OldFile<'a> {
     hash: u128,
     /// The file of each `use` line.
     uses: Vec<usize>,
-    /// For each `use` line whether a declaration has its prefix.
+    /// For each `use` line whether another file can need it: a declaration has its prefix, mostly.
     shown: &'a [u8],
     /// Of the declarations that another file can need.
     declared: u128,
@@ -383,8 +384,8 @@ fn items_of(ast: &Ast, file: usize) -> impl Iterator<Item = &Item> {
     ast.items[from..].iter().take_while(move |i| i.span().start < end).filter(|i| i.name().is_some())
 }
 
-/// `is_exact` for the C text of a user, which can have any space of a declaration in a report, and the
-/// lines inside a function with type parameters.
+/// `is_exact` for the C text of a user, which can have any space of a declaration in a report, the
+/// lines inside a function with type parameters, and the names that its file gives to others.
 fn facts(ast: &Ast, file: usize, is_exact: bool) -> Facts {
     // How often each word is in the declarations.
     let mut words: HashMap<&str, u32> = HashMap::new();
@@ -396,13 +397,16 @@ fn facts(ast: &Ast, file: usize, is_exact: bool) -> Facts {
     let is_private = |item: &Item| matches!(item, Item::Fn(f) if !f.is_pub && words[&f.name.name[..]] == 1);
     let text = |i| if is_exact { declaration(ast, i).to_string() } else { one_line(declaration(ast, i)) };
     let texts: Vec<String> = items_of(ast, file).filter(|i| !is_private(i)).map(text).collect();
+    // A copy of a function with type parameters stands in the code of the user, and it shows its values
+    // with the prefixes of this file, whatever the copy is for.
+    let has_copies = is_exact && items_of(ast, file).any(|i| matches!(i, Item::Fn(f) if !f.type_params.is_empty()));
     // Here the private ones count too, because their declarations are in the small program.
-    let shown = ast.files[file].uses.iter().map(|u| u8::from(words.contains_key(&u.prefix[..]))).collect();
+    let shown = ast.files[file].uses.iter().map(|u| u8::from(has_copies || words.contains_key(&u.prefix[..]))).collect();
     Facts { declared: hash(&texts.iter().map(String::as_bytes).collect::<Vec<_>>()), shown }
 }
 
-/// The key of a file with these declarations. Each of `uses` is a `use` line: whether a declaration
-/// has its prefix, the prefix, and the name and the key of its file. The name is there because two
+/// The key of a file with these declarations. Each of `uses` is a `use` line: whether another file can
+/// need it, the prefix, and the name and the key of its file. The name is there because two
 /// files with the same declarations still have different types.
 fn key_of_file<'u>(declared: u128, uses: impl Iterator<Item = (bool, &'u str, &'u str, u128)>) -> u128 {
     let uses: Vec<u8> = uses.filter(|(is_shown, ..)| *is_shown).flat_map(|(_, prefix, name, key)| hash(&[prefix.as_bytes(), name.as_bytes(), &key.to_le_bytes()]).to_le_bytes()).collect();

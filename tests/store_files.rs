@@ -1163,8 +1163,8 @@ pub fn quiet(n: Int) -> Int
 /// of `hears` waits for a key.
 fn random_shop() -> Texts {
     let mut files = changed(&shop(), &[
-        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\nuse way/look;\nuse way/box;\n"),
-        ("main.vet", "fn alone", "fn looks(n: Int) -> Bool {\n  return look.look(n) == box.make(3);\n}\n\nfn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
+        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\nuse way/look;\nuse way/box;\nuse way/same;\n"),
+        ("main.vet", "fn alone", "fn copies(n: Int) -> Int {\n  return same.same(box.make(n), box.make(3)).inner.n;\n}\n\nfn looks(n: Int) -> Bool {\n  return look.look(n) == box.make(3);\n}\n\nfn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
     ]);
     files.insert("way/key.vet".to_string(), KEY.to_string());
     for (stem, step) in TWINS.iter().zip([" {\n  return n % 9;", " {\n  return n % 8;", "\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 7;"]) {
@@ -1183,6 +1183,8 @@ fn random_shop() -> Texts {
         ("right/c.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
         ("way/box.vet", "use ../far/c as t;\n\npub struct Box {\n  inner: t.T,\n}\n\npub fn make(n: Int) -> Box {\n  return Box { inner: t.T { n: n % 20 } };\n}\n"),
         ("way/look.vet", "use box;\n\npub fn look(n: Int) -> box.Box\n  ensures result == box.make(3)\n{\n  return box.make(n);\n}\n"),
+        // The copy of `same` for `box.Box` is in the code of `main.vet`, with the names of this file.
+        ("way/same.vet", "pub fn same<T>(read item: T, read other: T) -> T\n  where T: Equal\n  ensures result == other\n{\n  return copy(item);\n}\n\nfn own() -> Int {\n  return 7;\n}\n"),
         ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
         ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n"),
         // Here no declaration has the prefix, so only the body says what changed.
@@ -1536,10 +1538,15 @@ impl Changes {
             }
             50 | 51 => {
                 // A `use` line that no declaration names, for a file with the last name of another one.
-                let (line, call) = ("use ../right/c as more;\n", "n % 20 * more.one()");
+                // Or for the file of a type that only a copy for another file has.
+                let changes = [
+                    ("way/box.vet", "use ../right/c as more;\n", "n % 20", "n % 20 * more.one()"),
+                    ("way/same.vet", "use box as q;\n", "return 7;", "return q.make(7).inner.n;"),
+                ];
+                let (file, line, old, new) = self.pick(&changes)?;
                 let mut files = files.clone();
-                let text = files.get_mut("way/box.vet")?;
-                *text = if text.contains(line) { text.replace(line, "").replace(call, "n % 20") } else { format!("{line}{}", text.replace("n % 20", call)) };
+                let text = files.get_mut(file)?;
+                *text = if text.contains(line) { text.replace(line, "").replace(new, old) } else { format!("{line}{}", text.replace(old, new)) };
                 ("far use", files)
             }
             _ => {
@@ -1675,7 +1682,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
-    // About a quarter is right, most of the 60 functions stay remembered, and about half of the
+    // About a quarter is right, most of the 63 functions stay remembered, and about half of the
     // checks do not look at all files.
     assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 14 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
 }
@@ -2054,6 +2061,27 @@ fn a_private_use_line_in_a_far_file_changes_no_other_text() {
     assert_eq!(f.parts("main.vet").1, some(&["b.vet"]));
 }
 
+/// The copy of `same` in `main.vet` shows its values for the reader of `part.vet`. So a new `use` line
+/// there can change a name in the copy, also if no declaration has the prefix.
+#[test]
+fn a_copy_shows_names_for_the_file_of_its_function() {
+    let mut f = Folder::new("run-copy-names");
+    let program: Texts = [
+        ("x/c.vet", "pub struct T {\n  n: Int,\n}\n\npub fn one() -> Int {\n  return 1;\n}\n"),
+        ("part.vet", "pub fn same<T>(read item: T, read other: T) -> T\n  where T: Equal\n  ensures result == other\n{\n  return copy(item);\n}\n"),
+        ("main.vet", "use part;\nuse x/c;\n\nfn main()\n  effects Console\n{\n  print(part.same(c.T { n: 1 }, c.T { n: 2 }).n);\n}\n"),
+    ].into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
+    f.write(&program);
+    let first = f.run("main.vet", 0, false);
+    assert!(first.1.contains("value     result = x/c.T { n: 1 }"), "{first:?}");
+    let part = format!("use x/c as q;\n\n{}\nfn own() -> Int {{\n  return q.one();\n}}\n", program["part.vet"]);
+    f.write(&changed(&program, &[("part.vet", &program["part.vet"], &part)]));
+    let second = f.run("main.vet", 0, true);
+    assert!(second.1.contains("value     result = q.T { n: 1 }"), "{second:?}");
+    f.write(&program);
+    assert_eq!(f.run("main.vet", 0, false), first);
+}
+
 /// The index names finished parts that turn out to be damaged only when they are needed.
 #[test]
 fn damaged_parts_of_several_files() {
@@ -2115,12 +2143,12 @@ fn a_change_while_a_build_runs() {
 }
 
 /// How many pieces `main` of `shop_to_run` has, one for each number of arguments.
-const ARMS: usize = 14;
+const ARMS: usize = 15;
 
 /// `random_shop` with a `main` that calls much of it, and so many more functions that there is an
 /// image.
 fn shop_to_run() -> Texts {
-    let calls: [&str; ARMS] = ["print(looks(n + 3));", "print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
+    let calls: [&str; ARMS] = ["print(looks(n + 3));", "print(copies(n + 3));", "print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
     let arms: String = calls.iter().enumerate().map(|(i, call)| format!("  if len(args) == {i} {{\n    for n in 0..9 {{\n      {call}\n    }}\n  }}\n")).collect();
     let mut files = changed(&random_shop(), &[
         ("main.vet", "fn main()\n  effects Console\n{\n  print(alone(4));\n  print(unseen(8));\n}\n", &format!("fn main(read args: List<Text>)\n  effects Console\n{{\n{arms}}}\n")),
@@ -2167,8 +2195,8 @@ fn random_changes_run_the_same() {
         }
         let other = (changes.below(12) == 0).then(|| f.run_command("main.vet", 0, &store).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs"));
         let is_empty = step % 50 == 7;
-        // After a far `use` line, mostly the piece with the value that it could name in another way.
-        let arm = if kind == "far use" && step % 4 > 0 { 0 } else { changes.below(ARMS) };
+        // After a far `use` line, mostly a piece with a value that it could name in another way.
+        let arm = changes.below(if kind == "far use" && step % 4 > 0 { 2 } else { ARMS });
         let first = f.run("main.vet", arm, is_empty);
         let is_right = first.2 != 1 && first.2 != 2;
         if is_right {
