@@ -488,16 +488,21 @@ class Change:
 
 
 def mixed(rng, template):
-    """The template for both languages with its `@mix` filled, with the same statements."""
+    """The template for all its languages with its `@mix` filled, with the same statements."""
     out = list(template)
     while "@mix" in out[0]:
         chosen = [fill(m, {"E": rng.randint(2, 97), "S": i + 2}) for i, m in enumerate(rng.sample(MIX, rng.randint(1, 3)))]
-        for side in (0, 1):
+        for side in range(len(out)):
             before = out[side].split("@mix")[0]
             space = before[before.rfind("\n") + 1:]
             lines = "\n".join(chosen).split("\n")
-            if side == 1:
+            if side >= 1:
                 lines = [line.replace("  ", "    ") for line in lines]
+            if side == 2:
+                # `files.py` gives a third language. It needs no semicolons, and the numbers of a
+                # range are unsigned there if nothing says another type.
+                lines = [line.removesuffix(";") for line in lines]
+                lines = [line.replace(" {", "i64 {") if line.startswith("for ") else line for line in lines]
             out[side] = out[side].replace("@mix", ("\n" + space).join(lines), 1)
     return out
 

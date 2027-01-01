@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # Time of `vet check` and `vet run` after a change in a program with many files, and of `cargo check`
-# and `cargo run` for the same program in Rust. For `run`, it is the time until the program
-# writes its first line.
+# and `cargo run` for the same program in Rust, and of `blood check`, `blood test` and `blood run`
+# for it in the language Blood. For `run`, it is the time until the program writes its first line.
 #
 # Called by: a person, with
 #   python3 bench/files.py check [LINES...]        default 10000 100000 1000000
 #   python3 bench/files.py run [LINES...]          default 10000 100000 1000000
 #   python3 bench/files.py rust [--run] [LINES...] default 10000 100000
-#   python3 bench/files.py write vet|crate|crates LINES FOLDER
-# Depends on: `edit.py` (the templates of the functions), target/release/vet, `cargo` for Rust,
-# and only the standard library. RESULTS.md holds the numbers of the runs that count.
+#   BLOOD=PATH python3 bench/files.py blood [check|test|run...] [LINES...]
+#                                                  default all three, 10000 100000 1000000
+#   python3 bench/files.py write vet|crate|crates|package|packages LINES FOLDER
+# Depends on: `edit.py` (the templates of the functions), `files_blood.py` (the same for Blood),
+# target/release/vet, `cargo` for Rust, the compiler of Blood in the variable BLOOD, which needs
+# `clang` in PATH, and only the standard library. RESULTS.md holds the numbers of the runs that count.
 #
 # The program: files of about 500 lines in folders of 50. Each file has two or three records with
 # the functions of `edit.py`, and uses 3 to 5 earlier files, mostly of its own folder, and
@@ -18,7 +21,8 @@
 # most others, and a few are used everywhere, as in a program that people write.
 #
 # Rust gets the same text in two forms: `crate` is one crate with a module for each file, and
-# `crates` has one crate for each folder, because Cargo works on whole crates.
+# `crates` has one crate for each folder, because Cargo works on whole crates. Blood gets it as one
+# `package` and as `packages`, for the same reason. Its tests are in extra files.
 #
 # How it measures:
 # - Kinds of change: `body` replaces a number in one function that 10 others reach. `signature`
@@ -43,6 +47,7 @@ import time
 from pathlib import Path
 from statistics import median
 
+import files_blood
 from edit import BASE, MORE, NOUNS, RUN, SHARED, TYPES, VET, fill, mixed
 
 RUNS = 10
@@ -53,6 +58,12 @@ LINES_IN_FILE = 500
 GROUP = 8
 CALLERS_OF_SCALE = 20
 KINDS = ["body", "line", "signature", "mistake", "none"]
+# The texts of a module are for Vet, Rust and Blood, in this order, with these forms of a statement.
+SIDES = (0, 1, 2)
+INDENT = ("  ", "    ", "    ")
+END = (";", ";", "")
+FORMS = ("vet", "crate", "crates", "package", "packages")
+BLOOD_WORDS = ["check", "test", "run"]
 
 
 def for_other_files(text):
@@ -91,16 +102,17 @@ def with_limits(pair):
 
 
 class Module:
-    """One record with its functions. In both texts, the number that changes is in `<<` and `>>`."""
+    """One record with its functions. In each text, the number that changes is in `<<` and `>>`."""
 
     def __init__(self, number, file, name):
         self.number, self.file, self.name = number, file, name
-        self.texts = ["", ""]
+        self.texts = ["", "", ""]
+        self.tests = ""
         self.calls = []
 
 
 class Program:
-    """The same program in both languages. `write` puts one of them into a folder."""
+    """The same program in each language. `write` puts one of them into a folder."""
 
     def __init__(self, lines):
         rng = random.Random(lines)
@@ -140,29 +152,43 @@ class Program:
         module = Module(number, file, f"{noun.lower()}{number}")
         names = {"N": f"{noun}{number}", "n": module.name, "k": number}
         # Rust needs this line one time for each file, and `rust_texts` writes it.
-        texts = [[fill(for_other_files(TYPES[0]), names)], [fill(TYPES[1].replace("use crate::shared::*;\n\n", ""), names)]]
-        calls = ["", ""]
+        texts = [
+            [fill(for_other_files(TYPES[0]), names)],
+            [fill(TYPES[1].replace("use crate::shared::*;\n\n", ""), names)],
+            [fill(files_blood.TYPES, names)],
+        ]
+        tests = [fill(files_blood.TESTS, names)]
+        calls = ["", "", ""]
         for template in BASE + rng.sample(MORE, rng.randint(3, 5)):
             numbers = {name: rng.randint(low, high) for name, low, high in (("A", 11, 99), ("B", 2, 9), ("C", 10, 200), ("D", 100, 999))}
-            both = mixed(rng, with_limits(template[:2]))
-            both[0] = for_other_files(both[0])
-            for side in (0, 1):
-                text = both[side]
+            if len(template) == 4:
+                place = MORE.index(template)
+                third, third_call = files_blood.MORE[place]
+                tests.append(fill(files_blood.MORE_TESTS[place], {**names, **numbers}))
+            else:
+                third, third_call = files_blood.BASE[BASE.index(template)], None
+            all_three = mixed(rng, [*with_limits(template[:2]), third])
+            all_three[0] = for_other_files(all_three[0])
+            for side in SIDES:
+                text = all_three[side]
                 if template is BASE[3]:
-                    text = text.replace("let step = @A;", "let step = <<@A>>;")
+                    text = text.replace("let step = @A", "let step = <<@A>>")
                 texts[side].append(fill(text, {**names, **numbers, "extra": ""}))
-                if len(template) == 4:
-                    calls[side] += ("  " if side == 0 else "    ") + f"sum = sum + {fill(template[2 + side], {**names, **numbers})};\n"
+                if third_call:
+                    call = [*template[2:], third_call][side]
+                    calls[side] += f"{INDENT[side]}sum = sum + {fill(call, {**names, **numbers})}{END[side]}\n"
         places = [m for f in self.uses[file] for m in self.files[f]] + self.files[file]
         for other in rng.sample(places, min(len(places), 3)):
             module.calls.append(other)
             prefix = "" if other.file == file else f"m{other.file:04}"
             calls[0] += f"  sum = sum + {prefix}{'.' if prefix else ''}step_{other.name}(sum % 500);\n"
             calls[1] += f"    sum = sum + {self.rust_path(other.file) if prefix else ''}step_{other.name}(sum % 500);\n"
+            calls[2] += f"    sum = sum + {self.blood_path(other.file) if prefix else ''}step_{other.name}(sum % 500)\n"
         number_of_item = rng.randint(1, 99)
-        for side in (0, 1):
-            texts[side].append(fill(with_limits(RUN)[side], {**names, "A": number_of_item, "calls": calls[side] + "@SCALE"}))
+        for side, run in enumerate([*with_limits(RUN), files_blood.RUN]):
+            texts[side].append(fill(run, {**names, "A": number_of_item, "calls": calls[side] + "@SCALE"}))
             module.texts[side] = "\n".join(texts[side])
+        module.tests = "\n".join(tests)
         return module
 
     def users(self, changed):
@@ -176,6 +202,11 @@ class Program:
         # `@OUT` is `crate::` in one crate, and nothing with one crate for each folder.
         return f"@OUTp{file // FILES_IN_FOLDER:02}::m{file:04}::"
 
+    @staticmethod
+    def blood_path(file):
+        # Blood has no imports. A name from another file always has its namespace.
+        return f"p{file // FILES_IN_FOLDER:02}.m{file:04}."
+
     # ------------------------------------------------------------ texts
 
     def body(self, file, side):
@@ -185,11 +216,12 @@ class Program:
             text = m.texts[side]
             scale = ""
             if m in self.callers_of_scale:
-                scale = ("  sum = scale.scale(sum" if side == 0 else "    sum = @OUTshared::scale::scale(sum") + ", 0" * self.params + ");\n"
+                name = ("scale.scale", "@OUTshared::scale::scale", "shared.scale")[side]
+                scale = f"{INDENT[side]}sum = {name}(sum{', 0' * self.params}){END[side]}\n"
             before, rest = text.split("<<", 1)
             number, rest = rest.split(">>", 1)
             if m is self.changed:
-                # A number of the wrong type in both languages.
+                # A number of the wrong type in each language.
                 number = f"{self.step}.5" if self.is_wrong else str(self.step)
                 word = "pub fn score_"
                 before = before.replace(word, "// one more line\n" * self.lines + word)
@@ -201,7 +233,8 @@ class Program:
         params = "".join(f", more{i}: {ty}" for i in range(self.params))
         # The parameters hold any number, so the sum must not be able to overflow.
         more = "".join(f" + more{i} % 10" for i in range(self.params))
-        return f"pub fn scale(x: {ty}{params}) -> {ty} {{\n  return x % 1000{more};\n}}\n"
+        result = f"    x % 1000{more}" if side == 2 else f"  return x % 1000{more};"
+        return f"pub fn scale(x: {ty}{params}) -> {ty} {{\n{result}\n}}\n"
 
     def vet_texts(self):
         shared = fill(with_limits(SHARED)[0], {"field": "", "value": "", "param": "", "use": ""})
@@ -267,10 +300,48 @@ class Program:
         for name, crates in needs.items():
             yield f"{name}/Cargo.toml", package(name, sorted(crates))
 
+    def blood_texts(self, form):
+        """`package` is one package with a folder for each group of files, and `packages` has one
+        package for each folder in a workspace. The code is the same in both."""
+        one = form == "package"
+        yield "shared/point.blood", "namespace shared\n\n" + files_blood.SHARED
+        yield "shared/scale.blood", "namespace shared\n\n" + self.scale(2)
+        main, needs = [], {}
+        for k, groups in enumerate(self.groups):
+            here = f"p{k:02}"
+            needs[here] = {"shared"}
+            for file in self.folders[k]:
+                text = self.body(file, 2)
+                needs[here] |= {f"p{u // FILES_IN_FOLDER:02}" for u in self.uses[file] if self.blood_path(u) in text} - {here}
+                yield f"{here}/m{file:04}.blood", f"namespace {here}.m{file:04}\n\n" + text
+                yield f"{here}/m{file:04}_tests.blood", f"namespace {here}.m{file:04}\n\n" + "\n".join(m.tests for m in self.files[file])
+            texts = []
+            for i, group in enumerate(groups):
+                calls = "".join(f"    sum = sum + {self.blood_path(m.file)}run_{m.name}(seed % 100 + {j})\n" for j, m in enumerate(group))
+                texts.append(f"pub fn group_{i}(seed: i64) -> i64\n    requires seed >= 0 && seed < 1000000\n{{\n    let sum: i64 = 0\n{calls}    sum\n}}\n")
+                main.append(f'        std.sys.Stdio.write_out("${{{here}.area.group_{i}({i})}}\\n")?\n')
+            yield f"{here}/area.blood", f"namespace {here}.area\n\n" + "\n".join(texts)
+        yield ("" if one else "files/") + "main.blood", "namespace files\n\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n" + "".join(main) + "    }\n}\n"
+        package = lambda name, more="", uses=(): f'Package {{\n    name: "{name}"\n{more}' + ("    deps: [" + ", ".join(f'Dep {{ name: "{u}" }}' for u in uses) + "]\n" if uses else "") + "}\n"
+        entry = '    entry: "files.main"\n'
+        if one:
+            yield "package.blood", package("files", entry)
+            return
+        yield "workspace.blood", 'Workspace { members: ["*"] }\n'
+        yield "files/package.blood", package("files", entry, list(needs))
+        yield "shared/package.blood", package("shared")
+        for name, used in needs.items():
+            yield f"{name}/package.blood", package(name, "", sorted(used))
+
+    def texts(self, form):
+        if form in ("package", "packages"):
+            return self.blood_texts(form)
+        return self.vet_texts() if form == "vet" else self.rust_texts(form)
+
     def write(self, form, folder):
         """Writes the files that differ, and returns the number of files and of lines."""
         files = lines = 0
-        for name, text in self.vet_texts() if form == "vet" else self.rust_texts(form):
+        for name, text in self.texts(form):
             path = folder / name
             files, lines = files + 1, lines + text.count("\n")
             if not path.exists() or path.read_text() != text:
@@ -401,14 +472,69 @@ def rust(sizes, base, runs_it):
             shutil.rmtree(folder)
 
 
+def blood_settings(cache):
+    """Settings of Blood: everything that it writes goes to `cache`, and it uses no network."""
+    return {"BLOOD_CACHE_DIR": str(cache), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
+
+
+def blood(sizes, base, words):
+    """`check` finds mistakes in types and ownership and runs nothing, as `cargo check`. `test` also runs
+    the tests that a change can reach, which is the nearest to `vet check`. `run` is an unoptimized
+    build and then the program, as `cargo run`. All three look at the complete program."""
+    compiler = os.environ.get("BLOOD")
+    if not compiler:
+        sys.exit("set BLOOD to the path of the compiler of Blood")
+    for size in sizes:
+        for form in ("package", "packages"):
+            # Blood refuses a cache inside the folder of the program.
+            folder, cache, program = base / f"{form}{size}", base / f"{form}{size}-cache", Program(size)
+            files, lines = program.write(form, folder)
+            tests = sum(path.read_text().count("\n") for path in folder.glob("*/*_tests.blood"))
+            print(f"{lines - tests} lines of Blood and {tests} lines of tests in {files} files, {'one package' if form == 'package' else f'{len(program.folders) + 2} packages'}")
+            env = blood_settings(cache)
+            for word in words:
+                command = [compiler, word] + (["files.main"] if word == "run" else [])
+                timed_by = until_start if word == "run" else timed
+                first, done = timed_by(command, folder, env)
+                if done.returncode != 0:
+                    sys.exit(f"blood {word} failed\n{done.stdout.decode()[-3000:]}{done.stderr.decode()[:3000]}")
+                show(f"{word} first", [first])
+                for kind in KINDS:
+                    times = []
+                    while len(times) < RUNS + 1 and sum(times) < ENOUGH:
+                        program.alter(kind)
+                        program.write(form, folder)
+                        time_of_it, done = timed_by(command, folder, env)
+                        times.append(time_of_it)
+                        if (done.returncode != 0) != (kind == "mistake"):
+                            sys.exit(f"blood {word} gave {done.returncode} after `{kind}`\n{done.stdout.decode()[-3000:]}{done.stderr.decode()[:3000]}")
+                    show(f"{word} {kind}", times[1:] or times)
+                    if word == "check":
+                        fresh = base / "fresh"
+                        with_cache, without = [timed(command, folder, e)[1] for e in (env, blood_settings(fresh))]
+                        shutil.rmtree(fresh, ignore_errors=True)
+                        if (with_cache.returncode, with_cache.stdout, with_cache.stderr) != (without.returncode, without.stdout, without.stderr):
+                            sys.exit(f"the output of blood with a cache differs after `{kind}`")
+                if word == "run":
+                    # The program with all changes must still do the same as the one in Vet.
+                    program.write("vet", base / "pair")
+                    pair = until_start([VET, "run", "main.vet"], base / "pair", {"VET_CACHE": ""})[1]
+                    shutil.rmtree(base / "pair")
+                    if done.stdout != pair.stdout:
+                        sys.exit("the programs in Blood and Vet print different numbers")
+            shutil.rmtree(folder)
+            shutil.rmtree(cache)
+
+
 def main():
     args = sys.argv[1:]
-    if args[:1] == ["write"] and len(args) == 4:
+    if args[:1] == ["write"] and len(args) == 4 and args[1] in FORMS:
         print(*Program(int(args[2])).write(args[1], Path(args[3])))
         return
-    if args[:1] not in (["check"], ["run"], ["rust"]):
-        sys.exit("usage: files.py check [LINES...] | run [LINES...] | rust [--run] [LINES...] | write vet|crate|crates LINES FOLDER")
-    sizes = [int(a) for a in args[1:] if a != "--run"]
+    if args[:1] not in (["check"], ["run"], ["rust"], ["blood"]):
+        sys.exit(f"usage: files.py check [LINES...] | run [LINES...] | rust [--run] [LINES...] | blood [check|test|run...] [LINES...] | write {'|'.join(FORMS)} LINES FOLDER")
+    words = [a for a in args[1:] if args[0] == "blood" and a in BLOOD_WORDS]
+    sizes = [int(a) for a in args[1:] if a != "--run" and a not in words]
     base = Path(tempfile.mkdtemp(prefix="vet-files-"))
     load()
     try:
@@ -416,6 +542,8 @@ def main():
             check(sizes or [10_000, 100_000, 1_000_000], base)
         elif args[0] == "run":
             run(sizes or [10_000, 100_000, 1_000_000], base)
+        elif args[0] == "blood":
+            blood(sizes or [10_000, 100_000, 1_000_000], base, words or BLOOD_WORDS)
         else:
             rust(sizes or [10_000, 100_000], base, "--run" in args)
     finally:
