@@ -486,13 +486,15 @@ def blood(sizes, base, words):
         sys.exit("set BLOOD to the path of the compiler of Blood")
     for size in sizes:
         for form in ("package", "packages"):
-            # Blood refuses a cache inside the folder of the program.
-            folder, cache, program = base / f"{form}{size}", base / f"{form}{size}-cache", Program(size)
-            files, lines = program.write(form, folder)
-            tests = sum(path.read_text().count("\n") for path in folder.glob("*/*_tests.blood"))
-            print(f"{lines - tests} lines of Blood and {tests} lines of tests in {files} files, {'one package' if form == 'package' else f'{len(program.folders) + 2} packages'}")
-            env = blood_settings(cache)
+            # Each command gets its own cache, or the first `test` and `run` would use the results of
+            # `check`. Blood refuses a cache inside the folder of the program.
             for word in words:
+                folder, cache, program = base / f"{form}{size}", base / f"{form}{size}-cache", Program(size)
+                files, lines = program.write(form, folder)
+                if word == words[0]:
+                    tests = sum(path.read_text().count("\n") for path in folder.glob("*/*_tests.blood"))
+                    print(f"{lines - tests} lines of Blood and {tests} lines of tests in {files} files, {'one package' if form == 'package' else f'{len(program.folders) + 2} packages'}")
+                env = blood_settings(cache)
                 command = [compiler, word] + (["files.main"] if word == "run" else [])
                 timed_by = until_start if word == "run" else timed
                 first, done = timed_by(command, folder, env)
@@ -522,8 +524,8 @@ def blood(sizes, base, words):
                     shutil.rmtree(base / "pair")
                     if done.stdout != pair.stdout:
                         sys.exit("the programs in Blood and Vet print different numbers")
-            shutil.rmtree(folder)
-            shutil.rmtree(cache)
+                shutil.rmtree(folder)
+                shutil.rmtree(cache)
 
 
 def main():
