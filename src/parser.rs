@@ -74,6 +74,8 @@ const MAX_DEPTH: u32 = 200;
 const LIST_AS_NAME: &str = "`list` makes a list; choose another name";
 /// The parser does not know the type of the elements.
 const EMPTY_LIST: &str = "write `list<Int> []` with the right type for an empty list";
+const MAP_AS_NAME: &str = "`map` makes a map; choose another name";
+const EMPTY_MAP: &str = "write `map<Text, Int> []` with the right types for an empty map";
 const ARRAY_LENGTH: &str = "the length of an array is a number";
 /// The advice for a call that reads the arguments or the input, or ends the program. In Vet
 /// these are the parameters and the result of `main`.
@@ -86,13 +88,19 @@ pub(crate) const CODE_OF_MAIN: &str = "end the program with a `return` of the ex
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
 
-/// What other languages write for `Option` and `List`. They are free names in Vet.
+/// What other languages write for `Option`, `List` and `Map`. They are free names in Vet.
 pub(crate) fn foreign_generic(name: &str) -> Option<&'static str> {
     match name {
         "Optional" | "Maybe" | "Nullable" => Some("Option"),
         "Vec" | "Vector" | "ArrayList" | "Array" => Some("List"),
+        "HashMap" | "BTreeMap" | "TreeMap" | "LinkedHashMap" | "IndexMap" | "Dict" | "Dictionary" | "dict" => Some("Map"),
         _ => None,
     }
+}
+
+/// Whether the writer means the type `Map` with this name.
+fn is_map(name: &str) -> bool {
+    name == "Map" || foreign_generic(name) == Some("Map")
 }
 
 /// What `where` promises about a type. Each one also gives those before it.
@@ -282,7 +290,7 @@ fn show(k: &T) -> String {
 /// These names cannot be the name of a value, so `f(a < Int, B > (c))` is no pair of
 /// comparisons.
 fn is_built_in_type(name: &str) -> bool {
-    matches!(name, "Int" | "Float" | "Bool" | "Text" | "List" | "Option")
+    matches!(name, "Int" | "Float" | "Bool" | "Text" | "List" | "Map" | "Option")
 }
 
 /// The name without its file: `Token` for `lexer.Token`.
@@ -675,15 +683,22 @@ impl<'a> Parser<'a> {
             let mut r = self.expected("a name");
             if self.at(&T::List) {
                 r.fix = Some(LIST_AS_NAME.to_string());
+            } else if self.at(&T::Map) {
+                r.fix = Some(MAP_AS_NAME.to_string());
             }
             Err(r)
         }
     }
 
-    /// Whether the token at `n` starts a name. `list` counts, because the report about
-    /// it is better than one about the word before it.
+    /// Whether the token at `n` starts a name. `list` and `map` count, because the report
+    /// about them is better than one about the word before it.
     fn is_name(&self, n: usize) -> bool {
-        matches!(self.peek_at(n), Some(T::Ident(_) | T::List))
+        matches!(self.peek_at(n), Some(T::Ident(_) | T::List | T::Map))
+    }
+
+    /// Whether `list` or `map` stands at `n`, and what follows cannot make a value with it.
+    fn is_maker_as_name(&self, n: usize) -> bool {
+        matches!(self.peek_at(n), Some(T::List | T::Map)) && !matches!(self.peek_at(n + 1), Some(T::LBracket | T::Lt))
     }
 
     /// Whether the token at `n` starts a value and cannot follow a name. So `take 5` is
@@ -799,6 +814,7 @@ impl<'a> Parser<'a> {
                 None => "write `Option.Some { value: .. }`".to_string(),
             },
             (NamePlace::Value, ["Vec" | "List", "new" | "with_capacity" | "default"]) => EMPTY_LIST.to_string(),
+            (NamePlace::Value, [.., ty, "new" | "with_capacity" | "default"]) if is_map(ty) =>EMPTY_MAP.to_string(),
             // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
             (NamePlace::Value, [.., ty, variant]) if has_variants(ty) && is_upper(variant) => {
                 if self.peek_at(n) == Some(&T::LParen) {
@@ -1866,6 +1882,8 @@ impl<'a> Parser<'a> {
                     let mut r = p.expected("a type");
                     if p.at(&T::List) {
                         r.fix = Some("write the type as `List<..>`".to_string());
+                    } else if p.at(&T::Map) {
+                        r.fix = Some("write the type as `Map<Key, Value>`".to_string());
                     }
                     return Err(r);
                 }
@@ -1888,7 +1906,7 @@ impl<'a> Parser<'a> {
         let ty = self.text(self.span_from(start));
         // The program can have its own `struct Vector`.
         let is_own = self.toks.windows(2).any(|t| matches!(t[0].kind, T::Struct | T::Enum) && matches!(&t[1].kind, T::Ident(n) if n == ty));
-        let generic = if ty == "List" || self.is_generic(ty) { Some(ty) } else { foreign_generic(ty).filter(|_| !is_own) };
+        let generic = if matches!(ty, "List" | "Map") || self.is_generic(ty) { Some(ty) } else { foreign_generic(ty).filter(|_| !is_own) };
         // In `Int[N]` the `N` is a length and no type, and `Int<N>` would lead to one number.
         let array = format!("an array is `[{ty}; 3]`, and its length is a number");
         let (end, fix) = match (self.peek_at(1), self.peek_at(2), self.types_in_brackets(0), generic) {
@@ -2644,6 +2662,7 @@ impl<'a> Parser<'a> {
     fn cmp_expr(&mut self) -> R<ExprId> {
         let start = self.start();
         let lhs = self.add_expr()?;
+        self.no_in(lhs)?;
         let Some(op) = self.cmp_op() else { return Ok(lhs) };
         self.pos += 1;
         let rhs = self.add_expr()?;
@@ -2688,7 +2707,7 @@ impl<'a> Parser<'a> {
         let next = self.peek_at(2);
         let has_value = matches!(
             next,
-            Some(T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::List | T::True | T::False | T::LParen | T::LBracket | T::Match | T::Minus | T::Bang)
+            Some(T::Ident(_) | T::Int(_) | T::Float(_) | T::Text(_) | T::Char(_) | T::List | T::Map | T::True | T::False | T::LParen | T::LBracket | T::Match | T::Minus | T::Bang)
         );
         if next.is_none() || (has_value && sign == T::Minus) {
             return Ok(());
@@ -2781,8 +2800,8 @@ impl<'a> Parser<'a> {
             return self.expr();
         }
         // `edit list` alone gets the report about the name `list`.
-        let is_list = self.peek_at(1) == Some(&T::List) && matches!(self.peek_at(2), Some(T::LBracket | T::Lt));
-        if !self.in_example && (is_list || !self.is_name(1)) {
+        let is_made = matches!(self.peek_at(1), Some(T::List | T::Map)) && !self.is_maker_as_name(1);
+        if !self.in_example && (is_made || !self.is_name(1)) {
             return Err(misplaced_edit(self.here(), STORE_FOR_EDIT));
         }
         let start = self.start();
@@ -2797,8 +2816,8 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.pos += 1;
         let path_start = self.start();
-        if self.at(&T::List) && !matches!(self.peek_at(1), Some(T::LBracket | T::Lt)) {
-            // `list` was meant as a name, so this always gives the report about it.
+        if self.is_maker_as_name(0) {
+            // The word was meant as a name, so this always gives the report about it.
             self.ident_at(NamePlace::Value)?;
         }
         let mut path = match self.peek().cloned() {
@@ -2847,7 +2866,7 @@ impl<'a> Parser<'a> {
             let fix = match self.ast.exprs[whole as usize].kind {
                 ExprKind::Index { base, index } if base == path => {
                     let (xs, i) = (self.expr_text(path), self.expr_text(index));
-                    format!("write `copy({text})`, or `remove(edit {xs}, {i})` if `{xs}` is a list")
+                    format!("write `copy({text})`, or `remove(edit {xs}, {i})` if `{xs}` is a list or a map")
                 }
                 _ => format!("write `copy({text})`"),
             };
@@ -2965,6 +2984,8 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let items = self.text_of(over);
+        // `items` of Python and `entries` of Java and JavaScript stand only behind a map.
+        let of_map = of_text.filter(|(_, n)| matches!(*n, "items" | "entries" | "entrySet")).map(|(map, _)| map);
         let fix = if let Some(other) = other {
             let (other, its_calls) = iterator_calls(other);
             let (a, b) = (i.unwrap_or("_"), x.unwrap_or("_"));
@@ -2976,7 +2997,17 @@ impl<'a> Parser<'a> {
                 format!("write `for {i} in 0..len({items}) {{ if {i} >= len({other}) {{ break; }} .. }}`, and use `{items}[{i}]` for `{a}` and `{other}[{i}]` for `{b}`")
             }
         } else if !is_counted {
-            format!("a loop has one name: write `for item in {items}`, and read the parts from `item`")
+            let over_map = |map: &str| {
+                let key = i.unwrap_or("key");
+                let value = x.map_or(String::new(), |x| format!(", and use `{map}[{key}]` for `{x}`"));
+                format!("write `for {key} in {map}`{value}")
+            };
+            match of_map {
+                Some(map) if !map.contains('(') => over_map(map),
+                Some(_) => "store the map in a `let` first. Then write `for key in ..`, and use the key as an index for the value".to_string(),
+                None if has_call(over) => format!("a loop has one name: write `for item in {items}`, and read the parts from `item`"),
+                None => format!("a loop has one name: write `for item in {items}`, and read the parts from `item`. For a map, {}", over_map(items)),
+            }
         } else if let (Some(i), Some((t, "chars"))) = (i, of_text) {
             // A text has no index for a character.
             format!("write `for {} in {t}`, and count `{i}` in a `var`", x.unwrap_or("c"))
@@ -3160,6 +3191,107 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `map [k: v]` or `map<K, V> [k: v]`, at the `map`.
+    fn map(&mut self) -> R<ExprId> {
+        let start = self.start();
+        self.pos += 1;
+        let types = if self.eat(&T::Lt) {
+            let key = self.ty()?;
+            if self.at(&T::Gt) {
+                let fix = format!("write `map<{}, Int>` with the right type of the values", self.text(self.ast.types[key as usize].span));
+                return Err(c001("a map has a type for its keys and one for its values".to_string(), self.here(), Some(fix)));
+            }
+            self.expect(&T::Comma)?;
+            let value = self.ty()?;
+            self.expect(&T::Gt)?;
+            Some((key, value))
+        } else if self.at(&T::LBracket) || self.at(&T::LBrace) {
+            None
+        } else {
+            let mut r = self.expected("`[` or `<` after `map`");
+            r.fix = Some(if self.at(&T::LParen) { EMPTY_MAP } else { MAP_AS_NAME }.to_string());
+            return Err(r);
+        };
+        if self.at(&T::LParen) {
+            let head = self.text(self.span_from(start)).to_string();
+            let mut r = self.expected("`[`");
+            r.fix = Some(format!("write `{head} []` for an empty map"));
+            return Err(r);
+        }
+        if self.at(&T::LBrace) {
+            let head = self.text(self.span_from(start)).to_string();
+            return Err(self.entries_in_braces(&head)?);
+        }
+        self.expect(&T::LBracket)?;
+        let entries = self.entries(&T::RBracket)?;
+        self.no_types_as_values(&entries)?;
+        let span = self.span_from(start);
+        self.mk(ExprKind::Map { types, entries: entries.clone() }, span, &entries)
+    }
+
+    /// The keys and values up to `close`, each key before its value. The opening token is
+    /// already consumed.
+    fn entries(&mut self, close: &T) -> R<Vec<ExprId>> {
+        let entries = self.delimited(close, |p| {
+            let key = p.expr()?;
+            if !p.at(&T::Colon) {
+                let mut r = p.expected("`:` and a value after the key of a map");
+                let name = p.expr_text(key);
+                r.fix = Some(match p.peek() {
+                    Some(T::Eq | T::FatArrow | T::Arrow) => format!("write `{name}: ..`"),
+                    Some(T::Semi) => "a map has no form with a number of times: write each key with its value, such as `map [1: 0, 2: 0]`".to_string(),
+                    _ => format!("write `map [{name}: ..]` with the value of the key, or `list [..]` for values without keys"),
+                });
+                return Err(r);
+            }
+            p.pos += 1;
+            Ok([key, p.expr()?])
+        })?;
+        Ok(entries.concat())
+    }
+
+    /// The report for `{"a": 1}` and `map {"a": 1}`, at the `{`. `head` is what stands before
+    /// the brackets in the right form.
+    fn entries_in_braces(&mut self, head: &str) -> R<Box<Report>> {
+        let start = self.start();
+        self.pos += 1;
+        let entries = self.entries(&T::RBrace)?;
+        let at = self.span_from(start);
+        let fix = if entries.is_empty() && !head.contains('<') { EMPTY_MAP.to_string() } else { self.right_map(head, &entries) };
+        Ok(c001("the entries of a map stand between `[` and `]`".to_string(), at, Some(fix)))
+    }
+
+    /// The literal of a map with these entries, as a fix.
+    fn right_map(&self, head: &str, entries: &[ExprId]) -> String {
+        let texts: Vec<String> = entries.chunks(2).map(|e| format!("{}: {}", self.expr_text(e[0]), self.expr_text(e[1]))).collect();
+        format!("write `{head} [{}]`", texts.join(", "))
+    }
+
+    /// Whether a map of Python or JavaScript starts at this `{`. A key that is a name looks
+    /// like the field of a struct, so it does not count.
+    fn at_map_in_braces(&self) -> bool {
+        match self.peek_at(1) {
+            Some(T::RBrace) => matches!(self.peek_at(2), Some(T::Semi | T::Comma | T::RParen)),
+            Some(T::Text(_) | T::Int(_) | T::Char(_) | T::True | T::False) => self.peek_at(2) == Some(&T::Colon),
+            _ => false,
+        }
+    }
+
+    /// Called behind the sides of a comparison, where `in` cannot stand: the report for
+    /// `key in m` and `key not in m` of Python.
+    fn no_in(&mut self, key: ExprId) -> R<()> {
+        let is_not = self.at_word("not") && self.peek_at(1) == Some(&T::In);
+        if !is_not && !self.at(&T::In) {
+            return Ok(());
+        }
+        let at = self.here();
+        self.pos += 1 + usize::from(is_not);
+        let map = self.add_expr()?;
+        let not = if is_not { "!" } else { "" };
+        let fix = format!("write `{not}has({}, {})` for the keys of a map. In a list, look for the value with a loop", self.expr_text(map), self.expr_text(key));
+        Err(c001("`in` stands only in a `for`".to_string(), at, Some(fix)))
+    }
+
     /// The report for `vec![1, 2]`, at the `!`.
     fn vec_macro(&mut self, start: u32) -> R<Box<Report>> {
         let close = if self.peek_at(1) == Some(&T::LParen) { T::RParen } else { T::RBracket };
@@ -3203,6 +3335,14 @@ impl<'a> Parser<'a> {
             let fix = self.right_list(&items, count);
             return Err(c001("`List` is a type, not a value".to_string(), span, Some(fix)));
         }
+        let is_empty_map = self.at(&T::LBrace) && self.peek_at(1) == Some(&T::RBrace) && !self.no_struct;
+        if name == "Map" && (self.at(&T::LBracket) || is_empty_map) {
+            let close = if self.eat(&T::LBracket) { T::RBracket } else { T::RBrace };
+            self.pos += usize::from(close == T::RBrace);
+            let entries = self.entries(&close)?;
+            let fix = if entries.is_empty() { EMPTY_MAP.to_string() } else { self.right_map("map", &entries) };
+            return Err(c001("`Map` is a type, not a value".to_string(), span, Some(fix)));
+        }
         // `f[Int](1)` of Go. No value of a Vet program can be called.
         if self.at(&T::LBracket) && matches!(self.peek_at(1), Some(T::Ident(ty)) if is_upper(ty)) {
             if let Some((_, end)) = self.types_in_brackets(0).filter(|(_, end)| self.peek_at(*end) == Some(&T::LParen)) {
@@ -3241,6 +3381,14 @@ impl<'a> Parser<'a> {
                         let ty = Span { start: span.start, end: types.end };
                         return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(format!("write `list{} []`", self.text(types)))));
                     }
+                    Some(open @ (T::LBracket | T::LBrace)) if is_map(&name) && !(self.no_struct && *open == T::LBrace) => {
+                        let ty = Span { start: span.start, end: types.end };
+                        let close = if *open == T::LBrace { T::RBrace } else { T::RBracket };
+                        self.pos += end + 1;
+                        let entries = self.entries(&close)?;
+                        let fix = self.right_map(&format!("map{}", self.text(types)), &entries);
+                        return Err(c001(format!("`{}` is a type, not a value", self.text(ty)), ty, Some(fix)));
+                    }
                     Some(T::Colon) if self.is_double(end, &T::Colon) => {
                         let at = Span { start: self.toks[self.pos + end].span.start, end: self.toks[self.pos + end + 1].span.end };
                         let fix = self.variant_with_types(&name, self.text(types), end);
@@ -3275,6 +3423,7 @@ impl<'a> Parser<'a> {
     fn variant_with_types(&self, name: &str, types: &str, n: usize) -> String {
         match self.peek_at(n + 2) {
             _ if name == "List" || name == "Vec" => format!("write `list{types} []`"),
+            _ if is_map(name) => format!("write `map{types} []`"),
             Some(T::Ident(v)) if is_upper(v) && self.peek_at(n + 3) == Some(&T::LParen) => match self.in_parentheses(n + 3) {
                 Some((value, _)) if name == "Option" && v == "Some" => self.some_of(&format!("{name}{types}"), value),
                 _ => format!("write `{name}{types}.{v} {{ .. }}` with the name of each field"),
@@ -3346,7 +3495,7 @@ impl<'a> Parser<'a> {
             ("push", [value]) => format!("write `push(edit {x}, {})`", self.expr_text(*value)),
             ("append", [value]) => format!("write `push(edit {x}, {0})` for a list, or `append(edit {x}, {0})` for a text", self.expr_text(*value)),
             ("pop", []) => format!("write `pop(edit {x})`"),
-            ("pop" | "remove", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
+            ("pop" | "remove" | "delete" | "erase", [i]) => format!("write `remove(edit {x}, {})`", self.expr_text(*i)),
             ("insert", [i, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*value)),
             ("swap" | "swapAt", [i, j]) => format!("write `swap(edit {x}, {}, {})`", self.expr_text(*i), self.expr_text(*j)),
             ("iter" | "into_iter" | "iter_mut", []) if name != "iter_mut" || self.is_before_rev() => {
@@ -3382,7 +3531,17 @@ impl<'a> Parser<'a> {
                     _ => format!("loop over `0..len({x})` and use `{x}[{i}]`"),
                 }
             }
-            ("get", [i]) => format!("write `{x}[{0}]`, after a check that `{0}` is less than `len({x})`", self.expr_text(*i)),
+            // No list has a text as an index.
+            ("get", [key]) if matches!(self.ast.exprs[*key as usize].kind, ExprKind::Text(_)) => format!("write `get({x}, {})`", self.expr_text(*key)),
+            ("get", [i]) => format!("write `{x}[{0}]`, after a check that `{0}` is less than `len({x})`, or `get({x}, {0})` if `{x}` is a map", self.expr_text(*i)),
+            ("get" | "getOrDefault" | "get_or", [key, other]) => {
+                let (key, other) = (self.expr_text(*key), self.expr_text(*other));
+                format!("write `match get({x}, {key}) {{ Option.Some {{ value }} => value, Option.None => {other} }}`")
+            }
+            ("has" | "contains_key" | "containsKey" | "has_key" | "ContainsKey", [key]) => format!("write `has({x}, {})`", self.expr_text(*key)),
+            ("set" | "put", [key, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*key), self.expr_text(*value)),
+            ("keys", []) => format!("write `for key in {x}`: a loop over a map gives its keys"),
+            ("values", []) if !x.contains('(') => format!("write `for key in {x}`, and use `{x}[key]` for the value"),
             _ => return None,
         })
     }
@@ -3534,6 +3693,8 @@ impl<'a> Parser<'a> {
                 self.mk(ExprKind::Char(c), span, &[])
             }
             Some(T::List) => self.list(),
+            Some(T::Map) => self.map(),
+            Some(T::LBrace) if self.at_map_in_braces() => Err(self.entries_in_braces("map")?),
             Some(T::Ident(n)) if n == "take" && self.is_value(1) => self.take(),
             // `argument` and `param` read these two words at their right places.
             Some(T::Ident(n)) if n == "edit" && self.is_value(1) => {
@@ -3693,6 +3854,10 @@ fn expr_str(ast: &Ast, id: ExprId) -> String {
         ExprKind::ListRepeat { elem, value, count } => {
             let elem = elem.map_or(String::new(), |t| format!("<{}>", ty_str(ast, t)));
             format!("(listrepeat{elem} {} {})", e(*value), e(*count))
+        }
+        ExprKind::Map { types, entries } => {
+            let types = types.map_or(String::new(), |(key, value)| args_str(ast, &[key, value]));
+            format!("(map{types}{})", entries.chunks(2).map(|entry| format!(" ({} {})", e(entry[0]), e(entry[1]))).collect::<String>())
         }
         ExprKind::Repeat { elem, len } => format!("(repeat {} {})", e(*elem), len),
         ExprKind::StructLit { path, args, fields } => {

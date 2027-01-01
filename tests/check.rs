@@ -1187,7 +1187,7 @@ fn uses_literals() {
 
 #[test]
 fn finds_an_index_one_past_the_end() {
-    let text = "fn get(items: [Int; 40], i: Int) -> Int\n  requires i >= 0 && i <= len(items)\n{\n  return items[i];\n}\n";
+    let text = "fn item(items: [Int; 40], i: Int) -> Int\n  requires i >= 0 && i <= len(items)\n{\n  return items[i];\n}\n";
     let r = check("index", text);
     assert_has(&r, 1, &[
         "error R003: index 40 is outside an array of length 40\n",

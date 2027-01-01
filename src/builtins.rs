@@ -15,6 +15,8 @@
 //   array there.
 // - `push` works on a list and on a text. The type of its first argument decides, also in
 //   the later stages.
+// - `insert` and `remove` work on a list and on a map. Here the type of the first argument
+//   decides, and the tree has another `Builtin` for a map, because nothing later is the same.
 
 use crate::ast::ExprKind;
 use crate::foreign::Refused;
@@ -24,22 +26,23 @@ use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
 
 /// All reserved names of functions, in the order in which a fix looks for a similar one.
-pub(crate) const FUNC_NAMES: [&str; 17] = [
-    "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap", "wait_byte",
+pub(crate) const FUNC_NAMES: [&str; 19] = [
+    "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap", "wait_byte", "get", "has",
 ];
 
 /// What `print`, `write` and `print_error` take.
 const PRINTABLE: &str = "an `Int`, a `Float`, a `Bool` or a text";
 
 /// Name, function, result type, and what the argument can be, for messages. The
-/// results of `copy`, `pop` and `remove` follow from the argument, and the type of `wait_byte` is
-/// made when a program uses it, so their entries here are not used. `Builtin::holds` has the
-/// number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 17] = [
+/// results of `copy`, `pop`, `remove` and `get` follow from the argument, and the type of `wait_byte`
+/// is made when a program uses it, so their entries here are not used. `Builtin::holds` has the
+/// number of arguments and the word for each. Of two entries with one name, `builtin` finds the
+/// first one.
+const TABLE: [(&str, Builtin, TyId, &str); 21] = [
     ("print", Builtin::Print(PrintTo::Line), UNIT, PRINTABLE),
     ("write", Builtin::Print(PrintTo::Part), UNIT, PRINTABLE),
     ("print_error", Builtin::Print(PrintTo::Error), UNIT, PRINTABLE),
-    ("len", Builtin::Len, INT, "an array, a list or a text"),
+    ("len", Builtin::Len, INT, "an array, a list, a map or a text"),
     ("sqrt", Builtin::Sqrt, FLOAT, "a `Float`"),
     ("to_float", Builtin::ToFloat, FLOAT, "an `Int`"),
     ("to_int", Builtin::ToInt, INT, "a `Float`"),
@@ -48,11 +51,15 @@ const TABLE: [(&str, Builtin, TyId, &str); 17] = [
     ("append", Builtin::Append, UNIT, "two texts"),
     ("push", Builtin::Push, UNIT, "a list or a text first"),
     ("pop", Builtin::Pop, UNKNOWN, "a list"),
-    ("insert", Builtin::Insert, UNIT, "a list first"),
-    ("remove", Builtin::Remove, UNKNOWN, "a list first"),
+    ("insert", Builtin::Insert, UNIT, "a list or a map first"),
+    ("remove", Builtin::Remove, UNKNOWN, "a list or a map first"),
     ("byte_at", Builtin::ByteAt, INT, "a text first"),
     ("swap", Builtin::Swap, UNIT, "a list or an array"),
     ("wait_byte", Builtin::WaitByte, UNKNOWN, "an `Int`"),
+    ("get", Builtin::Get, UNKNOWN, "a map first"),
+    ("has", Builtin::Has, BOOL, "a map first"),
+    ("insert", Builtin::MapInsert, UNIT, "a list or a map first"),
+    ("remove", Builtin::MapRemove, UNKNOWN, "a list or a map first"),
 ];
 
 pub(crate) fn builtin(name: &str) -> Option<Builtin> {
@@ -83,8 +90,13 @@ impl Checker<'_> {
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
                 Builtin::Push => Some("write `push(edit items, value)`, or `push(edit text, c)`".to_string()),
                 Builtin::Pop => Some("write `pop(edit items)`".to_string()),
-                Builtin::Insert => Some("write `insert(edit items, i, value)`".to_string()),
-                Builtin::Remove => Some("write `remove(edit items, i)`".to_string()),
+                Builtin::Insert => Some("write `insert(edit items, i, value)`, or `insert(edit counts, key, value)` for a map".to_string()),
+                Builtin::Remove => Some("write `remove(edit items, i)`, or `remove(edit counts, key)` for a map".to_string()),
+                Builtin::Get => Some(match args {
+                    [map, key, other] => format!("write `match get({}, {}) {{ Option.Some {{ value }} => value, Option.None => {} }}`", self.source(*map), self.source(*key), self.source(*other)),
+                    _ => "write `get(counts, key)`".to_string(),
+                }),
+                Builtin::Has => Some("write `has(counts, key)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
                 Builtin::Swap => Some(format!("write `{}`", self.swap_of_elements(args).unwrap_or("swap(edit items, i, j)".to_string()))),
                 Builtin::WaitByte => Some("write `wait_byte(edit left)`".to_string()),
@@ -98,6 +110,10 @@ impl Checker<'_> {
         }
         if matches!(func, Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove) {
             return self.list_call(func, name, args, at);
+        }
+        if matches!(func, Builtin::Get | Builtin::Has) {
+            let (map, ty) = self.looked(args[0], None);
+            return self.map_call(func, map, ty, args, at);
         }
         if func == Builtin::Swap {
             let (items, ty) = self.run_argument(args[0], None);
@@ -150,7 +166,7 @@ impl Checker<'_> {
                 }
                 is_wrong
             }
-            Builtin::Len => !matches!(ty, TEXT | UNKNOWN) && !matches!(self.p.types[ty as usize], Ty::Array { .. } | Ty::List { .. }),
+            Builtin::Len => !matches!(ty, TEXT | UNKNOWN) && !matches!(self.p.types[ty as usize], Ty::Array { .. } | Ty::List { .. } | Ty::Map { .. }),
             Builtin::Sqrt => {
                 self.expect(arg, ty, FLOAT);
                 false
@@ -175,6 +191,7 @@ impl Checker<'_> {
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
             Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt | Builtin::Swap | Builtin::WaitByte => unreachable!("they have their own functions"),
+            Builtin::Get | Builtin::Has | Builtin::MapInsert | Builtin::MapRemove => unreachable!("they have `map_call`"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
@@ -209,6 +226,11 @@ impl Checker<'_> {
         let (text, to) = self.value(args[0], Some(TEXT));
         if self.p.list_elem(to).is_some() {
             return self.append_to_list(args, text, to, at);
+        }
+        if self.p.map_parts(to).is_some() {
+            self.wrong_argument("append", "two texts", args[0], to);
+            let more = self.values_of_mistake([args[1]]);
+            return self.hole(UNKNOWN, at, vec![text, more[0]]);
         }
         self.expect(args[0], to, TEXT);
         let (more, ty) = self.looked(args[1], Some(TEXT));
@@ -260,11 +282,23 @@ impl Checker<'_> {
         if func == Builtin::Push && matches!(ty, TEXT | UNKNOWN) {
             return self.push_character(items, ty, args, at);
         }
+        if self.p.map_parts(ty).is_some() {
+            match func {
+                Builtin::Insert => return self.map_call(Builtin::MapInsert, items, ty, args, at),
+                Builtin::Remove => return self.map_call(Builtin::MapRemove, items, ty, args, at),
+                _ => {}
+            }
+        }
         let Some(elem) = self.p.list_elem(ty) else {
             let mut inside = vec![items];
             inside.extend(self.values_of_mistake(args[1..].iter().copied()));
             if ty != UNKNOWN {
-                self.wrong_argument(name, if func == Builtin::Push { "a list or a text first" } else { "a list" }, args[0], ty);
+                let takes = match func {
+                    Builtin::Push => "a list or a text first",
+                    Builtin::Insert | Builtin::Remove => "a list or a map first",
+                    _ => "a list",
+                };
+                self.wrong_argument(name, takes, args[0], ty);
             }
             return self.hole(UNKNOWN, at, inside);
         };
@@ -301,6 +335,45 @@ impl Checker<'_> {
         };
         if ret == UNKNOWN {
             return self.hole(UNKNOWN, at, values);
+        }
+        self.change_call(func, ret, args, values, at)
+    }
+
+    /// `get`, `has`, `insert` and `remove` on a map. `map` is the first argument, checked, and
+    /// `ty` its type.
+    fn map_call(&mut self, func: Builtin, map: typed::ExprId, ty: TyId, args: &[typed::ExprId], at: Span) -> typed::ExprId {
+        let mut values = vec![map];
+        let Some((key, value)) = self.p.map_parts(ty) else {
+            values.extend(self.values_of_mistake(args[1..].iter().copied()));
+            if ty != UNKNOWN {
+                self.wrong_argument(builtin_name(func), "a map first", args[0], ty);
+            }
+            return self.hole(UNKNOWN, at, values);
+        };
+        if func == Builtin::MapInsert {
+            for (arg, want) in args[1..].iter().zip([key, value]) {
+                let (e, got) = self.value(*arg, Some(want));
+                values.push(e);
+                self.expect_kept(*arg, e, got, want);
+            }
+        } else {
+            let (e, got) = self.looked(args[1], Some(key));
+            values.push(e);
+            self.expect(args[1], got, key);
+        }
+        let ret = match func {
+            Builtin::MapInsert => UNIT,
+            Builtin::Has => BOOL,
+            _ => {
+                let ty = self.copy_of(OPTION, &[value], at);
+                self.sized(ty, at)
+            }
+        };
+        if ret == UNKNOWN {
+            return self.hole(UNKNOWN, at, values);
+        }
+        if matches!(func, Builtin::Get | Builtin::Has) {
+            return self.add(TExprKind::Builtin { func, args: values }, ret, at);
         }
         self.change_call(func, ret, args, values, at)
     }
@@ -346,16 +419,35 @@ impl Checker<'_> {
     fn wrong_argument(&mut self, name: &str, takes: &str, arg: typed::ExprId, ty: TyId) {
         // Only when the function takes the value inside.
         let inner = self.inside_option(ty).filter(|inner| match name {
-            "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. } | Ty::List { .. }),
+            "len" => *inner == TEXT || matches!(self.p.types[*inner as usize], Ty::Array { .. } | Ty::List { .. } | Ty::Map { .. }),
             "byte_at" => *inner == TEXT,
+            "get" | "has" => self.p.map_parts(*inner).is_some(),
             // The text inside a value that `match` took apart is no longer in the variable.
-            "push" | "pop" | "insert" | "remove" | "swap" => false,
+            "push" | "pop" | "insert" | "remove" | "swap" | "append" => false,
             "to_text" => matches!(*inner, INT | FLOAT | BOOL),
             _ => matches!(*inner, INT | FLOAT | BOOL | TEXT),
         });
         let mut fix = inner.map(|inner| self.unwrapped(arg, inner));
         if matches!((name, &self.p.types[ty as usize]), ("push" | "pop" | "insert" | "remove", Ty::Array { .. })) {
             fix = Some("an array keeps its length: make it a list, such as `list [1, 2]`".to_string());
+        }
+        if self.p.map_parts(ty).is_some() {
+            let map = match self.ast.exprs[arg as usize].kind {
+                ExprKind::Edit(x) => self.source(x),
+                _ => self.source(arg),
+            };
+            fix = match name {
+                "push" | "append" => Some(format!("write `insert(edit {map}, key, value)`")),
+                "pop" => Some(format!("write `remove(edit {map}, key)`")),
+                _ => fix,
+            };
+        }
+        if name == "has" && self.p.elem(ty).is_some() {
+            fix = Some("compare each element in a loop".to_string());
+        }
+        if name == "get" && self.p.elem(ty).is_some() {
+            let items = self.source(arg);
+            fix = Some(format!("write `{items}[i]`, after a check that the index `i` is less than `len({items})`"));
         }
         if matches!(name, "print" | "write" | "print_error" | "to_text") {
             if let Some(param) = self.type_param_in(ty) {

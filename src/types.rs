@@ -75,7 +75,7 @@ const USE_JOINED: &str = "` and use `joined`";
 /// The fix for an assignment to a byte or a part of a text.
 const NEW_TEXT: &str = "a text changes only as a whole: build the new one with `append` and parts, and assign that";
 
-const TYPE_NAMES: [&str; 6] = ["Int", "Float", "Bool", "Text", "List", "Option"];
+const TYPE_NAMES: [&str; 7] = ["Int", "Float", "Bool", "Text", "List", "Map", "Option"];
 
 /// The fix for C019, as in `infer.rs`. The right type is not known, so the text says that
 /// it is an example.
@@ -169,6 +169,11 @@ pub(crate) struct Checker<'a> {
     arrays: HashMap<(TyId, u32), TyId>,
     /// The list type for each type of elements.
     lists: HashMap<TyId, TyId>,
+    /// The map type for each type of keys and values.
+    maps: HashMap<(TyId, TyId), TyId>,
+    /// Types of keys in the fields of declarations. `check_keys` looks at them when all types have
+    /// their fields and none contains itself. `None` after that.
+    early_keys: Option<Vec<(TyId, Span)>>,
     /// The declarations with type parameters. The first one is `Option`.
     pub(crate) generics: Vec<Generic>,
     pub(crate) copies: HashMap<CopyOf, TyId>,
@@ -255,6 +260,8 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut [u32; 2]) -> Resul
         reports: vec![],
         arrays: HashMap::new(),
         lists: HashMap::new(),
+        maps: HashMap::new(),
+        early_keys: Some(vec![]),
         generics: vec![Generic::option()],
         copies: HashMap::new(),
         param_types: vec![],
@@ -292,6 +299,10 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut [u32; 2]) -> Resul
     c.declare_fields();
     c.find_owned();
     c.check_layouts();
+    for (key, at) in c.early_keys.take().unwrap_or_default() {
+        c.enter(at);
+        c.check_key(key, at);
+    }
     c.declare_signatures();
     c.check_functions();
     c.check_unused();
@@ -458,10 +469,12 @@ impl<'a> Checker<'a> {
                 Some("an example chooses its own types: write one, such as `Int`".to_string())
             }
             (_, Some(generic)) => {
-                let types = self.source_of(at).split_once('<').map_or("..>", |(_, types)| types).to_string();
-                let what = if generic == "Option" { "value" } else { "elements" };
-                let more = if types == "..>" { format!(" with the type of the {what}") } else { String::new() };
-                Some(format!("write `{generic}<{types}`{more}"))
+                Some(match (self.source_of(at).split_once('<'), generic) {
+                    (Some((_, types)), _) => format!("write `{generic}<{types}`"),
+                    (None, "Map") => "write `Map<Text, Int>` with the right types".to_string(),
+                    (None, "Option") => "write `Option<..>` with the type of the value".to_string(),
+                    (None, _) => format!("write `{generic}<..>` with the type of the elements"),
+                })
             }
             _ => {
                 let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none() && self.is_own(s.span)).map(|s| s.name.as_str());
@@ -682,6 +695,7 @@ impl<'a> Checker<'a> {
             TypeKind::Named { name, args } => {
                 let count = match self.type_sym(name) {
                     Some(Sym::Generic(g)) => self.generics[g as usize].params.len(),
+                    _ if name == "Map" => 2,
                     _ => (name == "List") as usize,
                 };
                 args.len() < count || args.iter().any(|a| self.needs_types(*a))
@@ -752,6 +766,16 @@ impl<'a> Checker<'a> {
                             None => UNKNOWN,
                         }
                     }
+                    "Map" => {
+                        let Some(types) = self.types_between("Map", 2, args, t.span) else { return UNKNOWN };
+                        let at = ast.types[args[0] as usize].span;
+                        if let Some(keys) = &mut self.early_keys {
+                            keys.push((types[0], at));
+                        } else if !self.check_key(types[0], at) {
+                            return UNKNOWN;
+                        }
+                        return self.map_of(types[0], types[1]);
+                    }
                     _ => match self.type_sym(n) {
                         Some(Sym::Generic(g)) => return self.generic_type(g, args, t.span),
                         Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
@@ -816,6 +840,82 @@ impl<'a> Checker<'a> {
         let ty = self.new_type(Ty::List { elem }, true, self.open[elem as usize]);
         self.lists.insert(elem, ty);
         ty
+    }
+
+    /// The type of a map, as `list_of`.
+    pub(crate) fn map_of(&mut self, key: TyId, value: TyId) -> TyId {
+        if let Some(ty) = self.maps.get(&(key, value)) {
+            return *ty;
+        }
+        let ty = self.new_type(Ty::Map { key, value }, true, self.open[key as usize] || self.open[value as usize]);
+        self.maps.insert((key, value), ty);
+        ty
+    }
+
+    /// C003 if no map can have keys of this type, which is written or used at `at`. Returns
+    /// whether it can.
+    fn check_key(&mut self, key: TyId, at: Span) -> bool {
+        self.fill(key, at);
+        // A type without a layout has its report, and it can contain itself.
+        if self.layout(key).is_none() {
+            return false;
+        }
+        let name = self.p.type_name(key);
+        if let Some(param) = self.type_param_in(key) {
+            let message = format!("`{name}` cannot be the key of a map, because `{param}` can be any type");
+            self.report("C003", message, at, Some("write a type for the key, such as `Text`. The value of a map can be any type".to_string()));
+            return false;
+        }
+        if self.p.is_key(key) {
+            return true;
+        }
+        // The first field that is no key, for a struct of structs the one inside.
+        let mut why = String::new();
+        let mut ty = key;
+        while let Ty::Struct(s) = self.p.types[ty as usize] {
+            let Some(field) = self.p.structs[s as usize].fields.iter().find(|f| !self.p.is_key(f.ty)) else { break };
+            why = format!(", because its field `{}` is of type `{}`", field.name, self.p.type_name(field.ty));
+            ty = field.ty;
+        }
+        if matches!(self.p.types[ty as usize], Ty::Enum(_)) {
+            why.push_str(if why.is_empty() { ", because a variant of it has fields" } else { ", where a variant has fields" });
+        }
+        let fix = "a key is an `Int`, a `Bool`, a `Text`, an enum without fields, or a struct of these";
+        self.report("C003", format!("`{name}` cannot be the key of a map{why}"), at, Some(fix.to_string()));
+        false
+    }
+
+    /// C010 for a key that stands two times in a literal. `keys` are the written ones, and
+    /// `inside` the checked ones.
+    fn no_equal_keys(&mut self, keys: &[typed::ExprId], inside: &[typed::ExprId]) {
+        let mut seen = HashSet::new();
+        for (key, e) in keys.iter().zip(inside) {
+            let Some(text) = self.literal_key(*e) else { continue };
+            if !seen.insert(text) {
+                let message = format!("the key `{}` appears twice in this map", self.source(*key));
+                self.report("C010", message, self.span(*key), Some("remove one of the two entries".to_string()));
+            }
+        }
+    }
+
+    /// A text that only equal keys have. `None` for a key that is known only when the program
+    /// runs.
+    fn literal_key(&self, e: typed::ExprId) -> Option<String> {
+        Some(match &self.p.exprs[e as usize].kind {
+            TExprKind::Int(n) => n.to_string(),
+            TExprKind::Bool(b) => b.to_string(),
+            TExprKind::Text(t) => format!("{t:?}"),
+            TExprKind::Variant { variant, .. } => format!(".{variant}"),
+            TExprKind::Struct { fields, .. } => {
+                let mut texts = vec![];
+                for f in fields {
+                    texts.push((f.field, self.literal_key(f.value)?));
+                }
+                texts.sort();
+                format!("{texts:?}")
+            }
+            _ => return None,
+        })
     }
 
     /// The `T` of the type `Option<T>`.
@@ -902,6 +1002,14 @@ impl<'a> Checker<'a> {
                 let e = self.layout(*elem)?;
                 Some(Layout { levels: e.levels + 1, largest: e.largest.max(24), ..Layout::new(24, 8) })
             }
+            // Two pointers and three numbers, see `emit_map.rs`.
+            Ty::Map { key, value } => {
+                let (k, v) = (self.layout(*key)?, self.layout(*value)?);
+                // An entry is one value in C, as an element of a list is.
+                let entry = k.size + v.size;
+                let largest = k.largest.max(v.largest).max(40).max(if entry > MAX_SIZE { entry } else { 0 });
+                Some(Layout { levels: k.levels.max(v.levels) + 1, largest, ..Layout::new(40, 8) })
+            }
             Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => self.layouts.get(&ty).copied().flatten(),
         }
     }
@@ -932,6 +1040,7 @@ impl<'a> Checker<'a> {
         while self.layout(ty).is_some_and(|l| l.size <= MAX_SIZE) {
             let inside = match self.p.types[ty as usize] {
                 Ty::Array { elem, .. } | Ty::List { elem } => Some(elem),
+                Ty::Map { key, value } => [key, value].into_iter().find(has_large),
                 _ => self.fields_of(Decl::Type(ty)).into_iter().flatten().map(|f| f.ty).find(has_large),
             };
             let Some(inside) = inside else { break };
@@ -1032,6 +1141,10 @@ impl<'a> Checker<'a> {
     fn parts_of_type(&self, ty: TyId, at: Span, out: &mut Vec<(Decl, Span)>) {
         match self.p.types.get(ty as usize) {
             Some(Ty::Array { elem, .. } | Ty::List { elem }) => self.parts_of_type(*elem, at, out),
+            Some(Ty::Map { key, value }) => {
+                self.parts_of_type(*key, at, out);
+                self.parts_of_type(*value, at, out);
+            }
             Some(Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_)) => match self.p.copy_of(ty) {
                 Some(copy) => {
                     out.push((Decl::Generic(copy.generic), at));
@@ -1688,7 +1801,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::ForEach { var, items, body } => {
                 let (mut over, ty) = self.value(*items, None);
-                let elem = if ty == TEXT { Some(INT) } else { self.p.elem(ty) };
+                let elem = if ty == TEXT { Some(INT) } else { self.p.elem(ty).or(self.p.map_parts(ty).map(|(key, _)| key)) };
                 if elem.is_none() {
                     self.no_loop_over(*items, ty);
                     // The rules still see the items and the body.
@@ -1783,7 +1896,7 @@ impl<'a> Checker<'a> {
         if ty == UNKNOWN {
             return;
         }
-        let message = format!("`for` goes over a list, an array, a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
+        let message = format!("`for` goes over a list, an array, a map, a text or a range such as `0..10`, not over `{}`", self.p.type_name(ty));
         let fix = (ty == INT).then(|| format!("write `0..{}`", self.source(items)));
         self.report("C003", message, self.span(items), fix);
     }
@@ -1887,6 +2000,15 @@ impl<'a> Checker<'a> {
         let place = self.place(base, change, inside);
         let (kind, ty) = match step {
             ExprKind::Index { index, .. } => {
+                let map = place.as_ref().and_then(|(_, ty)| self.p.map_parts(*ty));
+                if let Some((key, value)) = map {
+                    let k = self.wanted(*index, key);
+                    inside.push(k);
+                    let (mut place, _) = place?;
+                    place.steps.push(PlaceStep { kind: StepKind::Key(k), ty: value, span: e.span });
+                    place.span = e.span;
+                    return Some((place, value));
+                }
                 // The index is checked also when the base is wrong.
                 let i = self.wanted(*index, INT);
                 inside.push(i);
@@ -2040,7 +2162,8 @@ impl<'a> Checker<'a> {
     /// the same change of `xs[i]`. `None` if nobody can change `xs`, so only a copy is left.
     fn change_of_element(&self, l: LocalId, at: Span) -> Option<String> {
         let (items, ty) = *self.over.get(&l)?;
-        if ty == TEXT || ty == UNKNOWN {
+        // A key of a map cannot change in its place.
+        if ty == TEXT || ty == UNKNOWN || self.p.map_parts(ty).is_some() {
             return None;
         }
         let (list, range) = match self.ast.exprs[items as usize].kind {
@@ -2797,7 +2920,7 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, id: typed::ExprId, want: Option<TyId>) -> typed::ExprId {
         // Only these pass the type that they must have to a value inside. The parameters of
         // a call, for example, have declared types.
-        let passes = matches!(self.ast.exprs[id as usize].kind, ExprKind::List { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } | ExprKind::ListRepeat { .. } | ExprKind::StructLit { .. } | ExprKind::Match { .. });
+        let passes = matches!(self.ast.exprs[id as usize].kind, ExprKind::List { .. } | ExprKind::Map { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } | ExprKind::ListRepeat { .. } | ExprKind::StructLit { .. } | ExprKind::Match { .. });
         let by = self.typed_by.filter(|_| passes);
         self.with_type_by(by, |c| c.expr_inside(id, want))
     }
@@ -2877,6 +3000,7 @@ impl<'a> Checker<'a> {
                     ty => self.add(TExprKind::List(inside), ty, at),
                 }
             }
+            ExprKind::Map { types, entries } => self.map_literal(*types, entries, at, want),
             ExprKind::Part { base, from, to } => {
                 let (b, ty) = self.value(*base, None);
                 // A part of an array is a list too: its length is known only when it runs.
@@ -2966,6 +3090,10 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Index { base, index } => {
                 let (b, t) = self.value(*base, None);
+                if let Some((key, value)) = self.p.map_parts(t) {
+                    let key = self.wanted(*index, key);
+                    return self.add(TExprKind::Key { base: b, key }, value, at);
+                }
                 let i = self.wanted(*index, INT);
                 let for_text = (t == TEXT).then(|| {
                     let (x, n) = (self.source(*base), self.source(*index));
@@ -3022,6 +3150,52 @@ impl<'a> Checker<'a> {
                 let (arms, ty) = self.arms(arms, Some(t), self.hold_of_names(s), None, want);
                 self.add(TExprKind::Match { scrutinee: s, arms }, ty, at)
             }
+        }
+    }
+
+    /// `map [k: v]`. The keys and the values find their types as the elements of two lists do.
+    fn map_literal(&mut self, written: Option<(TypeId, TypeId)>, entries: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
+        let keys: Vec<typed::ExprId> = entries.iter().step_by(2).copied().collect();
+        let values: Vec<typed::ExprId> = entries.iter().skip(1).step_by(2).copied().collect();
+        let (mut key, mut value) = match (written, want) {
+            (Some((key, value)), _) => {
+                self.typed_by = None;
+                let key_at = self.ast.types[key as usize].span;
+                let (key, value) = (self.resolve(key), self.resolve(value));
+                let fits = key != UNKNOWN && self.check_key(key, key_at);
+                (Some(if fits { key } else { UNKNOWN }), Some(value))
+            }
+            (None, None) => (None, None),
+            (None, Some(UNKNOWN)) => (want, want),
+            // Another type is the mistake, so the entries give their own types.
+            (None, Some(want)) => self.p.map_parts(want).map_or((None, None), |(key, value)| (Some(key), Some(value))),
+        };
+        let typed_by = self.typed_by;
+        let (inner_keys, found, by) = self.elements(&keys, key);
+        if written.is_none() && !keys.is_empty() {
+            key = Some(found);
+        }
+        self.with_type_by(by.filter(|_| written.is_none()), |c| c.expect_elements(&keys, &inner_keys, key.unwrap_or(UNKNOWN)));
+        self.typed_by = typed_by;
+        let (inner_values, found, by) = self.elements(&values, value);
+        if written.is_none() && !values.is_empty() {
+            value = Some(found);
+        }
+        self.with_type_by(by.filter(|_| written.is_none()), |c| c.expect_elements(&values, &inner_values, value.unwrap_or(UNKNOWN)));
+        let inside: Vec<typed::ExprId> = inner_keys.iter().zip(&inner_values).flat_map(|(k, v)| [*k, *v]).collect();
+        let (Some(key), Some(value)) = (key, value) else {
+            let fix = format!("write `map<Text, {}> []` with the right types", self.example_type());
+            self.report("C019", "the types of this map are not known".to_string(), at, Some(fix));
+            return self.hole(UNKNOWN, at, inside);
+        };
+        self.no_equal_keys(&keys, &inner_keys);
+        if key == UNKNOWN || value == UNKNOWN || written.is_none() && !self.check_key(key, keys.first().map_or(at, |k| self.span(*k))) {
+            return self.hole(UNKNOWN, at, inside);
+        }
+        let ty = self.map_of(key, value);
+        match self.sized(ty, at) {
+            UNKNOWN => self.hole(UNKNOWN, at, inside),
+            ty => self.add(TExprKind::Map(inside), ty, at),
         }
     }
 
@@ -3353,7 +3527,7 @@ impl<'a> Checker<'a> {
                 self.unknown_field(&type_name, &fields, name, None);
                 return None;
             }
-            Ty::Array { .. } | Ty::List { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
+            Ty::Array { .. } | Ty::List { .. } | Ty::Map { .. } | Ty::Text if matches!(name.name.as_str(), "len" | "length" | "size") => Some(format!("write `len({})`", self.label(base))),
             Ty::Enum(_) if name.name == "value" && self.inside_option(ty).is_some() => self.inside_option(ty).map(|inner| self.unwrapped(base, inner)),
             Ty::Enum(_) | Ty::Error(_) => Some("read the fields of a variant with `match`".to_string()),
             _ => None,
@@ -3590,7 +3764,7 @@ impl<'a> Checker<'a> {
         }
         if op == BinOp::Add && [lt, rt].iter().all(|t| matches!(*t, TEXT | UNKNOWN)) {
             let mut base = l;
-            while let TExprKind::Field { base: b, .. } | TExprKind::Index { base: b, .. } = self.p.exprs[base as usize].kind {
+            while let TExprKind::Field { base: b, .. } | TExprKind::Index { base: b, .. } | TExprKind::Key { base: b, .. } = self.p.exprs[base as usize].kind {
                 base = b;
             }
             let reads_target = matches!(self.p.exprs[base as usize].kind, TExprKind::Local(x) if uses_local(&self.p, r, x));

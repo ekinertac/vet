@@ -200,6 +200,17 @@ pub fn has_owned_input(p: &Program, func: u32) -> bool {
     p.funcs[func as usize].params.iter().any(|l| p.is_owned(l.ty))
 }
 
+/// Whether a parameter is or holds a map. Nothing here makes, shrinks or encodes maps yet, so
+/// such a function gets no inputs.
+pub(crate) fn has_map(p: &Program, func: u32) -> bool {
+    p.funcs[func as usize].params.iter().any(|l| p.inside(l.ty).iter().any(|ty| p.map_parts(*ty).is_some()))
+}
+
+/// What a note and the error for a token say about a function with `has_map`.
+pub(crate) fn no_map_inputs(name: &str) -> String {
+    format!("`{name}` has a map in its parameters, and `vet check` generates no maps yet")
+}
+
 /// The texts and characters of each function. A character literal is an Int in the typed
 /// tree, so the source tells them apart.
 fn words<'a>(p: &'a Program) -> Vec<Words<'a>> {
@@ -608,6 +619,7 @@ impl<'a> Inputs<'a> {
                 }
                 text(t)
             }
+            Ty::Map { .. } => unreachable!("`has_map` keeps such a function out"),
             Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         }
     }
@@ -957,6 +969,7 @@ fn zero(p: &Program, ty: TyId) -> Value {
         Ty::Struct(s) => Value::Struct(fields(&p.structs[s as usize].fields)),
         Ty::Enum(e) | Ty::Error(e) => Value::Enum { variant: 0, fields: fields(&p.enums[e as usize].variants[0].fields) },
         Ty::Text => text(String::new()),
+        Ty::Map { .. } => unreachable!("`has_map` keeps such a function out"),
         Ty::Unit => Value::Unit,
         Ty::Param(_) => unreachable!("no parameter has this type"),
     }
@@ -1535,6 +1548,7 @@ impl Writer {
                     self.varint(*variant as u64);
                 }
             }
+            Value::Map(..) => unreachable!("`has_map` keeps such a function out"),
             Value::Array(_) | Value::Struct(_) | Value::Unit => {}
         }
         v.parts().iter().for_each(|v| self.value(v));
@@ -1554,6 +1568,9 @@ pub fn encode(p: &Program, func: u32, args: &[Value]) -> String {
 pub fn decode(p: &Program, func: u32, token: &str) -> Result<Vec<Value>, String> {
     let bytes = token_bytes(token)?;
     let f = &p.funcs[func as usize];
+    if has_map(p, func) {
+        return Err(format!("{}, so no token can be for it", no_map_inputs(&f.name)));
+    }
     if bytes[..2] != types_hash(p, func) {
         return Err(format!("the parameters of `{}` changed after this token was made; run `vet check` without `--replay` to get a new one", f.name));
     }
@@ -1699,6 +1716,7 @@ impl Reader<'_> {
             }
             Ty::Text if self.zero()? => text(String::new()),
             Ty::Text => text(self.text()?),
+            Ty::Map { .. } => unreachable!("`decode` refuses such a function"),
             Ty::Unit | Ty::Param(_) => unreachable!("no parameter has this type"),
         })
     }

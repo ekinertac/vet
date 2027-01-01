@@ -3261,9 +3261,9 @@ fn a_value_leaves_its_loop() {
     let out = views(
         "for-return",
         "fn score(n: Int) -> Int {\n  let players = rows(n);\n  for p in players {\n    return p.c;\n  }\n  return 0;\n}\nfn name(n: Int) -> Text {\n  let all = list [named(n), named(1)];\n  for a in all {\n    return copy(a.name);\n  }\n  return \"\";\n}\nfn row_of(n: Int) -> Row {\n  let all = list [named(n), named(1)];\n  for a in all {\n    return a.row;\n  }\n  return row(0);\n}\n\
-         fn has(take xs: List<Int>, key: Int) -> List<Int> {\n  for x in xs {\n    if x == key {\n      return xs;\n    }\n  }\n  return list [0];\n}\nfn has_word(take ws: List<Text>, read key: Text) -> List<Text> {\n  for w in ws {\n    if w == key {\n      return ws;\n    }\n  }\n  return list<Text> [];\n}\n\
+         fn has_int(take xs: List<Int>, key: Int) -> List<Int> {\n  for x in xs {\n    if x == key {\n      return xs;\n    }\n  }\n  return list [0];\n}\nfn has_word(take ws: List<Text>, read key: Text) -> List<Text> {\n  for w in ws {\n    if w == key {\n      return ws;\n    }\n  }\n  return list<Text> [];\n}\n\
          fn rows_of(take g: Grid) -> List<List<Int>> {\n  for line in g.rows {\n    if len(line) == 2 {\n      return take g.rows;\n    }\n  }\n  return list<List<Int>> [];\n}\n",
-        "  print(score(3) + noise(5));\n  print(name(4));\n  print(sum(row_of(1)));\n  var xs = has(ints(3), 2);\n  push(edit xs, 9);\n  show_ints(xs);\n  show_ints(has(ints(3), 7));\n  var ws = has_word(words(3), \"2\");\n  append(edit ws[0], \"!\");\n  push(edit ws, to_text(5));\n  show_words(ws);\n  print(len(rows_of(grid())));",
+        "  print(score(3) + noise(5));\n  print(name(4));\n  print(sum(row_of(1)));\n  var xs = has_int(ints(3), 2);\n  push(edit xs, 9);\n  show_ints(xs);\n  show_ints(has_int(ints(3), 7));\n  var ws = has_word(words(3), \"2\");\n  append(edit ws[0], \"!\");\n  push(edit ws, to_text(5));\n  show_words(ws);\n  print(len(rows_of(grid())));",
     );
     assert_eq!(out, "3\n4\n54321\n1 2 3 9 \n0 \n1! 2 3 5 \n3\n");
 }

@@ -372,6 +372,7 @@ impl<'a> Emitter<'a> {
             Ty::Unit => "void".to_string(),
             Ty::Array { .. } => format!("T{ty}"),
             Ty::List { .. } => format!("L{ty}"),
+            Ty::Map { .. } => format!("M{ty}"),
             // No C name can have the `<` of `Option<Int>`, and the number already tells the
             // copies apart.
             Ty::Struct(s) => format!("T{ty}_{}", self.p.structs[s as usize].plain_name()),
@@ -1389,6 +1390,7 @@ impl<'a> Emitter<'a> {
                     let i = self.index(index, ty, &target, &name, step.span);
                     let _ = write!(target, ".a[{i}]");
                 }
+                StepKind::Key(_) => todo!("maps in C"),
                 StepKind::Part(from, to) => target = self.window((&target, ty, &name), from, to, step.span),
             }
             ty = step.ty;
@@ -1749,6 +1751,7 @@ impl<'a> Emitter<'a> {
             TExprKind::Text(text) => format!("vet_literal({})", sized(text)),
             TExprKind::List(items) => self.list(e.ty, items, e.span),
             TExprKind::ListRepeat { elem, count } => self.repeated_list(id, *elem, *count),
+            TExprKind::Map(_) | TExprKind::Key { .. } => todo!("maps in C"),
             // The variable keeps its bytes in C, but `own.rs` lets nothing use it now.
             TExprKind::Take(x) => {
                 let place = self.value(*x);
@@ -1846,7 +1849,8 @@ impl<'a> Emitter<'a> {
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::Swap | Builtin::WaitByte => unreachable!("the first argument is an `edit`"),
+                    Builtin::Get | Builtin::Has => todo!("maps in C"),
+                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::MapInsert | Builtin::MapRemove | Builtin::Swap | Builtin::WaitByte => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
                         let site = self.text_site(id, args[0], &args[1..]);

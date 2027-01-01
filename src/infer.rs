@@ -85,6 +85,7 @@ pub(crate) fn matches(p: &Program, wanted: TyId, found: TyId, known: &mut Vec<Op
         }
         (Ty::Array { elem, len }, Ty::Array { elem: inside, len: length }) => len == length && matches(p, elem, inside, known),
         (Ty::List { elem }, Ty::List { elem: inside }) => matches(p, elem, inside, known),
+        (Ty::Map { key, value }, Ty::Map { key: k, value: v }) => matches(p, key, k, known) && matches(p, value, v, known),
         _ => match (p.copy_of(wanted), p.copy_of(found)) {
             (Some(a), Some(b)) => a.generic == b.generic && a.args.iter().zip(&b.args).all(|(a, b)| matches(p, *a, *b, known)),
             _ => wanted == found,
@@ -162,6 +163,10 @@ impl Checker<'_> {
         if let Some(Ty::Array { elem, .. } | Ty::List { elem }) = self.p.types.get(ty as usize) {
             return self.fill(*elem, at);
         }
+        if let Some((key, value)) = self.p.map_parts(ty) {
+            self.fill(key, at);
+            return self.fill(value, at);
+        }
         let Some(copy) = self.p.copy_of(ty).cloned() else { return };
         if self.layouts.contains_key(&ty) {
             return;
@@ -205,6 +210,11 @@ impl Checker<'_> {
             Ty::List { elem } => match self.substitute(elem, known, at)? {
                 UNKNOWN => Some(UNKNOWN),
                 elem => Some(self.list_of(elem)),
+            },
+            // No key holds a parameter.
+            Ty::Map { key, value } => match self.substitute(value, known, at)? {
+                UNKNOWN => Some(UNKNOWN),
+                value => Some(self.map_of(key, value)),
             },
             _ => {
                 let CopyOf { generic, args } = self.p.copy_of(ty)?.clone();
@@ -326,7 +336,7 @@ impl Checker<'_> {
             Ty::Param(i) => {
                 known[self.p.params[i as usize].place as usize].get_or_insert(ty);
             }
-            Ty::Array { elem, .. } | Ty::List { elem } => self.keep_open(elem, known),
+            Ty::Array { elem, .. } | Ty::List { elem } | Ty::Map { value: elem, .. } => self.keep_open(elem, known),
             _ => {
                 for arg in self.p.copy_of(ty).iter().flat_map(|c| &c.args) {
                     self.keep_open(*arg, known);

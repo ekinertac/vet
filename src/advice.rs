@@ -61,7 +61,7 @@ fn before(p: &Program, part: ExprId) -> Vec<ExprId> {
     let _ = p.stmts_near(at).any(|(s, _)| runs_before(p, &parts(p, s).0, false, part, &mut all));
     // The start of a path is no value that runs, and an argument `edit x` or `take x` stays
     // where it is. Their indexes run in their turn.
-    let is_base = |id: ExprId| p.exprs_near(at).any(|(_, e)| matches!(e.kind, TExprKind::Index { base, .. } | TExprKind::Part { base, .. } | TExprKind::Field { base, .. } if base == id));
+    let is_base = |id: ExprId| p.exprs_near(at).any(|(_, e)| matches!(e.kind, TExprKind::Index { base, .. } | TExprKind::Key { base, .. } | TExprKind::Part { base, .. } | TExprKind::Field { base, .. } if base == id));
     let all = all.into_iter().flat_map(|e| match p.exprs[e as usize].kind {
         TExprKind::Edit { .. } => children(p, e),
         TExprKind::Take(x) if place_of(p, x).is_some() => vec![],
@@ -84,7 +84,7 @@ fn before(p: &Program, part: ExprId) -> Vec<ExprId> {
 fn indexes(p: &Program, id: ExprId) -> Vec<ExprId> {
     match p.exprs[id as usize].kind {
         TExprKind::Field { base, .. } => indexes(p, base),
-        TExprKind::Index { base, index } => [indexes(p, base), vec![index]].concat(),
+        TExprKind::Index { base, index } | TExprKind::Key { base, key: index } => [indexes(p, base), vec![index]].concat(),
         TExprKind::Part { base, from, to } => [indexes(p, base), vec![from, to]].concat(),
         _ => vec![],
     }

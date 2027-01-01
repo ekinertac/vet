@@ -828,8 +828,8 @@ fn take_needs_a_path() {
         ("fn f() { let a = take g()?; }", made, "remove `take`: a call already gives its value away", "fn f() { let a = g()?; }"),
         ("fn f() { let a = take load(1).name; }", made, "store the made value in a `let` first", "fn f() { let user = load(1); let a = take user.name; }"),
         ("fn f() { let a = take load()[0]; }", made, "store the made value in a `let` first", "fn f() { let rows = load(); let a = copy(rows[0]); }"),
-        ("fn f() { h(take xs[0]); }", element, "write `copy(xs[0])`, or `remove(edit xs, 0)` if `xs` is a list", "fn f() { h(copy(xs[0]), remove(edit xs, 0)); }"),
-        ("fn f() { h(take s.xs[i + 1]); }", element, "write `copy(s.xs[i + 1])`, or `remove(edit s.xs, i + 1)` if `s.xs` is a list", "fn f() { h(copy(s.xs[i + 1]), remove(edit s.xs, i + 1)); }"),
+        ("fn f() { h(take xs[0]); }", element, "write `copy(xs[0])`, or `remove(edit xs, 0)` if `xs` is a list or a map","fn f() { h(copy(xs[0]), remove(edit xs, 0)); }"),
+        ("fn f() { h(take s.xs[i + 1]); }", element, "write `copy(s.xs[i + 1])`, or `remove(edit s.xs, i + 1)` if `s.xs` is a list or a map","fn f() { h(copy(s.xs[i + 1]), remove(edit s.xs, i + 1)); }"),
         ("fn f() { h(take xs[0].name); }", element, "write `copy(xs[0].name)`", "fn f() { h(copy(xs[0].name)); }"),
         ("fn f() { h(take t[1..2]); }", element, "write `copy(t[1..2])`", "fn f() { h(copy(t[1..2])); }"),
     ]);

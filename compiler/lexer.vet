@@ -51,6 +51,7 @@ enum Kind {
   True,
   False,
   List,
+  Map,
   LParen,
   RParen,
   LBrace,
@@ -352,6 +353,7 @@ fn char_in_line(read source: Text, at: Int) -> Option<Int>
 
 fn word_kind(read word: Text) -> Kind
   example word_kind("list") == Kind.List
+  example word_kind("map") == Kind.Map
   example word_kind("lists") == Kind.Ident
 {
   return match word {
@@ -384,6 +386,7 @@ fn word_kind(read word: Text) -> Kind
     "true" => Kind.True,
     "false" => Kind.False,
     "list" => Kind.List,
+    "map" => Kind.Map,
     _ => Kind.Ident,
   };
 }
@@ -1132,6 +1135,7 @@ fn kind_name(read kind: Kind) -> Text
     Kind.True => "True",
     Kind.False => "False",
     Kind.List => "List",
+    Kind.Map => "Map",
     Kind.LParen => "LParen",
     Kind.RParen => "RParen",
     Kind.LBrace => "LBrace",

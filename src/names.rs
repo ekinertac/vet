@@ -100,6 +100,10 @@ fn names_in_exprs<'a>(ast: &'a Ast, mut exprs: Vec<ExprId>, out: &mut Vec<&'a st
                 types.extend(elem);
                 exprs.extend([value, count]);
             }
+            ExprKind::Map { types: written, entries } => {
+                types.extend(written.iter().flat_map(|(key, value)| [key, value]));
+                exprs.extend(entries);
+            }
             ExprKind::Repeat { elem, len } => {
                 exprs.push(*elem);
                 if let ArrayLen::Const(name) = len {

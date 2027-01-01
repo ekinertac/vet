@@ -1653,7 +1653,7 @@ fn print_of_t_is_c003() {
         ("print_error(x);", takes("print_error", printable, "T"), print),
         ("let s = to_text(x);", takes("to_text", "an `Int`, a `Float` or a `Bool`", "T"), print),
         ("print(xs[0]);", takes("print", printable, "T"), print),
-        ("print(len(x));", takes("len", "an array, a list or a text", "T"), ""),
+        ("print(len(x));", takes("len", "an array, a list, a map or a text", "T"), ""),
         // No `where` makes these right.
         ("let b = x == 1;", "`==` needs the same type on both sides, found `T` and `Int`".to_string(), "`T` can be any type: compare with another `T`, such as a parameter `read other: T`"),
         ("let b = 1 == x;", "`==` needs the same type on both sides, found `Int` and `T`".to_string(), "`T` can be any type: compare with another `T`, such as a parameter `read other: T`"),
@@ -1661,7 +1661,7 @@ fn print_of_t_is_c003() {
         ("let b = x + y;", "`+` works on `Int` and `Float`, not on `T`".to_string(), ""),
         ("match x { _ => { } }", "`match` works on `Int`, `Bool`, texts, enums and errors, not on `T`".to_string(), ""),
         ("let b = x.a;", "`T` has no fields".to_string(), ""),
-        ("for a in x { }", "`for` goes over a list, an array, a text or a range such as `0..10`, not over `T`".to_string(), ""),
+        ("for a in x { }", "`for` goes over a list, an array, a map, a text or a range such as `0..10`, not over `T`".to_string(), ""),
         ("let b = [x; 3];", "an owned value cannot be repeated".to_string(), "write each element"),
     ] {
         function_fixes(&[(&around(wrong), "C003", &message, fix, &around(""))]);

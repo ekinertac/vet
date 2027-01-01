@@ -47,7 +47,7 @@
 use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
-use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
+use crate::inputs::{decode, encode, has_map, has_owned_input, is_wide, no_map_inputs, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, entered_by, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
@@ -409,6 +409,12 @@ impl Checker<'_> {
     /// Runs the inputs of one function and returns how many ran.
     fn generated(&self, func: u32, mut inputs: Inputs, found: &mut Vec<Found>) -> u64 {
         let f = self.func(func);
+        if has_map(self.p, func) {
+            let mut report = self.note("N002", func, f.span, format!("{}, so only examples test it", no_map_inputs(&f.name)));
+            report.fix = f.examples.is_empty().then(|| "add an `example` for each case that matters".to_string());
+            found.push(self.found(report, func, false));
+            return 0;
+        }
         // Without parameters and keys, each run is the same.
         let has_input = !f.params.is_empty() || f.waits;
         let mut bugs: Vec<Report> = vec![];
@@ -971,6 +977,33 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
                 _ => format!("correct the index `{i}`, which must be from 0 to {last}, or check it before this access"),
             })
         }
+        "R018" => {
+            let in_contract = |map: &str, key: &str| match place {
+                Place::Contract => Some(format!("check `has({map}, {key})` before it in this clause, with `&&` or `||`")),
+                Place::Example => Some(format!("correct the example so that `has({map}, {key})` holds")),
+                Place::Body => None,
+            };
+            let read = exprs_at(p, report.at).find_map(|e| if let TExprKind::Key { base, key } = e.kind { Some((base, key)) } else { None });
+            if let Some((base, key)) = read {
+                let (map, key_text) = (text(base), text(key));
+                // To write these two a second time would do their work or change twice.
+                if !changes(p, key, false).is_empty() || !changes(p, base, false).is_empty() || p.makes_value(base) {
+                    return Some(format!("write `get({map}, {key_text})` and use `match`, which has a case for a missing key"));
+                }
+                return Some(in_contract(&map, &key_text).unwrap_or_else(|| format!("check `has({map}, {key_text})` before this access, or use `get({map}, {key_text})`, which gives an `Option`")));
+            }
+            let (target, n) = changed_place(p, report.at)?;
+            let StepKind::Key(key) = target.steps[n].kind else { return None };
+            let (map, key_text) = (before_step(p, target, n, report.at)?.0, text(key));
+            let assigned = p.stmts_near(report.at).find_map(|(_, s)| match &s.kind {
+                TStmtKind::Assign { place, value, .. } if std::ptr::eq(place, target) && n + 1 == place.steps.len() => Some(*value),
+                _ => None,
+            });
+            Some(match assigned {
+                Some(value) => format!("write `insert(edit {map}, {key_text}, {});`, which also adds a key", text(value)),
+                None => format!("check `has({map}, {key_text})` before it, or first add the key with `insert(edit {map}, ..)`"),
+            })
+        }
         "R004" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::ToInt, .. }))? else { return None };
             let check = |what: &str| format!("check that {what} is a number inside the Int range before `to_int`");
@@ -1429,9 +1462,11 @@ fn indexed(p: &Program, at: Span) -> Option<(ExprId, u32)> {
 }
 
 /// How many numbers, booleans and texts a value holds, in the order of `with_leaf`. A list
-/// counts too, before its elements, because its length can matter.
+/// counts too, before its elements, because its length can matter. A map has none yet: no
+/// generated input holds one.
 fn leaf_count(v: &Value) -> usize {
     match v {
+        Value::Map(..) => 0,
         Value::List(items, _) => 1 + items.as_slice().iter().map(leaf_count).sum::<usize>(),
         Value::Int(..) | Value::Float(..) | Value::Bool(..) | Value::Text(..) => 1,
         Value::Array(parts) | Value::Struct(parts) | Value::Enum { fields: parts, .. } => parts.iter().map(leaf_count).sum(),
@@ -1455,7 +1490,7 @@ fn leaf(v: &Value, n: usize) -> Option<&Value> {
             }
             None
         }
-        Value::Unit => None,
+        Value::Map(..) | Value::Unit => None,
     }
 }
 
@@ -1481,7 +1516,7 @@ fn with_leaf(v: &Value, n: usize, new: &Value) -> Value {
         Value::Array(parts) => Value::Array(rebuild(parts)),
         Value::Struct(parts) => Value::Struct(rebuild(parts)),
         Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: rebuild(fields) },
-        Value::Unit => Value::Unit,
+        Value::Map(..) | Value::Unit => v.clone(),
     }
 }
 

@@ -322,6 +322,7 @@ fn write_value(v: &Value, out: &mut Vec<u8>) {
         Value::Struct(_) => 6,
         Value::Enum { .. } => 7,
         Value::Unit => 8,
+        Value::Map(..) => 9,
     };
     out.push(kind);
     match v {
@@ -330,6 +331,14 @@ fn write_value(v: &Value, out: &mut Vec<u8>) {
         Value::Bool(b, _) => out.push(u8::from(*b)),
         Value::Text(t, _) => write_text(t.as_str(), out),
         Value::Enum { variant, .. } => write_number(*variant, out),
+        // Without the holes, which `parts` has. The order counts, because a loop shows it.
+        Value::Map(map, _) => {
+            write_number(map.len() as u32, out);
+            return map.iter().for_each(|(key, value)| {
+                write_value(key, out);
+                write_value(value, out);
+            });
+        }
         Value::Array(_) | Value::List(..) | Value::Struct(_) | Value::Unit => {}
     }
     write_number(v.parts().len() as u32, out);
@@ -385,7 +394,7 @@ fn write_option(text: Option<&str>, out: &mut Vec<u8>) {
 
 /// All codes that a run with a generated input can give. A report holds a text that lives
 /// forever, and this is where it comes from.
-const CODES: [&str; 16] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "R017", "N001", "N002", "N003"];
+const CODES: [&str; 17] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "R017", "R018", "N001", "N002", "N003"];
 
 const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Note];
 

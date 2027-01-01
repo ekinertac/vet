@@ -4,7 +4,7 @@
 // Used by: `interp.rs`, and by the input generator and `vet check` (Task 6),
 // which build arguments and print them. The C runtime (Task 8) must print
 // floats exactly as `float_text` does, and a text in a report as `quoted_text`.
-// Depends on: `lexer.rs` for `Span`, `typed.rs` for the names of types and fields,
+// Depends on: `lexer.rs` for `Span`, `map.rs` for the entries of a map, `typed.rs` for the names of types and fields,
 // `report.rs` for the form of control characters.
 //
 // Constraints:
@@ -16,10 +16,12 @@
 //   bytes or the elements. So a `read` argument is a clone, and a part `x[a..b]` of a text
 //   or a list shares them too. A change of a shared one copies it first, so nothing may keep
 //   a clone longer than it needs it, or a loop with `push` would copy the list each time.
+//   The same is true for the entries of a map.
 
 use std::sync::Arc;
 
 use crate::lexer::Span;
+use crate::map::Entries;
 use crate::report::control_text;
 use crate::typed::{FieldDef, Func, Program, Ty, TyId};
 
@@ -164,6 +166,8 @@ pub enum Value {
     Array(Vec<Value>),
     /// The origin is the same as for a text.
     List(Items, Origin),
+    /// The origin is the same as for a text: only a new key and `remove` change it.
+    Map(Arc<Entries>, Origin),
     /// Fields in the order of the declaration.
     Struct(Vec<Value>),
     /// An enum or an error.
@@ -185,26 +189,29 @@ impl Value {
             (Value::Text(a, _), Value::Text(b, _)) => a.as_str() == b.as_str(),
             (Value::Array(a), Value::Array(b)) | (Value::Struct(a), Value::Struct(b)) => all(a, b),
             (Value::List(a, _), Value::List(b, _)) => all(a.as_slice(), b.as_slice()),
+            (Value::Map(a, _), Value::Map(b, _)) => a.same(b),
             (Value::Enum { variant: v, fields: a }, Value::Enum { variant: w, fields: b }) => v == w && all(a, b),
             (Value::Unit, Value::Unit) => true,
             _ => false,
         }
     }
 
-    /// The values directly inside this one.
+    /// The values directly inside this one. For a map these are the keys and values with the
+    /// holes between them, see `map.rs`.
     pub fn parts(&self) -> &[Value] {
         match self {
+            Value::Map(map, _) => map.slots(),
             Value::Array(v) | Value::Struct(v) | Value::Enum { fields: v, .. } => v,
             Value::List(items, _) => items.as_slice(),
             _ => &[],
         }
     }
 
-    /// What a clone costs: 1 for each number, text or list, and 8 for each other value with
+    /// What a clone costs: 1 for each number, text, list or map, and 8 for each other value with
     /// parts, because the copy needs its own allocation there.
     pub fn size(&self) -> u64 {
         match self {
-            Value::List(..) => 1,
+            Value::List(..) | Value::Map(..) => 1,
             // The elements of an array of numbers all count 1.
             Value::Array(v) if v.first().is_some_and(|x| x.origin().is_some()) => 8 + v.len() as u64,
             _ if self.parts().is_empty() => 1,
@@ -237,6 +244,7 @@ impl Value {
         let all = |parts: &[Value]| parts.iter().map(Value::copied).collect();
         match self {
             Value::List(items, made) => Value::List(Items::new(all(items.as_slice())), *made),
+            Value::Map(map, made) => Value::Map(Arc::new(map.map_parts(Value::copied)), *made),
             Value::Text(t, made) => Value::Text(Chars::new(t.as_str().to_string()), *made),
             Value::Array(v) => Value::Array(all(v)),
             Value::Struct(v) => Value::Struct(all(v)),
@@ -254,6 +262,7 @@ impl Value {
             Value::Bool(b, _) => Value::Bool(*b, NOWHERE),
             Value::Text(t, _) => Value::Text(Chars::new(t.as_str().to_string()), NOWHERE),
             Value::List(items, _) => Value::List(Items::new(all(items.as_slice())), NOWHERE),
+            Value::Map(map, _) => Value::Map(Arc::new(map.map_parts(Value::as_input)), NOWHERE),
             Value::Array(v) => Value::Array(all(v)),
             Value::Struct(v) => Value::Struct(all(v)),
             Value::Enum { variant, fields } => Value::Enum { variant: *variant, fields: all(fields) },
@@ -262,19 +271,19 @@ impl Value {
     }
 
     /// Whether nothing has moved out of this value. Only the debug build asks. No element
-    /// can move out of a list, and a look at each one would make a loop quadratic.
+    /// can move out of a list, no value out of a map, and a look at each one would make a loop quadratic.
     pub fn is_whole(&self) -> bool {
         match self {
             Value::Unit => false,
-            Value::List(..) => true,
+            Value::List(..) | Value::Map(..) => true,
             _ => self.parts().iter().all(Value::is_whole),
         }
     }
 
-    /// The origin of a number, Bool, Text or list.
+    /// The origin of a number, Bool, Text, list or map.
     pub fn origin(&self) -> Option<Origin> {
         match self {
-            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) | Value::Text(_, o) | Value::List(_, o) => Some(*o),
+            Value::Int(_, o) | Value::Float(_, o) | Value::Bool(_, o) | Value::Text(_, o) | Value::List(_, o) | Value::Map(_, o) => Some(*o),
             _ => None,
         }
     }
@@ -290,7 +299,7 @@ pub fn value_text(p: &Program, func: &Func, ty: TyId, v: &Value) -> String {
     shown.out
 }
 
-/// The most elements of one array or list that a report shows.
+/// The most elements of one array or list, or entries of one map, that a report shows.
 pub(crate) const SHOWN: usize = 8;
 
 /// The most numbers that the text of one value shows. Arrays inside arrays can be
@@ -320,6 +329,23 @@ fn write_value(p: &Program, ty: TyId, v: &Value, shown: &mut Shown) {
                     break;
                 }
                 write_value(p, elem, item, shown);
+            }
+            shown.out.push(']');
+            return;
+        }
+        (Value::Map(map, _), Ty::Map { key, value }) => {
+            out.push_str("map [");
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    shown.out.push_str(", ");
+                }
+                if i == SHOWN || shown.left == 0 {
+                    shown.out.push_str(&format!("... {} more", map.len() - i));
+                    break;
+                }
+                write_value(p, key, k, shown);
+                shown.out.push_str(": ");
+                write_value(p, value, v, shown);
             }
             shown.out.push(']');
             return;

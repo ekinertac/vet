@@ -1457,7 +1457,7 @@ fn loops_only_look_at_a_text() {
     ok(&body("  for c in t {\n  }\n  return len(t);"));
     one(&body("  for c in t {\n    c = 1;\n  }\n  return 1;"), "C009", 3, "`c` is set by a loop or a pattern, so it cannot change", "copy it first: `var new_c = c;`");
     one(&body("  let x = eat(take t);\n  for c in t {\n  }\n  return 1;"), "C017", 3, "`t` was taken on line 2", "write `copy(t)` on line 2, or give `t` a new value first");
-    let goes_over = "`for` goes over a list, an array, a text or a range such as `0..10`, not over";
+    let goes_over = "`for` goes over a list, an array, a map, a text or a range such as `0..10`, not over";
     one(&body("  for i in n {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..n`");
     one(&body("  for i in len(t) {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Int`"), "write `0..len(t)`");
     one(&body("  for i in ok {\n  }\n  return 1;"), "C003", 2, &format!("{goes_over} `Bool`"), "");
@@ -1874,7 +1874,7 @@ fn owned_element_is_not_copied() {
     ok(&lists("  let u = copy(list [make_user()][0]);"));
     // Nothing can be taken out of a list, because its place would have no value.
     let r = parse(&Source::new("t.vet", &lists("  let u = take us[0];"))).expect_err("a wrong `take`");
-    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C021", Some("write `copy(us[0])`, or `remove(edit us, 0)` if `us` is a list")));
+    assert_eq!((r[0].code, r[0].fix.as_deref()), ("C021", Some("write `copy(us[0])`, or `remove(edit us, 0)` if `us` is a list or a map")));
     ok(&lists("  let u = remove(edit us, 0);"));
 }
 
@@ -1924,7 +1924,7 @@ fn lists_from_other_languages() {
         ("var fs = list [1.5]; remove(edit fs, 0.0);", "C003", "write `0`", "var fs = list [1.5]; remove(edit fs, 0);"),
         ("if xs.is_empty() { }", "C001", "write `len(xs) == 0`", "if len(xs) == 0 { }"),
         ("if !xs.is_empty() { }", "C001", "write `(len(xs) == 0)`", "if !(len(xs) == 0) { }"),
-        ("let k = xs.get(n);", "C001", "write `xs[n]`, after a check that `n` is less than `len(xs)`", "if n >= 0 && n < len(xs) { let k = xs[n]; }"),
+        ("let k = xs.get(n);", "C001", "write `xs[n]`, after a check that `n` is less than `len(xs)`, or `get(xs, n)` if `xs` is a map", "if n >= 0 && n < len(xs) { let k = xs[n]; }"),
         ("let v = xs.clone();", "C001", "write `copy(xs)`", "let v = copy(xs); let k = len(v);"),
         ("let k = count(&xs);", "C001", "remove the `&`: Vet has no references, and a call never copies a text or a list", "let k = count(xs);"),
         ("append(edit xs, 2);", "C003", "write `push(edit xs, 2)`", "push(edit xs, 2);"),
@@ -2042,7 +2042,7 @@ fn loops_and_parts_from_other_languages() {
         ("let k = count(xs[1:3]);", "C001", "write `xs[1..3]`", "let k = count(xs[1..3]);"),
         ("let k = count(xs[1:]);", "C001", "write `xs[1..len(xs)]`", "let k = count(xs[1..len(xs)]);"),
         ("let k = count(xs[:n]);", "C001", "write `xs[0..n]`", "let k = count(xs[0..n]);"),
-        ("for (a, b) in pairs { }", "C001","a loop has one name: write `for item in pairs`, and read the parts from `item`", "for item in us { let k = item.age; }"),
+        ("for (a, b) in pairs { }", "C001","a loop has one name: write `for item in pairs`, and read the parts from `item`. For a map, write `for a in pairs`, and use `pairs[a]` for `b`", "for item in us { let k = item.age; }"),
         ("for i in 0..xs.len() { }", "C001", "write `len(xs)`", "for i in 0..len(xs) { }"),
         ("let k = count(&xs[1..3]);", "C001", "remove the `&`: a part is not copied. To keep it, write `copy(..)`", "let k = count(xs[1..3]);"),
         ("let k = count(xs[1..]);", "C001", "write `xs[1..len(xs)]`", "let k = count(xs[1..len(xs)]);"),
@@ -2208,7 +2208,7 @@ fn the_name_of_an_element_only_looks() {
     one(&lists("  for x in xs { let k = take x; }"), "C021", 2, "`x` is plain, so it is copied", "remove `take`");
     ok(&lists("  for u in us { let v = copy(u); let k = eat_user(copy(u)); let l = eat(copy(u.name)); let c = count_users(us); }\n  for x in xs { let k = x; set(edit b.sizes[0], x); }"));
     // Only the name of a loop over a text is a character.
-    one(&lists("  for x in xs { let k = len(x); }"), "C003", 2, "`len` takes an array, a list or a text, not `Int`", "");
+    one(&lists("  for x in xs { let k = len(x); }"), "C003", 2, "`len` takes an array, a list, a map or a text, not `Int`", "");
     one(&lists("  for x in xs { let k = eat(x); }"), "C003", 2, "expected `Text`, found `Int`", "write `to_text(x)`");
 }
 

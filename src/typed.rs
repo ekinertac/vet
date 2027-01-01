@@ -34,7 +34,10 @@
 //   evaluates the value, then stores. An `Edit` finds its place when its turn comes,
 //   and the called function gets it when all arguments are there. `insert` and `remove`
 //   check their index only then, because an argument can change the list. A `Part` evaluates its
-//   text, `from` and `to`, and then checks the range and both cuts.
+//   text, `from` and `to`, and then checks the range and both cuts. The key of a map takes part
+//   in all of this as an index does: a missing one is found where an index would be checked.
+// - A map keeps its keys in the order in which they were added, and nothing shows more than that
+//   order. Its keys are of the types in `is_key`, so a key has no `Float`, no list and no map.
 // - All `Func::olds` are calculated once, after the last `requires` and before the body, also
 //   if `ensures` skips the place of one. They live until the last `ensures`, or until an error
 //   leaves the function.
@@ -86,6 +89,8 @@ pub enum Ty {
     Array { elem: TyId, len: u32 },
     /// Always owned, also with plain elements.
     List { elem: TyId },
+    /// Always owned, also with plain keys and values.
+    Map { key: TyId, value: TyId },
     /// Index into `Program::structs`.
     Struct(u32),
     /// Index into `Program::enums`.
@@ -398,8 +403,9 @@ pub enum TStmtKind {
     While { cond: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     /// `start` and `end` are evaluated once. `end` is not included.
     For { local: LocalId, start: ExprId, end: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
-    /// `items` is a text, a list or an array, which the loop looks at once, at its start. The local is
-    /// the number of each character in turn, or each element. It owns nothing.
+    /// `items` is a text, a list, an array or a map, which the loop looks at once, at its start. The
+    /// local is the number of each character in turn, or each element, or each key. It owns nothing.
+    /// The values of a map can change in the loop, and its keys cannot.
     ForEach { local: LocalId, items: ExprId, body: Vec<StmtId>, exit_frees: Vec<OwnPath> },
     Match { scrutinee: ExprId, arms: Vec<TStmtArm> },
     /// `frees` goes after the value is made, as in `Fail`.
@@ -435,16 +441,18 @@ pub struct PlaceStep {
 pub enum StepKind {
     Field(u32),
     Index(ExprId),
+    /// The value of this key in a map. The step only looks at the key.
+    Key(ExprId),
     /// Only fields and indexes come before it, and other parts.
     Part(ExprId, ExprId),
 }
 
 impl StepKind {
-    /// How many Ints the step needs when the program runs.
+    /// How many values the step needs when the program runs.
     pub fn values(&self) -> usize {
         match self {
             StepKind::Field(_) => 0,
-            StepKind::Index(_) => 1,
+            StepKind::Index(_) | StepKind::Key(_) => 1,
             StepKind::Part(..) => 2,
         }
     }
@@ -514,16 +522,28 @@ pub enum Builtin {
     /// `None`, the argument is 0 if the time is over, and more if the input has ended. R017 if
     /// it is below 0. Needs the Console effect.
     WaitByte,
+    /// The value of a key in a map, as an `Option`. If the value is owned, the result looks into
+    /// the map as a `Part` looks into a text, and never owns anything. Else it is a copy.
+    Get,
+    /// Whether a map has this key.
+    Has,
+    /// Puts a value into a map. A key that is there already keeps its place, and the old value and
+    /// the new key end. Gives no value.
+    MapInsert,
+    /// Moves the value of a key out of a map, as an `Option`. The key ends. The others keep their
+    /// order.
+    MapRemove,
 }
 
 impl Builtin {
     /// What the function does with each argument, in order.
     pub fn holds(self) -> &'static [Hold] {
         match self {
-            Builtin::Append => &[Hold::Edit, Hold::Look],
+            Builtin::Append | Builtin::MapRemove => &[Hold::Edit, Hold::Look],
+            Builtin::Get | Builtin::Has => &[Hold::Look, Hold::Look],
             Builtin::Push | Builtin::Remove => &[Hold::Edit, Hold::Own],
             Builtin::Pop | Builtin::WaitByte => &[Hold::Edit],
-            Builtin::Insert => &[Hold::Edit, Hold::Own, Hold::Own],
+            Builtin::Insert | Builtin::MapInsert => &[Hold::Edit, Hold::Own, Hold::Own],
             Builtin::ByteAt => &[Hold::Look, Hold::Own],
             Builtin::Swap => &[Hold::EditRun, Hold::Own, Hold::Own],
             _ => &[Hold::Look],
@@ -547,6 +567,9 @@ pub enum TExprKind {
     Array(Vec<ExprId>),
     /// The elements of a new list, maybe none.
     List(Vec<ExprId>),
+    /// A new map: each key and then its value, maybe none. Of two equal keys the last value wins,
+    /// as with `MapInsert`.
+    Map(Vec<ExprId>),
     /// `elem` is evaluated once. `len` is at least 1.
     Repeat { elem: ExprId, len: u32 },
     /// A new list with `count` times the plain value `elem`, which is evaluated once and
@@ -565,6 +588,8 @@ pub enum TExprKind {
     Field { base: ExprId, field: u32 },
     /// `base` is an array or a list.
     Index { base: ExprId, index: ExprId },
+    /// `base[key]`: the value of a key that the map `base` has. R018 if it has not.
+    Key { base: ExprId, key: ExprId },
     /// `base[from..to]`: the bytes of a text, or the elements of an array or a list, from
     /// `from` to before `to`. The part of an array has the type `List<T>`. The value looks
     /// into the base and never owns anything, so it stands only where a value is looked at.
@@ -836,10 +861,39 @@ impl Program {
     }
 
     /// Whether the expression makes a value that has no owner yet, so that the position
-    /// where it stands can keep it. A variable and a field, an element or a part of any
+    /// where it stands can keep it. A variable and a field, an element, a part or an entry of any
     /// value do not. A `match` that looks at a made value owns its fields.
     pub fn makes_value(&self, id: ExprId) -> bool {
-        !matches!(self.exprs[id as usize].kind, TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) | TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Part { .. })
+        let e = &self.exprs[id as usize];
+        match e.kind {
+            TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => false,
+            TExprKind::Field { .. } | TExprKind::Index { .. } | TExprKind::Key { .. } | TExprKind::Part { .. } => false,
+            _ => !self.looks_into_map(id),
+        }
+    }
+
+    /// Whether this is a `get` whose result looks at a value inside the map.
+    pub fn looks_into_map(&self, id: ExprId) -> bool {
+        let e = &self.exprs[id as usize];
+        matches!(e.kind, TExprKind::Builtin { func: Builtin::Get, .. }) && self.is_owned(e.ty)
+    }
+
+    /// The types of the keys and of the values, if this is a map.
+    pub fn map_parts(&self, ty: TyId) -> Option<(TyId, TyId)> {
+        match self.types.get(ty as usize) {
+            Some(Ty::Map { key, value }) => Some((*key, *value)),
+            _ => None,
+        }
+    }
+
+    /// Whether a map can have keys of this type.
+    pub fn is_key(&self, ty: TyId) -> bool {
+        match self.types.get(ty as usize) {
+            Some(Ty::Int | Ty::Bool | Ty::Text) => true,
+            Some(Ty::Enum(e)) => self.enums[*e as usize].variants.iter().all(|v| v.fields.is_empty()),
+            Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().all(|f| self.is_key(f.ty)),
+            _ => false,
+        }
     }
 
     /// The type of the elements, if this is a list.
@@ -898,6 +952,7 @@ impl Program {
     pub(crate) fn parts_of(&self, ty: TyId) -> Vec<TyId> {
         match self.types.get(ty as usize) {
             Some(Ty::Array { elem, .. } | Ty::List { elem }) => vec![*elem],
+            Some(Ty::Map { key, value }) => vec![*key, *value],
             Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().map(|f| f.ty).collect(),
             Some(Ty::Enum(e) | Ty::Error(e)) => self.enums[*e as usize].variants.iter().flat_map(|v| &v.fields).map(|f| f.ty).collect(),
             _ => vec![],
@@ -911,7 +966,7 @@ impl Program {
 
     /// Whether this type counts as owned only because a type parameter of a function can be.
     pub fn can_be_owned(&self, ty: TyId) -> bool {
-        self.is_owned(ty) && !self.inside(ty).iter().any(|ty| matches!(self.types.get(*ty as usize), Some(Ty::Text | Ty::List { .. })))
+        self.is_owned(ty) && !self.inside(ty).iter().any(|ty| matches!(self.types.get(*ty as usize), Some(Ty::Text | Ty::List { .. } | Ty::Map { .. })))
     }
 
     /// Whether a value of this type can have a list inside. No type contains itself, so
@@ -955,6 +1010,13 @@ impl Program {
                 self.write_type_name(*elem, out);
                 return out.push('>');
             }
+            Some(Ty::Map { key, value }) => {
+                out.push_str("Map<");
+                self.write_type_name(*key, out);
+                out.push_str(", ");
+                self.write_type_name(*value, out);
+                return out.push('>');
+            }
             Some(Ty::Struct(i)) => (self.structs[*i as usize].plain_name(), self.structs[*i as usize].span),
             Some(Ty::Enum(i) | Ty::Error(i)) => (self.enums[*i as usize].plain_name(), self.enums[*i as usize].span),
             _ => return out.push_str(&self.stored_type_name(ty)),
@@ -986,6 +1048,7 @@ impl Program {
             Some(Ty::Unit) => "nothing".to_string(),
             Some(Ty::Array { elem, len }) => format!("[{}; {len}]", self.stored_type_name(*elem)),
             Some(Ty::List { elem }) => format!("List<{}>", self.stored_type_name(*elem)),
+            Some(Ty::Map { key, value }) => format!("Map<{}, {}>", self.stored_type_name(*key), self.stored_type_name(*value)),
             Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
             Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
             Some(Ty::Param(i)) => self.params[*i as usize].name.clone(),

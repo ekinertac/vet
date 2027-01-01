@@ -214,14 +214,14 @@ fn all_files_have_the_same_tokens() {
 #[test]
 fn chosen_texts_have_the_same_tokens() {
     let program = build("chosen");
-    let words = "struct enum error fn pub effects errors requires ensures example fails debug let var if else while for in match return fail break continue catch true false list";
+    let words = "struct enum error fn pub effects errors requires ensures example fails debug let var if else while for in match return fail break continue catch true false list map";
     let signs = "( ) { } [ ] , : ; . .. -> => ? _ + - * / % = == != < <= > >= && || !";
     let number = |digits: &str| ["0".repeat(9), digits.to_string()].concat();
     // The first whole number that is infinite as an `f64`, and the one before it.
     let first_infinite = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
     let last_finite = first_infinite.replace("497792", "497791");
     assert!(first_infinite.parse::<f64>().expect("a number").is_infinite() && last_finite.parse::<f64>().expect("a number").is_finite());
-    let mut texts: Vec<String> = [words, signs, &signs.replace(' ', ""), "_a a_ _1 A9 __ lists List", "\u{feff}let", "let \u{feff}a", "\u{feff}", "", " \t\r\n", "é"].map(str::to_string).to_vec();
+    let mut texts: Vec<String> = [words, signs, &signs.replace(' ', ""), "_a a_ _1 A9 __ lists List maps Map", "\u{feff}let", "let \u{feff}a", "\u{feff}", "", " \t\r\n", "é"].map(str::to_string).to_vec();
     for digits in ["18446744073709551615", "18446744073709551616", "9223372036854775808", "99999999999999999999", "0"] {
         texts.push(digits.to_string());
         texts.push(number(digits));

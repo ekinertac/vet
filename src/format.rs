@@ -432,6 +432,14 @@ impl<'a> Fmt<'a> {
         out
     }
 
+    /// What stands before the entries of a map: `map [` or `map<Text, Int> [`.
+    fn map_head(&self, types: Option<(TypeId, TypeId)>) -> String {
+        match types {
+            Some((key, value)) => format!("map<{}, {}> [", self.ty(key), self.ty(value)),
+            None => "map [".to_string(),
+        }
+    }
+
     fn field_text(&self, f: &FieldDecl) -> String {
         format!("{}: {}", f.name.name, self.ty(f.ty))
     }
@@ -831,7 +839,7 @@ impl<'a> Fmt<'a> {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Name(_) => {}
             ExprKind::Char(_) | ExprKind::TypedName { .. } => {}
             ExprKind::Take(x) | ExprKind::Edit(x) | ExprKind::Named { value: x, .. } => self.arm_gaps(*x, out),
-            ExprKind::List { items, .. } => {
+            ExprKind::List { items, .. } | ExprKind::Map { entries: items, .. } => {
                 for x in items {
                     self.arm_gaps(*x, out);
                 }
@@ -907,6 +915,11 @@ impl<'a> Fmt<'a> {
                 }
                 out.push(']');
                 out
+            }
+            ExprKind::Map { types, entries } => {
+                let entry = |e: &[ExprId]| Some(format!("{}: {}", self.flat(e[0], false)?, self.flat(e[1], false)?));
+                let entries: Vec<String> = entries.chunks(2).map(entry).collect::<Option<_>>()?;
+                format!("{}{}]", self.map_head(*types), entries.join(", "))
             }
             ExprKind::ListRepeat { elem, value, count } => {
                 let mut out = self.list_head(*elem);
@@ -1036,6 +1049,16 @@ impl<'a> Fmt<'a> {
                     texts.push(self.render(*x, ind + 2, ind + 2, 1, false));
                 }
                 Self::broken(self.list_head(*elem), texts, "]", ind)
+            }
+            ExprKind::Map { types, entries } if !entries.is_empty() => {
+                let mut texts = Vec::new();
+                for entry in entries.chunks(2) {
+                    let mut text = self.render(entry[0], ind + 2, ind + 2, 1, false);
+                    text.push_str(": ");
+                    text.push_str(&self.render(entry[1], ind + 2, column_after(&text, ind + 2), 1, false));
+                    texts.push(text);
+                }
+                Self::broken(self.map_head(*types), texts, "]", ind)
             }
             ExprKind::ListRepeat { elem, value, count } => {
                 // As `[value; 3]`: the line breaks inside the value, and then inside the number.

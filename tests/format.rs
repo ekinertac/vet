@@ -214,6 +214,11 @@ fn lists() {
   let h = list<[Int; 2]> [[0; 2]; len(a)];
 }
 
+fn maps(read m: Map<Text, List<Int>>) {
+  let a = map [1: 2, n: m[\"a\"][0]];
+  let b = map<Int, Map<Int, Bool>> [];
+}
+
 fn sort(edit items: [Int], edit rows: [List<Int>], p: Int) {
   sort(edit items[0..p], edit rows[p + 1..len(rows)], 0);
   swap(edit items, p, p - 1);
@@ -366,7 +371,7 @@ fn where_is_canonical() {
 /// in the formatter, and the type checker must not panic.
 #[test]
 fn changed_new_forms_keep_their_meaning() {
-    let words = ["edit", "take", "read", "list", "list []", "'a'", "\"a\"", "(", ")", "[", "]", "[0]", "[0..1]", "<", ">", "<Int>", "..", ".", ".x", "-", "?", "x", "5", "{", "}", ",", ";"];
+    let words = ["edit", "take", "read", "list", "list []", "map", "map [1: 2]", ":", "'a'", "\"a\"", "(", ")", "[", "]", "[0]", "[0..1]", "<", ">", "<Int>", "..", ".", ".x", "-", "?", "x", "5", "{", "}", ",", ";"];
     // Always wrong, as the others: `f` cannot fail, and `missing` has no declaration.
     let function = "fn f<A, B>(read a: A, take b: List<B>) -> A requires len(b) > 0 { return f(a, b)?; } fn g() { missing(); missing(missing); }";
     let tokens = [NEW_FORMS, GENERIC_TYPES, function].map(|forms| lex(&Source::new("t.vet", forms)).tokens.into_iter().map(move |t| (forms, t)));

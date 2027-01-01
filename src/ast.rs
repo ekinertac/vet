@@ -481,6 +481,9 @@ pub enum ExprKind {
     List { elem: Option<TypeId>, items: Vec<ExprId> },
     /// `list [value; count]` or `list<Int> [value; count]`.
     ListRepeat { elem: Option<TypeId>, value: ExprId, count: ExprId },
+    /// `map [k: v, l: w]` or `map<Text, Int> []`. `types` are those between `<` and `>`, and
+    /// `entries` has each key and then its value.
+    Map { types: Option<(TypeId, TypeId)>, entries: Vec<ExprId> },
     /// `[elem; len]`, `len` is never 0.
     Repeat { elem: ExprId, len: ArrayLen },
     /// `Name { .. }` (path of one name) or `Name.Variant { .. }` (two names). `args`

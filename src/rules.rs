@@ -184,14 +184,14 @@ fn facts(p: &Program, bodies: &[Found]) -> Vec<Facts> {
 pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     match &p.exprs[id as usize].kind {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Local(_) | TExprKind::Result | TExprKind::Old(_) => vec![],
-        TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Hole(items) => items.clone(),
+        TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Map(items) | TExprKind::Hole(items) => items.clone(),
         TExprKind::Repeat { elem, .. } => vec![*elem],
         TExprKind::ListRepeat { elem, count } => vec![*elem, *count],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
         TExprKind::Unary { operand, .. } => vec![*operand],
         TExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
         TExprKind::Field { base, .. } => vec![*base],
-        TExprKind::Index { base, index } => vec![*base, *index],
+        TExprKind::Index { base, index } | TExprKind::Key { base, key: index } => vec![*base, *index],
         TExprKind::Part { base, from, to } => vec![*base, *from, *to],
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.clone(),
         TExprKind::Take(e) | TExprKind::Try { call: e, .. } => vec![*e],
@@ -203,10 +203,11 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
     }
 }
 
-/// The indexes in a place and the ends of its part, in the order in which they are evaluated.
+/// The indexes and keys in a place and the ends of its part, in the order in which they are
+/// evaluated.
 fn place_indexes(place: &Place) -> impl Iterator<Item = ExprId> + '_ {
     place.steps.iter().flat_map(|s| match s.kind {
-        StepKind::Index(i) => vec![i],
+        StepKind::Index(i) | StepKind::Key(i) => vec![i],
         StepKind::Part(from, to) => vec![from, to],
         StepKind::Field(_) => vec![],
     })

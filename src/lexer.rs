@@ -193,7 +193,7 @@ pub enum TokenKind {
     // Keywords
     Struct, Enum, Error, Fn, Pub, Effects, Errors, Requires, Ensures, Example,
     Fails, Debug, Let, Var, If, Else, While, For, In, Match, Return, Fail,
-    Break, Continue, Catch, True, False, List,
+    Break, Continue, Catch, True, False, List, Map,
     // Punctuation and operators
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Colon, Semi, Dot, DotDot, Arrow, FatArrow, Question, Underscore,
@@ -232,7 +232,7 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "if" => If, "else" => Else, "while" => While, "for" => For, "in" => In,
         "match" => Match, "return" => Return, "fail" => Fail, "break" => Break,
         "continue" => Continue, "catch" => Catch, "true" => True, "false" => False,
-        "list" => List,
+        "list" => List, "map" => Map,
         _ => return None,
     })
 }

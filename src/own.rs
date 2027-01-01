@@ -29,6 +29,11 @@
 // The part of a plain array is owned too, by its type `List<T>`, so the array counts as an
 // owned one here.
 //
+// A map follows the rules of a list, and a key those of an index, so two values of one map count
+// as the same place. `get` with an owned value is a view too: `place_of` gives it the place of
+// `m[key]`, so a `match` on it reads that place. A `for` over a map reads only the keys. They stay
+// where they are while a value changes, so there a change deeper than the map itself is right.
+//
 // `edit`: the function can take an `edit` parameter like its own variable, but never
 // frees it, and must give it a value before each way out (`way_out`). The rules about
 // overlap count for an `edit` of a plain value too, because the C output passes a
@@ -168,8 +173,17 @@ struct Reading {
     calls: usize,
     /// From the `Subject`.
     is_renewed: bool,
+    /// A `for` over a map, which reads no value.
+    is_keys: bool,
     /// The owned names of the case. Empty for a `for`.
     names: Vec<LocalId>,
+}
+
+impl Reading {
+    /// Whether a change of this place would change what is read.
+    fn reads(&self, changed: &Place) -> bool {
+        overlaps(&self.place, changed) && !(self.is_keys && changed.steps.len() > self.place.steps.len())
+    }
 }
 
 struct Owner<'a> {
@@ -239,15 +253,28 @@ pub fn check_owned(p: &mut Program) -> Vec<Report> {
 
 // ---------------------------------------------------------------- places
 
-/// The place that an expression names: a variable, then fields, elements and parts of it.
+/// The map and the key of a `get` that looks into the map.
+fn looked_up(p: &Program, id: ExprId) -> Option<(ExprId, ExprId)> {
+    match &p.exprs[id as usize].kind {
+        TExprKind::Builtin { args, .. } if p.looks_into_map(id) => Some((args[0], args[1])),
+        _ => None,
+    }
+}
+
+/// The place that an expression names: a variable, then fields, elements, entries and parts of
+/// it. A `get` that looks into a map names the entry, with the type of the `Option`.
 pub(crate) fn place_of(p: &Program, id: ExprId) -> Option<Place> {
     let e = &p.exprs[id as usize];
     let (base, kind) = match e.kind {
+        TExprKind::Key { base, key } => (base, StepKind::Key(key)),
         TExprKind::Local(local) => return Some(Place { local, steps: vec![], span: e.span }),
         TExprKind::Field { base, field } => (base, StepKind::Field(field)),
         TExprKind::Index { base, index } => (base, StepKind::Index(index)),
         TExprKind::Part { base, from, to } => (base, StepKind::Part(from, to)),
-        _ => return None,
+        _ => match looked_up(p, id) {
+            Some((map, key)) => (map, StepKind::Key(key)),
+            None => return None,
+        },
     };
     let mut place = place_of(p, base)?;
     place.steps.push(PlaceStep { kind, ty: e.ty, span: e.span });
@@ -260,16 +287,16 @@ fn owned_place(p: &Program, id: ExprId) -> Option<Place> {
     place_of(p, id).filter(|_| p.is_owned(p.exprs[id as usize].ty))
 }
 
-/// The expression before all fields, indexes and parts.
+/// The expression before all fields, indexes, keys and parts.
 fn root(p: &Program, id: ExprId) -> ExprId {
     match p.exprs[id as usize].kind {
-        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Part { base, .. } => root(p, base),
-        _ => id,
+        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Key { base, .. } | TExprKind::Part { base, .. } => root(p, base),
+        _ => looked_up(p, id).map_or(id, |(map, _)| root(p, map)),
     }
 }
 
 /// Whether a change of one place can change or end the other. Two indexes always count
-/// as equal, and so do two parts. A place overlaps its own beginning.
+/// as equal, and so do two keys and two parts. A place overlaps its own beginning.
 fn overlaps(a: &Place, b: &Place) -> bool {
     let same = |x: &PlaceStep, y: &PlaceStep| !matches!((&x.kind, &y.kind), (StepKind::Field(f), StepKind::Field(g)) if f != g);
     a.local == b.local && a.steps.iter().zip(&b.steps).all(|(x, y)| same(x, y))
@@ -311,12 +338,12 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
         // `(take u).name` gets a C016 where the value is kept, and its fix has no `take`.
         // So this `take` does not count, or one mistake would give two reports. The indexes
         // and ends count: in `f((take t)[0..cut(edit u)], u)` they change another argument.
-        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Part { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
+        TExprKind::Field { base, .. } | TExprKind::Index { base, .. } | TExprKind::Key { base, .. } | TExprKind::Part { base, .. } if keeps && p.is_owned(e.ty) && matches!(p.exprs[root(p, *base) as usize].kind, TExprKind::Take(_)) => {
             let mut path = id;
             loop {
                 match p.exprs[path as usize].kind {
                     TExprKind::Field { base, .. } => path = base,
-                    TExprKind::Index { base, index } => {
+                    TExprKind::Index { base, index } | TExprKind::Key { base, key: index } => {
                         find_changes(p, index, false, call, out);
                         path = base;
                     }
@@ -339,7 +366,7 @@ fn find_changes(p: &Program, id: ExprId, keeps: bool, call: Option<Span>, out: &
             _ => None,
         };
         let keeps = match &e.kind {
-            TExprKind::Array(_) | TExprKind::List(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
+            TExprKind::Array(_) | TExprKind::List(_) | TExprKind::Map(_) | TExprKind::Struct { .. } | TExprKind::Variant { .. } => true,
             TExprKind::Call { .. } => hold == Some(Hold::Own),
             // The first one is what the cases look at.
             TExprKind::Match { .. } | TExprKind::Catch { .. } => i > 0,
@@ -480,7 +507,7 @@ impl Owner<'_> {
 
     /// The fix for two `edit` arguments of one call.
     fn one_edit(&self, a: &Place, b: &Place) -> String {
-        let index = |s: &PlaceStep| if let StepKind::Index(i) = s.kind { Some(i) } else { None };
+        let index = |s: &PlaceStep| if let StepKind::Index(i) | StepKind::Key(i) = s.kind { Some(i) } else { None };
         let is_field = |s: &PlaceStep| matches!(s.kind, StepKind::Field(_));
         if let Some(i) = a.steps.iter().zip(&b.steps).position(|(x, y)| !is_field(x) && !is_field(y)) {
             let before = Place { local: a.local, steps: a.steps[..i].to_vec(), span: i.checked_sub(1).map_or(a.span, |last| a.steps[last].span) };
@@ -488,6 +515,9 @@ impl Owner<'_> {
             let (Some(x), Some(y)) = (index(&a.steps[i]), index(&b.steps[i])) else {
                 return format!("pass `edit {name}` once, and tell the function where the parts are");
             };
+            if matches!(a.steps[i].kind, StepKind::Key(_)) {
+                return format!("pass `edit {name}` and both keys");
+            }
             // `a` stands behind `b` in the call. Two owned elements usually trade places.
             let [first, second] = [y, x].map(|e| self.source(self.p.exprs[e as usize].span));
             let is_whole = a.steps.len() == i + 1 && b.steps.len() == i + 1 && self.p.is_owned(a.steps[i].ty);
@@ -785,7 +815,7 @@ impl Owner<'_> {
         if subject.owns {
             names.iter().for_each(|l| self.declare(*l));
         } else if let Some(place) = &subject.place {
-            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, is_indexed: false, calls: self.calls.len(), is_renewed: subject.is_renewed, names: names.clone() });
+            self.readings.push(Reading { place: place.clone(), at: subject.at, is_loop: false, is_indexed: false, calls: self.calls.len(), is_renewed: subject.is_renewed, is_keys: false, names: names.clone() });
         }
         if self.part != Part::Body && subject.is_made {
             self.brief.extend(names);
@@ -794,7 +824,7 @@ impl Owner<'_> {
 
     /// C018 for a change of a place that a name of a pattern or a `for` looks into.
     fn is_read(&mut self, place: &Place, at: Span, by: By) -> bool {
-        let Some(r) = self.readings.iter().find(|r| overlaps(&r.place, place)) else { return false };
+        let Some(r) = self.readings.iter().find(|r| r.reads(place)) else { return false };
         let (changed, read) = (self.place_text(place), self.place_text(&r.place));
         let what = if changed == read { "it".to_string() } else { format!("`{read}`") };
         let message = format!("`{changed}` cannot change while the `{}` on line {} reads {what}", if r.is_loop { "for" } else { "match" }, line_mark(r.at.start));
@@ -818,12 +848,12 @@ impl Owner<'_> {
     }
 
     /// Whether a loop over the indexes can do the same as a loop over this place, which is no
-    /// longer read then. Not for a text: an index would turn its characters into bytes. Not
-    /// for a part: the indexes stop with R003 only after some rounds, or never.
+    /// longer read then. Not for a text: an index would turn its characters into bytes. Not for a
+    /// map, which has no indexes. Not for a part: the indexes stop with R003 only after some rounds, or never.
     fn can_use_index(&self, read: &Place, body: &[StmtId]) -> bool {
         let is_part = read.steps.last().is_some_and(|s| matches!(s.kind, StepKind::Part(..)));
         let ty = read.steps.last().map_or(self.local(read.local).ty, |s| s.ty);
-        ty != TEXT && !is_part && self.keeps_elements(read, body)
+        ty != TEXT && self.p.map_parts(ty).is_none() && !is_part && self.keeps_elements(read, body)
     }
 
     /// Whether each index of the list stays right in all rounds: these statements change only
@@ -841,20 +871,21 @@ impl Owner<'_> {
         })
     }
 
-    /// Walks the indexes and the ends of a part in a target or an `edit` from left to right.
-    /// Returns whether there is an index.
+    /// Walks the indexes, the keys and the ends of a part in a target or an `edit` from left to
+    /// right. Returns whether there is an index or a key.
     fn indexes(&mut self, place: &Place) -> bool {
         let mut before = Place { local: place.local, steps: vec![], span: place.span };
         let mut has_index = false;
         for step in &place.steps {
             let (ends, what) = match step.kind {
                 StepKind::Index(i) => (vec![i], "index"),
+                StepKind::Key(key) => (vec![key], "key"),
                 StepKind::Part(from, to) => (vec![from, to], "part"),
                 StepKind::Field(_) => (vec![], ""),
             };
-            has_index |= what == "index";
+            has_index |= matches!(what, "index" | "key");
             for end in ends {
-                self.walk(end);
+                self.look(end, "[..]");
                 self.taken_inside(end, false, &before, what);
             }
             before.steps.push(step.clone());
@@ -877,7 +908,7 @@ impl Owner<'_> {
                 // new value. So that `take` gets no report of its own.
                 let hidden = self.is_read(place, place.span, By::Value(*value)).then(|| self.readings.clone());
                 if hidden.is_some() {
-                    self.readings.retain(|r| !overlaps(&r.place, place));
+                    self.readings.retain(|r| !r.reads(place));
                 }
                 let reports = self.reports.len();
                 let has_index = self.indexes(place);
@@ -935,7 +966,8 @@ impl Owner<'_> {
                 // each round. A made value has no place, and nobody can name it.
                 if let Some(place) = place_of(self.p, *items) {
                     let is_indexed = self.can_use_index(&place, body);
-                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, is_indexed, calls: self.calls.len(), is_renewed: false, names: vec![] });
+                    let is_keys = self.p.map_parts(self.p.exprs[*items as usize].ty).is_some();
+                    self.readings.push(Reading { place, at: self.p.stmts[id as usize].span, is_loop: true, is_indexed, calls: self.calls.len(), is_renewed: false, is_keys, names: vec![] });
                 }
                 *exit_frees = self.rounds(body, normal);
                 self.readings.truncate(readings);
@@ -1060,6 +1092,15 @@ impl Owner<'_> {
                 self.walk_inside(base);
                 self.index(base, index, "index");
             }
+            TExprKind::Key { base, key } => {
+                self.walk_inside(base);
+                self.index(base, key, "key");
+            }
+            TExprKind::Builtin { ref args, .. } if self.p.looks_into_map(id) && place_of(self.p, args[0]).is_some() => {
+                let (map, key) = (args[0], args[1]);
+                self.walk_inside(map);
+                self.index(map, key, "key");
+            }
             TExprKind::Part { base, from, to } => {
                 self.walk_inside(base);
                 self.index(base, from, "part");
@@ -1075,9 +1116,9 @@ impl Owner<'_> {
         }
     }
 
-    /// An index, or one end of a part. `what` says which.
+    /// An index, a key, or one end of a part. `what` says which.
     fn index(&mut self, base: ExprId, index: ExprId, what: &str) {
-        self.walk(index);
+        self.look(index, "[..]");
         if let Some(place) = place_of(self.p, base) {
             self.taken_inside(index, false, &place, what);
         }
@@ -1347,7 +1388,7 @@ impl Owner<'_> {
         match &mut kind {
             TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) | TExprKind::Result | TExprKind::Old(_) => {}
             TExprKind::Local(_) => unreachable!("a variable is a place"),
-            TExprKind::Array(items) | TExprKind::List(items) => items.iter().for_each(|i| self.give(*i)),
+            TExprKind::Array(items) | TExprKind::List(items) | TExprKind::Map(items) => items.iter().for_each(|i| self.give(*i)),
             TExprKind::Repeat { elem, .. } => self.give(*elem),
             TExprKind::ListRepeat { elem, count } => {
                 self.give(*elem);
@@ -1377,6 +1418,10 @@ impl Owner<'_> {
             TExprKind::Index { base, index } => {
                 self.walk(*base);
                 self.index(*base, *index, "index");
+            }
+            TExprKind::Key { base, key } => {
+                self.walk(*base);
+                self.index(*base, *key, "key");
             }
             TExprKind::Part { base, from, to } => {
                 self.walk(*base);

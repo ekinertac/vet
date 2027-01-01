@@ -24,6 +24,7 @@ pub mod types;
 pub mod inputs;
 pub mod interp;
 pub mod keys;
+pub mod map;
 mod output;
 pub mod parallel;
 pub mod remember;
