@@ -6,7 +6,8 @@
 #
 # The steps, in order: `want:TEXT` waits until the program has written the text after the one
 # before, `send:TEXT` types it, `signal:NAME` sends a signal to the program, `sleep:MS` waits, and
-# `keys` waits until the terminal gives single keys without an echo. `\e` and `\n` in a text are as in C.
+# `keys` waits until the terminal gives single keys without an echo. `deaf:MS` waits and reads
+# nothing, and `end:MS` is for a program that must end in this time although nobody reads. `\e` and `\n` in a text are as in C.
 #
 # Output: `code N` (below 0 for a signal), `settings same` or `settings changed`, `processor MS`
 # for the whole run, `answer MS` from the last `send` to the end of the `want` after it, a line
@@ -43,6 +44,7 @@ def main():
         os.closerange(3, 256)
         os.execvp(command[0], command)
     output, seen, sent, answer = b"", 0, 0.0, 0.0
+    ended = (0, 0, None)
 
     def more(wait):
         nonlocal output
@@ -81,14 +83,22 @@ def main():
                 if time.time() > end:
                     fail("no single keys")
                 more(0.01)
+        elif kind == "deaf":
+            time.sleep(int(text) / 1000)
+        elif kind == "end":
+            end = time.time() + int(text) / 1000
+            while not ended[0]:
+                if time.time() > end:
+                    fail("no end while nobody reads")
+                time.sleep(0.01)
+                ended = os.wait4(child, os.WNOHANG)
     end = time.time() + LIMIT
-    while True:
-        done, status, used = os.wait4(child, os.WNOHANG)
-        if done:
-            break
+    while not ended[0]:
         if time.time() > end:
             fail("no end")
         more(0.01)
+        ended = os.wait4(child, os.WNOHANG)
+    _, status, used = ended
     while more(0):
         pass
     print("code", -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))

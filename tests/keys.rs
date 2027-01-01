@@ -88,6 +88,26 @@ fn main_has_an_input_or_waits() {
     assert!(errors(&main("read args: List<Text>", "  let b = key();\n")).is_empty());
 }
 
+/// Each fix leads to the next state of the program, and never back.
+#[test]
+fn the_fixes_for_the_input_lead_to_a_program() {
+    let code = |params: &str, more: &str, value: &str| format!("fn main({params})\n  effects Console\n{{\n  var left = 5;\n{more}  print({value});\n}}\n");
+    let take = "  var all = list<Int> [];\n  match wait_byte(edit left) {\n    Option.Some { value } => {\n      push(edit all, value);\n    }\n    Option.None => {}\n  }\n";
+    refused(&code("read input: Text", take, "len(input)"), "C015", &["remove `read input: Text` from `main`", "where `input` was used, use the bytes from `wait_byte`", "`push(edit all, value)`"]);
+    for name in ["input", "stdin"] {
+        let found = errors(&code("", take, &format!("len({name})")));
+        let fix = found[0].fix.as_deref().expect("a fix");
+        assert!(found[0].code == "C002" && !fix.contains("read input: Text") && fix.contains("use the bytes from `wait_byte`"), "{found:?}");
+        // Without `wait_byte`, the parameter is right.
+        let found = errors(&code("", "  print(left);\n  left = 1;\n", &format!("len({name})")));
+        assert!(found[0].fix.as_deref().expect("a fix").contains("read input: Text"), "{found:?}");
+    }
+    // A name of Rust, which the parser refuses before it knows any call.
+    let found = parse(&Source::new("t.vet", &code("", take, "std::io::stdin()"))).err().expect("it is refused");
+    assert!(!format!("{found:?}").contains("read input: Text"), "{found:?}");
+    assert!(errors(&code("", take, "len(all)")).is_empty());
+}
+
 // ---------------------------------------------------------------- a pipe
 
 /// Reads to the end, each time with 1000 ms. Prints each byte and what is left: an early end
@@ -194,6 +214,38 @@ fn many_fast_keys_do_not_slow_the_clock() {
     let code = "fn main()\n  effects Console\n{\n  var left = 1000;\n  for i in 0..10 {\n    let byte = wait_byte(edit left);\n  }\n  print(left);\n}\n";
     let program = build("clock", code, &format!("-include {}", header.display()));
     assert_eq!(ends(&program, &[], b"0123456789").0, "992\n");
+    // Each call needs 3 ms here, and the first five have only 1 ms to give. The sixth pays the
+    // other 10 and its own 3.
+    let slow = std::fs::read_to_string(&header).expect("readable").replace("400000", "1500000");
+    std::fs::write(&header, slow).expect("writable");
+    let code = "fn main()\n  effects Console\n{\n  for i in 0..5 {\n    var short = 1;\n    let byte = wait_byte(edit short);\n  }\n  var left = 1000;\n  let byte = wait_byte(edit left);\n  print(left);\n}\n";
+    let program = build("slow-clock", code, &format!("-include {}", header.display()));
+    assert_eq!(ends(&program, &[], b"0123456789").0, "987\n");
+    // But a computer that slept for ten seconds does not make the next waits empty.
+    let slept = std::fs::read_to_string(&header).expect("readable").replace("1500000 * ++calls", "0; now->tv_sec += 10 * ++calls");
+    std::fs::write(&header, slept).expect("writable");
+    let code = "fn main()\n  effects Console\n{\n  var short = 1;\n  let byte = wait_byte(edit short);\n  var left = 30000;\n  let next = wait_byte(edit left);\n  print(left);\n}\n";
+    let program = build("slept", code, &format!("-include {}", header.display()));
+    assert_eq!(ends(&program, &[], b"0123456789").0, "10000\n");
+}
+
+/// What a real input does only sometimes. None of it is the end.
+#[test]
+fn a_disturbed_wait_goes_on() {
+    let dir = folder("disturbed-header");
+    let header = dir.join("fake.h");
+    let fake = |name: &str, params: &str, args: &str, errors: &str| format!("static ssize_t fake_{name}({params}) {{\n  static int calls;\n  static const int errors[] = {{{errors}, 0}};\n  errno = errors[calls++ % (int)(sizeof errors / sizeof *errors)];\n  return errno != 0 ? -1 : {name}({args});\n}}\n#define {name} fake_{name}\n");
+    let text = ["#include <errno.h>\n#include <sys/select.h>\n#include <unistd.h>\n", &fake("read", "int fd, void *to, size_t size", "fd, to, size", "EINTR, EAGAIN"), &fake("select", "int n, fd_set *a, fd_set *b, fd_set *c, struct timeval *t", "n, a, b, c, t", "EINTR")].concat();
+    std::fs::write(&header, text).expect("writable");
+    let program = build("disturbed", READ, &format!("-include {}", header.display()));
+    assert_eq!(ends(&program, &[], b"ab").0, "> 97\n> 98\n> end\n");
+}
+
+/// The system refuses a time of several years.
+#[test]
+fn the_longest_time_is_no_error() {
+    let built = Built::new("longest", &READ.replace("1000", "9223372036854775807"));
+    assert_eq!(sh(&built.dir.join("t"), "(sleep 0.2; printf a) | ./t").0, "> 97\n> end\n");
 }
 
 // ---------------------------------------------------------------- a terminal
@@ -208,7 +260,11 @@ const CLEAN: &str = "\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?25h\x1b7\x1b[?1049l";
 fn each_way_out_gives_the_terminal_back() {
     let built = Built::new("ways", WAYS);
     // The steps after the first key, the exit code, and what is the last output.
-    let ways: [(&[&str], i32, &str); 9] = [
+    // ABRT works too, but macOS would write a report about a crash for each test run.
+    let ways: [(&[&str], i32, &str); 12] = [
+        (&["signal:SIGUSR1"], -30, ""),
+        (&["signal:SIGALRM"], -14, ""),
+        (&["signal:SIGXCPU"], -24, ""),
         (&["send:q"], 0, ""),
         (&["send:c"], 3, ""),
         (&["send:e"], 1, ""),
@@ -221,7 +277,7 @@ fn each_way_out_gives_the_terminal_back() {
     ];
     for (steps, code, last) in ways {
         for mut command in built.commands() {
-            let steps = [&["want:ready", "keys", "send:x\x1a\n", "want:<120>\r\n<26>\r\n<10>"], steps].concat();
+            let steps = [&["want:ready", "keys", "send:x\x1a\x13\n", "want:<120>\r\n<26>\r\n<19>\r\n<10>"], steps].concat();
             let Some(played) = play(&steps, &mut command) else { return };
             assert!(played.is_same && played.code == code, "{steps:?} {command:?} {played:?}");
             let (before, after) = played.output.split_once(CLEAN).unwrap_or_else(|| panic!("{steps:?} {played:?}"));
@@ -241,8 +297,34 @@ fn nothing_else_changes() {
     // The output is a file: the terminal gets only its settings back.
     let played = play(&["sleep:200", "keys", "send:xq"], Command::new("sh").current_dir(&built.dir).args(["-c", "exec ./t > out"])).expect("as before");
     assert!(played.is_same && played.code == 0 && played.output.is_empty(), "{played:?}");
+    assert_eq!(std::fs::read_to_string(built.dir.join("out")).expect("the output"), "ready\n<120>\n");
     let quiet = Built::new("quiet", "fn main()\n  effects Console\n{\n  print(1);\n}\n");
     assert_eq!(play(&[], &mut Command::new(quiet.dir.join("t"))).expect("as before").output, "1\r\n");
+}
+
+/// The program stands in a `write`, and no space for the text that cleans up comes.
+#[test]
+fn a_signal_ends_a_program_that_nobody_reads() {
+    let built = Built::new("deaf", "fn main()\n  effects Console\n{\n  var left = 0;\n  let byte = wait_byte(edit left);\n  while true {\n    print(\"a line that nobody reads, again and again\");\n  }\n}\n");
+    for (name, number) in [("SIGINT", 2), ("SIGTERM", 15), ("SIGHUP", 1)] {
+        for mut command in built.commands() {
+            let Some(played) = play(&["keys", "deaf:300", &format!("signal:{name}"), "end:2000"], &mut command) else { return };
+            assert!(played.is_same && played.code == -number, "{name} {command:?} {} {}", played.is_same, played.code);
+            // A terminal that is only slow also has no space at that moment, and it must get this.
+            assert!(played.output.ends_with(CLEAN), "{name} {command:?} {:?}", played.output);
+        }
+    }
+}
+
+/// A TERM comes while the normal end gives the terminal back. Its handler must do it then.
+#[test]
+fn a_signal_during_the_end_gives_the_terminal_back() {
+    let dir = folder("late-header");
+    let header = dir.join("fake.h");
+    std::fs::write(&header, "#include <signal.h>\n#include <termios.h>\nstatic int fake_tcsetattr(int fd, int when, const struct termios *to) {\n  static int calls;\n  if (++calls == 2) raise(SIGTERM);\n  return tcsetattr(fd, when, to);\n}\n#define tcsetattr fake_tcsetattr\n").expect("writable");
+    let program = build("late", WAYS, &format!("-include {}", header.display()));
+    let Some(played) = play(&["want:ready", "keys", "send:q"], &mut Command::new(program)) else { return };
+    assert!(played.is_same && played.code == -15, "{played:?}");
 }
 
 /// It sleeps for a second, and a program that runs for a second would use 1000 ms.
@@ -290,6 +372,12 @@ fn the_check_finds_a_key_and_plays_it_again() {
     std::fs::write(dir.join("t.vet"), code.replace("width - width", "width").replace("left > 0", "left < 0")).expect("writable");
     let (out, _) = ran(&dir, &["check", "t.vet"]);
     assert!(out.contains("N001") && out.contains("wait_byte = ") && out.contains("end\n"), "{out}");
+    let fix = "the input has ended, and the program still waits: stop when `left > 0` after `Option.None`";
+    assert_eq!(line(&out, "fix"), fix);
+    // A loop that does not wait at all has another reason.
+    std::fs::write(dir.join("t.vet"), "fn f(n: Int) -> Int\n  effects Console\n{\n  var left = n % 50 + 50;\n  let b = wait_byte(edit left);\n  while left > -1 {\n    left = 1;\n  }\n  return left;\n}\n").expect("writable");
+    let (out, _) = ran(&dir, &["check", "t.vet"]);
+    assert!(out.contains("N001") && !out.contains("  fix"), "{out}");
 }
 
 /// Without a parameter, all runs were the same before, so there was only one.
