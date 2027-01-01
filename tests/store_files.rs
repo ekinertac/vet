@@ -1727,7 +1727,7 @@ fn only_files_that_a_change_reaches_are_built() {
 fn the_mark_of_a_line_makes_all_parts_new() {
     let mut f = Folder::new("mark");
     f.write(&shop());
-    f.parts("main.vet");
+    f.parts("main.vet").0.expect("no mistake");
     for (text, files) in [("fn alone", some(&["main.vet"])), ("// \u{fdd0}0\nfn alone", None), ("// \u{fdd0}1\nfn alone", None), ("// 2\nfn alone", some(&["main.vet"]))] {
         f.write(&changed(&shop(), &[("main.vet", "fn alone", text), ("main.vet", "n - 3", "n - 2")]));
         assert_eq!(f.parts("main.vet").1, files, "{text}");
