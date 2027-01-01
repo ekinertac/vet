@@ -551,6 +551,27 @@ fn a_function_waits_through_files_that_are_not_checked() {
     }
 }
 
+/// The same with characters, which a text gets more often than the numbers of a source.
+#[test]
+fn inputs_have_the_characters_of_a_file_that_is_not_checked() {
+    let part = "pub fn rare(read t: Text) -> Int {\n  if len(t) > 2 && byte_at(t, 0) == '^' && byte_at(t, 1) == '|' && byte_at(t, 2) == '~' {\n    return 0;\n  }\n  return 1;\n}\n";
+    let main = "use part;\n\nfn f(read t: Text) -> Int {\n  return 1 / part.rare(t);\n}\n";
+    let ([_, files], printed) = after("chars", &[("part.vet", part), ("main.vet", main)], &[("main.vet", "1 / ", "2 / ")]);
+    assert_eq!(files, some(&["main.vet"]));
+    assert!(printed.out.contains("R002") && printed.out.contains("t = \"^|~"), "{}", printed.out);
+}
+
+/// The fix for `first` needs a name that is free in it. The body that has the taken one is in a file
+/// that is not checked, and only its remembered report comes from there.
+#[test]
+fn a_new_name_is_free_in_a_file_that_is_not_checked() {
+    let part = "pub fn first(read t: Text, at: Int) -> Text\n  requires at >= 0 && at <= len(t)\n{\n  let at2 = at;\n  return copy(t[0..at2]);\n}\n\npub fn low(n: Int) -> Int {\n  return n % 5;\n}\n";
+    let main = "use part;\n\nfn f(n: Int) -> Int {\n  return part.low(n);\n}\n";
+    let ([same, files], printed) = after("free", &[("part.vet", part), ("main.vet", main)], &[("main.vet", "(n);", "(n) + 1 - 1;")]);
+    assert_eq!((same, files), (some(&[]), some(&["main.vet"])));
+    assert!(printed.out.contains("cut at `at3`"), "{}", printed.out);
+}
+
 /// The bug is in `words.vet`, and the run of `gives` finds it. For the reader of `words.vet` it is
 /// `user.gives`, until `side.vet` uses another file with this name. Nothing that `gives` names
 /// changes.

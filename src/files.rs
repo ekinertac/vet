@@ -692,6 +692,10 @@ mod tests {
         let mut files = Files::follow(start(), Some(&old));
         // The old text of `b.vet` has no `use` line, so `a.vet` is not there yet.
         assert_eq!(files.all.len(), 2);
+        // Without a known text, the file is read now. It is so new that it can change once more with
+        // the same stamp, so an index must not get that one.
+        let new = Files::follow(start(), Some(&|_| None));
+        assert!(new.all.len() == 3 && new.all[..2].iter().all(|f| f.text.is_some() && f.stamp.is_none()));
         assert!(!files.fetch(0) && files.fetch(1));
         let files = files.again();
         let texts: Vec<_> = files.all.iter().map(|f| f.text.as_deref().expect("it was read")).collect();
