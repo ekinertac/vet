@@ -608,6 +608,32 @@ fn another_file_behind_a_prefix_that_fails() {
     }
 }
 
+/// Small files that `main.vet` uses, so that a few others are not most of the program.
+fn with_pads(files: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    let pads = ["o.vet", "p.vet", "q.vet", "r.vet", "s.vet", "t.vet", "v.vet", "w.vet"];
+    let uses: String = pads.iter().map(|p| format!("use {};\n", p.trim_end_matches(".vet"))).collect();
+    let calls: String = pads.iter().map(|p| format!("\nfn pad_{0}(n: Int) -> Int {{\n  return {0}.pad(n);\n}}\n", p.trim_end_matches(".vet"))).collect();
+    let pad = |name: &&'static str| (*name, "pub fn pad(n: Int) -> Int {\n  return n % 3;\n}\n".to_string());
+    pads.iter().map(pad).chain(files.iter().map(|(name, text)| (*name, if *name == "main.vet" { format!("{uses}{text}{calls}") } else { text.to_string() }))).collect()
+}
+
+/// `old.Item` and `new.Item` have the same text, and they are two types. Only a `use` line changes,
+/// two files away from the mistake.
+#[test]
+fn a_type_with_the_text_of_another_one() {
+    let item = "pub struct Item {\n  n: Int,\n}\n";
+    let files = with_pads(&[
+        ("old.vet", item), ("new.vet", item),
+        ("f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n };\n}\n"),
+        ("u.vet", "use f;\nuse old;\n\npub fn is_made(n: Int) -> Bool {\n  return f.made(n) == (old.Item { n: 3 });\n}\n"),
+        ("main.vet", "use u;\nuse new;\n\nfn g(n: Int) -> Bool {\n  return u.is_made(n);\n}\n\nfn h(item: new.Item) -> Int {\n  return item.n;\n}\n"),
+    ]);
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
+    let ([same, files], printed) = after("twin-types", &files, &[("f.vet", "use old", "use new")]);
+    assert!(printed.out.contains("error C003") && printed.out.contains("found `new.Item` and `old.Item`"), "{}", printed.out);
+    assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet"])));
+}
+
 /// A message for a wrong name in `main.vet` also reads the files behind the used ones.
 #[test]
 fn a_mistake_reads_files_that_did_not_change() {

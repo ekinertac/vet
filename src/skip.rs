@@ -16,9 +16,10 @@
 // A file stays out if all of this is true:
 // - Its text is the same, and its `use` lines lead to the same paths. A stamp can prove the first
 //   one without reading the file (`files.rs`).
-// - The declarations of the files that it uses are the same (`OldFile::key`), so its type check
-//   gives the same. The text of a function without its body and its examples is a declaration. One
-//   with type parameters counts with its body, because each call checks that again.
+// - The declarations of the files that it uses are the same, and the prefixes in them lead to the
+//   same files (`OldFile::key`), so its type check gives the same. The text of a function without its
+//   body and its examples is a declaration. One with type parameters counts with its body, because
+//   each call checks that again.
 // - No declaration in it names a changed one, also through others (`Plan::stale`). So each
 //   behaviour hash, each argument from an example and each result is the same.
 // - If it has reports, the names in them are the same (`names_in_files`).
@@ -341,9 +342,10 @@ fn facts(ast: &Ast, file: usize) -> Facts {
 }
 
 /// The key of a file with these declarations. Each of `uses` is a `use` line: whether a declaration
-/// has its prefix, the prefix, and the key of its file.
-fn key_of_file<'u>(declared: u128, uses: impl Iterator<Item = (bool, &'u str, u128)>) -> u128 {
-    let uses: Vec<u8> = uses.filter(|(is_shown, ..)| *is_shown).flat_map(|(_, prefix, key)| hash(&[prefix.as_bytes(), &key.to_le_bytes()]).to_le_bytes()).collect();
+/// has its prefix, the prefix, and the name and the key of its file. The name is there because two
+/// files with the same declarations still have different types.
+fn key_of_file<'u>(declared: u128, uses: impl Iterator<Item = (bool, &'u str, &'u str, u128)>) -> u128 {
+    let uses: Vec<u8> = uses.filter(|(is_shown, ..)| *is_shown).flat_map(|(_, prefix, name, key)| hash(&[prefix.as_bytes(), name.as_bytes(), &key.to_le_bytes()]).to_le_bytes()).collect();
     hash(&[&declared.to_le_bytes(), &uses])
 }
 
@@ -521,7 +523,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             let known = self.known(i);
             let facts = known.map_or_else(|| facts(ast, i), |k| Facts { declared: k.declared, shown: k.shown.to_vec() });
             let found = || file.prefixes().zip(file.found.iter().flatten().copied());
-            let key = key_of_file(facts.declared, found().zip(&facts.shown).map(|((prefix, used), shown)| (*shown != 0, prefix, keys[used])));
+            let key = key_of_file(facts.declared, found().zip(&facts.shown).map(|((prefix, used), shown)| (*shown != 0, prefix, &self.files.all[used].name[..], keys[used])));
             let names_of_file = names_in_file(file.path(), found().map(|(prefix, used)| (prefix, names[used])));
             keys.push(key);
             names.push(names_of_file);
@@ -986,7 +988,8 @@ mod tests {
     /// The key of a file has the keys of the files that its declarations name, and no others.
     #[test]
     fn a_key_has_the_files_that_declarations_name() {
-        let key = |shown: bool, prefix: &str, far: u128| key_of_file(1, [(shown, prefix, far)].into_iter());
+        let key = |shown: bool, prefix: &str, far: u128| key_of_file(1, [(shown, prefix, "far.vet", far)].into_iter());
+        assert_ne!(key(true, "a", 2), key_of_file(1, [(true, "a", "other.vet", 2)].into_iter()));
         assert_eq!(key(false, "a", 2), key(false, "b", 3));
         assert_ne!(key(true, "a", 2), key(false, "a", 2));
         assert_ne!(key(true, "a", 2), key(true, "a", 3));
