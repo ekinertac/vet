@@ -367,7 +367,8 @@ impl<'a> Checker<'a> {
             return true;
         }
         let path = &self.p.files[file as usize].name;
-        // `lexer.Token` when `lexer.vet` only uses the file with `Token`.
+        // `lexer.Token` when `lexer.vet` only uses the file with `Token`. After a mistake, `skip.rs`
+        // reads these files too. A message that looks further needs a change in `wants` there.
         let from = self.p.files[file as usize].uses.iter().filter_map(|u| u.file).find(|f| self.names[*f as usize].get(inside).is_some_and(|d| d.is_pub));
         let (message, fix) = match from {
             Some(from) => {

@@ -48,9 +48,9 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Ast, Clause, Item};
+use crate::ast::{Ast, Item};
 use crate::cache::hash;
-use crate::files::{short, Files, Known, Loading, Stamp, Want};
+use crate::files::{declaration, short,Files, Known, Loading, Stamp, Want};
 use crate::infer::MAX_COPIES;
 use crate::inputs::Literals;
 use crate::lexer::{one_line, Source};
@@ -131,7 +131,6 @@ struct OldFile<'a> {
     runs_always: bool,
     has_reports: bool,
     functions: u32,
-    examples: u32,
     inputs: u64,
     /// The type parameters of each function that has some.
     types: Vec<Vec<&'a str>>,
@@ -206,11 +205,11 @@ impl<'a> OldFile<'a> {
         let shown = r.sized()?;
         let (declared, key, names) = (r.hash()?, r.hash()?, r.hash()?);
         let (runs_always, has_reports) = (r.byte()? != 0, r.byte()? != 0);
-        let (functions, examples, inputs) = (r.number()?, r.number()?, r.long()?);
+        let (functions, inputs) = (r.number()?, r.long()?);
         let types = r.list(|r| r.list(Reader::str))?;
         let waiting = r.list(Reader::str)?;
         let items = r.sized()?;
-        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, examples, inputs, types, waiting, items, parsed: OnceCell::new() })
+        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, inputs, types, waiting, items, parsed: OnceCell::new() })
     }
 
     fn items(&self) -> Option<&[OldItem<'a>]> {
@@ -240,7 +239,6 @@ impl<'a> OldFile<'a> {
         [self.declared, self.key, self.names].iter().for_each(|h| out.extend(h.to_le_bytes()));
         out.extend([u8::from(self.runs_always), u8::from(self.has_reports)]);
         write_number(self.functions, out);
-        write_number(self.examples, out);
         out.extend(self.inputs.to_le_bytes());
         write_number(self.types.len() as u32, out);
         for list in self.types.iter().chain([&self.waiting]) {
@@ -308,18 +306,6 @@ struct Facts {
 /// `remember.rs`.
 fn own_hash(text: &str, is_function: bool) -> u64 {
     if is_function { hash(&[text.as_bytes()]) as u64 } else { hash(&[one_line(text).as_bytes()]) as u64 }
-}
-
-/// The text of a declaration that another file can depend on when it is checked. The examples are
-/// the last clauses (C014).
-fn declaration<'t>(ast: &'t Ast, item: &Item) -> &'t str {
-    let (start, mut end) = (item.span().start, item.span().end);
-    if let Item::Fn(f) = item {
-        if f.type_params.is_empty() {
-            end = f.clauses.iter().find(|c| matches!(c, Clause::Example { .. })).map_or(f.body.span.start, |c| c.span().start);
-        }
-    }
-    &ast.text[start as usize..end as usize]
 }
 
 /// The declarations of a file.
@@ -892,7 +878,6 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 runs_always: false,
                 has_reports: false,
                 functions: 0,
-                examples: 0,
                 inputs: 0,
                 types: vec![],
                 waiting: vec![],
@@ -901,14 +886,13 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 parsed: OnceCell::new(),
             };
             match known.filter(|_| !self.complete[i]) {
-                Some(k) => OldFile { has_reports: k.has_reports, functions: k.functions, examples: k.examples, inputs: k.inputs, types: k.types.clone(), waiting: k.waiting.clone(), items: k.items, ..record },
+                Some(k) => OldFile { has_reports: k.has_reports, functions: k.functions, inputs: k.inputs, types: k.types.clone(), waiting: k.waiting.clone(), items: k.items, ..record },
                 None => record,
             }
         }).collect();
         for (func, o) in funcs.iter().zip(outcomes) {
             let (f, record) = (&p.funcs[*func as usize], &mut records[file_of(*func)]);
             record.functions += 1;
-            record.examples += f.examples.len() as u32;
             record.inputs += o.result.1;
             record.runs_always |= o.bytes.is_none();
             record.has_reports |= !o.result.0.is_empty();
@@ -948,7 +932,8 @@ fn checked_of(records: &[OldFile]) -> Checked {
         reports: vec![],
         functions: sum(|r| r.functions.into()) as usize,
         files: records.len(),
-        examples: sum(|r| r.examples.into()) as usize,
+        // Only a check without generated inputs prints it, and that one does not come here.
+        examples: 0,
         inputs: sum(|r| r.inputs),
         types: types_in(lists.iter().map(Vec::as_slice).collect()),
         gone: None,
@@ -1021,7 +1006,7 @@ mod tests {
         item("f", Some(func)).write(&mut items);
         item("S", None).write(&mut items);
         let stamp = Stamp { id: (1, 2), size: 3, modified: -4, changed: 5 };
-        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, examples: 13, inputs: 14, types: vec![vec!["T", "U"]], waiting: vec!["f"], items: &items, parsed: OnceCell::new() };
+        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, inputs: 14, types: vec![vec!["T", "U"]], waiting: vec!["f"], items: &items, parsed: OnceCell::new() };
         let mut bytes = vec![];
         bytes.extend(15u64.to_le_bytes());
         write_text("main.vet", &mut bytes);
@@ -1034,7 +1019,7 @@ mod tests {
         let f = &old.files[1];
         assert_eq!((f.name, f.head, f.stamp == Some(stamp), f.hash, &f.uses[..], f.shown), ("main.vet", "use a;", true, 8, &[0][..], &[1][..]));
         assert_eq!((f.declared, f.key, f.names, f.runs_always, f.has_reports), (9, 10, 11, true, false));
-        assert_eq!((f.functions, f.examples, f.inputs, &f.types, &f.waiting), (12, 13, 14, &vec![vec!["T", "U"]], &vec!["f"]));
+        assert_eq!((f.functions, f.inputs, &f.types, &f.waiting), (12, 14,&vec![vec!["T", "U"]], &vec!["f"]));
         let items = f.items().expect("they are right");
         let first = items[0].func.as_ref().expect("a function");
         assert_eq!((items[0].name, items[0].own, items[0].hash, &items[0].names[..], items[1].func.is_none()), ("f", 1, 2, &[(OWN, 3), (0, 4)][..], true));

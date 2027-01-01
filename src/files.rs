@@ -591,8 +591,21 @@ impl<'a> Files<'a> {
     }
 }
 
-/// What is left of a declaration that another file needs. A call checks the body of a function with
-/// type parameters again, so that stays.
+/// The text of a declaration that another file can depend on when it is checked. A call checks the
+/// body of a function with type parameters again, so there it is all of the text. The examples are
+/// the last clauses (C014).
+pub(crate) fn declaration<'t>(ast: &'t Ast, item: &Item) -> &'t str {
+    let (start, mut end) = (item.span().start, item.span().end);
+    if let Item::Fn(f) = item {
+        if f.type_params.is_empty() {
+            end = f.clauses.iter().find(|c| matches!(c, Clause::Example { .. })).map_or(f.body.span.start, |c| c.span().start);
+        }
+    }
+    &ast.text[start as usize..end as usize]
+}
+
+/// Leaves only the `declaration` in the tree. Nobody runs the examples of this file, so a function
+/// with type parameters has none here either.
 fn to_declaration(item: &mut Item, bodies: &HashSet<u32>, stubs: &mut HashSet<u32>) {
     let Item::Fn(f) = item else { return };
     f.clauses.retain(|c| !matches!(c, Clause::Example { .. }));
