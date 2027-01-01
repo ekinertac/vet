@@ -42,4 +42,5 @@ pub mod quick;
 
 pub mod cli;
 pub mod format;
+mod memory;
 pub mod stack;
