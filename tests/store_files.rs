@@ -672,7 +672,7 @@ fn a_type_with_the_text_of_another_one() {
     ]);
     let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
     let ([same, files], printed) = after("twin-types", &files, &[("f.vet", "use old", "use new")]);
-    assert!(printed.out.contains("error C003") && printed.out.contains("found `new.Item` and `old.Item`"), "{}", printed.out);
+    assert!(printed.out.contains("error C003") && printed.out.contains("/new.Item` and `old.Item`"), "{}", printed.out);
     assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
 }
 
@@ -992,8 +992,8 @@ fn a_type_inside_a_type_of_another_file() {
 }
 
 /// The bug is in `lib/words.vet`, and only `gives` has the input. The report names `gives` for the
-/// reader of `lib/words.vet`, who does not use that file. So the name depends on the other files,
-/// on their paths, and on the path in the command.
+/// reader of `lib/words.vet`, who does not use that file. So the name depends on the path in the
+/// command, and on no other file with the same last name.
 #[test]
 fn a_name_from_a_file_that_is_not_used() {
     let mut f = Folder::new("unseen");
@@ -1005,18 +1005,19 @@ fn a_name_from_a_file_that_is_not_used() {
         let out = f.check(start, options(), false).1.out;
         out.split_once("n (input of ").unwrap_or_else(|| panic!("the test needs a report with this name\n{out}")).1.split_once(')').expect("the end").0.to_string()
     };
-    assert_eq!(shown(&f, "main.vet"), "main.gives");
+    let (usual, other) = (format!("{}/main.gives", f.dir.display()), format!("{}/lib/../main.gives", f.dir.display()));
+    assert_eq!(shown(&f, "main.vet"), usual);
     f.check("main.vet", options(), true);
-    shown(&f, "lib/../main.vet");
+    assert_eq!(shown(&f, "lib/../main.vet"), other);
     // Now `lib/words.vet` needs another file with the name `main`.
     let mut more = files.clone();
     more.insert("deep/main.vet".to_string(), "pub fn one(n: Int) -> Int {\n  return n;\n}\n".to_string());
     more.insert("lib/words.vet".to_string(), format!("use ../deep/main as m;\n\n{words}\nfn more(n: Int) -> Int {{\n  return m.one(n);\n}}\n"));
     f.write(&more);
-    assert_eq!(shown(&f, "main.vet"), format!("{}/main.gives", f.dir.display()));
-    assert_eq!(shown(&f, "lib/../main.vet"), format!("{}/lib/../main.gives", f.dir.display()));
+    assert_eq!(shown(&f, "main.vet"), usual);
+    assert_eq!(shown(&f, "lib/../main.vet"), other);
     f.write(&files);
-    assert_eq!(shown(&f, "main.vet"), "main.gives");
+    assert_eq!(shown(&f, "main.vet"), usual);
 }
 
 /// The fix for `f` names `part.vet`, which `f` does not do. So it depends on the `use` lines of
@@ -1162,8 +1163,8 @@ pub fn quiet(n: Int) -> Int
 /// of `hears` waits for a key.
 fn random_shop() -> Texts {
     let mut files = changed(&shop(), &[
-        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\n"),
-        ("main.vet", "fn alone", "fn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
+        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\nuse way/look;\nuse way/box;\n"),
+        ("main.vet", "fn alone", "fn looks(n: Int) -> Bool {\n  return look.look(n) == box.make(3);\n}\n\nfn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
     ]);
     files.insert("way/key.vet".to_string(), KEY.to_string());
     for (stem, step) in TWINS.iter().zip([" {\n  return n % 9;", " {\n  return n % 8;", "\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 7;"]) {
@@ -1176,6 +1177,12 @@ fn random_shop() -> Texts {
         ("way/c.vet", "use b;\n\npub fn third(n: Int) -> Int {\n  return 20 / b.second(n);\n}\n"),
         ("way/d.vet", "use ../right/part as r;\n\npub struct Pair {\n  token: r.Token,\n  n: Int,\n}\n\npub fn made(n: Int) -> Pair {\n  return Pair { token: r.token(n), n: n % 50 };\n}\n\npub fn fourth(pair: Pair) -> Int\n  requires pair.n > 0 - 51\n{\n  return 10 / (pair.token.size - pair.n);\n}\n"),
         ("way/e.vet", "pub const FAR = 5;\n"),
+        // `look` shows a value with a type from `far/c.vet`, which it does not use. Two others have
+        // the name `c` too, and a change can put `right/c.vet` behind `look`.
+        ("far/c.vet", "pub struct T {\n  n: Int,\n}\n"),
+        ("right/c.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
+        ("way/box.vet", "use ../far/c as t;\n\npub struct Box {\n  inner: t.T,\n}\n\npub fn make(n: Int) -> Box {\n  return Box { inner: t.T { n: n % 20 } };\n}\n"),
+        ("way/look.vet", "use box;\n\npub fn look(n: Int) -> box.Box\n  ensures result == box.make(3)\n{\n  return box.make(n);\n}\n"),
         ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
         ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n"),
         // Here no declaration has the prefix, so only the body says what changed.
@@ -1276,7 +1283,7 @@ impl Changes {
         let uses = Changes::lines(text, 0, text.len(), &["use "]);
         let function = self.pick(&functions);
         let of_function = || function.clone().map(|(f, _, from, to)| (f, from, to));
-        Some(match self.below(55) {
+        Some(match self.below(57) {
             0..=4 => {
                 let (_, from, to) = of_function()?;
                 ("body", with(self.number(text, from, to)?))
@@ -1527,6 +1534,14 @@ impl Changes {
                 *text = if text.contains(new) { text.replace(new, old) } else { text.replace(old, new) };
                 ("keys", files)
             }
+            50 | 51 => {
+                // A `use` line that no declaration names, for a file with the last name of another one.
+                let (line, call) = ("use ../right/c as more;\n", "n % 20 * more.one()");
+                let mut files = files.clone();
+                let text = files.get_mut("way/box.vet")?;
+                *text = if text.contains(line) { text.replace(line, "").replace(call, "n % 20") } else { format!("{line}{}", text.replace("n % 20", call)) };
+                ("far use", files)
+            }
             _ => {
                 let old = self.pick(&self.history.clone())?;
                 // One file of then, or all of them.
@@ -1660,7 +1675,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
-    // About a quarter is right, most of the 57 functions stay remembered, and about half of the
+    // About a quarter is right, most of the 60 functions stay remembered, and about half of the
     // checks do not look at all files.
     assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 14 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
 }
@@ -2015,6 +2030,30 @@ fn twins_in_two_folders_run() {
     }
 }
 
+/// `mid.vet` shows a value with a type from a file that it does not use. A `use` line in `b.vet` that
+/// no declaration names changes nothing in `mid.vet`, also if the new file has the same last name.
+#[test]
+fn a_private_use_line_in_a_far_file_changes_no_other_text() {
+    let mut f = Folder::new("run-far-use");
+    let program: Texts = [
+        ("x/c.vet", "pub struct T {\n  n: Int,\n}\n"),
+        ("y/c.vet", "pub fn one() -> Int {\n  return 1;\n}\n"),
+        ("b.vet", "use x/c;\n\npub struct Box {\n  inner: c.T,\n}\n\npub fn make(n: Int) -> Box {\n  return Box { inner: c.T { n: n } };\n}\n"),
+        ("mid.vet", "use b;\n\npub fn look(n: Int) -> b.Box\n  ensures result == b.make(3)\n{\n  return b.make(n);\n}\n"),
+        ("main.vet", "use mid;\nuse b;\n\nfn main()\n  effects Console\n{\n  print(mid.look(4) == b.make(3));\n}\n"),
+    ].into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
+    f.write(&program);
+    let first = f.run("main.vet", 0, false);
+    assert!(first.1.contains("inner: x/c.T { n: 4 }"), "{first:?}");
+    f.check("main.vet", options(), false);
+    f.write(&changed(&program, &[("b.vet", "use x/c;\n", "use x/c;\nuse y/c as d;\n"), ("b.vet", "n: n }", "n: n * d.one() }")]));
+    assert_eq!(f.run("main.vet", 0, true), first);
+    f.check("main.vet", options(), false);
+    assert_eq!(f.parts("main.vet").1, None, "the first build of this index");
+    f.write(&program);
+    assert_eq!(f.parts("main.vet").1, some(&["b.vet"]));
+}
+
 /// The index names finished parts that turn out to be damaged only when they are needed.
 #[test]
 fn damaged_parts_of_several_files() {
@@ -2075,10 +2114,13 @@ fn a_change_while_a_build_runs() {
     }
 }
 
+/// How many pieces `main` of `shop_to_run` has, one for each number of arguments.
+const ARMS: usize = 14;
+
 /// `random_shop` with a `main` that calls much of it, and so many more functions that there is an
 /// image.
 fn shop_to_run() -> Texts {
-    let calls = ["print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
+    let calls: [&str; ARMS] = ["print(looks(n + 3));", "print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
     let arms: String = calls.iter().enumerate().map(|(i, call)| format!("  if len(args) == {i} {{\n    for n in 0..9 {{\n      {call}\n    }}\n  }}\n")).collect();
     let mut files = changed(&random_shop(), &[
         ("main.vet", "fn main()\n  effects Console\n{\n  print(alone(4));\n  print(unseen(8));\n}\n", &format!("fn main(read args: List<Text>)\n  effects Console\n{{\n{arms}}}\n")),
@@ -2096,7 +2138,7 @@ fn shop_to_run() -> Texts {
 fn random_changes_run_the_same() {
     // All, without a compile error, of these with the code 0, and truly empty caches.
     let counts = Mutex::new([0; 4]);
-    random_changes("random-run", number("VET_RUNS", 160), shop_to_run, |f, changes, _, step| {
+    random_changes("random-run", number("VET_RUNS", 160), shop_to_run, |f, changes, kind, step| {
         let store = f.dir.join(STORE);
         let all = entries(&store);
         match changes.below(24) {
@@ -2125,11 +2167,13 @@ fn random_changes_run_the_same() {
         }
         let other = (changes.below(12) == 0).then(|| f.run_command("main.vet", 0, &store).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs"));
         let is_empty = step % 50 == 7;
-        let first = f.run("main.vet", changes.below(13), is_empty);
+        // After a far `use` line, mostly the piece with the value that it could name in another way.
+        let arm = if kind == "far use" && step % 4 > 0 { 0 } else { changes.below(ARMS) };
+        let first = f.run("main.vet", arm, is_empty);
         let is_right = first.2 != 1 && first.2 != 2;
         if is_right {
             for _ in 0..2 {
-                f.run("main.vet", changes.below(13), false);
+                f.run("main.vet", changes.below(ARMS), false);
             }
         }
         if let Some(mut other) = other {

@@ -52,7 +52,7 @@ use crate::ast::{BinOp, Output, UnOp};
 use crate::files::File;
 use crate::infer::MAX_NAME;
 use crate::lexer::Span;
-use crate::uses::{add_line, last_part, AT_THE_TOP};
+use crate::uses::{add_line, AT_THE_TOP};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -701,7 +701,8 @@ impl Program {
     }
 
     /// The name of something that is declared at `span`, as it is written in the file
-    /// `viewer`: `Token` there, and `lexer.Token` where `lexer` is used.
+    /// `viewer`: `Token` there, `lexer.Token` where `lexer` is used, and `text/lexer.Token` where
+    /// it is not. Nobody can write the last one, and `complete_fix` puts a right one in its place.
     pub fn name_for(&self, viewer: u32, span: Span, name: &str) -> String {
         // `Option` is declared nowhere.
         if self.files.len() < 2 || span.start == span.end || self.file_at(span.start) == viewer {
@@ -711,23 +712,17 @@ impl Program {
     }
 
     /// The name of the file `file` in the file `viewer`: what stands before the `.` there. A
-    /// value can have a type from a file that is not used here. Then it is the last part of the
-    /// path, or the path if another file has the same last part.
-    fn file_for(&self, viewer: u32, file: u32) -> String {
-        let uses = &self.files[viewer as usize].uses;
-        if let Some(u) = uses.iter().find(|u| u.file == Some(file)) {
-            return u.prefix.clone();
-        }
-        let path = self.files[file as usize].path();
-        let last = last_part(path);
-        let is_other = |f: &u32| *f != file && last_part(self.files[*f as usize].path()) == last;
-        let is_taken = uses.iter().any(|u| u.prefix == last) || self.needs(viewer).iter().any(is_other);
-        if is_taken { path.to_string() } else { last.to_string() }
+    /// value can have a type from a file that is not used here. Then it is the path, also if its
+    /// last part would be clear. Else the text would depend on the names of all files behind this
+    /// one, and `skip.rs` takes the C text of a file from the index without a look at those.
+    fn file_for(&self, viewer: u32, file: u32) -> &str {
+        let found = self.files[viewer as usize].uses.iter().find(|u| u.file == Some(file));
+        found.map_or(self.files[file as usize].path(), |u| &u.prefix)
     }
 
-    /// This file and all that it uses, also through others, in the order of the program. A text
-    /// for the reader of a file may look only at these. Else it would depend on who uses the
-    /// file, and `remember.rs` could give an old one.
+    /// This file and all that it uses, also through others, in the order of the program. A fix
+    /// for a file may look only at these. Else it would depend on who uses the file, and
+    /// `remember.rs` could give an old one.
     fn needs(&self, file: u32) -> Vec<u32> {
         let mut near = vec![file];
         let mut seen = HashSet::from([file]);
@@ -749,16 +744,13 @@ impl Program {
         let mut own = self.text_of_file(viewer).to_string();
         let mut lines = vec![];
         for file in self.needs(viewer) {
-            if file == viewer || uses.iter().any(|u| u.file == Some(file)) || !fix.contains(last_part(self.files[file as usize].path())) {
-                continue;
-            }
-            let shown = self.file_for(viewer, file);
+            let path = self.files[file as usize].path();
             // `util` can also be the whole path of a file next to the start file. In this fix it
             // means the file that the `use` line names.
-            if uses.iter().any(|u| u.prefix == shown) {
+            if file == viewer || uses.iter().any(|u| u.file == Some(file) || u.prefix == path) || !fix.contains(path) {
                 continue;
             }
-            let shown = shown + ".";
+            let shown = format!("{path}.");
             let is_start = |at: usize| !fix[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '/'));
             // A type or a constant, or a function in a `requires`. `c.size` can be a field.
             let is_name = |at: usize| {

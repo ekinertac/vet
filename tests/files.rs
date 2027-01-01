@@ -888,6 +888,21 @@ fn an_error_of_a_file_that_is_not_used_here() {
     assert!(out.starts_with("error C005: this example expects `low.Bad.Low`, but no call in it declares `low.Bad`\n"), "{out}");
 }
 
+/// The same from two files with equal names in two folders: the message has their paths, and the fix
+/// has two `use` lines that go together.
+#[test]
+fn errors_of_two_files_with_one_name() {
+    let low = "pub error Bad {\n  Low,\n}\n\npub fn f(n: Int) -> Int\n  errors Bad\n{\n  if n < 0 {\n    fail Bad.Low;\n  }\n  return 1;\n}\n";
+    let middle = "use a/low;\nuse b/low as other;\n\npub fn g(n: Int) -> Int\n  errors low.Bad, other.Bad\n{\n  return low.f(n)? + other.f(n)?;\n}\n";
+    let main = "use middle;\n\nfn h(n: Int) -> Int {\n  return middle.g(n)?;\n}\n";
+    let files = |main| [("a/low.vet", low), ("b/low.vet", low), ("middle.vet", middle), ("main.vet", main)];
+    let got = only("one-name", &files(main), "main.vet");
+    assert!(got.iter().any(|t| t.contains("`a/low.Bad`") && t.contains("`b/low.Bad`")), "{got:?}");
+    assert_eq!(got[3], "write `errors low.Bad, b_low.Bad` in the signature of `h`, or use `catch`, and add `use a/low;` and `use b/low as b_low;` at the top of the file");
+    let right = main.replace("use middle;\n", "use middle;\nuse a/low;\nuse b/low as b_low;\n").replace("-> Int {", "-> Int\n  errors low.Bad, b_low.Bad\n{");
+    accepted("one-name-right", &files(&right), "main.vet");
+}
+
 /// Bugs in another file than the start: quick builds take the line from a group of lines, and
 /// deep recursion takes the function from its name in C, which is the same in two files here.
 #[test]

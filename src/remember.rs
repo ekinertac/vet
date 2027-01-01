@@ -289,7 +289,9 @@ fn finish(nodes: &[Node], circle: &[usize], is_open: &[bool], done: &mut [u128])
 
 /// For each file a hash of all that the names in a report about its functions depend on: its path as
 /// the command shows it, its prefixes, and the same of each file that it uses. A report writes
-/// `p.Token`, `part.Token` or `a/part.Token` for one type, and no function says which.
+/// `p.Token` or `a/part.Token` for one type, and no function says which. The files behind a used one
+/// count too: a report can be for the reader of one of them, and two types with equal texts are equal
+/// for `hashes`, also if they are in two files.
 pub(crate) fn names_in_files(p: &Program) -> Vec<u128> {
     let mut all: Vec<u128> = vec![];
     for file in &p.files {

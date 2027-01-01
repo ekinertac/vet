@@ -30,10 +30,11 @@
 // `vet run` has an index of its own, because the last check and the last run can have seen different
 // files. It has the keys of the finished parts of each file in place of results, and they follow from
 // less. The body of a function is in no part of another file, so the third point does not count
-// before a mistake (`Plan::spread_later`). The code has the text of each report, and it takes names
-// only from this file and from the declarations of the used ones, so the fourth point does not count
-// either. But the declarations count with each space (`facts`), and each part must still be finished
-// (`Maker`).
+// before a mistake (`Plan::spread_later`). The code also has texts for reports, with names of types
+// that can be in a file far behind. Such a name is a prefix of this file or the path of the type
+// (`Program::name_for`), and both are in the first two points. It must never depend on the other
+// files behind this one, because nothing here looks at them. But the declarations count with each
+// space (`facts`), and each part must still be finished (`Maker`).
 //
 // Constraints:
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
