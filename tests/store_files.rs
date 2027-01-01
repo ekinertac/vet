@@ -694,9 +694,9 @@ fn an_error_with_the_text_of_another_one() {
     assert!(printed.out.contains("R002"), "{}", printed.out);
     assert_eq!((same, complete), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
 
-    // Files with one name: both errors are `v.Bad`, and only the folder is another one. In the second
+    // Files with one name: both errors are `z.Bad`, and only the folder is another one. In the second
     // case one of them is above the folder of the start file.
-    for (name, start, twins) in [("twin-names", "main.vet", ["a/v", "b/v"]), ("twin-above", "a/start.vet", ["a/v", "v"])] {
+    for (name, start, twins) in [("twin-names", "main.vet", ["a/z", "b/z"]), ("twin-above", "a/start.vet", ["a/z", "z"])] {
         let mut f = Folder::new(name);
         for part in ["a", "b"] {
             std::fs::create_dir_all(f.dir.join(part)).expect("writable");
