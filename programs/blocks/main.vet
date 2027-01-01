@@ -1,0 +1,121 @@
+// A game with falling blocks for the terminal. play.sh runs this program once for each picture,
+// because a Vet program cannot wait for a key and has no clock.
+//
+// Use: blocks new SEED             starts a game. SEED is a number and decides all pieces.
+//      blocks step STATE MS KEYS   goes on after MS milliseconds and then these keys.
+//
+// The output has three parts: a line with the milliseconds until the next picture is needed when
+// no key comes, a line with the new state, and the picture, which has no newline at its end.
+// Exit code: 0 the game goes on, 3 the player ended it (the output is one last line), 1 wrong
+// arguments or a state that is not from this game. Each other code is a bug.
+//
+// The files: pieces.vet has the shapes, fields.vet the blocks that lie, bags.vet the order of the
+// pieces, keys.vet the keys, games.vet the rules, states.vet the state as text and screens.vet
+// the picture.
+use games;
+use keys;
+use screens;
+use states;
+
+const ENDED = 3;
+
+// The time passes first, because the keys came at its end.
+fn step(edit game: games.Game, time: Int, read letters: Text)
+  requires games.is_valid(game)
+  ensures games.is_valid(game)
+  example step(edit games.new(1), 20, "a d")
+{
+  games.pass(edit game, time);
+  for i in 0..len(letters) {
+    match keys.read_byte(edit game.before, byte_at(letters, i)) {
+      Option.Some { value } => {
+        games.press(edit game, value);
+      }
+      Option.None => {}
+    }
+    if game.status == games.Status.Left {
+      return;
+    }
+  }
+}
+
+fn is_use(read args: List<Text>) -> Bool
+  example is_use(list []) == false
+  example is_use(list ["new"]) == false
+  example is_use(list ["step", "", "", ""])
+{
+  return len(args) == 2 && args[0] == "new" || len(args) == 4 && args[0] == "step";
+}
+
+fn next_game(read args: List<Text>) -> games.Game
+  errors states.StateError
+  requires is_use(args)
+  ensures games.is_valid(result)
+  example next_game(list ["new", "7"]) == games.new(7)
+  example next_game(list ["new", "x"]) fails states.StateError.Wrong
+  example next_game(list ["step", "x", "1", ""]) fails states.StateError.OtherText
+{
+  if args[0] == "new" {
+    return games.new(states.number(args[1], "seed")?);
+  }
+  var game = states.parse(args[1])?;
+  step(edit game, states.number(args[2], "time")?, args[3]);
+  return game;
+}
+
+fn complain(read reason: Text, read detail: Text) -> Int
+  effects Console
+  ensures result == 1
+{
+  var out = copy(reason);
+  append(edit out, detail);
+  print_error(out);
+  return 1;
+}
+
+fn show(read game: games.Game) -> Int
+  effects Console
+  requires games.is_valid(game)
+{
+  if game.status == games.Status.Left {
+    write("Points ");
+    write(game.points);
+    write(", lines ");
+    write(game.lines);
+    write(", level ");
+    print(games.level(game.lines));
+    return ENDED;
+  }
+  print(games.wait(game));
+  print(states.show(game));
+  write(screens.draw(game));
+  return 0;
+}
+
+pub fn main(read args: List<Text>) -> Int
+  effects Console
+  example main(list ["step", states.show(games.new(1)), "0", " q"]) == 3
+    prints "Points 36, lines 0, level 1\n"
+  example main(list ["step", "hello", "0", ""]) == 1
+    prints ""
+    prints_error "blocks: this is no state of this game\n"
+  example main(list ["new", "x"]) == 1 prints "" prints_error "blocks: wrong seed\n"
+{
+  if !is_use(args) {
+    return complain("use: blocks new SEED, or blocks step STATE MS KEYS", "");
+  }
+  return run(args) catch {
+    states.StateError.OtherText => complain("blocks: this is no state of this game", ""),
+    states.StateError.Wrong { what } => complain("blocks: wrong ", what),
+    states.StateError.Impossible => complain("blocks: the rules cannot give this state", ""),
+  };
+}
+
+fn run(read args: List<Text>) -> Int
+  effects Console
+  errors states.StateError
+  requires is_use(args)
+{
+  let game = next_game(args)?;
+  return show(game);
+}

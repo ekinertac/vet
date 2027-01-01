@@ -1,0 +1,188 @@
+// The seven pieces: their shapes, their turns and where they start. It knows nothing of the
+// field, so a piece here can stand anywhere near it.
+// Used by: all other files of the game except keys.vet.
+
+pub enum Kind {
+  I,
+  O,
+  T,
+  S,
+  Z,
+  J,
+  L,
+}
+
+pub const KINDS = 7;
+
+// Columns go to the right and rows go down, both from 0.
+pub struct Spot {
+  column: Int,
+  row: Int,
+}
+
+// `column` and `row` are the top left corner of the square in which the piece turns. This corner
+// can be outside of the field, because a part of the square is empty. `turn` counts the quarter
+// turns to the right.
+pub struct Piece {
+  kind: Kind,
+  turn: Int,
+  column: Int,
+  row: Int,
+}
+
+// The longest way that a piece moves at once.
+pub const FAR = 20;
+
+// A piece in the field is valid, and it stays so after a move of two cells in each direction.
+pub fn is_valid(piece: Piece) -> Bool {
+  let is_near = piece.column >= -4 && piece.column <= 12 && piece.row >= -4 && piece.row <= 22;
+  return is_near && piece.turn >= 0 && piece.turn < 4;
+}
+
+pub fn all_kinds() -> [Kind; KINDS]
+  example all_kinds()[6] == Kind.L
+{
+  return [Kind.I, Kind.O, Kind.T, Kind.S, Kind.Z, Kind.J, Kind.L];
+}
+
+pub fn letter(kind: Kind) -> Int
+  ensures from_letter(result) == (Option.Some { value: kind })
+{
+  return match kind {
+    Kind.I => 'I',
+    Kind.O => 'O',
+    Kind.T => 'T',
+    Kind.S => 'S',
+    Kind.Z => 'Z',
+    Kind.J => 'J',
+    Kind.L => 'L',
+  };
+}
+
+pub fn from_letter(byte: Int) -> Option<Kind>
+  example from_letter('S') == (Option.Some { value: Kind.S })
+  example from_letter('s') == Option.None
+{
+  return match byte {
+    'I' => Option.Some { value: Kind.I },
+    'O' => Option.Some { value: Kind.O },
+    'T' => Option.Some { value: Kind.T },
+    'S' => Option.Some { value: Kind.S },
+    'Z' => Option.Some { value: Kind.Z },
+    'J' => Option.Some { value: Kind.J },
+    'L' => Option.Some { value: Kind.L },
+    _ => Option.None,
+  };
+}
+
+// The side of the square in which the piece turns.
+fn side(kind: Kind) -> Int
+  ensures result >= 2 && result <= 4
+{
+  return match kind {
+    Kind.I => 4,
+    Kind.O => 2,
+    _ => 3,
+  };
+}
+
+fn spot(column: Int, row: Int) -> Spot {
+  return Spot { column: column, row: row };
+}
+
+// The four cells of a piece before any turn.
+fn shape(kind: Kind) -> [Spot; 4] {
+  return match kind {
+    Kind.I => [spot(0, 1), spot(1, 1), spot(2, 1), spot(3, 1)],
+    Kind.O => [spot(0, 0), spot(1, 0), spot(0, 1), spot(1, 1)],
+    Kind.T => [spot(1, 0), spot(0, 1), spot(1, 1), spot(2, 1)],
+    Kind.S => [spot(1, 0), spot(2, 0), spot(0, 1), spot(1, 1)],
+    Kind.Z => [spot(0, 0), spot(1, 0), spot(1, 1), spot(2, 1)],
+    Kind.J => [spot(0, 0), spot(0, 1), spot(1, 1), spot(2, 1)],
+    Kind.L => [spot(2, 0), spot(0, 1), spot(1, 1), spot(2, 1)],
+  };
+}
+
+fn is_inside(place: Spot, size: Int) -> Bool {
+  return place.column >= 0 && place.column < size && place.row >= 0 && place.row < size;
+}
+
+// One quarter turn to the right: the top row becomes the right column.
+fn turned(place: Spot, size: Int) -> Spot
+  requires size >= 2 && size <= 4
+  requires is_inside(place, size)
+  ensures is_inside(result, size)
+  example turned(spot(0, 0), 3) == spot(2, 0)
+  example turned(spot(1, 0), 3) == spot(2, 1)
+  example turned(spot(3, 1), 4) == spot(2, 3)
+{
+  return spot(size - 1 - place.row, place.column);
+}
+
+pub fn are_different(places: [Spot; 4]) -> Bool {
+  for i in 0..4 {
+    for j in 0..i {
+      if places[i] == places[j] {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The four cells that a piece covers.
+pub fn spots(piece: Piece) -> [Spot; 4]
+  requires is_valid(piece)
+  ensures are_different(result)
+  example spots(Piece { kind: Kind.I, turn: 1, column: 5, row: 0 })
+    == [spot(7, 0), spot(7, 1), spot(7, 2), spot(7, 3)]
+  example spots(Piece { kind: Kind.T, turn: 2, column: 0, row: 0 })
+    == [spot(1, 2), spot(2, 1), spot(1, 1), spot(0, 1)]
+  example spots(Piece { kind: Kind.L, turn: 3, column: 0, row: 0 })
+    == [spot(0, 0), spot(1, 2), spot(1, 1), spot(1, 0)]
+{
+  let size = side(piece.kind);
+  var places = shape(piece.kind);
+  for i in 0..4 {
+    for turn in 0..piece.turn {
+      places[i] = turned(places[i], size);
+    }
+    places[i].column = places[i].column + piece.column;
+    places[i].row = places[i].row + piece.row;
+  }
+  return places;
+}
+
+// A new piece in the middle of the top of the field.
+pub fn start(kind: Kind) -> Piece
+  ensures is_valid(result)
+  example start(Kind.O) == (Piece { kind: Kind.O, turn: 0, column: 4, row: 0 })
+  example start(Kind.J) == (Piece { kind: Kind.J, turn: 0, column: 3, row: 0 })
+{
+  return Piece { kind: kind, turn: 0, column: (10 - side(kind)) / 2, row: 0 };
+}
+
+// The same piece some cells to the right and down.
+pub fn moved(piece: Piece, columns: Int, rows: Int) -> Piece
+  requires is_valid(piece)
+  requires columns >= -FAR && columns <= FAR && rows >= -FAR && rows <= FAR
+  ensures result.column - columns == piece.column && result.row - rows == piece.row
+  example moved(start(Kind.O), -1, 2) == (Piece { kind: Kind.O, turn: 0, column: 3, row: 2 })
+{
+  var next = piece;
+  next.column = piece.column + columns;
+  next.row = piece.row + rows;
+  return next;
+}
+
+// The same piece after a quarter turn to the right.
+pub fn right_turn(piece: Piece) -> Piece
+  requires is_valid(piece)
+  ensures is_valid(result)
+  example right_turn(Piece { kind: Kind.S, turn: 3, column: 1, row: 2 })
+    == (Piece { kind: Kind.S, turn: 0, column: 1, row: 2 })
+{
+  var next = piece;
+  next.turn = (piece.turn + 1) % 4;
+  return next;
+}

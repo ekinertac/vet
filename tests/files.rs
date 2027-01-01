@@ -15,7 +15,6 @@ mod common;
 
 use common::*;
 use std::path::{Path, PathBuf};
-use vet::stack::on_big_stack;
 use vet::value::{Chars, Items, Value, NOWHERE};
 
 type Files<'a> = &'a [(&'a str, &'a str)];
@@ -679,20 +678,6 @@ fn reports_come_in_the_order_of_the_files() {
 }
 
 // ---------------------------------------------------------------- both engines
-
-/// What the interpreter does with the program `start` in the folder. The names of the files
-/// are absolute here and lose the folder. `None` for a recursion that is too deep.
-fn interpreted(dir: &Path, start: &str, args: Vec<Value>) -> Option<End> {
-    let path = dir.join(start).to_string_lossy().into_owned();
-    let bytes = std::fs::read(&path).expect("readable");
-    let (out, err, code) = on_big_stack(|| {
-        let (src, ast) = vet::files::load(&path, bytes);
-        let ast = ast.unwrap_or_else(|r| panic!("does not parse: {r:#?}"));
-        let p = strip(&vet::types::check_types(&ast).unwrap_or_else(|r| panic!("does not check: {r:#?}")));
-        expected(&p, &src, p.main().expect("a `main`") as u32, args, 50_000_000)
-    }).expect("a thread")?;
-    Some((out, err.replace(&format!("{}/", dir.display()), ""), code))
-}
 
 /// Runs `start` as a quick and as an optimized program and in the interpreter. `err` is the
 /// start of stderr. Then `vet check` must not find a compile error.

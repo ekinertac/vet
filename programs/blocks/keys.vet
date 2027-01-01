@@ -1,0 +1,82 @@
+// What the keys mean. A terminal sends one byte for a letter, and several for an arrow: 27, `[`
+// and a letter. They can come in two parts, so what came before is a value of its own.
+// Used by: games.vet, states.vet and main.vet.
+
+pub enum Key {
+  Left,
+  Right,
+  Turn,
+  Down,
+  Drop,
+  Pause,
+  New,
+  Quit,
+}
+
+// What the last byte began.
+pub enum Before {
+  Nothing,
+  Escape,
+  Bracket,
+}
+
+const ESCAPE = 27;
+
+pub fn from_letter(byte: Int) -> Option<Key>
+  example from_letter('a') == (Option.Some { value: Key.Left })
+  example from_letter('W') == (Option.Some { value: Key.Turn })
+  example from_letter('x') == Option.None
+{
+  return match byte {
+    'a' | 'A' => Option.Some { value: Key.Left },
+    'd' | 'D' => Option.Some { value: Key.Right },
+    'w' | 'W' => Option.Some { value: Key.Turn },
+    's' | 'S' => Option.Some { value: Key.Down },
+    ' ' => Option.Some { value: Key.Drop },
+    'p' | 'P' => Option.Some { value: Key.Pause },
+    'r' | 'R' => Option.Some { value: Key.New },
+    'q' | 'Q' => Option.Some { value: Key.Quit },
+    _ => Option.None,
+  };
+}
+
+fn from_arrow(byte: Int) -> Option<Key>
+  example from_arrow('C') == (Option.Some { value: Key.Right })
+{
+  return match byte {
+    'A' => Option.Some { value: Key.Turn },
+    'B' => Option.Some { value: Key.Down },
+    'C' => Option.Some { value: Key.Right },
+    'D' => Option.Some { value: Key.Left },
+    _ => Option.None,
+  };
+}
+
+// Reads the next byte. An arrow with Shift has numbers between `[` and its letter.
+pub fn read_byte(edit before: Before, byte: Int) -> Option<Key>
+  ensures byte != ESCAPE || before == Before.Escape
+  example read_byte(edit Before.Nothing, 'd') == (Option.Some { value: Key.Right })
+  example read_byte(edit Before.Nothing, 27) == Option.None
+  example read_byte(edit Before.Escape, '[') == Option.None
+  example read_byte(edit Before.Escape, 'q') == (Option.Some { value: Key.Quit })
+  example read_byte(edit Before.Bracket, '2') == Option.None
+  example read_byte(edit Before.Bracket, 'D') == (Option.Some { value: Key.Left })
+{
+  let last = before;
+  before = Before.Nothing;
+  if byte == ESCAPE {
+    before = Before.Escape;
+    return Option.None;
+  }
+  if last == Before.Bracket {
+    if byte >= '0' && byte <= '?' {
+      before = Before.Bracket;
+    }
+    return from_arrow(byte);
+  }
+  if last == Before.Escape && (byte == '[' || byte == 'O') {
+    before = Before.Bracket;
+    return Option.None;
+  }
+  return from_letter(byte);
+}

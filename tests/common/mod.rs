@@ -9,6 +9,7 @@
 //   and where its output goes.
 // - `assert_same` runs one program in both engines, native code as a quick and as an optimized
 //   build, and compares stdout, the bug report on stderr and the exit code.
+// - `interpreted` runs a program with several files, for `tests/files.rs` and `tests/blocks.rs`.
 // - `build_cases` puts many cases into one native program, for tests with hundreds.
 // - Native code has no contracts on private functions and no `debug` contracts.
 //   `strip` removes them for the interpreter too, so both engines do the same.
@@ -182,6 +183,20 @@ pub fn expected(p: &Program, src: &Source, func: u32, args: Vec<Value>, steps: u
         Outcome::NotFinished => None,
         Outcome::Skipped => panic!("no input is skipped here"),
     }
+}
+
+/// What the interpreter does with the program `start` in the folder. The names of the files
+/// are absolute here and lose the folder. `None` for a recursion that is too deep.
+pub fn interpreted(dir: &Path, start: &str, args: Vec<Value>) -> Option<End> {
+    let path = dir.join(start).to_string_lossy().into_owned();
+    let bytes = std::fs::read(&path).expect("readable");
+    let (out, err, code) = on_big_stack(|| {
+        let (src, ast) = vet::files::load(&path, bytes);
+        let ast = ast.unwrap_or_else(|r| panic!("does not parse: {r:#?}"));
+        let p = strip(&check_types(&ast).unwrap_or_else(|r| panic!("does not check: {r:#?}")));
+        expected(&p, &src, p.main().expect("a `main`") as u32, args, 50_000_000)
+    }).expect("a thread")?;
+    Some((out, err.replace(&format!("{}/", dir.display()), ""), code))
 }
 
 /// Runs `work` for every item, each on its own thread. `Core` limits the builds.

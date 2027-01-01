@@ -1,0 +1,322 @@
+// The rules: what a key and some time do to a game, the points and the levels.
+// Used by: states.vet, screens.vet and main.vet. The state of a game is one value, and nothing
+// here reads a clock or prints, so the same keys and times always give the same game.
+use bags;
+use fields;
+use keys;
+use pieces;
+
+pub enum Status {
+  Playing,
+  Paused,
+  Over,
+  Left,
+}
+
+pub struct Game {
+  status: Status,
+  field: fields.Field,
+  // The piece that falls. When the game is over, it is the one that found no place.
+  piece: pieces.Piece,
+  next: pieces.Kind,
+  bag: bags.Bag,
+  // Milliseconds since the piece last moved down by itself.
+  since: Int,
+  points: Int,
+  lines: Int,
+  before: keys.Before,
+}
+
+// Points and lines stop here, so they always fit on the screen.
+pub const MOST = 99999999;
+
+// One step counts at most this time. A computer that slept should not drop ten pieces.
+pub const LONGEST_STEP = 1000;
+
+// A piece that lies on something can still move for this time, also on a fast level.
+const REST = 500;
+
+const FASTEST_LEVEL = 20;
+
+fn min(a: Int, b: Int) -> Int
+  ensures result <= a && result <= b && (result == a || result == b)
+{
+  if a < b {
+    return a;
+  }
+  return b;
+}
+
+fn is_between(number: Int, most: Int) -> Bool {
+  return number >= 0 && number <= most;
+}
+
+// A piece that the game shows never covers a block: only a game that ended has one without place.
+pub fn is_valid(read game: Game) -> Bool {
+  let is_shown = game.status == Status.Playing || game.status == Status.Paused;
+  return is_between(game.since, LONGEST_STEP) && is_between(game.points, MOST)
+    && is_between(game.lines, MOST)
+    && pieces.is_valid(game.piece)
+    && bags.is_valid(game.bag)
+    && !fields.has_full_row(game.field)
+    && (!is_shown || fields.fits(game.field, game.piece));
+}
+
+pub fn new(seed: Int) -> Game
+  ensures is_valid(result) && result.status == Status.Playing
+{
+  return from_bag(bags.new(seed));
+}
+
+fn from_bag(take first: bags.Bag) -> Game
+  requires bags.is_valid(first)
+  ensures is_valid(result)
+{
+  var bag = take first;
+  let kind = bags.draw(edit bag);
+  let next = bags.draw(edit bag);
+  return Game {
+    status: Status.Playing,
+    field: fields.empty(),
+    piece: pieces.start(kind),
+    next: next,
+    bag: take bag,
+    since: 0,
+    points: 0,
+    lines: 0,
+    before: keys.Before.Nothing,
+  };
+}
+
+// Ten lines for each level.
+pub fn level(lines: Int) -> Int
+  requires lines >= 0
+  ensures result >= 1
+  example level(9) == 1
+  example level(10) == 2
+{
+  return lines / 10 + 1;
+}
+
+// The milliseconds for one row. Each level needs 15 % less than the one before.
+fn fall_time(of_level: Int) -> Int
+  requires of_level >= 1
+  ensures result >= 30 && result <= 800
+  example fall_time(1) == 800
+  example fall_time(2) == 680
+  example fall_time(21) == fall_time(20)
+{
+  var time = 800;
+  for i in 1..min(of_level, FASTEST_LEVEL) {
+    time = time * 85 / 100;
+  }
+  return time;
+}
+
+fn rests(read game: Game) -> Bool
+  requires fields.fits(game.field, game.piece)
+  example rests(new(1)) == false
+{
+  return !fields.fits(game.field, pieces.moved(game.piece, 0, 1));
+}
+
+// The time after which the piece moves down or stays for ever.
+fn delay(read game: Game) -> Int
+  requires game.lines >= 0 && fields.fits(game.field, game.piece)
+  ensures result > 0 && result <= LONGEST_STEP
+  example delay(new(1)) == 800
+{
+  let time = fall_time(level(game.lines));
+  if rests(game) && time < REST {
+    return REST;
+  }
+  return time;
+}
+
+// The milliseconds until something happens without a key. In a pause nothing does, and the
+// answer is one hour.
+pub fn wait(read game: Game) -> Int
+  requires is_valid(game)
+  ensures result > 0
+  example wait(new(1)) == 800
+{
+  if game.status != Status.Playing {
+    return 3600000;
+  }
+  let rest = delay(game) - game.since;
+  if rest < 1 {
+    return 1;
+  }
+  return rest;
+}
+
+// The points for full rows on the first level.
+fn row_points(rows: Int) -> Int
+  requires rows >= 0 && rows <= 4
+  example row_points(1) == 100
+  example row_points(4) == 800
+{
+  return match rows {
+    0 => 0,
+    1 => 100,
+    2 => 300,
+    3 => 500,
+    _ => 800,
+  };
+}
+
+fn add_points(edit game: Game, more: Int)
+  requires game.points >= 0 && game.points <= MOST
+  requires more >= 0
+  ensures game.points >= old(game.points) && game.points <= MOST
+{
+  game.points = min(game.points + min(more, MOST), MOST);
+}
+
+// The piece becomes a part of the field, full rows go, and the next piece comes.
+fn lock(edit game: Game)
+  requires is_valid(game) && game.status == Status.Playing
+  ensures is_valid(game)
+  ensures game.lines >= old(game.lines) && game.lines <= old(game.lines) + 4
+  example lock(edit new(1))
+{
+  fields.place_piece(edit game.field, game.piece);
+  let rows = fields.clear_full(edit game.field);
+  add_points(edit game, row_points(rows) * level(game.lines));
+  game.lines = min(game.lines + rows, MOST);
+  game.since = 0;
+  game.piece = pieces.start(game.next);
+  game.next = bags.draw(edit game.bag);
+  if !fields.fits(game.field, game.piece) {
+    game.status = Status.Over;
+  }
+}
+
+// Time passes. The piece can fall several rows on a fast level.
+pub fn pass(edit game: Game, time: Int)
+  requires is_valid(game)
+  ensures is_valid(game)
+  example pass(edit new(1), 1000)
+{
+  if game.status != Status.Playing || time <= 0 {
+    return;
+  }
+  game.since = min(game.since + min(time, LONGEST_STEP), LONGEST_STEP);
+  while game.status == Status.Playing && game.since >= delay(game) {
+    if rests(game) {
+      lock(edit game);
+    } else {
+      game.since = game.since - delay(game);
+      game.piece = pieces.moved(game.piece, 0, 1);
+    }
+  }
+}
+
+// Puts the piece there if it has a place.
+fn try_piece(edit game: Game, piece: pieces.Piece) -> Bool
+  requires is_valid(game)
+  ensures is_valid(game)
+  ensures result == (game.piece == piece)
+{
+  if !fields.fits(game.field, piece) {
+    return false;
+  }
+  game.piece = piece;
+  return true;
+}
+
+// Turns the piece. Next to a wall, a block or the floor it can move by one or two cells for this.
+fn turn(edit game: Game)
+  requires is_valid(game) && game.status == Status.Playing
+  ensures is_valid(game)
+  example turn(edit new(1))
+{
+  let piece = pieces.right_turn(game.piece);
+  for columns in [0, -1, 1, -2, 2] {
+    if try_piece(edit game, pieces.moved(piece, columns, 0)) {
+      return;
+    }
+  }
+  for rows in [-1, -2] {
+    if try_piece(edit game, pieces.moved(piece, 0, rows)) {
+      return;
+    }
+  }
+}
+
+// One point for each row.
+fn step_down(edit game: Game)
+  requires is_valid(game) && game.status == Status.Playing
+  ensures is_valid(game)
+  ensures game.field == old(game.field)
+  example step_down(edit new(1))
+{
+  if try_piece(edit game, pieces.moved(game.piece, 0, 1)) {
+    game.since = 0;
+    add_points(edit game, 1);
+  }
+}
+
+// Two points for each row.
+fn drop(edit game: Game)
+  requires is_valid(game) && game.status == Status.Playing
+  ensures is_valid(game)
+  ensures fields.blocks(game.field) == old(fields.blocks(game.field)) + 4
+    || game.lines > old(game.lines)
+  example drop(edit new(1))
+{
+  let low = fields.landed(game.field, game.piece);
+  add_points(edit game, 2 * (low.row - game.piece.row));
+  game.piece = low;
+  lock(edit game);
+}
+
+pub fn press(edit game: Game, key: keys.Key)
+  requires is_valid(game)
+  ensures is_valid(game)
+  example press(edit new(1), keys.Key.Drop)
+  example press(edit new(1), keys.Key.Pause)
+{
+  // These work also in a pause and at the end.
+  match key {
+    keys.Key.Quit => {
+      game.status = Status.Left;
+      return;
+    }
+    keys.Key.New => {
+      game = from_bag(bags.new(game.bag.seed));
+      return;
+    }
+    keys.Key.Pause => {
+      game.status = match game.status {
+        Status.Playing => Status.Paused,
+        Status.Paused => Status.Playing,
+        Status.Over => Status.Over,
+        Status.Left => Status.Left,
+      };
+      return;
+    }
+    _ => {}
+  }
+  if game.status != Status.Playing {
+    return;
+  }
+  match key {
+    keys.Key.Left => {
+      try_piece(edit game, pieces.moved(game.piece, -1, 0));
+    }
+    keys.Key.Right => {
+      try_piece(edit game, pieces.moved(game.piece, 1, 0));
+    }
+    keys.Key.Turn => {
+      turn(edit game);
+    }
+    keys.Key.Down => {
+      step_down(edit game);
+    }
+    keys.Key.Drop => {
+      drop(edit game);
+    }
+    _ => {}
+  }
+}

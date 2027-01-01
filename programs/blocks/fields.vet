@@ -1,0 +1,224 @@
+// The field with the blocks that lie in it. The piece that falls is not a part of it.
+// Used by: games.vet, states.vet and screens.vet.
+use pieces;
+
+pub const WIDTH = 10;
+pub const HEIGHT = 20;
+pub const SIZE = WIDTH * HEIGHT;
+
+// Row after row from the top. The type has always 200 cells, so no check is needed for that.
+pub struct Field {
+  cells: [Option<pieces.Kind>; SIZE],
+}
+
+pub error FieldError {
+  WrongSize,
+  UnknownBlock,
+}
+
+pub fn empty() -> Field
+  ensures blocks(result) == 0
+{
+  return Field { cells: [Option.None; SIZE] };
+}
+
+// A field with a full row at the bottom except in one column, and one block above it.
+fn almost_full(gap: Int) -> Field
+  requires gap >= 0 && gap < WIDTH
+  ensures blocks(result) == WIDTH
+  ensures !has_full_row(result)
+{
+  var field = empty();
+  for column in 0..WIDTH {
+    let row = match column == gap {
+      true => HEIGHT - 2,
+      false => HEIGHT - 1,
+    };
+    field.cells[row * WIDTH + column] = Option.Some { value: pieces.Kind.Z };
+  }
+  return field;
+}
+
+pub fn blocks(field: Field) -> Int
+  ensures result >= 0 && result <= SIZE
+{
+  var count = 0;
+  for cell in field.cells {
+    if cell != Option.None {
+      count = count + 1;
+    }
+  }
+  return count;
+}
+
+fn is_full(field: Field, row: Int) -> Bool
+  requires row >= 0 && row < HEIGHT
+  example is_full(empty(), 19) == false
+{
+  for column in 0..WIDTH {
+    if field.cells[row * WIDTH + column] == Option.None {
+      return false;
+    }
+  }
+  return true;
+}
+
+pub fn has_full_row(field: Field) -> Bool
+  example has_full_row(Field { cells: [Option.Some { value: pieces.Kind.I }; SIZE] })
+{
+  for row in 0..HEIGHT {
+    if is_full(field, row) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Is this a cell of the field without a block?
+fn is_free(field: Field, place: pieces.Spot) -> Bool
+  example is_free(empty(), pieces.Spot { column: 9, row: 19 })
+  example is_free(empty(), pieces.Spot { column: 10, row: 0 }) == false
+  example is_free(empty(), pieces.Spot { column: 0, row: -1 }) == false
+  example is_free(almost_full(3), pieces.Spot { column: 3, row: 18 }) == false
+{
+  return place.column >= 0 && place.column < WIDTH && place.row >= 0 && place.row < HEIGHT
+    && field.cells[place.row * WIDTH + place.column] == Option.None;
+}
+
+// Is the whole piece in the field and over no block? Then it is also valid.
+pub fn fits(field: Field, piece: pieces.Piece) -> Bool
+  ensures !result || pieces.is_valid(piece)
+  example fits(empty(), pieces.start(pieces.Kind.I))
+  example fits(empty(), pieces.moved(pieces.start(pieces.Kind.O), 5, 0)) == false
+  example fits(almost_full(4), pieces.moved(pieces.start(pieces.Kind.O), 0, 17)) == false
+{
+  if !pieces.is_valid(piece) {
+    return false;
+  }
+  for place in pieces.spots(piece) {
+    if !is_free(field, place) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The long piece upright in column 2, for examples.
+fn standing(row: Int) -> pieces.Piece {
+  return pieces.Piece { kind: pieces.Kind.I, turn: 1, column: 0, row: row };
+}
+
+// Where the piece comes to rest if it falls from here.
+pub fn landed(field: Field, piece: pieces.Piece) -> pieces.Piece
+  requires fits(field, piece)
+  ensures fits(field, result)
+  ensures !fits(field, pieces.moved(result, 0, 1))
+  ensures result.row >= piece.row && result.column == piece.column && result.turn == piece.turn
+  example landed(empty(), pieces.start(pieces.Kind.O))
+    == pieces.moved(pieces.start(pieces.Kind.O), 0, 18)
+  example landed(almost_full(4), pieces.start(pieces.Kind.O))
+    == pieces.moved(pieces.start(pieces.Kind.O), 0, 16)
+  example landed(almost_full(9), pieces.start(pieces.Kind.T))
+    == pieces.moved(pieces.start(pieces.Kind.T), 0, 17)
+  example landed(almost_full(5), standing(3)) == standing(15)
+  example landed(almost_full(2), standing(3)) == standing(14)
+{
+  var low = piece;
+  while fits(field, pieces.moved(low, 0, 1)) {
+    low = pieces.moved(low, 0, 1);
+  }
+  return low;
+}
+
+// The piece becomes four blocks of the field.
+pub fn place_piece(edit field: Field, piece: pieces.Piece)
+  requires fits(field, piece)
+  ensures blocks(field) == old(blocks(field)) + 4
+  ensures !fits(field, piece)
+  example place_piece(edit empty(), pieces.start(pieces.Kind.S))
+  example place_piece(edit almost_full(5), standing(15))
+{
+  for place in pieces.spots(piece) {
+    field.cells[place.row * WIDTH + place.column] = Option.Some { value: piece.kind };
+  }
+}
+
+fn with_bottom(take_row: Int) -> Field
+  requires take_row >= 0 && take_row < HEIGHT
+{
+  var field = almost_full(0);
+  for column in 0..WIDTH {
+    field.cells[take_row * WIDTH + column] = Option.Some { value: pieces.Kind.T };
+  }
+  return field;
+}
+
+// Removes the full rows, and all above them moves down. The result is the number of these rows.
+pub fn clear_full(edit field: Field) -> Int
+  ensures result >= 0 && result <= HEIGHT
+  ensures blocks(field) == old(blocks(field)) - result * WIDTH
+  ensures !has_full_row(field)
+  example clear_full(edit empty()) == 0
+  example clear_full(edit with_bottom(19)) == 1
+  example clear_full(edit with_bottom(5)) == 1
+{
+  var to = HEIGHT - 1;
+  var from = HEIGHT - 1;
+  while from >= 0 {
+    if !is_full(field, from) {
+      for column in 0..WIDTH {
+        field.cells[to * WIDTH + column] = field.cells[from * WIDTH + column];
+      }
+      to = to - 1;
+    }
+    from = from - 1;
+  }
+  for i in 0..(to + 1) * WIDTH {
+    field.cells[i] = Option.None;
+  }
+  return to + 1;
+}
+
+// One letter for each cell, and a dot for an empty one.
+pub fn show(field: Field) -> Text
+  ensures len(result) == SIZE
+{
+  var out = "";
+  for cell in field.cells {
+    match cell {
+      Option.Some { value } => {
+        push(edit out, pieces.letter(value));
+      }
+      Option.None => {
+        append(edit out, ".");
+      }
+    }
+  }
+  return out;
+}
+
+pub fn parse(read text: Text) -> Field
+  errors FieldError
+  ensures show(result) == text
+  example parse(show(almost_full(7))) == almost_full(7)
+  example parse("...") fails FieldError.WrongSize
+  example parse(show(empty())[0..199]) fails FieldError.WrongSize
+{
+  if len(text) != SIZE {
+    fail FieldError.WrongSize;
+  }
+  var field = empty();
+  for i in 0..SIZE {
+    if byte_at(text, i) != '.' {
+      match pieces.from_letter(byte_at(text, i)) {
+        Option.Some { value } => {
+          field.cells[i] = Option.Some { value: value };
+        }
+        Option.None => {
+          fail FieldError.UnknownBlock;
+        }
+      }
+    }
+  }
+  return field;
+}

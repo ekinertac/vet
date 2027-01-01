@@ -1,0 +1,256 @@
+// The picture of a game for a terminal with 256 colors: 22 rows of 41 columns.
+// Used by: main.vet.
+//
+// The picture starts at the top left corner and covers the old one, without an empty screen
+// between them. It has no newline at its end, so a small terminal does not scroll.
+use fields;
+use games;
+use pieces;
+
+// What one cell of the field shows.
+enum View {
+  Empty,
+  Block { kind: pieces.Kind },
+  // Where the piece would land.
+  Ghost { kind: pieces.Kind },
+}
+
+struct Views {
+  cells: [View; fields.SIZE],
+}
+
+// The character with this number starts each command to the terminal.
+const ESCAPE = 27;
+
+fn command(edit out: Text, read letters: Text) {
+  push(edit out, ESCAPE);
+  append(edit out, "[");
+  append(edit out, letters);
+}
+
+fn color(kind: pieces.Kind) -> Int
+  ensures result >= 16 && result <= 255
+{
+  return match kind {
+    pieces.Kind.I => 44,
+    pieces.Kind.O => 220,
+    pieces.Kind.T => 134,
+    pieces.Kind.S => 70,
+    pieces.Kind.Z => 160,
+    pieces.Kind.J => 33,
+    pieces.Kind.L => 208,
+  };
+}
+
+fn is_shown(read game: games.Game) -> Bool {
+  return game.status == games.Status.Playing || game.status == games.Status.Paused;
+}
+
+fn count_blocks(views: Views) -> Int {
+  var count = 0;
+  for view in views.cells {
+    match view {
+      View.Block { kind } => {
+        count = count + 1;
+      }
+      _ => {}
+    }
+  }
+  return count;
+}
+
+// Four cells more than the field has: the piece covers no block, and its ghost covers nothing.
+fn views_of(read game: games.Game) -> Views
+  requires games.is_valid(game)
+  ensures is_shown(game) || count_blocks(result) == fields.blocks(game.field)
+  ensures !is_shown(game) || count_blocks(result) == fields.blocks(game.field) + 4
+  example views_of(games.new(1)) == views_of(games.new(1))
+{
+  var views = Views { cells: [View.Empty; fields.SIZE] };
+  for i in 0..fields.SIZE {
+    match game.field.cells[i] {
+      Option.Some { value } => {
+        views.cells[i] = View.Block { kind: value };
+      }
+      Option.None => {}
+    }
+  }
+  if is_shown(game) {
+    let kind = game.piece.kind;
+    for place in pieces.spots(fields.landed(game.field, game.piece)) {
+      views.cells[place.row * fields.WIDTH + place.column] = View.Ghost { kind: kind };
+    }
+    for place in pieces.spots(game.piece) {
+      views.cells[place.row * fields.WIDTH + place.column] = View.Block { kind: kind };
+    }
+  }
+  return views;
+}
+
+// Two columns. The characters differ too, so the game can be played without colors.
+fn add_view(edit out: Text, view: View)
+  example add_view(edit "", View.Empty)
+{
+  match view {
+    View.Empty => {
+      command(edit out, "38;5;238m .");
+    }
+    View.Block { kind } => {
+      command(edit out, "38;5;16;48;5;");
+      append(edit out, to_text(color(kind)));
+      append(edit out, "m[]");
+    }
+    View.Ghost { kind } => {
+      command(edit out, "38;5;");
+      append(edit out, to_text(color(kind)));
+      append(edit out, "m::");
+    }
+  }
+  command(edit out, "0m");
+}
+
+// A text over the middle of the field, as wide as the field, or an empty one.
+fn message(status: games.Status, row: Int) -> Text
+  ensures len(result) == 0 || len(result) == 2 * fields.WIDTH
+  example message(games.Status.Paused, 9) == "       PAUSED       "
+{
+  return match status {
+    games.Status.Over => match row {
+      9 => "     GAME  OVER     ",
+      10 => "   R for a new game ",
+      _ => "",
+    },
+    games.Status.Paused => match row {
+      9 => "       PAUSED       ",
+      10 => "    P to go on      ",
+      _ => "",
+    },
+    _ => "",
+  };
+}
+
+// The two rows of the next piece.
+fn add_next(edit out: Text, kind: pieces.Kind, row: Int)
+  example add_next(edit "", pieces.Kind.T, 1)
+{
+  let places = pieces.spots(pieces.Piece { kind: kind, turn: 0, column: 0, row: 0 });
+  for column in 0..4 {
+    var is_block = false;
+    for place in places {
+      if place.column == column && place.row == row {
+        is_block = true;
+      }
+    }
+    if is_block {
+      add_view(edit out, View.Block { kind: kind });
+    } else {
+      append(edit out, "  ");
+    }
+  }
+}
+
+fn add_number(edit out: Text, read name: Text, number: Int) {
+  append(edit out, name);
+  append(edit out, to_text(number));
+}
+
+// What stands on the right side of a row.
+fn add_side(edit out: Text, read game: games.Game, row: Int)
+  requires game.lines >= 0
+  example add_side(edit "", games.new(1), 1)
+{
+  append(edit out, "   ");
+  match row {
+    0 => {
+      append(edit out, "Next");
+    }
+    2 | 3 => {
+      add_next(edit out, game.next, row - 2);
+    }
+    6 => {
+      add_number(edit out, "Points  ", game.points);
+    }
+    7 => {
+      add_number(edit out, "Lines   ", game.lines);
+    }
+    8 => {
+      add_number(edit out, "Level   ", games.level(game.lines));
+    }
+    12 => {
+      append(edit out, "A D  move");
+    }
+    13 => {
+      append(edit out, "W    turn");
+    }
+    14 => {
+      append(edit out, "S    down");
+    }
+    15 => {
+      append(edit out, "or the arrows");
+    }
+    16 => {
+      append(edit out, "Space  drop");
+    }
+    17 => {
+      append(edit out, "P    pause");
+    }
+    18 => {
+      append(edit out, "R    new game");
+    }
+    19 => {
+      append(edit out, "Q    end");
+    }
+    _ => {}
+  }
+}
+
+// Removes the rest of the old row.
+fn end_row(edit out: Text) {
+  command(edit out, "K\r\n");
+}
+
+fn count_rows(read text: Text) -> Int
+  ensures result >= 1
+{
+  var count = 1;
+  for i in 0..len(text) {
+    if byte_at(text, i) == '\n' {
+      count = count + 1;
+    }
+  }
+  return count;
+}
+
+// A terminal that knows the commands with 2026 shows all between them at once.
+pub fn draw(read game: games.Game) -> Text
+  requires games.is_valid(game)
+  ensures count_rows(result) == fields.HEIGHT + 2
+  example len(draw(games.new(1))) > 2000
+{
+  let views = views_of(game);
+  var out = "";
+  command(edit out, "?2026h");
+  command(edit out, "H");
+  append(edit out, "┌────────────────────┐");
+  end_row(edit out);
+  for row in 0..fields.HEIGHT {
+    append(edit out, "│");
+    let words = message(game.status, row);
+    if len(words) > 0 {
+      command(edit out, "1m");
+      append(edit out, words);
+      command(edit out, "0m");
+    } else {
+      for column in 0..fields.WIDTH {
+        add_view(edit out, views.cells[row * fields.WIDTH + column]);
+      }
+    }
+    append(edit out, "│");
+    add_side(edit out, game, row);
+    end_row(edit out);
+  }
+  append(edit out, "└────────────────────┘");
+  command(edit out, "J");
+  command(edit out, "?2026l");
+  return out;
+}
