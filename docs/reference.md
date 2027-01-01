@@ -529,7 +529,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | C023 | Not `pub` |
 | R001 | `Int` overflow |
 | R002 | `Int` division by zero |
-| R003 | Index or part out of range |
+| R003, R018 | Index or part out of range, key missing |
 | R004 | `Float` does not fit in an `Int` |
 | R006 | Calls nested too deeply |
 | R007 | A part cuts a character |
@@ -540,7 +540,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | R013 | `ensures` broken |
 | R014 | `example` broken |
 | R015 | Exit code outside 0 to 255 |
-| R016 | Argument or input is not UTF-8 |
+| R016 | Argument or input not UTF-8 |
 | R017 | `wait_byte` with `left` below 0 |
 | N001 | Input did not finish. Correct, limit or ignore the loop. |
 | N002 | Most inputs broke `requires`. Add an `example`. |
