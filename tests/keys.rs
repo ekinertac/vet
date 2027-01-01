@@ -81,6 +81,9 @@ fn main_has_an_input_or_waits() {
     let fix = ["`main` cannot have the parameter `input`", "remove `read input: Text` from `main`"];
     refused(&main("read input: Text", "  var left = 5;\n  let b = wait_byte(edit left);\n  print(input);\n"), "C015", &fix);
     refused(&main("read args: List<Text>, read input: Text", "  let b = key();\n  print(input);\n"), "C015", &fix);
+    // Also through more than one function, and wherever they stand.
+    let far = "fn far() -> Option<Int>\n  effects Console\n{\n  return near();\n}\n\nfn near() -> Option<Int>\n  effects Console\n{\n  return key();\n}\n\n".to_string();
+    refused(&(far + &main("read input: Text", "  let b = far();\n  print(input);\n")), "C015", &fix);
     assert!(errors(&main("read input: Text", "  print(input);\n")).is_empty(), "`main` does not reach it");
     assert!(errors(&main("read args: List<Text>", "  let b = key();\n")).is_empty());
 }
@@ -137,7 +140,7 @@ fn a_pipe_gives_each_byte_and_then_the_end() {
 /// With `left == 0` it only looks. The end is still clear, because `left` is then 1.
 #[test]
 fn no_time_left_still_finds_the_end() {
-    let look = "fn main()\n  effects Console\n{\n  var times = [0, 0];\n  while true {\n    match wait_byte(edit times[1]) {\n      Option.Some { value } => {\n        print(value);\n      }\n      Option.None => {\n        if times[1] > 0 {\n          break;\n        }\n      }\n    }\n  }\n  print(times[1]);\n}\n";
+    let look = "fn main()\n  effects Console\n{\n  var times = [0, 0];\n  for i in 0..1000000 {\n    match wait_byte(edit times[1]) {\n      Option.Some { value } => {\n        print(value);\n      }\n      Option.None => {\n        if times[1] > 0 {\n          break;\n        }\n      }\n    }\n  }\n  print(times[1]);\n}\n";
     assert_eq!(Built::new("look", look).same(b"ab").0, "97\n98\n1\n");
 }
 
@@ -306,6 +309,7 @@ fn a_negative_time_gets_a_fix() {
     std::fs::write(dir.join("t.vet"), code).expect("writable");
     let (out, exit) = ran(&dir, &["check", "t.vet"]);
     assert!(exit == 1 && out.matches("error R017").count() == 2, "{out}");
+    assert_eq!(ran(&dir, &["check", "t.vet"]), (out.clone(), exit), "the remembered report is the same");
     assert!(out.contains("fix       check `left >= 0` before this call\n") && out.contains("fix       add `requires left >= 0` to `same`, or check `left >= 0` before this call\n"), "{out}");
     let fixed = code.replace("  return wait_byte(edit left);\n}\n\nfn same", "  if left < 0 {\n    return Option.None;\n  }\n  return wait_byte(edit left);\n}\n\nfn same").replace("fn same(edit left: Int) -> Option<Int>\n  effects Console\n", "fn same(edit left: Int) -> Option<Int>\n  effects Console\n  requires left >= 0\n");
     std::fs::write(dir.join("t.vet"), fixed).expect("writable");
@@ -322,7 +326,11 @@ fn a_token_with_wrong_keys_is_refused() {
     let right = vec![Value::Int(7, NOWHERE), timed(&[(5, "a")])];
     let token = encode(&waiting, 0, &right);
     assert_eq!(format!("{:?}", decode(&waiting, 0, &token)), format!("{:?}", Ok::<_, String>(right.clone())));
-    assert!(decode(&other, 0, &token).is_err());
+    // The reason helps only if it says that the function changed.
+    for (p, token) in [(&other, &token), (&waiting, &encode(&other, 0, &right[..1]))] {
+        let why = decode(p, 0, token).unwrap_err();
+        assert!(why.contains("changed after this token was made"), "{why}");
+    }
     let ints = |ints: &[i64]| Value::List(Items::new(ints.iter().map(|n| Value::Int(*n, NOWHERE)).collect()), NOWHERE);
     for wrong in [&[5][..], &[-1, 97], &[0, 256], &[0, -1]] {
         let token = encode(&waiting, 0, &[right[0].clone(), ints(wrong)]);
