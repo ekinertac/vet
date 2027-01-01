@@ -282,7 +282,8 @@ fn the_memory_of_ended_threads_is_used_again() {
         std::thread::spawn(work).join().unwrap();
     }
     let places = PLACES.lock().unwrap();
-    // Other tests run at the same time and can hold some lists. Without the shelf it is 200 MB.
+    // Other tests run at the same time and can hold some lists: 60 MB on a busy computer. Without the
+    // shelf it is 200 MB.
     let megabytes = places.len() * 32 / 1024;
-    assert!(megabytes < 60, "{megabytes} MB");
+    assert!(megabytes < 120, "{megabytes} MB");
 }

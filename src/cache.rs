@@ -268,10 +268,13 @@ impl Cache {
         };
         let mut others: u64 = entries.iter().map(|(_, size, _)| size).sum();
         if others > self.limit.saturating_add(room) {
-            entries.sort();
+            // More than needed goes, or each build would have to remove something.
+            let stays = (self.limit / 4 * 3).saturating_add(room);
+            // An entry that has no place even alone goes first. It is the image of a large program that is
+            // not the present one. By age, all older entries of other programs would go before it.
+            entries.sort_by_key(|(time, size, _)| (*size <= stays, *time));
             for (_, size, path) in entries {
-                // More than needed, or each build would have to remove something.
-                if others <= (self.limit / 4 * 3).saturating_add(room) {
+                if others <= stays {
                     break;
                 }
                 if std::fs::remove_file(path).is_ok() {

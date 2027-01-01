@@ -799,6 +799,23 @@ fn a_large_program_does_not_list_the_folder_each_time() {
     assert_eq!(total(&dir), before + 12_288);
 }
 
+/// The image of a very large program is larger than the limit. When another program runs, it goes, and
+/// the older parts of small programs stay.
+#[test]
+fn an_entry_above_the_limit_goes_before_older_ones() {
+    let above = folder("limit-image").join("cache");
+    let file = |name: &str| above.join("vet-cache").join(format!("{name}.vet-part"));
+    let (old, image, now) = (key(&[b"old"]), key(&[b"image"]), key(&[b"now"]));
+    let cache = Cache::at(Some(above.clone()), 120_000);
+    cache.put(&old, &[1; 10_000]);
+    make_older(&file(&old), 1_000);
+    cache.put(&image, &[1; 200_000]);
+    cache.keep("small", HashSet::from([now.clone()]));
+    cache.put(&now, &[1; 10_000]);
+    cache.clean();
+    assert!(file(&now).exists() && file(&old).exists() && !file(&image).exists());
+}
+
 /// The same through `vet run`, with a limit that one program goes over.
 #[test]
 fn a_program_that_is_larger_than_the_cache() {
