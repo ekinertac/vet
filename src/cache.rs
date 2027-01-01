@@ -45,7 +45,7 @@ use std::time::{Duration, SystemTime};
 const FOLDER: &str = "vet-cache";
 /// For all that the present program does not need: other programs, and old forms of this one. A
 /// change of one function adds about 50 KB. A program with 100,000 lines needs about 65 MB itself, and
-/// one with 1,000,000 lines about 650 MB.
+/// one with 1,000,000 lines about 630 MB.
 const LIMIT_MB: u64 = 200;
 const HOUR: Duration = Duration::from_secs(3600);
 const TOTAL: &str = "total.vet-cache";
