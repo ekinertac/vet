@@ -99,8 +99,9 @@ static __attribute__((cold)) void vet_restore(void) {
   tcsetattr(0, TCSANOW, &vet_before);
   // A program that draws cannot clean up after Ctrl-C or a bug, and a report on the second
   // screen would disappear with it. So: show what was drawn in part, normal colors, no marks
-  // around pasted text, the cursor, and the first screen. The last one also moves the cursor to the place that was kept, so
-  // the place is kept again before it. Then nothing moves if this is the first screen.
+  // around pasted text, the cursor, and the first screen. The last one also moves the cursor to
+  // the place that was kept, so the place is kept again before it. Then nothing moves if this is
+  // the first screen.
   static const char clean[] = "\033[?2026l\033[0m\033[?2004l\033[?25h\0337\033[?1049l";
   if (vet_out_by_line) vet_write(1, clean, sizeof clean - 1);
   // Only now, because a signal can come before, and then its handler must do it.
