@@ -33,7 +33,8 @@
 //   depends on everything whose name stands anywhere in its text, also as the name of a field
 //   or in a comment. No stage of the compiler can read a name that is not there.
 // - Two files can declare the same name, and a prefix can lead to another file tomorrow. So a
-//   name of another file counts with its prefix and with the hash of what stands there now.
+//   name of another file counts with its prefix and with the hash of what stands there now. An
+//   error also counts with the path of its file, see `hashes`.
 // - Nothing from an index is trusted: each count and each place is checked, and an entry that is
 //   not right is like one that is missing. `Cache` finds damage of the file before that.
 // - There is one index for each start file, because a file for each function would take longer
@@ -158,7 +159,19 @@ impl Hashes<'_> {
     }
 }
 
+/// The file with this place: its path from the folder of the start file, and whether it is there. A
+/// program with one file has no others to tell apart, and then its path says nothing.
+fn place_of(p: &Program, at: u32) -> (bool, &str) {
+    let [_, .., start] = &p.files[..] else { return (false, "") };
+    let (folder, path) = (start.path().rfind('/').map_or("", |end| &start.path()[..=end]), p.path_at(at));
+    path.strip_prefix(folder).map_or((false, path), |path| (true, path))
+}
+
 /// `known` can have the hash of a declaration already, and then nobody looks at its text.
+///
+/// An error counts with its file. Two errors with one text are two errors for `catch`, so a caller
+/// does something else if its function fails with the other one. Two other types with one text can
+/// stand for each other: no run asks which one a value has.
 ///
 /// A type counts without its comments, and a constant with its value, so that not each change
 /// there runs all users again. A copy of a function with type parameters needs no entry: its
@@ -176,6 +189,8 @@ pub(crate) fn hashes<'a>(p: &'a Program, jobs: usize, known: &(dyn Fn(usize) -> 
     let functions: Vec<u32> = p.funcs[..p.declared as usize].iter().map(|f| scopes[p.file_at(f.span.start) as usize].own[f.name.as_str()]).collect();
     let mut is_function = vec![false; p.items.len()];
     functions.iter().for_each(|f| is_function[*f as usize] = true);
+    let place_of_error = |at: u32| p.items.partition_point(|(_, item)| item.start <= at) - 1;
+    let errors: HashSet<usize> = p.enums.iter().filter(|e| e.is_error).map(|e| place_of_error(e.span.start)).collect();
     let nodes = parallel::map(jobs, p.items.len(), |i| {
         if let Some(hash) = known(i) {
             return Node { known: Some(hash), own: 0, names: vec![], others: vec![] };
@@ -192,7 +207,8 @@ pub(crate) fn hashes<'a>(p: &'a Program, jobs: usize, known: &(dyn Fn(usize) -> 
         // A field can have the name of a function, but no type needs one.
         names.retain(|n| !is_function[*n as usize]);
         others.retain(|(_, n)| !is_function[*n as usize]);
-        Node { known: None, own: hash(&[b"type", one_line(text).as_bytes()]), names, others }
+        let file = if errors.contains(&i) { place_of(p, at.start) } else { (false, "") };
+        Node { known: None, own: hash(&[b"type", one_line(text).as_bytes(), &[u8::from(file.0)], file.1.as_bytes()]), names, others }
     });
     Hashes { all: with_names(&nodes), functions, nodes }
 }

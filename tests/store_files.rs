@@ -634,6 +634,25 @@ fn a_type_with_the_text_of_another_one() {
     assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet"])));
 }
 
+/// The same with two errors, where it is no mistake: another arm of `catch` handles the error now,
+/// and no text of a function says so.
+#[test]
+fn an_error_with_the_text_of_another_one() {
+    let step = "pub error Bad {\n  Low,\n}\n\npub fn step(n: Int) -> Int\n  errors Bad\n{\n  if n % 2 != 0 {\n    fail Bad.Low;\n  }\n  return n % 5;\n}\n";
+    let files = with_pads(&[
+        ("old.vet", step), ("new.vet", step),
+        ("f.vet", "use new as x;\nuse old as y;\n\npub fn made(n: Int) -> Int\n  errors x.Bad, y.Bad\n{\n  if n < 0 {\n    return y.step(n)?;\n  }\n  return x.step(n)?;\n}\n"),
+        ("u.vet", "use f;\nuse old;\nuse new;\n\npub fn caught(n: Int) -> Int {\n  return f.made(n) catch {\n    old.Bad.Low => 10 / (n % 9 - 4),\n    new.Bad.Low => 0,\n  };\n}\n"),
+        ("main.vet", "use u;\n\nfn g(n: Int) -> Int {\n  return u.caught(n);\n}\n"),
+    ]);
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
+    // `caught(13)` divides by zero as soon as `made` calls `old.step` for it. Before that there is no
+    // report, whose key would have the names of the files.
+    let ([same, files], printed) = after("twin-errors", &files, &[("f.vet", "use new as x;\nuse old as y;", "use old as x;\nuse new as y;")]);
+    assert!(printed.out.contains("R002"), "{}", printed.out);
+    assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
+}
+
 /// A message for a wrong name in `main.vet` also reads the files behind the used ones.
 #[test]
 fn a_mistake_reads_files_that_did_not_change() {
