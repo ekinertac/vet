@@ -1084,6 +1084,19 @@ fn a_bug_with_a_generated_map_is_small() {
     }
 }
 
+/// The unit tests of `inputs.rs` have the other wrong tokens, also one with two equal keys.
+#[test]
+fn a_token_for_another_map_is_refused() {
+    let dir = folder("other-token");
+    let file = |name: &str, key: &str| std::fs::write(dir.join(name), format!("fn f(read m: Map<{key}, Int>) -> Int {{\n  return 1 / len(m);\n}}\n")).expect("writable");
+    file("t.vet", "Text");
+    file("u.vet", "Int");
+    let out = end(&vet(&dir, &["check", "t.vet"])).0;
+    let token = out.split("--replay ").nth(1).and_then(|t| t.split_whitespace().next()).expect("a token");
+    let (out, err, code) = end(&vet(&dir, &["check", "u.f", "--replay", token]));
+    assert!(out.is_empty() && err.starts_with("vet: cannot use this replay token: ") && code == 2, "{out}{err}{code}");
+}
+
 /// The advice to add a `requires` is right: with it, nothing is wrong any more. The key is only
 /// named in a `requires` if the caller can know it.
 #[test]

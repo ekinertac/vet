@@ -566,6 +566,19 @@ fn facts_about_maps_are_in_the_keys() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `main.vet` is as before, but its map is now wrong, or its prefix leads to another `Key`.
+#[test]
+fn a_key_from_another_file_can_become_another_type() {
+    let low = "pub struct Key {\n  n: Int,\n}\n\npub fn size(key: Key) -> Int {\n  return key.n % 5;\n}\n";
+    let main = "use low as k;\n\nfn f(read m: Map<k.Key, Int>, key: k.Key) -> Int {\n  if has(m, key) {\n    return 10 / (k.size(key) - 3);\n  }\n  return 0;\n}\n";
+    let other = low.replace("  n: Int,", "  on: Bool,\n  n: Int,");
+    let files = [("low.vet", low), ("other.vet", other.as_str()), ("main.vet", main)];
+    let (_, printed) = after("no-key", &files, &[("low.vet", "  n: Int,", "  n: Int,\n  part: Float,")]);
+    assert!(printed.out.contains("error C003") && printed.out.contains("cannot be the key of a map"), "{}", printed.out);
+    let (_, printed) = after("other-key", &files, &[("main.vet", "use low", "use other")]);
+    assert!(printed.out.contains("R002") && printed.out.contains("on: false"), "{}", printed.out);
+}
+
 /// Both functions are remembered, and the file with the literal is not read: its key comes from the
 /// index.
 #[test]

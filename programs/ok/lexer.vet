@@ -152,16 +152,6 @@ pub fn lex(read source: Text) -> Lexed {
   return out;
 }
 
-fn add(edit counts: Map<Text, Int>, read word: Text)
-  ensures has(counts, word)
-{
-  if has(counts, word) {
-    counts[word] = counts[word] + 1;
-  } else {
-    insert(edit counts, copy(word), 1);
-  }
-}
-
 pub fn main()
   effects Console
 {
@@ -173,7 +163,12 @@ pub fn main()
   var counts = map<Text, Int> [];
   for token in lexed.tokens {
     if token.kind == Kind.Name {
-      add(edit counts, source[token.start..token.end]);
+      let word = copy(source[token.start..token.end]);
+      if has(counts, word) {
+        counts[word] = counts[word] + 1;
+      } else {
+        insert(edit counts, take word, 1);
+      }
     }
   }
   for word in counts {
