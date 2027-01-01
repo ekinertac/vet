@@ -4,8 +4,8 @@
 // Called by: `cli.rs`, for a usual check of several files with a store. `remember.rs` asks for the
 // results in an index (`results_of`).
 // Depends on: `files.rs` (the search through the `use` lines, and a tree with only a part of the
-// files), `types.rs`, `verify.rs` (runs and `merge_with`), `remember.rs` (behaviour hashes, results
-// and the file of the index).
+// files, and `declaration`), `uses.rs` (the prefixes of an old text), `types.rs`, `verify.rs` (runs
+// and `merge_with`), `remember.rs` (behaviour hashes, results and the file of the index).
 // Related: `tests/store_files.rs`. Its random test is the one that finds a wrong result.
 //
 // How it works: the index describes the last program without compile errors. From it and from the

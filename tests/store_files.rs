@@ -551,7 +551,24 @@ fn a_function_waits_through_files_that_are_not_checked() {
     }
 }
 
-/// The same with characters, which a text gets more often than the numbers of a source.
+/// The fix for the input depends on the whole program. Here nobody calls `key`, and its file is so far
+/// away that the small program does not even have its declarations.
+#[test]
+fn a_fix_knows_that_a_function_far_away_waits() {
+    let files = [
+        ("c.vet", "pub fn key() -> Int\n  effects Console\n{\n  var left = 50;\n  match wait_byte(edit left) {\n    Option.Some { value } => {\n      return value;\n    }\n    Option.None => {}\n  }\n  return 0;\n}\n\npub fn low(n: Int) -> Int {\n  return n % 5;\n}\n"),
+        ("b.vet", "use c;\n\npub fn low(n: Int) -> Int {\n  return c.low(n);\n}\n"),
+        ("a.vet", "use b;\n\npub fn low(n: Int) -> Int {\n  return b.low(n);\n}\n"),
+        ("o.vet", "use a;\n\npub fn low(n: Int) -> Int {\n  return a.low(n);\n}\n"),
+        ("main.vet", "use o;\n\nfn f(n: Int) -> Int {\n  return o.low(n);\n}\n\nfn main()\n  effects Console\n{\n  print(1);\n}\n"),
+    ];
+    let ([_, files], printed) = after("far-keys", &files, &[("main.vet", "print(1)", "print(len(stdin))")]);
+    assert_eq!(files, some(&["main.vet"]));
+    assert!(printed.out.contains("use the bytes from `wait_byte`"), "{}", printed.out);
+}
+
+/// The inputs of `f` have the characters of the functions that it calls too. A text gets them more
+/// often than the numbers of a source.
 #[test]
 fn inputs_have_the_characters_of_a_file_that_is_not_checked() {
     let part = "pub fn rare(read t: Text) -> Int {\n  if len(t) > 2 && byte_at(t, 0) == '^' && byte_at(t, 1) == '|' && byte_at(t, 2) == '~' {\n    return 0;\n  }\n  return 1;\n}\n";
