@@ -30,6 +30,9 @@
 //   that saves time, such as the bodies that a run enters. Which declarations are stale is such a
 //   guess too: after the type check the real hashes are compared, and then more files become
 //   complete. A function whose run came to a stub runs again from its start.
+// - Each fact that a caller reads in the body of another function must be in the index, because a
+//   stub has none: its literals, and whether it waits for keys. The second one changes the inputs
+//   of a caller also if no run comes to the stub, and it is an error for a `main` with the input.
 // - A complete file is the only one that can have a compile error, because the program of the index
 //   had none. What a body does counts for its callers too (`facts` in `rules.rs`), but always on top
 //   of what its signature says. So it can only take a mistake away from a caller, and a right one
@@ -128,6 +131,8 @@ struct OldFile<'a> {
     inputs: u64,
     /// The type parameters of each function that has some.
     types: Vec<Vec<&'a str>>,
+    /// The functions that wait for keys (`Func::waits`).
+    waiting: Vec<&'a str>,
     items: &'a [u8],
     /// From `items`, which most checks do not need.
     parsed: OnceCell<Option<Vec<OldItem<'a>>>>,
@@ -199,8 +204,9 @@ impl<'a> OldFile<'a> {
         let (runs_always, has_reports) = (r.byte()? != 0, r.byte()? != 0);
         let (functions, examples, inputs) = (r.number()?, r.number()?, r.long()?);
         let types = r.list(|r| r.list(Reader::str))?;
+        let waiting = r.list(Reader::str)?;
         let items = r.sized()?;
-        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, examples, inputs, types, items, parsed: OnceCell::new() })
+        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, examples, inputs, types, waiting, items, parsed: OnceCell::new() })
     }
 
     fn items(&self) -> Option<&[OldItem<'a>]> {
@@ -233,7 +239,7 @@ impl<'a> OldFile<'a> {
         write_number(self.examples, out);
         out.extend(self.inputs.to_le_bytes());
         write_number(self.types.len() as u32, out);
-        for list in &self.types {
+        for list in self.types.iter().chain([&self.waiting]) {
             write_number(list.len() as u32, out);
             list.iter().for_each(|name| write_text(name, out));
         }
@@ -433,7 +439,8 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     /// `None` if only the slow way is surely right, or if it is shorter.
     fn run(mut self, store: &Store) -> Option<Answer> {
         let count = self.complete.len();
-        if self.complete.iter().filter(|c| **c).count() * 2 > count {            return None;
+        if self.complete.iter().filter(|c| **c).count() * 2 > count {
+            return None;
         }
         let with_mistakes = self.files.with_mistakes();
         let first: Vec<Want> = (0..count).map(|i| if self.complete[i] || with_mistakes.contains(&i) { Want::All } else { Want::Names }).collect();
@@ -461,13 +468,15 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 Err(reports) => {
                     let file_of = |r: &Report| ast.files.partition_point(|f| f.start <= r.at.start).saturating_sub(1);
                     // C013 is also the limit for all copies of the program.
-                    if reports.iter().any(|r| r.code == "C013" || !self.complete[file_of(r)]) {                        return None;
+                    if reports.iter().any(|r| r.code == "C013" || !self.complete[file_of(r)]) {
+                        return None;
                     }
                     let now: HashSet<usize> = reports.iter().map(file_of).collect();
                     if now == wrong || self.wants(&now)? == want {
                         return answer(&self, src, Err(reports), vec![]);
                     }
-                    if !wrong.is_empty() {                        return None;
+                    if !wrong.is_empty() {
+                        return None;
                     }
                     wrong = now;
                 }
@@ -486,7 +495,23 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     /// The tree with so much of each file. `None` if a text is another one by now.
     fn parse(&mut self, want: &[Want]) -> Option<(Source, Result<Ast, Vec<Report>>)> {
         let is_there = want.iter().enumerate().all(|(i, want)| matches!(want, Want::Names) || self.files.fetch(i));
-        is_there.then(|| self.files.parse(&|i| &want[i], self.opts.jobs))
+        if !is_there {
+            return None;
+        }
+        let (src, mut ast) = self.files.parse(&|i| &want[i], self.opts.jobs);
+        if let Ok(ast) = &mut ast {
+            for i in (0..want.len()).filter(|i| !self.complete[*i]) {
+                let Some(was) = self.known(i).filter(|was| !was.waiting.is_empty()) else { continue };
+                ast.waits_elsewhere = true;
+                let waiting = |item: &Item| match item {
+                    Item::Fn(f) if was.waiting.contains(&&f.name.name[..]) => Some(f.name.span.start),
+                    _ => None,
+                };
+                let places: Vec<u32> = items_of(ast, i).filter_map(waiting).filter(|at| ast.stubs.contains(at)).collect();
+                ast.stubs_that_wait.extend(places);
+            }
+        }
+        Some((src, ast))
     }
 
     /// Compares the files with a new text with the index. `ast` has all of these.
@@ -855,12 +880,13 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 examples: 0,
                 inputs: 0,
                 types: vec![],
+                waiting: vec![],
                 // A file without declarations has no blob.
                 items: if blobs[i].is_empty() { &[0; 4] } else { &blobs[i] },
                 parsed: OnceCell::new(),
             };
             match known.filter(|_| !self.complete[i]) {
-                Some(k) => OldFile { has_reports: k.has_reports, functions: k.functions, examples: k.examples, inputs: k.inputs, types: k.types.clone(), items: k.items, ..record },
+                Some(k) => OldFile { has_reports: k.has_reports, functions: k.functions, examples: k.examples, inputs: k.inputs, types: k.types.clone(), waiting: k.waiting.clone(), items: k.items, ..record },
                 None => record,
             }
         }).collect();
@@ -873,6 +899,9 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             record.has_reports |= !o.result.0.is_empty();
             if !f.type_params.is_empty() {
                 record.types.push(f.type_params.iter().map(String::as_str).collect());
+            }
+            if f.waits {
+                record.waiting.push(&f.name);
             }
         }
         examples.found.iter().for_each(|f| records[file_of(f.func)].runs_always = true);
@@ -976,7 +1005,7 @@ mod tests {
         item("f", Some(func)).write(&mut items);
         item("S", None).write(&mut items);
         let stamp = Stamp { id: (1, 2), size: 3, modified: -4, changed: 5 };
-        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, examples: 13, inputs: 14, types: vec![vec!["T", "U"]], items: &items, parsed: OnceCell::new() };
+        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, examples: 13, inputs: 14, types: vec![vec!["T", "U"]], waiting: vec!["f"], items: &items, parsed: OnceCell::new() };
         let mut bytes = vec![];
         bytes.extend(15u64.to_le_bytes());
         write_text("main.vet", &mut bytes);
@@ -990,7 +1019,7 @@ mod tests {
         let f = &old.files[1];
         assert_eq!((f.name, f.head, f.stamp == Some(stamp), f.hash, &f.uses[..], f.shown), ("main.vet", "use a;", true, 8, &[0][..], &[1][..]));
         assert_eq!((f.declared, f.key, f.names, f.runs_always, f.has_reports), (9, 10, 11, true, false));
-        assert_eq!((f.functions, f.examples, f.inputs, &f.types), (12, 13, 14, &vec![vec!["T", "U"]]));
+        assert_eq!((f.functions, f.examples, f.inputs, &f.types, &f.waiting), (12, 13, 14, &vec![vec!["T", "U"]], &vec!["f"]));
         let items = f.items().expect("they are right");
         let first = items[0].func.as_ref().expect("a function");
         assert_eq!((items[0].name, items[0].own, items[0].hash, &items[0].names[..], items[1].func.is_none()), ("f", 1, 2, &[(OWN, 3), (0, 4)][..], true));

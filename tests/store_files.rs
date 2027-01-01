@@ -524,6 +524,33 @@ fn inputs_have_the_texts_of_a_file_that_is_not_checked() {
     }
 }
 
+/// Only a body in `far.vet` waits for keys. The functions of `main.vet` that reach it still get keys,
+/// also `g`, whose runs do not come there: its token says so, and `main` cannot have the input.
+#[test]
+fn a_function_waits_through_files_that_are_not_checked() {
+    let files = [
+        ("far.vet", "pub fn key() -> Int\n  effects Console\n{\n  var left = 50;\n  match wait_byte(edit left) {\n    Option.Some { value } => {\n      return value;\n    }\n    Option.None => {}\n  }\n  return 0;\n}\n\npub fn low(n: Int) -> Int {\n  return n % 5;\n}\n"),
+        ("mid.vet", "use far;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return far.key() + far.low(n);\n}\n"),
+        ("main.vet", "use mid;\n\nfn f() -> Int\n  effects Console\n{\n  return 10 / (mid.asked(0) - 113);\n}\n\nfn g(n: Int) -> Int\n  effects Console\n{\n  if n == 123456 {\n    return mid.asked(n);\n  }\n  return 10 / (n - 5);\n}\n\nfn main()\n  effects Console\n{\n  print(1);\n}\n"),
+    ];
+    for (i, (change, texts)) in [
+        (("main.vet", "10 /", "20 /"), &["wait_byte = 'q' end", "n = 5\n", "wait_byte = end"][..]),
+        // The run of `f` is remembered, so nothing asks for the body of `asked`.
+        (("main.vet", "n - 5", "n - 6"), &["wait_byte = 'q' end", "n = 6\n", "wait_byte = end"]),
+        (("main.vet", "fn main()", "fn main(read input: Text)"), &["n = 5\n"]),
+        (("main.vet", "print(1)", "print(mid.asked(len(stdin)))"), &["error C002", "use the bytes from `wait_byte`"]),
+        (("main.vet", "print(1)", "print(len(stdin))"), &["error C002", "use the bytes from `wait_byte`"]),
+        (("main.vet", "fn main()\n  effects Console\n{\n  print(1)", "fn main(read input: Text)\n  effects Console\n{\n  print(mid.asked(len(input)))"), &["error C015"]),
+        // From the lowest file up, where every file is complete.
+        (("far.vet", "return n % 5", "return n % 5 + 1"), &["wait_byte = 'p' end", "n = 5\n"]),
+    ].into_iter().enumerate() {
+        let ([same, files], printed) = after(&format!("keys-{i}"), &files, &[change]);
+        assert_eq!(same, some(&[]));
+        assert!(files.is_some_and(|files| change.0 == "far.vet" || files == ["main.vet"]), "{i}");
+        texts.iter().for_each(|text| assert!(printed.out.contains(text), "{i}: no {text} in\n{}", printed.out));
+    }
+}
+
 /// The bug is in `words.vet`, and the run of `gives` finds it. For the reader of `words.vet` it is
 /// `user.gives`, until `side.vet` uses another file with this name. Nothing that `gives` names
 /// changes.

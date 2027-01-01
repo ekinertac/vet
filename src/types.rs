@@ -305,7 +305,7 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut u32) -> Result<Opt
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
     let Checker { mut p, mut reports, open, .. } = c;
     find_waiting(&mut p);
-    if p.funcs.iter().any(|f| f.waits) {
+    if ast.waits_elsewhere || p.funcs.iter().any(|f| f.waits) {
         // Only now, because the call can come after the use of the input.
         for fix in reports.iter_mut().filter_map(|r| r.fix.as_mut()).filter(|fix| *fix == INPUT_OF_MAIN) {
             *fix = BYTES_OF_INPUT.to_string();
@@ -1137,7 +1137,7 @@ impl<'a> Checker<'a> {
                 error_spans: vec![],
                 uses_console: false,
                 console_span: None,
-                waits: false,
+                waits: ast.stubs_that_wait.contains(&f.name.span.start),
                 requires: vec![],
                 ensures: vec![],
                 olds: vec![],

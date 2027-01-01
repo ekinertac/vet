@@ -64,6 +64,11 @@ pub struct Ast {
     /// The functions without their body and examples, by the place of their name. Only
     /// `skip.rs` asks for such, in files that did not change. The body here is then empty.
     pub stubs: HashSet<u32>,
+    /// Those of them that wait for keys (`Func::waits`), which only the missing body shows.
+    pub stubs_that_wait: HashSet<u32>,
+    /// A function in a file that did not change waits for keys, maybe one that is not here at all.
+    /// A fix for the whole program needs that.
+    pub waits_elsewhere: bool,
 }
 
 impl Ast {
