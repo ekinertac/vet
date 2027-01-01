@@ -439,8 +439,10 @@ fn an_image_for_many_at_the_same_time() {
     numbers.iter().for_each(|n| assert_eq!(f.run(&large(n)).0, sum(n)));
     for round in 0..4 {
         let running: Vec<_> = (0..6).map(|i| {
-            // The same path, so the same image. Each reads its text before the next one is there.
-            std::fs::write(f.dir.join("t.vet"), large(numbers[(round + i) % 3])).expect("writable");
+            // The same path, so the same image. The one before can still read its text, so the new one
+            // comes in one step.
+            std::fs::write(f.dir.join("new.vet"), large(numbers[(round + i) % 3])).expect("writable");
+            std::fs::rename(f.dir.join("new.vet"), f.dir.join("t.vet")).expect("it is ours");
             let child = f.command(&["run", "t.vet"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
             std::thread::sleep(Duration::from_millis(30));
             child

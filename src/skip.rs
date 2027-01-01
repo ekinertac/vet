@@ -155,7 +155,9 @@ fn answer<T>(opts: &CheckOptions, start: Loading, store: &Store, maker: Option<&
 /// What the index knows about the files of a program.
 struct Old<'a> {
     seed: u64,
-    /// The path of the start file as the user wrote it. All others begin with its folder.
+    /// The path of the start file as the user wrote it. All others begin with its folder, and the
+    /// behaviour hash of an error has its path from there. With another folder, two errors could get
+    /// one hash. A link can lead to one start file from two folders.
     start: &'a str,
     /// At most so many copies of types are in the program, and so many of functions. See `Plan::run`.
     copies: [u32; 2],

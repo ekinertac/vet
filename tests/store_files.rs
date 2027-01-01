@@ -295,6 +295,17 @@ impl Folder {
         self.files = files.clone();
     }
 
+    /// The same for a program that another `vet` can read now. It sees the old text or the new one, and
+    /// never an empty file.
+    fn replace(&mut self, files: &Texts) {
+        for (name, text) in files.iter().filter(|(name, text)| self.files.get(*name) != Some(text)) {
+            let new = self.dir.join("new.txt");
+            std::fs::write(&new, text).expect("writable");
+            std::fs::rename(&new, self.dir.join(name)).expect("writable");
+        }
+        self.files = files.clone();
+    }
+
     /// The same with other ways to write a file, so that its stamp says little about its text.
     fn write_somehow(&mut self, files: &Texts, rng: &mut Rng) {
         let mut plain = Texts::new();
@@ -876,24 +887,32 @@ fn types_and_functions_have_their_own_limit() {
     assert_eq!((same, files), (some(&[]), some(&["main.vet"])), "{}", printed.out);
 }
 
+const BOXES: &str = "struct Box<T> {\n  value: T,\n}\n\n";
+
+/// So many types, and lines that make a `Box` of each.
+fn boxed(count: usize) -> (String, String) {
+    ((0..count).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect(), (0..count).map(|i| format!("    sum = sum + Box {{ value: S{i} {{ n: {i} }} }}.value.n;\n")).collect())
+}
+
+/// A file with ten copies of types less than the limit.
+fn part_of_limit() -> String {
+    let (types, sums) = boxed(10_000 - 10);
+    format!("{BOXES}{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n")
+}
+
+fn main_of_limit(more: usize) -> String {
+    let (types, sums) = boxed(more);
+    format!("use part;\n\n{BOXES}{types}\nfn g(n: Int) -> Int {{\n  var sum = part.low(n);\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\nfn main() {{}}\n")
+}
+
 /// A small program has few copies of types, and the whole one has too many. The last one that is
 /// allowed, and the first one that is not.
 #[test]
 fn one_type_too_many_in_another_file() {
-    const LIMIT: usize = 10_000;
-    let rows = |from: usize, to: usize| -> (String, String) {
-        ((from..to).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect(), (from..to).map(|i| format!("    sum = sum + Box {{ value: S{i} {{ n: {i} }} }}.value.n;\n")).collect())
-    };
-    let boxes = "struct Box<T> {\n  value: T,\n}\n\n";
-    let (types, sums) = rows(0, LIMIT - 10);
-    let part = format!("{boxes}{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n");
-    let main = |more: usize| {
-        let (types, sums) = rows(0, more);
-        format!("use part;\n\n{boxes}{types}\nfn g(n: Int) -> Int {{\n  var sum = part.low(n);\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n")
-    };
+    let part = part_of_limit();
     let mut f = Folder::new("type-limit");
     let mut check = |more: usize| {
-        f.write(&[("part.vet".to_string(), part.clone()), ("main.vet".to_string(), main(more))].into());
+        f.write(&[("part.vet".to_string(), part.clone()), ("main.vet".to_string(), main_of_limit(more))].into());
         f.check_all("main.vet", options(), false)
     };
     check(1);
@@ -1017,6 +1036,12 @@ fn a_name_from_a_file_that_is_not_used() {
     assert_eq!(shown(&f, "main.vet"), usual);
     assert_eq!(shown(&f, "lib/../main.vet"), other);
     f.write(&files);
+    assert_eq!(shown(&f, "main.vet"), usual);
+    // Another name for the start file has the same index, and nothing in it counts.
+    std::os::unix::fs::symlink(f.dir.join("main.vet"), f.dir.join("link.vet")).expect("links work here");
+    assert!(f.check_all("main.vet", options(), false).0.files.is_some());
+    assert_eq!(f.check_all("link.vet", options(), false).0.files, None);
+    assert_eq!(shown(&f, "link.vet"), format!("{}/link.gives", f.dir.display()));
     assert_eq!(shown(&f, "main.vet"), usual);
 }
 
@@ -2082,6 +2107,90 @@ fn a_copy_shows_names_for_the_file_of_its_function() {
     assert_eq!(f.run("main.vet", 0, false), first);
 }
 
+/// A program with one recursive function can blame it for a full stack without a look at the stack. A
+/// body in another file ends that.
+#[test]
+fn two_files_with_one_recursive_function_each() {
+    let mut f = Folder::new("run-recursive");
+    let down = "pub fn down(n: Int) -> Int {\n  if n == 0 {\n    return 0;\n  }\n  let rest = down(n - 1);\n  return rest + 1;\n}\n";
+    let up = "pub fn up(n: Int) -> Int {\n  return n;\n}\n";
+    let main = "use low;\nuse high;\n\nfn main(read args: List<Text>)\n  effects Console\n{\n  if len(args) == 0 {\n    print(low.down(0 - 1));\n  }\n  print(high.up(0 - 1));\n}\n";
+    let program: Texts = with_pads(&[("low.vet", down), ("high.vet", up), ("main.vet", main)]).into_iter().map(|(name, text)| (name.to_string(), text)).collect();
+    f.write(&program);
+    let blamed = |f: &Folder, count: usize| {
+        let (_, err, code) = f.run("main.vet", count, false);
+        assert!(code == 101 && err.starts_with("error R006"), "{err}");
+        err
+    };
+    assert!(blamed(&f, 0).contains("at        low.down, line 5"));
+    f.write(&changed(&program, &[("high.vet", "  return n;", "  let rest = up(n - 1);\n  return rest + 1;")]));
+    // Elsewhere the report has no place when there are two.
+    if cfg!(target_os = "macos") {
+        assert!(blamed(&f, 0).contains("at        low.down, line 5"));
+        assert!(blamed(&f, 1).contains("at        high.up, line 2"));
+    }
+}
+
+/// `one_type_too_many_in_another_file` for `vet run`: the small program has few copies, and the whole
+/// one has too many.
+#[test]
+fn one_type_too_many_for_a_program_that_runs() {
+    let mut f = Folder::new("run-type-limit");
+    let mut build = |more: usize| {
+        let files = with_pads(&[("part.vet", &part_of_limit()), ("main.vet", &main_of_limit(more))]);
+        f.write(&files.into_iter().map(|(name, text)| (name.to_string(), text)).collect());
+        f.parts("main.vet")
+    };
+    build(1).0.expect("no mistake");
+    for (more, is_right) in [(2, true), (11, false), (10, true), (11, false), (3, true)] {
+        let found = build(more).0;
+        assert_eq!(!found.as_ref().is_err_and(|text| text.contains("error C013")), is_right, "{more} more");
+        assert_eq!(found.is_ok(), is_right, "{more} more");
+    }
+}
+
+/// Two files have a copy of one function for the same type. Each has the check of its `requires` too,
+/// and it stays right when only one of the files is new. Not for `Int`: that is no copy.
+#[test]
+fn two_files_share_a_copy_with_a_contract() {
+    let mut f = Folder::new("run-shared-copy");
+    let last = "pub fn last<T>(read items: List<T>) -> T\n  requires len(items) > 1\n{\n  return copy(items[len(items) - 1]);\n}\n";
+    let user = "use lists;\n\npub fn sum(n: Int) -> Float {\n  return lists.last(list [0.5; n]) + 1.0;\n}\n";
+    let main = "use one;\nuse two;\n\nfn main(read args: List<Text>)\n  effects Console\n{\n  let n = len(args);\n  if n < 3 {\n    print(one.sum(n));\n  }\n  print(two.sum(n % 3));\n}\n";
+    let program: Texts = with_pads(&[("lists.vet", last), ("one.vet", user), ("two.vet", user), ("main.vet", main)]).into_iter().map(|(name, text)| (name.to_string(), text)).collect();
+    let see = |f: &Folder, count: usize, out: &str, place: &str| {
+        let got = f.run("main.vet", count, false);
+        assert!(got.0 == out && got.1.contains(place) && got.1.is_empty() == place.is_empty(), "{count}: {got:?}");
+    };
+    for one in ["1", "5"] {
+        f.write(&changed(&program, &[("one.vet", "+ 1", &format!("+ {one}"))]));
+        see(&f, 2, &format!("{one}.5\n1.5\n"), "");
+        see(&f, 1, "", "at        one.sum, line 4: lists.last(list [0.5; n])");
+        see(&f, 4, "", "at        two.sum, line 4: lists.last(list [0.5; n])");
+    }
+    f.write(&changed(&program, &[("lists.vet", "len(items) > 1", "len(items) > 2")]));
+    see(&f, 2, "", "at        one.sum, line 4");
+    see(&f, 5, "", "contract broken: len(items) > 2");
+}
+
+/// A file with two names on the disk has the first one that the program uses. Another file can change
+/// which one that is, and the C names of its functions have it.
+#[test]
+fn a_file_with_two_names() {
+    let mut f = Folder::new("run-links");
+    let low = "pub struct Item {\n  n: Int,\n}\n\npub fn low(n: Int) -> Item {\n  return Item { n: n + 1 };\n}\n";
+    let mid = "use second;\n\npub fn mid(n: Int) -> Int {\n  return second.low(n).n;\n}\n";
+    let main = "use first;\nuse mid;\n\nfn main()\n  effects Console\n{\n  print(mid.mid(first.low(1).n));\n}\n";
+    let program: Texts = with_pads(&[("first.vet", low), ("mid.vet", mid), ("main.vet", main)]).into_iter().map(|(name, text)| (name.to_string(), text)).collect();
+    f.write(&program);
+    std::os::unix::fs::symlink(f.dir.join("first.vet"), f.dir.join("second.vet")).expect("links work here");
+    for (changes, out) in [(&[][..], "3\n"), (&[("main.vet", "use first;\n", ""), ("main.vet", "first.low(1).n", "1")], "2\n"), (&[], "3\n")] {
+        f.write(&changed(&program, changes));
+        assert_eq!(f.run("main.vet", 0, false).0, out);
+        f.parts("main.vet").0.expect("no mistake");
+    }
+}
+
 /// The index names finished parts that turn out to be damaged only when they are needed.
 #[test]
 fn damaged_parts_of_several_files() {
@@ -2134,7 +2243,7 @@ fn a_change_while_a_build_runs() {
         f.write(&step(round * 2 + 10));
         let slow = f.run_command("main.vet", 1, &f.dir.join(STORE)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
         std::thread::sleep(Duration::from_millis(round as u64 * 2));
-        f.write(&step(round * 2 + 11));
+        f.replace(&step(round * 2 + 11));
         assert_eq!(f.run("main.vet", 1, false).0, format!("{}\n6\na\n", round * 2 + 12));
         let slow = end(&slow.wait_with_output().expect("it ends"));
         assert!([11, 12].iter().any(|n| slow.0 == format!("{}\n6\na\n", round * 2 + n)), "{slow:?}");
