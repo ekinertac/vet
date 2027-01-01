@@ -4,7 +4,8 @@
 //
 // Called by: `verify.rs`, and the tests that compare the interpreter with native
 // code (Task 8).
-// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`.
+// Depends on: `typed.rs` (the types and the literals of a program), `value.rs`, and `keys.rs` for
+// the value that a function with `wait_byte` has behind its arguments.
 //
 // Constraints:
 // - The same program and seed give the same values on every computer. So there is
@@ -43,6 +44,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use crate::keys;
 use crate::lexer::Span;
 use crate::typed::*;
 use crate::value::{Chars, Items, Value, NOWHERE};
@@ -88,12 +90,12 @@ impl Rng {
         self.next() % n
     }
 
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(crate) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len() as u64) as usize]
     }
 
     /// A number from `low` to `high`, both included.
-    fn between(&mut self, low: i64, high: i64) -> i64 {
+    pub(crate) fn between(&mut self, low: i64, high: i64) -> i64 {
         // The width of the whole Int range is 0 here, and then every number fits.
         let width = (high.wrapping_sub(low) as u64).wrapping_add(1);
         let step = if width == 0 { self.next() } else { self.below(width) };
@@ -406,7 +408,17 @@ impl<'a> Inputs<'a> {
         }
     }
 
-    /// Arguments for the function.
+    /// Arguments for the function, and behind them the keys of the run if it waits for some. They
+    /// come last, so a function that waits for none has the inputs that it always had.
+    pub fn args(&mut self, func: u32, range: Range, is_related: bool) -> Vec<Value> {
+        let mut args = self.arguments(func, range, is_related);
+        if self.p.funcs[func as usize].waits {
+            args.push(keys::drawn(&mut self.rng, &self.near.ints, range));
+        }
+        args
+    }
+
+    /// One value for each parameter.
     ///
     /// Two parameters that name the same thing are a common bug, as in
     /// `transfer(bank, from, to, cents)` with `from == to`, and independent numbers
@@ -416,7 +428,7 @@ impl<'a> Inputs<'a> {
     /// The caller asks for that in only half of the rounds. `requires` lets equal
     /// numbers through more easily than different ones, so in every round they would
     /// push out the inputs with different numbers.
-    pub fn args(&mut self, func: u32, range: Range, is_related: bool) -> Vec<Value> {
+    fn arguments(&mut self, func: u32, range: Range, is_related: bool) -> Vec<Value> {
         self.is_related = is_related;
         self.earlier.clear();
         self.made = 0;
@@ -931,7 +943,19 @@ const ATTEMPTS: u32 = 500;
 
 /// Makes failing arguments smaller for as long as `fails` stays true. `fails` must
 /// be true for `args`, and only for the same bug.
-pub fn shrink(p: &Program, func: u32, args: Vec<Value>, fails: &mut dyn FnMut(&[Value]) -> bool) -> Vec<Value> {
+pub fn shrink(p: &Program, func: u32, mut args: Vec<Value>, fails: &mut dyn FnMut(&[Value]) -> bool) -> Vec<Value> {
+    if !p.funcs[func as usize].waits {
+        return shrink_arguments(p, func, args, fails);
+    }
+    // The keys have their own rules, so the arguments and they wait for each other.
+    let keys = args.pop().expect("a function that waits has keys");
+    let keys = keys::shrink(keys, &mut |keys| fails(&[&args[..], std::slice::from_ref(keys)].concat()));
+    args = shrink_arguments(p, func, args, &mut |args| fails(&[args, std::slice::from_ref(&keys)].concat()));
+    args.push(keys);
+    args
+}
+
+fn shrink_arguments(p: &Program, func: u32, args: Vec<Value>, fails: &mut dyn FnMut(&[Value]) -> bool) -> Vec<Value> {
     let params = &p.funcs[func as usize].params;
     let mut s = Shrinker { p, args, fails, left: ATTEMPTS, changed: false };
     // A smaller second argument can allow a smaller first one, so go round again.
@@ -1324,7 +1348,7 @@ impl Shrinker<'_, '_> {
 
 // A token is `r1_` and then bytes in hex:
 // - two bytes: hash of the parameter types,
-// - the values in order, see `Writer`,
+// - the values in order, see `Writer`, and then the keys if the function waits for some,
 // - two bytes: hash of all bytes before them. Zeros at the end are left out, so
 //   without this a token that lost its end would silently mean other arguments,
 //   and `vet check` would say that the bug is gone.
@@ -1347,14 +1371,17 @@ pub fn seed_for(seed: u64, name: &str) -> u64 {
     name.bytes().fold(Rng::new(seed).next(), |h, b| Rng::new(h ^ b as u64).next())
 }
 
-/// Hash of the parameter types with all their fields and variants. A new field in
-/// a struct changes what the bytes of an old token mean.
+/// Hash of the parameter types with all their fields and variants, and of whether keys follow.
+/// A new field in a struct changes what the bytes of an old token mean.
 fn types_hash(p: &Program, func: u32) -> [u8; 2] {
     let mut text = String::new();
     let mut seen = vec![];
     for l in &p.funcs[func as usize].params {
         describe(p, l.ty, &mut seen, &mut text);
         text.push(';');
+    }
+    if p.funcs[func as usize].waits {
+        text.push_str(keys::NAME);
     }
     hash(text.as_bytes())
 }
@@ -1494,7 +1521,10 @@ pub fn decode(p: &Program, func: u32, token: &str) -> Result<Vec<Value>, String>
         return Err(format!("the parameters of `{}` changed after this token was made; run `vet check` without `--replay` to get a new one", f.name));
     }
     let mut r = Reader { p, bytes: &bytes[2..], zeros: 0, elements: 0 };
-    let args = f.params.iter().map(|l| r.value(l.ty)).collect::<Result<_, _>>()?;
+    let mut args = f.params.iter().map(|l| r.value(l.ty)).collect::<Result<Vec<_>, _>>()?;
+    if f.waits {
+        args.push(r.keys()?);
+    }
     if !r.bytes.is_empty() || r.zeros > 0 {
         return Err(format!("it holds more values than `{}` has parameters", f.name));
     }
@@ -1650,6 +1680,21 @@ impl Reader<'_> {
 
     fn fields(&mut self, fields: &[FieldDef]) -> Result<Vec<Value>, String> {
         fields.iter().map(|f| self.value(f.ty)).collect()
+    }
+
+    /// A list of Ints, as the writer sees it.
+    fn keys(&mut self) -> Result<Value, String> {
+        let count = if self.zero()? { 0 } else { self.varint()? };
+        if count > LONGEST {
+            return Err(format!("it holds {count} numbers for keys, and the limit is {LONGEST}"));
+        }
+        let mut ints = vec![];
+        for _ in 0..count {
+            if let Value::Int(n, _) = self.value(INT)? {
+                ints.push(n);
+            }
+        }
+        keys::checked(&ints).ok_or_else(|| "it holds keys that no terminal sends".to_string())
     }
 }
 

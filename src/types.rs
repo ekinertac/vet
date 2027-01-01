@@ -56,7 +56,7 @@ use crate::names::{Declared, Hidden, Names};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
 use crate::report::{line_mark, Report};
-use crate::rules::{check_rules, children, uses_local};
+use crate::rules::{check_rules, children, find_waiting, uses_local};
 use crate::typed::{self, *};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
@@ -296,6 +296,7 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
     c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).filter(|_| !c.open[ty as usize]).map_or(0, |l| l.size)).collect();
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
     let Checker { mut p, mut reports, open, .. } = c;
+    find_waiting(&mut p);
     reports.extend(check_rules(&p));
     // The last pass, because it writes into the tree where values are freed.
     reports.extend(check_owned(&mut p));
@@ -1122,6 +1123,7 @@ impl<'a> Checker<'a> {
                 error_spans: vec![],
                 uses_console: false,
                 console_span: None,
+                waits: false,
                 requires: vec![],
                 ensures: vec![],
                 olds: vec![],

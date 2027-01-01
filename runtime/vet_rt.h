@@ -1,6 +1,6 @@
 // C runtime of Vet programs: checked arithmetic, buffered output, bug reports, memory,
-// the functions of Text, the checks of lists, the arguments and the input of `main`, and the
-// large stack with its overflow check.
+// the functions of Text, the checks of lists, the arguments and the input of `main`, `wait_byte`
+// with the terminal, and the large stack with its overflow check.
 //
 // Used by: `src/emit_c.rs`, which puts this whole file in front of the C code it
 // writes. So generated C is one file that needs only Clang.
@@ -16,6 +16,8 @@
 //   costs one branch in the hot code and nothing else.
 // - Output does not use `stdio`, because the signal handler must be able to write
 //   what is in the buffer.
+// - After the start, the program ends only through `vet_end`, or with a signal after
+//   `vet_restore`. Else the terminal stays without an echo.
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -31,8 +33,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 // A program can leave functions, variables and parts of this file unused, and it
@@ -82,6 +87,31 @@ static bool vet_write(int fd, const char *text, size_t size) {
 // The result of `main`, once it is known.
 static int vet_exit_code;
 
+// The settings of the terminal before the first `wait_byte`, and whether they must come back.
+static struct termios vet_before;
+static volatile sig_atomic_t vet_is_changed;
+
+// Makes the terminal as it was, at each way out. Signal handlers call it too.
+static __attribute__((cold)) void vet_restore(void) {
+  if (!vet_is_changed) return;
+  // In the background, the system would stop the program here.
+  signal(SIGTTOU, SIG_IGN);
+  tcsetattr(0, TCSANOW, &vet_before);
+  // A program that draws cannot clean up after Ctrl-C or a bug, and a report on the second
+  // screen would disappear with it. So: show what was drawn in part, normal colors, the cursor,
+  // and the first screen. The last one also moves the cursor to the place that was kept, so
+  // the place is kept again before it. Then nothing moves if this is the first screen.
+  static const char clean[] = "\033[?2026l\033[0m\033[?25h\0337\033[?1049l";
+  if (vet_out_by_line) vet_write(1, clean, sizeof clean - 1);
+  // Only now, because a signal can come before, and then its handler must do it.
+  vet_is_changed = 0;
+}
+
+VET_STOP void vet_end(int code) {
+  vet_restore();
+  _exit(code);
+}
+
 // Without a reader there is nothing left to do, so the program ends quietly, as if
 // it had finished. Any other failure, such as a full disk or a closed output, loses data that
 // somebody can still want. After the end of
@@ -91,12 +121,13 @@ static __attribute__((cold, noinline)) void vet_flush(void) {
   size_t used = vet_out_used;
   vet_out_used = 0;
   if (vet_write(1, vet_out, used)) return;
-  if (errno == EPIPE) _exit(vet_exit_code);
+  if (errno == EPIPE) vet_end(vet_exit_code);
   const char *why = strerror(errno);
+  vet_restore();
   vet_write(2, "vet: cannot write the output: ", 30);
   vet_write(2, why, strlen(why));
   vet_write(2, "\n", 1);
-  _exit(1);
+  vet_end(1);
 }
 
 static void vet_print_text(const char *text, size_t size) {
@@ -322,6 +353,7 @@ static void vet_error_str(vet_str s) {
 static void vet_bug_begin(vet_str head) {
   vet_write(1, vet_out, vet_out_used);
   vet_out_used = 0;
+  vet_restore();
 #ifdef VET_QUICK
   vet_is_report = true;
 #endif
@@ -331,7 +363,7 @@ static void vet_bug_begin(vet_str head) {
 VET_STOP void vet_bug_end(vet_str end) {
   vet_err_str(end);
   vet_err_flush();
-  _exit(101);
+  vet_end(101);
 }
 
 VET_STOP void vet_bug_ints(const vet_site *site, int64_t a, int64_t b) {
@@ -376,6 +408,7 @@ VET_STOP void vet_bug_to_int(const vet_site *site, double f) {
 // A place that the checks of the compiler make unreachable.
 VET_STOP void vet_never(void) {
   vet_flush();
+  vet_restore();
   vet_write(2, "vet: internal error: the program left its code\n", 47);
   abort();
 }
@@ -1012,7 +1045,7 @@ static vet_text vet_read_input(const vet_site *wrong, const vet_site *memory) {
       vet_err(why, strlen(why));
       vet_err("\n", 1);
       vet_err_flush();
-      _exit(2);
+      vet_end(2);
     }
   }
   size_t byte = vet_find_not_utf8(input.a, (size_t)input.len);
@@ -1022,6 +1055,93 @@ static vet_text vet_read_input(const vet_site *wrong, const vet_site *memory) {
 
 VET_INLINE void vet_check_exit_code(int64_t code, int64_t high, const vet_site *site) {
   if (VET_RARE(code < 0 || code > high)) vet_bug_index(site, code);
+}
+
+// ---------------------------------------------------------------- keys and the terminal
+
+// The thread that runs the program.
+static pthread_t vet_program;
+
+// Ctrl-C and the other signals that end a program. Another thread can get the signal, for
+// example the one that waits for the end. It passes it on, so that the program stops in the
+// middle of its picture and writes nothing after `vet_restore`.
+static void vet_on_stop(int number) {
+  if (!pthread_equal(pthread_self(), vet_program)) {
+    pthread_kill(vet_program, number);
+    return;
+  }
+  vet_restore();
+  // The signal waits until this handler is over and then ends the program in the normal way.
+  signal(number, SIG_DFL);
+  raise(number);
+}
+
+// Single keys without an echo, if the standard input is a terminal. Ctrl-C still works. Ctrl-Z
+// would leave the terminal in this mode, so it is only a byte, and so are Ctrl-S and Ctrl-Q.
+static __attribute__((cold)) void vet_take_terminal(void) {
+  if (tcgetattr(0, &vet_before) != 0) return;
+  vet_program = pthread_self();
+  vet_is_changed = 1;
+  static const int stops[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+  for (size_t i = 0; i < sizeof stops / sizeof *stops; i++) {
+    struct sigaction now;
+    // `nohup` and some shells turn a signal off, and that stays so.
+    if (sigaction(stops[i], NULL, &now) == 0 && now.sa_handler != SIG_IGN) signal(stops[i], vet_on_stop);
+  }
+  struct termios keys = vet_before;
+  keys.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+  keys.c_iflag &= ~(tcflag_t)IXON;
+  keys.c_cc[VSUSP] = _POSIX_VDISABLE;
+  keys.c_cc[VMIN] = 1;
+  keys.c_cc[VTIME] = 0;
+  while (tcsetattr(0, TCSANOW, &keys) != 0 && errno == EINTR) {}
+}
+
+static int64_t vet_now(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+// `wait_byte`: the next byte of the standard input, or -1 after `*left` milliseconds or at the
+// end. Takes the time that passed from `*left`. After -1, 0 is left if the time is over, and at
+// least 1 if the input has ended, so a program can always tell the two apart. What `Keys::wait`
+// in `src/keys.rs` does with a list, this does with real time.
+static int64_t vet_wait_byte(int64_t *left, const vet_site *site) {
+  enum { MS = 1000000 };
+  static bool is_ready;
+  // Nanoseconds that passed in earlier calls and that no `left` has lost, less than 1 ms. A
+  // program that gets many keys would else have a slow clock.
+  static int64_t rest;
+  if (VET_RARE(*left < 0)) vet_bug_index(site, *left);
+  // The player must see the picture before the answer.
+  if (vet_out_used > 0) vet_flush();
+  if (!is_ready) vet_take_terminal();
+  is_ready = true;
+  int64_t start = vet_now() - rest;
+  for (;;) {
+    int64_t passed = vet_now() - start, ms = passed / MS;
+    // `select` refuses a time of several years. And `poll` refuses `/dev/tty` on macOS.
+    int64_t more = ms >= *left ? 0 : *left - ms > 3600000 ? 3600000 : *left - ms;
+    int64_t wait = more == 0 ? 0 : (more * MS - passed % MS + 999) / 1000;
+    struct timeval time = {.tv_sec = wait / 1000000, .tv_usec = (int)(wait % 1000000)};
+    fd_set input;
+    FD_ZERO(&input);
+    FD_SET(0, &input);
+    int ready = select(1, &input, NULL, NULL, &time);
+    if (ready < 0 && errno == EINTR) continue;
+    uint8_t byte;
+    // A closed input is an input that has ended.
+    ssize_t n = ready > 0 ? read(0, &byte, 1) : 0;
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    passed = vet_now() - start;
+    if (ready == 0 && passed / MS < *left) continue;
+    rest = passed % MS;
+    *left -= passed / MS < *left ? passed / MS : *left;
+    if (n == 1) return byte;
+    if (ready != 0 && *left == 0) *left = 1;
+    return -1;
+  }
 }
 
 // ---------------------------------------------------------------- start and stack
@@ -1097,6 +1217,7 @@ static void vet_on_fault(int number, siginfo_t *info, void *context) {
   if (at < guard || at >= guard + VET_GUARD) {
     // Not the stack, so a mistake of the compiler. The instruction runs again after
     // this handler and then ends the program in the normal way.
+    vet_restore();
     signal(number, SIG_DFL);
     return;
   }
@@ -1116,13 +1237,14 @@ static void *vet_thread(void *unused) {
   sigaction(SIGBUS, &action, NULL);
   vet_main();
   vet_flush();
+  vet_restore();
 #ifdef VET_COUNT
   if (vet_blocks != 0) {
     vet_err("vet: ", 5);
     vet_err_int(vet_blocks);
     vet_err(" blocks were not freed\n", 23);
     vet_err_flush();
-    _exit(102);
+    vet_end(102);
   }
 #endif
   // The address sanitizer frees the signal stack that it finds here.

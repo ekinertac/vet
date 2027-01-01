@@ -120,6 +120,40 @@ pub fn feed(command: &mut Command, input: &[u8]) -> Output {
     })
 }
 
+/// What `tests/data/terminal.py` tells about a program in a pseudo terminal.
+#[derive(Debug)]
+pub struct Played {
+    /// Below 0 for a signal.
+    pub code: i32,
+    /// The settings of the terminal are again as before the start.
+    pub is_same: bool,
+    /// Milliseconds that the program used the processor.
+    pub processor: f64,
+    /// Milliseconds from the last key to the text that followed.
+    pub answer: f64,
+    pub output: String,
+}
+
+/// Runs the command in a pseudo terminal. The header of the script explains the steps. `None`
+/// without Python, and then the output of the tests says so.
+pub fn play(steps: &[&str], command: &mut Command) -> Option<Played> {
+    static HAS_PYTHON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !HAS_PYTHON.get_or_init(|| Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())) {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: the terminal is not tested without python3");
+        return None;
+    }
+    let mut python = Command::new("python3");
+    python.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/terminal.py")).args(steps).arg("--").arg(command.get_program()).args(command.get_args());
+    python.envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    python.current_dir(command.get_current_dir().unwrap_or(Path::new(".")));
+    let (out, err, code) = end(&python.output().expect("python3 runs"));
+    assert_eq!((code, &err[..]), (0, ""), "{steps:?}");
+    let (head, output) = out.split_once("\noutput\n").expect("the output");
+    let word = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).expect("a line for each").trim().to_string();
+    let number = |name: &str| word(name).parse::<f64>().expect("a number");
+    Some(Played { code: number("code") as i32, is_same: word("settings") == "same", processor: number("processor"), answer: number("answer"), output: output.to_string() })
+}
+
 /// Builds the program. `more` are flags for Clang.
 pub fn build(name: &str, code: &str, more: &str) -> PathBuf {
     let dir = folder(name);

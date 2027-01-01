@@ -1,6 +1,7 @@
 // Rules about whole functions, checked on the typed tree: missing cases (C004),
 // errors (C005, C006), effects (C007), unused declarations (C008), missing
-// `return` (C011), and `?` or `catch` that has nothing to handle (C003).
+// `return` (C011), `?` or `catch` that has nothing to handle (C003), and a `main` that
+// gets the input and also waits for keys (C015).
 //
 // Called by: `types.rs`, at the end of `check_types`. `own.rs` runs after it.
 // Other stages use `children`, `parts` and `uses_local` to walk over the tree.
@@ -25,7 +26,7 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// A call of `print`, `write` or `print_error`.
+    /// A call of `print`, `write`, `print_error` or `wait_byte`.
     Print,
     /// A call with neither `?` nor `catch`.
     Bare(u32),
@@ -97,6 +98,7 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
         r.handlers(&bodies[i]);
         r.errors(&bodies[i]);
         r.effects(i as u32, &bodies[i]);
+        r.one_reader();
         r.unused_errors(i as u32, &bodies[i]);
         // A `main` with another result than `Int` has its C015 already.
         if func.ret != UNIT && (func.name != "main" || func.ret == INT) && !ends(p, &func.body) {
@@ -110,6 +112,28 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
         }
     }
     reports
+}
+
+/// Completes `Func::waits`, which the checker has set only for a function with its own call of
+/// `wait_byte`. Most programs have none, and then nothing looks at the calls.
+pub(crate) fn find_waiting(p: &mut Program) {
+    let mut open: Vec<u32> = (0..p.funcs.len() as u32).filter(|f| p.funcs[*f as usize].waits).collect();
+    if open.is_empty() {
+        return;
+    }
+    let mut callers: Vec<Vec<u32>> = vec![vec![]; p.funcs.len()];
+    for (caller, f) in p.funcs.iter().enumerate() {
+        for called in f.exprs.clone().filter_map(|e| callee(p, e)) {
+            callers[called as usize].push(caller as u32);
+        }
+    }
+    while let Some(called) = open.pop() {
+        for caller in &callers[called as usize] {
+            if !std::mem::replace(&mut p.funcs[*caller as usize].waits, true) {
+                open.push(*caller);
+            }
+        }
+    }
 }
 
 /// Follows calls until nothing new is found.
@@ -255,7 +279,7 @@ fn find_in_expr(p: &Program, id: ExprId, out: &mut Found) {
             out.uses.push(Use { kind: Kind::Bare(*func), expr: id });
             None
         }
-        TExprKind::Builtin { func: Builtin::Print(_), .. } => {
+        TExprKind::Builtin { func: Builtin::Print(_) | Builtin::WaitByte, .. } => {
             out.uses.push(Use { kind: Kind::Print, expr: id });
             None
         }
@@ -532,6 +556,15 @@ impl<'a> Rules<'a> {
         let known: Vec<u32> = errors.iter().copied().filter(|e| *e != UNKNOWN).collect();
         let arms: Vec<String> = self.missing(&known, &[]).iter().map(|m| format!("{m} => ..")).collect();
         format!("`catch {{ {} }}`", arms.join(", "))
+    }
+
+    /// C015: the parameter `input` takes the whole standard input before `main` starts, so
+    /// nothing is left for `wait_byte`.
+    fn one_reader(&mut self) {
+        let func = self.func;
+        let Some(input) = func.params.iter().find(|l| func.name == "main" && func.waits && l.name == "input") else { return };
+        let message = "`main` cannot have the parameter `input`, because the program calls `wait_byte`, and both read the standard input".to_string();
+        self.report("C015", message, input.span, Some("remove `read input: Text` from `main`, and get each byte from `wait_byte`".to_string()));
     }
 
     /// C007, and C008 for the effect.

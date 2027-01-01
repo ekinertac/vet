@@ -1,0 +1,341 @@
+// Tests for `wait_byte`, the function that waits for a key: its compile errors, what it does
+// with a pipe in both engines, the time, the terminal at each way out of a program, and how
+// `vet check` gives keys to a function, makes them few, shows them and remembers the result.
+//
+// Related: `src/keys.rs`, the part "keys and the terminal" of `runtime/vet_rt.h`, and
+// `tests/blocks.rs` for a whole game.
+// Depends on: `tests/common/mod.rs`, the `vet` binary, Clang, and `tests/data/terminal.py` for a
+// pseudo terminal. Without `python3` those tests are skipped with a reason.
+//
+// - A pipe has real time and the interpreter has the times of its list. So the two are compared
+//   only where the time changes nothing.
+
+mod common;
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use common::*;
+use vet::inputs::{decode, encode};
+use vet::keys::{at_once, timed};
+use vet::lexer::Source;
+use vet::parser::parse;
+use vet::report::Report;
+use vet::types::check_types;
+use vet::value::{Items, Value, NOWHERE};
+
+// ---------------------------------------------------------------- compile errors
+
+fn errors(code: &str) -> Vec<Report> {
+    let src = Source::new("t.vet", code);
+    let ast = parse(&src).unwrap_or_else(|r| panic!("does not parse: {r:?}\n{code}"));
+    check_types(&ast).err().unwrap_or_default()
+}
+
+/// The code has one error: its code, and texts of its message and its fix.
+fn refused(code: &str, wanted: &str, texts: &[&str]) {
+    let found = errors(code);
+    assert_eq!(found.iter().map(|r| r.code).collect::<Vec<_>>(), [wanted], "{code}\n{found:#?}");
+    let all = format!("{} | {}", found[0].message, found[0].fix.as_deref().unwrap_or(""));
+    for text in texts {
+        assert!(all.contains(text), "{text} is not in {all}");
+    }
+}
+
+/// A function with the effect, whose body has a `var left`.
+fn waits(call: &str) -> String {
+    format!("fn f()\n  effects Console\n{{\n  var left = 5;\n  {call}\n}}\n")
+}
+
+#[test]
+fn a_call_has_the_type_of_an_option() {
+    assert!(errors(&waits("match wait_byte(edit left) {\n    Option.Some { value } => {\n      print(value + left);\n    }\n    Option.None => {}\n  }")).is_empty());
+    assert!(errors("struct S {\n  times: [Int; 2],\n}\n\nfn f(edit s: S) -> Option<Int>\n  effects Console\n{\n  return wait_byte(edit s.times[1]);\n}\n").is_empty());
+    refused(&waits("print(wait_byte(edit left));"), "C003", &["not `Option<Int>`"]);
+}
+
+#[test]
+fn a_wrong_call_has_a_fix() {
+    refused(&waits("let b = wait_byte(left);"), "C021", &["write `edit left`"]);
+    refused(&waits("let b = wait_byte();"), "C003", &["takes 1 argument, found 0", "write `wait_byte(edit left)`"]);
+    refused(&waits("let b = wait_byte(edit left, 1);"), "C003", &["found 2"]);
+    refused("fn f(left: Int)\n  effects Console\n{\n  let b = wait_byte(edit left);\n}\n", "C009", &["left"]);
+    refused("fn f()\n  effects Console\n{\n  var left = 1.5;\n  let b = wait_byte(edit left);\n}\n", "C003", &["`Int`", "`Float`"]);
+    refused("fn wait_byte() {\n}\n", "C010", &["wait_byte"]);
+}
+
+#[test]
+fn it_has_the_effect_and_stays_out_of_contracts() {
+    refused("fn f() {\n  var left = 5;\n  let b = wait_byte(edit left);\n}\n", "C007", &["`wait_byte` has the effect `Console`", "add `effects Console` to the signature of `f`"]);
+    refused("fn f(edit n: Int)\n  ensures wait_byte(edit n) == Option.None\n{\n  n = 1;\n}\n", "C012", &["a contract cannot change a value"]);
+    refused("fn f(n: Int)\n  ensures wait_byte(n) == Option.None\n{\n}\n", "C021", &["edit"]);
+}
+
+/// Both would read the same bytes.
+#[test]
+fn main_has_an_input_or_waits() {
+    let wait = "fn key() -> Option<Int>\n  effects Console\n{\n  var left = 5;\n  return wait_byte(edit left);\n}\n\n";
+    let main = |params: &str, body: &str| format!("{wait}fn main({params})\n  effects Console\n{{\n{body}}}\n");
+    let fix = ["`main` cannot have the parameter `input`", "remove `read input: Text` from `main`"];
+    refused(&main("read input: Text", "  var left = 5;\n  let b = wait_byte(edit left);\n  print(input);\n"), "C015", &fix);
+    refused(&main("read args: List<Text>, read input: Text", "  let b = key();\n  print(input);\n"), "C015", &fix);
+    assert!(errors(&main("read input: Text", "  print(input);\n")).is_empty(), "`main` does not reach it");
+    assert!(errors(&main("read args: List<Text>", "  let b = key();\n")).is_empty());
+}
+
+// ---------------------------------------------------------------- a pipe
+
+/// Reads to the end, each time with 1000 ms. Prints each byte and what is left: an early end
+/// leaves all of it.
+const READ: &str = "fn main()\n  effects Console\n{\n  while true {\n    var left = 1000;\n    write(\"> \");\n    match wait_byte(edit left) {\n      Option.Some { value } => {\n        print(value);\n      }\n      Option.None => {\n        if left > 0 {\n          print(\"end\");\n          break;\n        }\n        print(\"late\");\n      }\n    }\n  }\n}\n";
+
+/// A folder with the source `t.vet` and the program `t`.
+struct Built {
+    dir: PathBuf,
+}
+
+impl Built {
+    fn new(name: &str, code: &str) -> Built {
+        let program = build(name, code, "");
+        Built { dir: program.parent().expect("a folder").to_path_buf() }
+    }
+
+    /// Each way to run the program: in memory, as a program of its own, and built.
+    fn commands(&self) -> [Command; 3] {
+        let [quick, release] = BUILDS.map(|args| vet_command(&self.dir, args));
+        let mut built = Command::new(self.dir.join("t"));
+        built.current_dir(&self.dir);
+        [quick, release, built]
+    }
+
+    /// Each way, and the interpreter with bytes that come at once, give the same.
+    fn same(&self, input: &[u8]) -> End {
+        let want = interpreted(&self.dir, "t.vet", vec![at_once(input)]).expect("it finishes");
+        for mut command in self.commands() {
+            assert_eq!(end(&feed(&mut command, input)), want, "{command:?}");
+        }
+        want
+    }
+}
+
+#[test]
+fn a_pipe_gives_each_byte_and_then_the_end() {
+    let read = Built::new("pipe", READ);
+    assert_eq!(read.same(b"a\n\x1b").0, "> 97\n> 10\n> 27\n> end\n");
+    assert_eq!(read.same(b"").0, "> end\n");
+    let all: Vec<u8> = (0..=255).collect();
+    assert_eq!(read.same(&all).0.lines().count(), 257);
+    // A file, and an input that is closed.
+    let program = read.dir.join("t");
+    std::fs::write(read.dir.join("keys"), "xy").expect("writable");
+    assert_eq!(sh(&program, "./t < keys"), ("> 120\n> 121\n> end\n".to_string(), String::new(), 0));
+    assert_eq!(sh(&program, "./t <&-"), ("> end\n".to_string(), String::new(), 0));
+}
+
+/// With `left == 0` it only looks. The end is still clear, because `left` is then 1.
+#[test]
+fn no_time_left_still_finds_the_end() {
+    let look = "fn main()\n  effects Console\n{\n  var times = [0, 0];\n  while true {\n    match wait_byte(edit times[1]) {\n      Option.Some { value } => {\n        print(value);\n      }\n      Option.None => {\n        if times[1] > 0 {\n          break;\n        }\n      }\n    }\n  }\n  print(times[1]);\n}\n";
+    assert_eq!(Built::new("look", look).same(b"ab").0, "97\n98\n1\n");
+}
+
+#[test]
+fn a_negative_time_is_r017() {
+    let code = "struct Clock {\n  left: Int,\n}\n\nfn main()\n  effects Console\n{\n  var c = Clock { left: 5 };\n  c.left = c.left - 8;\n  print(\"before\");\n  let b = wait_byte(edit c.left);\n}\n";
+    let (out, err, exit) = Built::new("negative", code).same(b"a");
+    assert_eq!((&out[..], exit), ("before\n", 101));
+    assert_eq!(err, "error R017: `wait_byte` cannot wait -3 milliseconds\n  at        t.main, line 11: wait_byte(edit c.left)\n  value     c.left = -3\n  blame     main\n");
+}
+
+/// A byte comes 300 ms after the first wait of 100 ms. The output stands there before the wait.
+#[test]
+fn the_time_passes_and_comes_back() {
+    let code = "fn wait(time: Int)\n  effects Console\n{\n  var left = time;\n  let byte = wait_byte(edit left);\n  write(byte == Option.None);\n  write(\" \");\n  print(time - left);\n}\n\nfn main()\n  effects Console\n{\n  wait(100);\n  wait(10000);\n  wait(10000);\n}\n";
+    let want = |out: &str, real: bool| {
+        let times: Vec<(bool, i64)> = out.lines().map(|l| l.split_once(' ').expect("two words")).map(|(a, b)| (a == "true", b.parse().expect("a number"))).collect();
+        assert_eq!((times.len(), times[0]), (3, (true, 100)), "{out}");
+        // The second wait ends with the byte, and the third with the end a short time later.
+        let most = if real { 5000 } else { 300 };
+        assert!(!times[1].0 && (200..=most).contains(&times[1].1), "{out}");
+        assert!(times[2].0 && times[2].1 < 5000, "{out}");
+    };
+    let built = Built::new("time", code);
+    let timed = interpreted(&built.dir, "t.vet", vec![timed(&[(350, "x")])]).expect("it finishes");
+    want(&timed.0, false);
+    for mut command in built.commands() {
+        // The input stays open, and the pipe is made before the program starts.
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("it starts");
+        let (mut keys, mut out) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
+        let mut first = [0; 1];
+        // Each call writes out what waits, so this line is here long before the program ends.
+        out.read_exact(&mut first).expect("the first line");
+        std::thread::sleep(Duration::from_millis(300));
+        keys.write_all(b"x").expect("it reads");
+        drop(keys);
+        let mut rest = String::new();
+        out.read_to_string(&mut rest).expect("UTF-8");
+        assert!(child.wait().expect("it ends").success());
+        want(&(text(&first) + &rest), true);
+    }
+}
+
+// ---------------------------------------------------------------- a terminal
+
+/// Waits for keys and ends in the way that the key names.
+const WAYS: &str = "error Stop {\n  Now,\n}\n\nfn act(key: Int) -> Int\n  errors Stop\n{\n  if key == 'b' {\n    return 1 / (key - 'b');\n  }\n  if key == 'e' {\n    fail Stop.Now;\n  }\n  return key;\n}\n\nfn main() -> Int\n  effects Console\n{\n  print(\"ready\");\n  while true {\n    var left = 20000;\n    match wait_byte(edit left) {\n      Option.Some { value } => {\n        if value == 'q' {\n          break;\n        }\n        if value == 'c' {\n          return 3;\n        }\n        let got = act(value) catch { Stop.Now => 0 };\n        if got == 0 {\n          print_error(\"stopped\");\n          return 1;\n        }\n        write(\"<\");\n        write(got);\n        print(\">\");\n      }\n      Option.None => {\n        break;\n      }\n    }\n  }\n  return 0;\n}\n";
+
+/// What `vet_restore` writes.
+const CLEAN: &str = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b7\x1b[?1049l";
+
+#[test]
+fn each_way_out_gives_the_terminal_back() {
+    let built = Built::new("ways", WAYS);
+    // The steps after the first key, the exit code, and what is the last output.
+    let ways: [(&[&str], i32, &str); 9] = [
+        (&["send:q"], 0, ""),
+        (&["send:c"], 3, ""),
+        (&["send:e"], 1, ""),
+        (&["send:b"], 101, "error R002: division by zero: 1 / (key - 'b')\r\n"),
+        (&["send:\x03"], -2, ""),
+        (&["send:\x1c"], -3, ""),
+        (&["signal:SIGTERM"], -15, ""),
+        (&["signal:SIGHUP"], -1, ""),
+        (&["signal:SIGINT"], -2, ""),
+    ];
+    for (steps, code, last) in ways {
+        for mut command in built.commands() {
+            let steps = [&["want:ready", "keys", "send:x\x1a\n", "want:<120>\r\n<26>\r\n<10>"], steps].concat();
+            let Some(played) = play(&steps, &mut command) else { return };
+            assert!(played.is_same && played.code == code, "{steps:?} {command:?} {played:?}");
+            let (before, after) = played.output.split_once(CLEAN).unwrap_or_else(|| panic!("{steps:?} {played:?}"));
+            assert!(after.starts_with(last) && !before.contains("error R") && !after.contains(CLEAN), "{steps:?} {played:?}");
+            // No key has an echo.
+            assert!(before.starts_with("ready\r\n<120>"), "{played:?}");
+        }
+    }
+}
+
+/// A signal that is off stays off, and a program that never waits leaves the terminal alone.
+#[test]
+fn nothing_else_changes() {
+    let built = Built::new("off", WAYS);
+    let Some(played) = play(&["want:ready", "send:x", "want:<120>", "signal:SIGHUP", "sleep:50", "send:xq"], Command::new("sh").current_dir(&built.dir).args(["-c", "trap '' HUP; exec ./t"])) else { return };
+    assert!(played.is_same && played.code == 0 && played.output.matches("<120>").count() == 2, "{played:?}");
+    // The output is a file: the terminal gets only its settings back.
+    let played = play(&["sleep:200", "keys", "send:xq"], Command::new("sh").current_dir(&built.dir).args(["-c", "exec ./t > out"])).expect("as before");
+    assert!(played.is_same && played.code == 0 && played.output.is_empty(), "{played:?}");
+    let quiet = Built::new("quiet", "fn main()\n  effects Console\n{\n  print(1);\n}\n");
+    assert_eq!(play(&[], &mut Command::new(quiet.dir.join("t"))).expect("as before").output, "1\r\n");
+}
+
+/// It sleeps for a second, and a program that runs for a second would use 1000 ms.
+#[test]
+fn waiting_uses_no_processor() {
+    let built = Built::new("idle", WAYS);
+    for mut command in built.commands() {
+        let run = |sleep: &str, command: &mut Command| play(&["want:ready", sleep, "send:q"], command).map(|p| p.processor);
+        // The first run also builds the program.
+        run("sleep:0", &mut command);
+        let (Some(short), Some(long)) = (run("sleep:0", &mut command), run("sleep:1000", &mut command)) else { return };
+        assert!(long - short < 100.0, "{command:?}: {long} and {short} ms");
+    }
+}
+
+// ---------------------------------------------------------------- the check
+
+/// The output of `vet` with these arguments, in a folder with the source.
+fn ran(dir: &Path, args: &[&str]) -> (String, i32) {
+    let (out, err, code) = end(&vet(dir, args));
+    assert_eq!(err, "", "{args:?}");
+    (out, code)
+}
+
+/// The line of a report that starts with this word, without the word.
+fn line<'a>(out: &'a str, word: &str) -> &'a str {
+    out.lines().find_map(|l| l.strip_prefix("  ")?.strip_prefix(word)).unwrap_or_else(|| panic!("no {word} in:\n{out}")).trim()
+}
+
+/// The bug needs the key `z` right after an `A`. An arrow up ends with one.
+#[test]
+fn the_check_finds_a_key_and_plays_it_again() {
+    let code = "fn play(width: Int) -> Int\n  effects Console\n  requires width > 0\n{\n  var x = 0;\n  var last = 0;\n  while true {\n    var left = 50;\n    match wait_byte(edit left) {\n      Option.Some { value } => {\n        if value == 'z' && last == 'A' {\n          x = 1 / (width - width);\n        }\n        last = value;\n      }\n      Option.None => {\n        if left > 0 {\n          break;\n        }\n      }\n    }\n  }\n  return x;\n}\n";
+    let dir = folder("planted");
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let (out, exit) = ran(&dir, &["check", "t.vet"]);
+    assert!(exit == 1 && out.contains("error R002") && out.contains("  value     wait_byte = 'A' 'z' end\n"), "{out}");
+    let replay: Vec<&str> = line(&out, "replay").split(' ').skip(1).collect();
+    let (again, exit) = ran(&dir, &replay);
+    assert!(exit == 1 && again.contains("error R002") && again.contains("wait_byte = 'A' 'z' end"), "{again}");
+    // A correct loop finishes with each list, so there is no note.
+    std::fs::write(dir.join("t.vet"), code.replace("width - width", "width")).expect("writable");
+    assert_eq!(ran(&dir, &["check", "t.vet"]), ("checked 1 function with 250 inputs: no problems\n".to_string(), 0));
+    // A loop that never looks for the end does not.
+    std::fs::write(dir.join("t.vet"), code.replace("width - width", "width").replace("left > 0", "left < 0")).expect("writable");
+    let (out, _) = ran(&dir, &["check", "t.vet"]);
+    assert!(out.contains("N001") && out.contains("wait_byte = ") && out.contains("end\n"), "{out}");
+}
+
+/// Without a parameter, all runs were the same before, so there was only one.
+#[test]
+fn a_function_without_parameters_gets_many_lists() {
+    let dir = folder("no-params");
+    let code = "fn key() -> Int\n  effects Console\n{\n  var left = 50;\n  match wait_byte(edit left) {\n    Option.Some { value } => {\n      return value;\n    }\n    Option.None => {\n      return 1;\n    }\n  }\n}\n\nfn main()\n  effects Console\n{\n  print(8 / (key() - 'k'));\n}\n";
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let (out, exit) = ran(&dir, &["check", "t.vet"]);
+    assert!(exit == 1 && out.contains("error R002") && out.contains("wait_byte = 'k' end\n"), "{out}");
+}
+
+#[test]
+fn a_negative_time_gets_a_fix() {
+    let dir = folder("fix");
+    let code = "fn key(time: Int) -> Option<Int>\n  effects Console\n{\n  var left = time;\n  return wait_byte(edit left);\n}\n\nfn same(edit left: Int) -> Option<Int>\n  effects Console\n{\n  return wait_byte(edit left);\n}\n";
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let (out, exit) = ran(&dir, &["check", "t.vet"]);
+    assert!(exit == 1 && out.matches("error R017").count() == 2, "{out}");
+    assert!(out.contains("fix       check `left >= 0` before this call\n") && out.contains("fix       add `requires left >= 0` to `same`, or check `left >= 0` before this call\n"), "{out}");
+    let fixed = code.replace("  return wait_byte(edit left);\n}\n\nfn same", "  if left < 0 {\n    return Option.None;\n  }\n  return wait_byte(edit left);\n}\n\nfn same").replace("fn same(edit left: Int) -> Option<Int>\n  effects Console\n", "fn same(edit left: Int) -> Option<Int>\n  effects Console\n  requires left >= 0\n");
+    std::fs::write(dir.join("t.vet"), fixed).expect("writable");
+    assert_eq!(ran(&dir, &["check", "t.vet"]), ("checked 2 functions with 500 inputs: no problems\n".to_string(), 0));
+}
+
+/// A token from another program, or one that somebody changed, is refused.
+#[test]
+fn a_token_with_wrong_keys_is_refused() {
+    let p = |code: &str| check_types(&parse(&Source::new("t.vet", code)).expect("it parses")).unwrap_or_else(|r| panic!("{r:#?}"));
+    let waiting = p("fn f(n: Int)\n  effects Console\n{\n  var left = 5;\n  let b = wait_byte(edit left);\n}\n");
+    let other = p("fn f(n: Int)\n  effects Console\n{\n  var left = 5;\n  print(left);\n}\n");
+    assert!(waiting.funcs[0].waits && !other.funcs[0].waits);
+    let right = vec![Value::Int(7, NOWHERE), timed(&[(5, "a")])];
+    let token = encode(&waiting, 0, &right);
+    assert_eq!(format!("{:?}", decode(&waiting, 0, &token)), format!("{:?}", Ok::<_, String>(right.clone())));
+    assert!(decode(&other, 0, &token).is_err());
+    let ints = |ints: &[i64]| Value::List(Items::new(ints.iter().map(|n| Value::Int(*n, NOWHERE)).collect()), NOWHERE);
+    for wrong in [&[5][..], &[-1, 97], &[0, 256], &[0, -1]] {
+        let token = encode(&waiting, 0, &[right[0].clone(), ints(wrong)]);
+        assert_eq!(decode(&waiting, 0, &token).unwrap_err(), "it holds keys that no terminal sends", "{wrong:?}");
+    }
+}
+
+/// The body of `caller` stays the same, but what it gets changes when `helper` starts to wait,
+/// waits for another key, or stops.
+#[test]
+fn a_remembered_result_changes_with_the_keys() {
+    let dir = folder("remembered");
+    let code = |body: &str| format!("fn helper() -> Int\n  effects Console\n{{\n  var left = 50;\n  {body}\n}}\n\nfn caller() -> Int\n  effects Console\n{{\n  return 8 / (helper() - 1000);\n}}\n");
+    let waits = |key: char| code(&format!("match wait_byte(edit left) {{\n    Option.Some {{ value }} => {{\n      if value == '{key}' {{\n        return 1000;\n      }}\n    }}\n    Option.None => {{}}\n  }}\n  return left;"));
+    let quiet = code("print(left);\n  left = 2;\n  return left;");
+    for (i, (text, wanted)) in [(&quiet, None), (&waits('~'), Some("'~'")), (&waits('~'), Some("'~'")), (&waits('#'), Some("'#'")), (&quiet, None)].into_iter().enumerate() {
+        std::fs::write(dir.join("t.vet"), text).expect("writable");
+        let (out, exit) = ran(&dir, &["check", "t.vet"]);
+        let found = (out.contains("no problems"), exit);
+        assert_eq!(found, (wanted.is_none(), i32::from(wanted.is_some())), "{out}");
+        if let Some(key) = wanted {
+            assert!(out.contains(&format!("wait_byte = {key} end\n")), "{out}");
+        }
+        // The same without anything that is remembered.
+        let fresh = vet_command(&dir, &["check", "t.vet"]).env("VET_CACHE", dir.join(format!("empty-{i}"))).output().expect("vet runs");
+        assert_eq!(end(&fresh), (out, String::new(), exit));
+    }
+}

@@ -1818,6 +1818,18 @@ impl<'a> Emitter<'a> {
                         self.swap(id, (&place, ty, &name), args[1], args[2]);
                         return String::new();
                     }
+                    if *func == Builtin::WaitByte {
+                        let head = self.head("R017", format!("`wait_byte` cannot wait {NUMBER} milliseconds"), e.span);
+                        let (line, blame) = (value_line(&self.text(changed.span)), self.blame());
+                        let site = self.site(&head, [&line, ""], &blame);
+                        let byte = self.temp(INT, &format!("vet_wait_byte(&{place}, {site})"));
+                        let option = self.temp(e.ty, "{0}");
+                        self.open(&format!("if ({byte} >= 0) {{"));
+                        self.line(&format!("{option}.tag = 1;"));
+                        self.line(&format!("{option}.u.v_Some.v_value = {byte};"));
+                        self.close("}");
+                        return option;
+                    }
                     if let Some(elem) = p.list_elem(ty) {
                         let name = self.text(changed.span);
                         return self.change_list(id, *func, (&place, ty, elem, &name), &args[1..]);
@@ -1838,7 +1850,7 @@ impl<'a> Emitter<'a> {
                 let ty = p.exprs[args[0] as usize].ty;
                 let v = if p.is_owned(ty) { self.look(args[0]) } else { self.value(args[0]) };
                 match func {
-                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::Swap => unreachable!("the first argument is an `edit`"),
+                    Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::Swap | Builtin::WaitByte => unreachable!("the first argument is an `edit`"),
                     Builtin::ByteAt => {
                         let index = self.value(args[1]);
                         let site = self.text_site(id, args[0], &args[1..]);

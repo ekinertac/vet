@@ -138,8 +138,8 @@ fn header() -> String {
             continue;
         };
         let end = [" {", " = "].iter().filter_map(|from| shared.find(from)).min().unwrap_or(shared.len());
-        // These two have types from headers of the system, and only the runtime calls them.
-        if !shared.contains("ucontext_t") && !shared.contains("siginfo_t") {
+        // These have types from headers of the system, and only the runtime uses them.
+        if !["ucontext_t", "siginfo_t", "struct termios", "pthread_t", "sig_atomic_t"].iter().any(|ty| shared.contains(ty)) {
             let _ = writeln!(out, "extern {};", shared[..end].trim_end_matches(';'));
         }
         // The body of a function or the rows of a table. A short one is on the same line.

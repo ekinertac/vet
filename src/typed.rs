@@ -318,6 +318,8 @@ pub struct Func {
     /// True when `effects Console` is declared.
     pub uses_console: bool,
     pub console_span: Option<Span>,
+    /// It calls `wait_byte`, maybe through others. `vet check` gives it a list of keys.
+    pub waits: bool,
     pub requires: Vec<Contract>,
     pub ensures: Vec<Contract>,
     /// The values for `ensures` from before the body, in the order of the text.
@@ -504,6 +506,11 @@ pub enum Builtin {
     /// Exchanges the two elements with these indexes, which can be equal. The first argument
     /// is an `Edit` for a run. Gives no value.
     Swap,
+    /// Waits for one byte of the standard input, at most as many milliseconds as the argument
+    /// has, which is an `Edit`, and takes the time that passed from it. An `Option`: after
+    /// `None`, the argument is 0 if the time is over, and more if the input has ended. R017 if
+    /// it is below 0. Needs the Console effect.
+    WaitByte,
 }
 
 impl Builtin {
@@ -512,7 +519,7 @@ impl Builtin {
         match self {
             Builtin::Append => &[Hold::Edit, Hold::Look],
             Builtin::Push | Builtin::Remove => &[Hold::Edit, Hold::Own],
-            Builtin::Pop => &[Hold::Edit],
+            Builtin::Pop | Builtin::WaitByte => &[Hold::Edit],
             Builtin::Insert => &[Hold::Edit, Hold::Own, Hold::Own],
             Builtin::ByteAt => &[Hold::Look, Hold::Own],
             Builtin::Swap => &[Hold::EditRun, Hold::Own, Hold::Own],

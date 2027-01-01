@@ -13,6 +13,9 @@
 // - The seed, and the arguments that the function got while the examples ran, in their order.
 //   The arguments themselves and not the code that made them, so another caller changes
 //   nothing if it passes the same.
+// - The keys of each run (`keys.rs`). They need no entry of their own, because they follow from
+//   the two above: from the seed, and from whether the function reaches `wait_byte` and the
+//   numbers in its source and in that of the functions that it calls.
 // - The version of Vet, which is in the name of the index.
 // - Only for a result with reports of a program with several files: the names that the files give
 //   each other, and their paths. See `names_in_files`. A result without a report has no text, so
@@ -306,7 +309,7 @@ fn write_option(text: Option<&str>, out: &mut Vec<u8>) {
 
 /// All codes that a run with a generated input can give. A report holds a text that lives
 /// forever, and this is where it comes from.
-const CODES: [&str; 15] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "N001", "N002", "N003"];
+const CODES: [&str; 16] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "R017", "N001", "N002", "N003"];
 
 const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Note];
 

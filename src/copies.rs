@@ -501,6 +501,7 @@ impl<'a> Checker<'a> {
             error_spans: declared.error_spans.clone(),
             uses_console: declared.uses_console,
             console_span: declared.console_span,
+            waits: false,
             requires: vec![],
             ensures: vec![],
             olds: vec![],

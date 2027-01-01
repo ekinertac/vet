@@ -4,7 +4,7 @@
 //
 // Called by: `verify.rs` with generated inputs and for each `example`, and tests.
 // Depends on: `typed.rs` (input), `value.rs`, `report.rs`, `output.rs` (the output that an
-// `example` of `main` expects), and `children` of `rules.rs`. The C output (Task 8) must give the same results and bugs.
+// `example` of `main` expects), `keys.rs` (what `wait_byte` gets), and `children` of `rules.rs`. The C output (Task 8) must give the same results and bugs.
 //
 // How it works: there is no Rust recursion over the program. The work that
 // remains is a stack of small `Task`s, and results go on a stack of values. To
@@ -55,6 +55,7 @@
 //   native code.
 
 use crate::ast::{BinOp, UnOp, PRINTS, PRINTS_ERROR};
+use crate::keys::Keys;
 use crate::lexer::{one_line, Span};
 use crate::output::{differences, first_error, wrong_starts};
 use crate::report::{Created, Report};
@@ -112,11 +113,15 @@ pub fn call(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, out: &mut
     call_counted(p, func, args, limits, out).outcome
 }
 
-/// `call` that also tells how many steps the run took.
-pub fn call_counted(p: &Program, func: u32, args: Vec<Value>, limits: &Limits, out: &mut String) -> Run {
+/// `call` that also tells how many steps the run took. `args` can have one value more than the
+/// function has parameters: the keys for `wait_byte`, see `keys.rs`. Without it, the input has
+/// ended.
+pub fn call_counted(p: &Program, func: u32, mut args: Vec<Value>, limits: &Limits, out: &mut String) -> Run {
+    let keys = args.split_off(p.funcs[func as usize].params.len().min(args.len())).first().map_or(Keys::default(), Keys::new);
     let mut m = Machine {
         p,
         out,
+        keys,
         errors: String::new(),
         steps: limits.steps,
         depth: limits.depth,
@@ -177,6 +182,8 @@ fn judged(p: &Program, func: u32, index: u32, limits: &Limits, out: &mut String,
     let mut m = Machine {
         p,
         out: &mut printed,
+        // An example cannot say what comes, so the input has ended.
+        keys: Keys::default(),
         errors: String::new(),
         steps: limits.steps,
         depth: limits.depth,
@@ -315,6 +322,7 @@ type Step = Result<(), Box<Outcome>>;
 struct Machine<'a, 'o> {
     p: &'a Program,
     out: &'o mut String,
+    keys: Keys,
     errors: String,
     /// Steps that are left.
     steps: u64,
@@ -1328,6 +1336,7 @@ impl<'a> Machine<'a, '_> {
                 self.swap(id, args)?;
                 Value::Unit
             }
+            TExprKind::Builtin { func: Builtin::WaitByte, args } => self.wait_byte(id, args[0])?,
             TExprKind::Builtin { func, args } => match (func, self.pop()) {
                 (Builtin::ByteAt, index) => {
                     let Value::Text(text, _) = self.pop() else { unreachable!("the first argument is a text") };
@@ -1526,6 +1535,25 @@ impl<'a> Machine<'a, '_> {
         };
         *made = origin;
         Ok(result)
+    }
+
+    /// `wait_byte`. The last values are as for `change_list`.
+    fn wait_byte(&mut self, id: ExprId, edit: ExprId) -> Result<Value, Box<Outcome>> {
+        let TExprKind::Edit { place, .. } = &self.expr(edit).kind else { unreachable!("the argument is an `edit`") };
+        let (indexes, slot, at) = (self.pop_indexes(place), self.slot(place.local), self.expr(id).span);
+        let origin = self.origin(at);
+        let Value::Int(left, made) = part(&mut self.slots[slot], place, &indexes) else { unreachable!("the checker allows only an Int here") };
+        if *left < 0 {
+            let (values, made) = (vec![(source_text(self.p, place.span), left.to_string())], *made);
+            return Err(self.bug("R017", format!("`wait_byte` cannot wait {} milliseconds", values[0].1), at, values, Some(made)));
+        }
+        let (byte, rest) = self.keys.wait(*left);
+        (*left, *made) = (rest, origin);
+        // The variants of an `Option` in the order of its declaration.
+        Ok(match byte {
+            None => Value::Enum { variant: 0, fields: vec![] },
+            Some(byte) => Value::Enum { variant: 1, fields: vec![Value::Int(i64::from(byte), origin)] },
+        })
     }
 
     /// `swap`. The last values are as for `change_list`.
@@ -1986,7 +2014,7 @@ mod tests {
         let text = format!("fn f() -> Int {{\n{body}\n}}\n");
         let p = check_types(&parse(&Source::new("t.vet", &text)).expect("it parses")).expect("it checks");
         let mut out = String::new();
-        let mut m = Machine { p: &p, out: &mut out, errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![], seen: None };
+        let mut m = Machine { p: &p, out: &mut out, keys: Keys::default(), errors: String::new(), steps: 1000, depth: MAX_DEPTH, not_calls: 0, tasks: vec![], values: vec![], slots: vec![], frames: vec![], loans: vec![], seen: None };
         let start = m.enter(0, None);
         assert!(matches!(m.go(start), Outcome::Bug(r) if r.code == "R002"));
         let t = p.funcs[0].locals.iter().position(|l| l.name == "t").expect("a variable `t`");

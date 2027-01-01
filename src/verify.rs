@@ -7,7 +7,7 @@
 // makes the first form of a report), `parallel.rs` (checks several functions at the
 // same time), `remember.rs` (results of functions that did not change), `rules.rs` for
 // `children` and `parts`, `own.rs` for `changes`, `advice.rs` for fixes with a `let`, `ast.rs`
-// for operators and the words of an output.
+// for operators and the words of an output, `keys.rs` for the line with the keys.
 //
 // Constraints:
 // - Only the declared functions run here (`Program::declared`), one with type parameters
@@ -49,11 +49,12 @@ use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
 use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
+use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
 use crate::own::changes;
 use crate::parallel;
 use crate::remember::Store;
-use crate::report::{line_mark, target, Kept, OutputLine, Report, Severity, Stream};
+use crate::report::{line_mark, target, Created, Kept, OutputLine, Report, Severity, Stream};
 use crate::rules::{children, parts, uses_local};
 use crate::typed::*;
 use crate::value::{value_text, Chars, Items, Value, NOWHERE};
@@ -373,6 +374,8 @@ impl Checker<'_> {
     /// Runs the inputs of one function and returns how many ran.
     fn generated(&self, func: u32, mut inputs: Inputs, found: &mut Vec<Found>) -> u64 {
         let f = self.func(func);
+        // Without parameters and keys, each run is the same.
+        let has_input = !f.params.is_empty() || f.waits;
         let mut bugs: Vec<Report> = vec![];
         let mut unfinished: Vec<Vec<Value>> = vec![];
         let mut round = |range, left: &mut u64, tally: &mut Tally, unfinished: &mut Vec<Vec<Value>>| {
@@ -404,14 +407,14 @@ impl Checker<'_> {
                     break;
                 }
                 round(range, &mut left, &mut any, &mut unfinished);
-                if f.params.is_empty() || unfinished.len() == MOST_UNFINISHED {
+                if !has_input || unfinished.len() == MOST_UNFINISHED {
                     break 'any;
                 }
             }
         }
         // The rounds that are left, also when only the work was used up.
         let before = unfinished.len();
-        if !f.params.is_empty() {
+        if has_input {
             let mut left = TINY_WORK;
             while any.rounds + tiny.rounds < ALL_ROUNDS && left > 0 && unfinished.len() < before + MOST_UNFINISHED {
                 round(Range::Tiny, &mut left, &mut tiny, &mut unfinished);
@@ -435,7 +438,7 @@ impl Checker<'_> {
                 (false, false) => String::new(),
             };
             let message = match ran {
-                _ if f.params.is_empty() => self.one_unfinished(),
+                _ if !has_input => self.one_unfinished(),
                 1 => format!("the only input that ran did not finish in {STEPS} steps"),
                 _ => format!("{} of {ran} inputs did not finish in {STEPS} steps{rest}", unfinished.len()),
             };
@@ -456,7 +459,7 @@ impl Checker<'_> {
         // next to an error: a recursion that never ends uses up the work, and the
         // number of inputs says nothing new then.
         let has_error = bugs.iter().any(|b| b.severity == Severity::Error);
-        if !f.params.is_empty() && any.rounds * 2 < ALL_ROUNDS && before < MOST_UNFINISHED && !has_error {
+        if has_input && any.rounds * 2 < ALL_ROUNDS && before < MOST_UNFINISHED && !has_error {
             let reason = if any.data > any.steps { "the parameters are large" } else { "each run takes many steps" };
             let message = format!("only {} of {ALL_ROUNDS} inputs were tried with numbers of any size, because {reason}; {} more had small numbers only", any.rounds, tiny.ran);
             note("N003", message, vec![], None);
@@ -545,7 +548,7 @@ impl Checker<'_> {
             TExprKind::Int(n) => Some(n),
             _ => None,
         }).collect();
-        (0..args.len()).map(|i| {
+        (0..self.func(func).params.len()).map(|i| {
             let (mut ran, mut left) = (false, MOST_EXPERIMENTS);
             for n in 0..leaf_count(&args[i]).min(MOST_LEAVES) {
                 let Some(old) = leaf(&args[i], n) else { continue };
@@ -567,9 +570,11 @@ impl Checker<'_> {
         }).collect()
     }
 
-    /// The parameters with their values.
+    /// The parameters with their values, and then the keys.
     fn named(&self, func: u32, args: &[Value]) -> Vec<(String, String)> {
-        self.func(func).params.iter().zip(args).map(|(l, v)| (l.name.clone(), value_text(self.p, self.func(func), l.ty, v))).collect()
+        let f = self.func(func);
+        let values = f.params.iter().zip(args).map(|(l, v)| (l.name.clone(), value_text(self.p, f, l.ty, v)));
+        values.chain(args[f.params.len()..].iter().map(|keys| (keys::NAME.to_string(), keys::shown(keys)))).collect()
     }
 
     // ------------------------------------------------------------ replay
@@ -967,6 +972,15 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
                 return Some(advise(&store, c, quoted(&store), with, after));
             }
             (!is_constant(p, c[0])).then(|| format!("check `{}` before `push`", text(c[0])))
+        }
+        "R017" => {
+            let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::WaitByte, .. }))? else { return None };
+            let TExprKind::Edit { place, .. } = &p.exprs[args[0] as usize].kind else { return None };
+            let left = source_text(p, place.span);
+            // Only for a value that is still the one of the input, a `requires` is the answer.
+            let is_input = matches!(report.created, Some(Created::Input { .. })) && func.params.iter().any(|l| l.name == left);
+            let check = format!("check `{left} >= 0` before this call");
+            Some(if is_input && !is_main { format!("add `requires {left} >= 0` to `{name}`, or {check}") } else { check })
         }
         "R006" => Some("make sure that the calls stop before this depth, or use a loop".to_string()),
         "R012" => {

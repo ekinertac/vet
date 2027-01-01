@@ -102,7 +102,7 @@ total
 - `print` takes one value. For two: `write(a); print(b);`. The function and each caller need `effects Console`.
 - A struct literal needs parentheses in the header of `if`, `while`, `for` and `match`, and directly in a clause: `if p == (Point { x: 1 }) {`.
 - More reserved words than in Rust: `error effects errors requires ensures example fails debug var fail catch list`.
-- Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap List Option`. A function or a parameter cannot have the name `old`.
+- Choose other names than these for functions, types, parameters and locals: `write print_error copy push pop insert remove append byte_at to_text swap wait_byte List Option`. A function or a parameter cannot have the name `old`.
 
 ## Types and values
 
@@ -303,6 +303,7 @@ All built-in functions (no `abs`, `min`, `max` or `pow`):
 | `insert(edit xs, i, y)` | No result. `y` becomes element `i`, from 0 to `len(xs)`. |
 | `remove(edit xs, i)` | `T`: takes element `i` out. The next ones move. |
 | `swap(edit xs, i, j)` | No result. Elements `i` and `j` of a list or array change places. |
+| `wait_byte(edit left)` | `Option<Int>`: the next byte of the standard input |
 | `to_text(x)` | `Text` from `Int`, `Float` or `Bool`, as in `print` |
 | `sqrt(x)` | `Float` from `Float` |
 | `to_float(n)` | `Float` from `Int` |
@@ -393,11 +394,32 @@ pub fn main(read args: List<Text>, read input: Text) -> Int
 }
 ```
 
-- `args` has no program name. `input` is the whole standard input.
+- `args` has no program name. `input` is the whole standard input, so a program with `wait_byte` cannot have it.
 - The exit code is 0 to 255, but 101 means a bug.
 - `main` has no `errors`: `return run(args, input) catch { UsageError.Unknown => 1 };`
 - With parameters it has no `requires`: anything can come. Use `if`.
 - Only an `example` of `main` can have `prints` and then `prints_error`, for stderr: `== 1 prints "" prints_error "usage: count -c\n"`. Each is the complete output as one literal, from the requirement, never from your program's output. Unstated output is not compared. Without `== N`, `prints` wants exit code 0.
+
+## Keys and time
+
+Counts the bytes that come in 5 seconds:
+
+```vet
+fn main()
+  effects Console
+{
+  var left = 5000;
+  var count = 0;
+  while wait_byte(edit left) != Option.None {
+    count = count + 1;
+  }
+  print(count);
+}
+```
+
+- It waits at most `left` milliseconds and subtracts the time that passed from `left`. After `Option.None`, `left == 0` means no byte came in time, and `left > 0` means the input has ended: stop the loop then.
+- A terminal gives single keys without an echo, and is as before when the program ends. Enter is 10, an arrow is 27, 91 and 65 to 68.
+- `vet check` gives some bytes and then the end: `wait_byte = 27 '[' 'A' (500 ms) 'q' end`. In an `example`, the input has ended.
 
 ## Signatures
 
@@ -519,6 +541,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | R014 | `example` broken |
 | R015 | Exit code outside 0 to 255 |
 | R016 | Argument or input is not UTF-8 |
+| R017 | `wait_byte` with `left` below 0 |
 | N001 | Input did not finish. Correct, limit or ignore the loop. |
 | N002 | Most inputs broke `requires`. Add an `example`. |
 | N003 | Slow function, so fewer inputs ran. Ignore it. |

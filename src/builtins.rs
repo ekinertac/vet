@@ -4,14 +4,15 @@
 // Called by: `types.rs`, which asks whether a name is reserved and hands over each
 // call of a built-in function. `own.rs` uses `builtin_name` in its messages.
 // Depends on: `Checker` of `types.rs`, `typed.rs` (the result), `infer.rs` for the `Option`
-// that `pop` gives, and `foreign.rs` for a `print` with several values.
+// that `pop` and `wait_byte` give, and `foreign.rs` for a `print` with several values.
 //
 // Constraints:
 // - C012 for `print`, `write` and `print_error` is found here and not in `rules.rs`, see
 //   `types.rs`.
-// - `append`, `push`, `pop`, `insert`, `remove` and `swap` change their first argument, `push`
-//   and `insert` keep the value, and all other arguments are only looked at. `own.rs` checks
-//   the words with `Builtin::holds`. Only `swap` takes a run, a part or an array there.
+// - `append`, `push`, `pop`, `insert`, `remove`, `swap` and `wait_byte` change their first
+//   argument, `push` and `insert` keep the value, and all other arguments are only looked at.
+//   `own.rs` checks the words with `Builtin::holds`. Only `swap` takes a run, a part or an
+//   array there.
 // - `push` works on a list and on a text. The type of its first argument decides, also in
 //   the later stages.
 
@@ -23,17 +24,18 @@ use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
 
 /// All reserved names of functions, in the order in which a fix looks for a similar one.
-pub(crate) const FUNC_NAMES: [&str; 16] = [
-    "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap",
+pub(crate) const FUNC_NAMES: [&str; 17] = [
+    "print", "write", "print_error", "len", "sqrt", "to_float", "to_int", "copy", "push", "pop", "insert", "remove", "append", "byte_at", "to_text", "swap", "wait_byte",
 ];
 
 /// What `print`, `write` and `print_error` take.
 const PRINTABLE: &str = "an `Int`, a `Float`, a `Bool` or a text";
 
 /// Name, function, result type, and what the argument can be, for messages. The
-/// results of `copy`, `pop` and `remove` follow from the argument, so their entries here are
-/// not used. `Builtin::holds` has the number of arguments and the word for each.
-const TABLE: [(&str, Builtin, TyId, &str); 16] = [
+/// results of `copy`, `pop` and `remove` follow from the argument, and the type of `wait_byte` is
+/// made when a program uses it, so their entries here are not used. `Builtin::holds` has the
+/// number of arguments and the word for each.
+const TABLE: [(&str, Builtin, TyId, &str); 17] = [
     ("print", Builtin::Print(PrintTo::Line), UNIT, PRINTABLE),
     ("write", Builtin::Print(PrintTo::Part), UNIT, PRINTABLE),
     ("print_error", Builtin::Print(PrintTo::Error), UNIT, PRINTABLE),
@@ -50,6 +52,7 @@ const TABLE: [(&str, Builtin, TyId, &str); 16] = [
     ("remove", Builtin::Remove, UNKNOWN, "a list first"),
     ("byte_at", Builtin::ByteAt, INT, "a text first"),
     ("swap", Builtin::Swap, UNIT, "a list or an array"),
+    ("wait_byte", Builtin::WaitByte, UNKNOWN, "an `Int`"),
 ];
 
 pub(crate) fn builtin(name: &str) -> Option<Builtin> {
@@ -84,6 +87,7 @@ impl Checker<'_> {
                 Builtin::Remove => Some("write `remove(edit items, i)`".to_string()),
                 Builtin::ByteAt => Some("write `byte_at(text, i)`".to_string()),
                 Builtin::Swap => Some(format!("write `{}`", self.swap_of_elements(args).unwrap_or("swap(edit items, i, j)".to_string()))),
+                Builtin::WaitByte => Some("write `wait_byte(edit left)`".to_string()),
                 _ => None,
             };
             self.report("C003", format!("`{name}` takes {}, found {}", plural(wanted, "argument"), args.len()), at, fix);
@@ -105,6 +109,9 @@ impl Checker<'_> {
                 return self.hole(UNKNOWN, at, vec![items, i, j]);
             }
             return self.change_call(func, UNIT, args, vec![items, i, j], at);
+        }
+        if func == Builtin::WaitByte {
+            return self.wait_call(args[0], at);
         }
         if func == Builtin::ByteAt {
             let (text, ty) = self.looked(args[0], Some(TEXT));
@@ -167,12 +174,22 @@ impl Checker<'_> {
                 false
             }
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
-            Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt | Builtin::Swap => unreachable!("they have their own functions"),
+            Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt | Builtin::Swap | Builtin::WaitByte => unreachable!("they have their own functions"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);
         }
         self.add(TExprKind::Builtin { func, args: vec![e] }, ret, at)
+    }
+
+    /// `wait_byte(edit left)`. A contract cannot have the word `edit`, so it needs no check here.
+    fn wait_call(&mut self, arg: typed::ExprId, at: Span) -> typed::ExprId {
+        let left = self.wanted(arg, INT);
+        let func = self.func;
+        self.p.funcs[func].waits = true;
+        let ret = self.copy_of(OPTION, &[INT], at);
+        let ret = self.sized(ret, at);
+        self.add(TExprKind::Builtin { func: Builtin::WaitByte, args: vec![left] }, ret, at)
     }
 
     /// The right form of `swap(edit xs[i], edit xs[j])`, as in Rust and C++.
