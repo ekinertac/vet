@@ -118,7 +118,8 @@ pub fn check_rules(p: &Program) -> Vec<Report> {
 }
 
 /// Completes `Func::waits`, which the checker has set only for a function with its own call of
-/// `wait_byte`, and for a stub that does it somewhere. Most programs have none, and then nothing looks at the calls.
+/// `wait_byte`, and for a stub that does it somewhere. Most programs have none, and then nothing looks
+/// at the calls.
 pub(crate) fn find_waiting(p: &mut Program) {
     let mut open: Vec<u32> = (0..p.funcs.len() as u32).filter(|f| p.funcs[*f as usize].waits).collect();
     if open.is_empty() {

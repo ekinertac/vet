@@ -1,11 +1,12 @@
-// `vet check` of a program with several files that looks only at the files that a change reaches.
-// The output is the same as without it, byte for byte.
+// `vet check` and `vet run` of a program with several files that look only at the files that a
+// change reaches. The output is the same as without it, byte for byte.
 //
-// Called by: `cli.rs`, for a usual check of several files with a store. `remember.rs` asks for the
-// results in an index (`results_of`).
+// Called by: `cli.rs`, for a usual check of several files with a store (`check`), and `quick.rs`, for
+// `vet run` (`make`). `remember.rs` asks for the results in an index (`results_of`).
 // Depends on: `files.rs` (the search through the `use` lines, and a tree with only a part of the
 // files, and `declaration`), `uses.rs` (the prefixes of an old text), `types.rs`, `verify.rs` (runs
-// and `merge_with`), `remember.rs` (behaviour hashes, results and the file of the index).
+// and `merge_with`), `remember.rs` (behaviour hashes, results and the file of the index), `parts.rs`
+// (the C text of the complete files).
 // Related: `tests/store_files.rs`. Its random test is the one that finds a wrong result.
 //
 // How it works: the index describes the last program without compile errors. From it and from the
@@ -26,6 +27,13 @@
 // - It is not one of those that run each time: with a report from an example, or with a result that
 //   has no form in the index.
 //
+// `vet run` has an index of its own, because the last check and the last run can have seen different
+// files. It has the keys of the finished parts of each file in place of results, and they follow from
+// less. The body of a function is in no part of another file, so the third point does not count
+// before a mistake (`Plan::spread_later`). The fourth one always counts, because the code has the
+// reports in it. And the declarations count with each space (`facts`), and each part must still be
+// finished (`Maker`).
+//
 // Constraints:
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
 //   that saves time, such as the bodies that a run enters. Which declarations are stale is such a
@@ -39,8 +47,9 @@
 // - A complete file is the only one that can have a compile error, because the program of the index
 //   had none. What a body does counts for its callers too (`facts` in `rules.rs`), but always on top
 //   of what its signature says. So a caller that was right stays right. A new caller can be right only
-//   through the body, so a function with another body is never a stub. A message can also name a declaration of a file behind a used one, so after a
-//   mistake the small program is made again with those. The index stays as it is then.
+//   through the body, so a function with another body is never a stub. A message can also name a
+//   declaration of a file behind a used one, so after a mistake the small program is made again with
+//   those. The index stays as it is then.
 // - `None` from `Plan::run` means the slow way, where every file is complete. It is always right,
 //   so it is the answer to each doubt and to each rare case.
 // - The index is not trusted: each number in it is checked before something is found with it.
@@ -50,25 +59,33 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Ast, Item};
 use crate::cache::hash;
-use crate::files::{declaration, short,Files, Known, Loading, Stamp, Want};
+use crate::files::{declaration, short, Files, Known, Loading, Stamp, Want};
 use crate::infer::MAX_COPIES;
 use crate::inputs::Literals;
 use crate::lexer::{one_line, Source};
-use crate::remember::{find_or_run, functions_in, hashes, keys_of, names_in_file, split_index, write_entries, write_number, write_text, Entry, Hashes, Index, Outcome, Reader, Store, KEPT};
+use crate::parallel;
+use crate::parts::{has_marks, parts_of_files, program_part, table_of, Part};
+use crate::quick::has_main;
+use crate::remember::{
+    find_or_run, functions_in, hashes, keys_of, names_in_file, split_index, write_entries, write_number, write_text, Entry, Hashes, Index, Outcome, Reader,
+    Store, KEPT,
+};
 use crate::report::Report;
 use crate::typed::Program;
 use crate::types::check_and_count;
 use crate::uses::{header, Line};
 use crate::verify::{merge_with, run_examples, runner, types_in, verify, CheckOptions, Checked, Examples, Found};
 
-/// What `cli.rs` prints, and what only tests see.
-pub(crate) struct Answer {
+/// What a command found.
+pub(crate) struct Answer<T> {
     pub(crate) src: Source,
-    pub(crate) checked: Result<Checked, Vec<Report>>,
-    pub(crate) ran: Vec<String>,
+    pub(crate) found: Result<T, Vec<Report>>,
     /// The complete files. `None` after the slow way.
     pub(crate) files: Option<Vec<String>>,
 }
+
+/// The check, and the functions that ran.
+pub(crate) type Judged = (Checked, Vec<String>);
 
 /// How often the small program can grow before the slow way is shorter.
 const MOST_ROUNDS: usize = 20;
@@ -77,22 +94,57 @@ const MOST_ROUNDS: usize = 20;
 const MOST_WITHOUT_STAMP: usize = 50;
 
 /// Checks the program that starts with the file `start`.
-pub(crate) fn check(opts: &CheckOptions, start: Loading, store: &Store) -> Answer {
+pub(crate) fn check(opts: &CheckOptions, start: Loading, store: &Store) -> Answer<Judged> {
+    let mut fresh = Fresh::new();
+    answer(opts, start, store, None, &mut |plan, _, p, copies| plan.judge(p, copies, &mut fresh, store)).unwrap_or_else(|(src, p)| {
+        // It cannot happen without stubs. But then the answer without a store is right.
+        Answer { src, found: Ok((verify(&p, opts).expect("no function and no token"), vec![])), files: None }
+    })
+}
+
+/// What `quick.rs` knows about finished parts.
+pub(crate) struct Maker<'m> {
+    /// The name of the finished part.
+    pub(crate) key: &'m (dyn Fn(&Part) -> u128 + Sync),
+    /// Whether a part with this key is finished.
+    pub(crate) has: &'m dyn Fn(u128) -> bool,
+}
+
+/// What the program of `vet run` is made of.
+pub(crate) struct Made {
+    /// All parts except the runtime, each with its key, and with its text if its file is complete.
+    pub(crate) parts: Vec<(u128, Option<Part>)>,
+    /// For the store, after `vet run` has used it. `None` if the one there is as good.
+    pub(crate) index: Option<Vec<u8>>,
+}
+
+/// The parts of the program that starts with the file `start`. `store` has an index only for this.
+pub(crate) fn make(opts: &CheckOptions, start: Loading, store: &Store, maker: &Maker) -> Answer<Made> {
+    answer(opts, start, store, Some(maker), &mut |plan, src, p, copies| plan.make(src, p, copies, maker)).unwrap_or_else(|_| unreachable!("without stubs, `make` needs no other round"))
+}
+
+/// The end of a round: what the command wants to know, or that it needs more files or bodies, or
+/// `None` for a doubt.
+type Judge<'j, T> = dyn FnMut(&mut Plan, &Source, &Program, [u32; 2]) -> Option<Step<T>> + 'j;
+
+/// The short way, or else the slow way. An error is a program that `judge` did not want on the slow
+/// way.
+fn answer<T>(opts: &CheckOptions, start: Loading, store: &Store, maker: Option<&Maker>, judge: &mut Judge<T>) -> Result<Answer<T>, (Source, Program)> {
     let bytes = store.read();
     let (section, others) = split_index(&bytes);
     let old = Old::read(section);
     let known = |stamp: &Stamp| old.as_ref()?.known(stamp);
     let mut files = Files::follow(start, Some(&known));
     if old.as_ref().is_some_and(|old| old.seed == opts.seed && old.start == opts.file) {
-        if let Some(answer) = Plan::new(opts, old.as_ref(), &others, &mut files, false).run(store) {
-            return answer;
+        if let Some(answer) = Plan::new(opts, old.as_ref(), &others, &mut files, false, maker.is_some()).run(judge) {
+            return Ok(answer);
         }
     }
     if !(0..files.all.len()).all(|i| files.fetch(i)) {
         // A file changed since the search, so its `use` lines can be others too.
         files = files.again();
     }
-    Plan::new(opts, old.as_ref(), &others, &mut files, true).whole(store)
+    Plan::new(opts, old.as_ref(), &others, &mut files, true, maker.is_some()).whole(judge)
 }
 
 // ---------------------------------------------------------------- the index
@@ -136,6 +188,8 @@ struct OldFile<'a> {
     types: Vec<Vec<&'a str>>,
     /// The functions that wait for keys (`Func::waits`).
     waiting: Vec<&'a str>,
+    /// Only for `vet run`: whether the file has a table, and the keys of its parts.
+    parts: &'a [u8],
     items: &'a [u8],
     /// From `items`, which most checks do not need.
     parsed: OnceCell<Option<Vec<OldItem<'a>>>>,
@@ -208,8 +262,8 @@ impl<'a> OldFile<'a> {
         let (functions, inputs) = (r.number()?, r.long()?);
         let types = r.list(|r| r.list(Reader::str))?;
         let waiting = r.list(Reader::str)?;
-        let items = r.sized()?;
-        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, inputs, types, waiting, items, parsed: OnceCell::new() })
+        let (parts, items) = (r.sized()?, r.sized()?);
+        Some(OldFile { name, head, stamp, hash, uses, shown, declared, key, names, runs_always, has_reports, functions, inputs, types, waiting, parts, items, parsed: OnceCell::new() })
     }
 
     fn items(&self) -> Option<&[OldItem<'a>]> {
@@ -245,6 +299,7 @@ impl<'a> OldFile<'a> {
             write_number(list.len() as u32, out);
             list.iter().for_each(|name| write_text(name, out));
         }
+        write_bytes(self.parts, out);
         write_bytes(self.items, out);
     }
 }
@@ -288,6 +343,17 @@ fn write_pairs(pairs: &[(u32, u32)], out: &mut Vec<u8>) {
     }
 }
 
+/// `OldFile::parts` of a file.
+fn write_parts(has_table: bool, keys: &[u128]) -> Vec<u8> {
+    std::iter::once(u8::from(has_table)).chain(keys.iter().flat_map(|key| key.to_le_bytes())).collect()
+}
+
+fn read_parts(bytes: &[u8]) -> Option<(bool, Vec<u128>)> {
+    let (has_table, keys) = bytes.split_first()?;
+    let (keys, []) = keys.as_chunks() else { return None };
+    Some((*has_table != 0, keys.iter().map(|key| u128::from_le_bytes(*key)).collect()))
+}
+
 /// The results in the part of an index that is for files, for a check that does not skip any.
 pub(crate) fn results_of(section: &[u8]) -> Vec<Entry<'_>> {
     Old::read(section).map_or(vec![], |old| old.files.iter().flat_map(OldFile::results).collect())
@@ -315,7 +381,9 @@ fn items_of(ast: &Ast, file: usize) -> impl Iterator<Item = &Item> {
     ast.items[from..].iter().take_while(move |i| i.span().start < end).filter(|i| i.name().is_some())
 }
 
-fn facts(ast: &Ast, file: usize) -> Facts {
+/// `is_exact` for the C text of a user, which can have any space of a declaration in a report, and the
+/// lines inside a function with type parameters.
+fn facts(ast: &Ast, file: usize, is_exact: bool) -> Facts {
     // How often each word is in the declarations.
     let mut words: HashMap<&str, u32> = HashMap::new();
     for item in items_of(ast, file) {
@@ -324,7 +392,8 @@ fn facts(ast: &Ast, file: usize) -> Facts {
     // A function without `pub` is nothing for another file, as long as no other declaration has its
     // name: a contract can show it (C023), and a body with type parameters can call it.
     let is_private = |item: &Item| matches!(item, Item::Fn(f) if !f.is_pub && words[&f.name.name[..]] == 1);
-    let texts: Vec<String> = items_of(ast, file).filter(|i| !is_private(i)).map(|i| one_line(declaration(ast, i))).collect();
+    let text = |i| if is_exact { declaration(ast, i).to_string() } else { one_line(declaration(ast, i)) };
+    let texts: Vec<String> = items_of(ast, file).filter(|i| !is_private(i)).map(text).collect();
     // Here the private ones count too, because their declarations are in the small program.
     let shown = ast.files[file].uses.iter().map(|u| u8::from(words.contains_key(&u.prefix[..]))).collect();
     Facts { declared: hash(&texts.iter().map(String::as_bytes).collect::<Vec<_>>()), shown }
@@ -348,6 +417,10 @@ struct Plan<'p, 'a, 'f> {
     others: &'p [Entry<'a>],
     files: &'p mut Files<'f>,
     is_whole: bool,
+    /// For `make` and not for `judge`.
+    is_for_parts: bool,
+    /// Whether `spread` has completed the files that reach a changed body.
+    is_spread: bool,
     /// For each file with the same text and the same files behind its `use` lines: its place in the
     /// index. In the slow way no file has one.
     same: Vec<Option<usize>>,
@@ -368,15 +441,14 @@ struct Plan<'p, 'a, 'f> {
 type Fresh = HashMap<u128, (Vec<u8>, Vec<Entered>)>;
 
 /// The end of a round.
-enum Step {
+enum Step<T> {
     /// A body was missing, or one more file is complete now.
     Again,
-    /// The check, and the functions that ran.
-    Done(Checked, Vec<String>),
+    Done(T),
 }
 
 impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
-    fn new(opts: &'p CheckOptions, old: Option<&'p Old<'a>>, others: &'p [Entry<'a>], files: &'p mut Files<'f>, is_whole: bool) -> Plan<'p, 'a, 'f> {
+    fn new(opts: &'p CheckOptions, old: Option<&'p Old<'a>>, others: &'p [Entry<'a>], files: &'p mut Files<'f>, is_whole: bool, is_for_parts: bool) -> Plan<'p, 'a, 'f> {
         let same_as = |f: &Loading| {
             let old = old.filter(|_| !is_whole)?;
             let known = *old.by_name.get(&f.name[..])?;
@@ -388,7 +460,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         let by_path = files.all.iter().enumerate().map(|(i, f)| (short(f.path()), i)).collect();
         let bodies = vec![HashSet::new(); same.len()];
         let complete = same.iter().map(Option::is_none).collect();
-        Plan { opts, old, others, files, is_whole, same, complete, stale: HashSet::new(), bodies, facts: vec![], keys: vec![], names: vec![], by_path }
+        Plan { opts, old, others, files, is_whole, is_for_parts, is_spread: false, same, complete, stale: HashSet::new(), bodies, facts: vec![], keys: vec![], names: vec![], by_path }
     }
 
     /// What the index knows about a file that did not change.
@@ -407,41 +479,50 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     }
 
     /// The slow way.
-    fn whole(mut self, store: &Store) -> Answer {
+    fn whole<T>(mut self, judge: &mut Judge<T>) -> Result<Answer<T>, (Source, Program)> {
         let (src, ast) = self.files.parse(&|_| &Want::All, self.opts.jobs);
         let mut copies = [0; 2];
         let program = ast.and_then(|ast| {
             self.find_changes(&ast);
             check_and_count(&ast, &mut copies)
         });
-        let (checked, ran) = match program {
-            Err(reports) => (Err(reports), vec![]),
-            Ok(p) => match self.judge(&p, copies, &mut Fresh::new(), store) {
-                Some(Step::Done(checked, ran)) => (Ok(checked), ran),
-                // It cannot happen without stubs. But then the answer without a store is right.
-                _ => (Ok(verify(&p, self.opts).expect("no function and no token")), vec![]),
+        let found = match self.with_main(program) {
+            Err(reports) => Err(reports),
+            Ok(p) => match judge(&mut self, &src, &p, copies) {
+                Some(Step::Done(found)) => Ok(found),
+                _ => return Err((src, p)),
             },
         };
-        Answer { src, checked, ran, files: None }
+        Ok(Answer { src, found, files: None })
+    }
+
+    /// A program without `main` is an error only for `vet run`. Without the start file, it is the
+    /// program of the index, which had one.
+    fn with_main(&self, program: Result<Program, Vec<Report>>) -> Result<Program, Vec<Report>> {
+        if self.is_for_parts && self.complete.last() == Some(&true) { program.and_then(has_main) } else { program }
     }
 
     /// `None` if only the slow way is surely right, or if it is shorter.
-    fn run(mut self, store: &Store) -> Option<Answer> {
+    fn run<T>(mut self, judge: &mut Judge<T>) -> Option<Answer<T>> {
         let count = self.complete.len();
         if self.complete.iter().filter(|c| **c).count() * 2 > count {
             return None;
         }
         let with_mistakes = self.files.with_mistakes();
         let first: Vec<Want> = (0..count).map(|i| if self.complete[i] || with_mistakes.contains(&i) { Want::All } else { Want::Names }).collect();
-        let answer = |plan: &Self, src, checked, ran| Some(Answer { src, checked, ran, files: Some(plan.complete_files()) });
+        let answer = |plan: &Self, src, found| Some(Answer { src, found, files: Some(plan.complete_files()) });
         match self.parse(&first)? {
             // The other files have no mistake of this kind.
-            (src, Err(reports)) => return answer(&self, src, Err(reports), vec![]),
+            (src, Err(reports)) => return answer(&self, src, Err(reports)),
             (_, Ok(ast)) => self.find_changes(&ast)?,
         }
-        self.spread()?;
-        self.guess_bodies()?;
-        let (mut fresh, mut wrong) = (Fresh::new(), HashSet::new());
+        if self.is_for_parts {
+            self.complete_reached();
+        } else {
+            self.spread()?;
+            self.guess_bodies()?;
+        }
+        let mut wrong = HashSet::new();
         for _ in 0..MOST_ROUNDS {
             let want = self.wants(&wrong)?;
             let (src, ast) = self.parse(&want)?;
@@ -454,7 +535,9 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             if copies.iter().any(|count| *count as usize >= MAX_COPIES) {
                 return None;
             }
-            match program {
+            match self.with_main(program) {
+                // A message can depend on all bodies behind a call.
+                Err(_) if self.spread_later()? => {}
                 Err(reports) => {
                     let file_of = |r: &Report| ast.files.partition_point(|f| f.start <= r.at.start).saturating_sub(1);
                     // C013 is also the limit for all copies of the program.
@@ -463,7 +546,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                     }
                     let now: HashSet<usize> = reports.iter().map(file_of).collect();
                     if now == wrong || self.wants(&now)? == want {
-                        return answer(&self, src, Err(reports), vec![]);
+                        return answer(&self, src, Err(reports));
                     }
                     if !wrong.is_empty() {
                         return None;
@@ -473,8 +556,8 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 // The mistake came from what was missing here.
                 Ok(_) if !wrong.is_empty() => return None,
                 Ok(p) => {
-                    if let Step::Done(checked, ran) = self.judge(&p, copies, &mut fresh, store)? {
-                        return answer(&self, src, Ok(checked), ran);
+                    if let Step::Done(found) = judge(&mut self, &src, &p, copies)? {
+                        return answer(&self, src, Ok(found));
                     }
                 }
             }
@@ -509,7 +592,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         let (mut keys, mut names, mut all_facts, mut stale): (Vec<u128>, Vec<u128>, Vec<Facts>, _) = (vec![], vec![], vec![], HashSet::new());
         for (i, file) in self.files.all.iter().enumerate() {
             let known = self.known(i);
-            let facts = known.map_or_else(|| facts(ast, i), |k| Facts { declared: k.declared, shown: k.shown.to_vec() });
+            let facts = known.map_or_else(|| facts(ast, i, self.is_for_parts), |k| Facts { declared: k.declared, shown: k.shown.to_vec() });
             let found = || file.prefixes().zip(file.found.iter().flatten().copied());
             let key = key_of_file(facts.declared, found().zip(&facts.shown).map(|((prefix, used), shown)| (*shown != 0, prefix, &self.files.all[used].name[..], keys[used])));
             let names_of_file = names_in_file(file.path(), found().map(|(prefix, used)| (prefix, names[used])));
@@ -532,6 +615,33 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         Some(())
     }
 
+    /// Whether the declarations behind a `use` line are others than in the index.
+    fn has_new_key(&self, file: usize, was: &OldFile) -> bool {
+        let files = self.old.map_or(&[][..], |old| &old.files);
+        self.files.all[file].found.iter().flatten().zip(&was.uses).any(|(now, then)| self.keys[*now] != files[*then].key)
+    }
+
+    /// Completes the files with other parts than in the index. A body changes only the parts of its
+    /// own file.
+    fn complete_reached(&mut self) {
+        for i in 0..self.complete.len() {
+            let Some(was) = self.known(i) else { continue };
+            self.complete[i] |= self.has_new_key(i, was) || self.names[i] != was.names;
+        }
+    }
+
+    /// For `make`, the first time that it matters which body waits for keys, prints or fails: completes
+    /// the files that `judge` has from the start. Whether there are more now.
+    fn spread_later(&mut self) -> Option<bool> {
+        if !self.is_for_parts || self.is_spread {
+            return Some(false);
+        }
+        self.is_spread = true;
+        let before = self.complete.clone();
+        self.spread()?;
+        Some(self.complete != before)
+    }
+
     /// Finds everything that names a stale declaration, and the files that cannot stay out.
     fn spread(&mut self) -> Option<()> {
         let old = self.old?;
@@ -540,8 +650,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         for i in 0..self.complete.len() {
             let Some(was) = self.earlier(i) else { continue };
             if self.known(i).is_some() {
-                let has_new_key = self.files.all[i].found.iter().flatten().zip(&was.uses).any(|(now, then)| self.keys[*now] != old.files[*then].key);
-                self.complete[i] |= has_new_key || was.runs_always || was.has_reports && self.names[i] != was.names;
+                self.complete[i] |= self.has_new_key(i, was) || was.runs_always || was.has_reports && self.names[i] != was.names;
             }
             // `None` for a file that is gone, or that the prefix does not lead to any more: what
             // names it is stale.
@@ -700,7 +809,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     }
 
     /// Runs the functions of the complete files, and takes the rest from the index.
-    fn judge(&mut self, p: &Program, copies: [u32; 2], fresh: &mut Fresh, store: &Store) -> Option<Step> {
+    fn judge(&mut self, p: &Program, copies: [u32; 2], fresh: &mut Fresh, store: &Store) -> Option<Step<Judged>> {
         let hashes = self.hashes(p)?;
         if !self.is_whole {
             let more = self.more_stale(p, &hashes)?;
@@ -742,9 +851,17 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         let names_of_ran = funcs.iter().zip(&outcomes).filter(|(_, o)| ran(o)).map(|(f, _)| p.full_name(&p.funcs[*f as usize]).into_owned()).collect();
         let (checked, index) = {
             let blobs = self.blobs(p, &hashes, &funcs, &examples, &literals, &outcomes, fresh);
-            let records = self.records(p, &funcs, &examples, &outcomes, &blobs);
+            let mut records = self.records(p, &blobs);
+            self.add_results(p, &funcs, &examples, &outcomes, &mut records);
             let has_new_result = outcomes.iter().any(|o| ran(o) && o.bytes.is_some());
-            let index = (has_new_result || self.has_news()).then(|| self.index(&records, copies, &outcomes, &displaced));
+            let index = (has_new_result || self.has_news()).then(|| {
+                let mut out = self.index(&records, copies);
+                // The results in the files count too.
+                let most = (KEPT - 1) * records.iter().map(|r| r.functions as usize).sum::<usize>();
+                let now = outcomes.iter().filter(|o| o.bytes.is_some()).map(|o| o.key).collect();
+                write_entries(displaced.iter().chain(self.others).copied(), now, most, &mut out);
+                out
+            });
             (checked_of(&records), index)
         };
         let mut found = self.found_elsewhere(p)?;
@@ -756,7 +873,68 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             return Some(Step::Again);
         }
         index.iter().for_each(|index| store.write(index));
-        Some(Step::Done(Checked { reports, ..checked }, names_of_ran))
+        Some(Step::Done((Checked { reports, ..checked }, names_of_ran)))
+    }
+
+    /// Makes the parts of the complete files, and takes the keys of the others from the index.
+    fn make(&mut self, src: &Source, p: &Program, copies: [u32; 2], maker: &Maker) -> Option<Step<Made>> {
+        if !self.is_whole && self.has_new_waiting(p) && self.spread_later()? {
+            return Some(Step::Again);
+        }
+        let mut known: Vec<Option<(bool, Vec<u128>)>> = vec![None; self.complete.len()];
+        let mut is_missing = false;
+        for i in (0..known.len()).filter(|i| !self.complete[*i]).collect::<Vec<_>>() {
+            let (has_table, keys) = read_parts(self.known(i)?.parts)?;
+            self.complete[i] = !keys.iter().all(|key| (maker.has)(*key));
+            is_missing |= self.complete[i];
+            known[i] = Some((has_table, keys));
+        }
+        if is_missing {
+            return Some(Step::Again);
+        }
+        // With the mark of a line in a text of the program, its parts have the real lines.
+        let has_marks = has_marks(p, src);
+        if !has_marks && !self.is_whole {
+            return None;
+        }
+        let complete: Vec<u32> = (0..known.len()).filter(|i| self.complete[*i]).map(|i| i as u32).collect();
+        let mut made = parts_of_files(p, src, self.opts.jobs, &complete, has_marks).into_iter();
+        let (mut parts, mut tables, mut blobs) = (vec![], vec![], vec![]);
+        for (file, known) in self.files.all.iter().zip(known) {
+            let (has_table, keys) = match known {
+                Some((has_table, keys)) => {
+                    parts.extend(keys.iter().map(|key| (*key, None)));
+                    (has_table, keys)
+                }
+                None => {
+                    let of_file = made.next().expect("one for each complete file");
+                    let keys: Vec<u128> = parallel::map(self.opts.jobs, of_file.parts.len(), |i| (maker.key)(&of_file.parts[i]));
+                    parts.extend(keys.iter().copied().zip(of_file.parts.into_iter().map(Some)));
+                    (of_file.table.is_some(), keys)
+                }
+            };
+            tables.extend(has_table.then(|| table_of(file.path())));
+            blobs.push(write_parts(has_table, &keys));
+        }
+        let of_program = program_part(tables.iter().map(String::as_str));
+        parts.push(((maker.key)(&of_program), Some(of_program)));
+        let index = (has_marks && self.has_news()).then(|| {
+            let items = self.names_of_items(p);
+            let mut records = self.records(p, &items);
+            records.iter_mut().zip(&blobs).for_each(|(record, parts)| record.parts = parts);
+            let mut out = self.index(&records, copies);
+            write_entries(std::iter::empty(), HashSet::new(), 0, &mut out);
+            out
+        });
+        Some(Step::Done(Made { parts, index }))
+    }
+
+    /// Whether a function waits for keys now and did not before, or the other way.
+    fn has_new_waiting(&self, p: &Program) -> bool {
+        let mut now: Vec<(usize, &str)> = p.funcs[..p.declared as usize].iter().filter(|f| f.waits).map(|f| (p.file_at(f.span.start) as usize, &f.name[..])).collect();
+        now.retain(|(file, _)| self.complete[*file]);
+        let before = (0..self.complete.len()).filter(|i| self.complete[*i]).filter_map(|i| Some((i, self.earlier(i)?))).flat_map(|(i, was)| was.waiting.iter().map(move |name| (i, *name)));
+        now != before.collect::<Vec<_>>()
     }
 
     /// The literals for the inputs of these functions. A function of a file that is not complete has
@@ -830,8 +1008,6 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 before = items.iter().filter_map(|i| Some((i.name, i.func.as_ref()?))).collect();
             }
             counts[file] += 1;
-            let uses = &p.files[file].uses;
-            let line = |prefix: Option<&str>| prefix.and_then(|prefix| uses.iter().position(|u| u.prefix == prefix)).map_or(OWN, |line| line as u32);
             let of_func = places.get(&(i as u32)).map_or(vec![], |n| literals.write(funcs[*n]));
             let func = places.get(&(i as u32)).map(|n| {
                 let o = &outcomes[*n];
@@ -850,19 +1026,39 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 name,
                 own: own_hash(&p.text[at.start as usize..at.end as usize], func.is_some()),
                 hash: hashes.all[i],
-                names: hashes.named_by(i).map(|(prefix, item)| (line(prefix), short(&p.items[item as usize].0))).collect(),
+                names: named(p, hashes, i, file),
                 func,
             }.write(&mut blobs[file]);
         }
-        for (blob, count) in blobs.iter_mut().zip(counts).filter(|(_, count)| *count > 0) {
-            blob[..4].copy_from_slice(&count.to_le_bytes());
-        }
+        write_counts(&mut blobs, &counts);
         blobs
     }
 
-    /// The files of the next index.
-    fn records<'x>(&'x self, p: &'x Program, funcs: &[u32], examples: &Examples, outcomes: &[Outcome], blobs: &'x [Vec<u8>]) -> Vec<OldFile<'x>> {
-        let file_of = |func: u32| p.file_at(p.funcs[func as usize].span.start) as usize;
+    /// The same for `make`, which needs to know only what names what, for the next mistake.
+    fn names_of_items(&self, p: &Program) -> Vec<Vec<u8>> {
+        let mut blobs = vec![vec![]; self.complete.len()];
+        let mut counts = vec![0u32; self.complete.len()];
+        let complete = &self.complete;
+        let hashes = hashes(p, self.opts.jobs, &|i| (!complete[p.file_at(p.items[i].1.start) as usize]).then_some(0));
+        let functions: HashSet<u32> = hashes.functions.iter().copied().collect();
+        for (i, (name, at)) in p.items.iter().enumerate() {
+            let file = p.file_at(at.start) as usize;
+            if !self.complete[file] {
+                continue;
+            }
+            if counts[file] == 0 {
+                blobs[file].extend([0; 4]);
+            }
+            counts[file] += 1;
+            let own = own_hash(&p.text[at.start as usize..at.end as usize], functions.contains(&(i as u32)));
+            OldItem { name, own, hash: 0, names: named(p, &hashes, i, file), func: None }.write(&mut blobs[file]);
+        }
+        write_counts(&mut blobs, &counts);
+        blobs
+    }
+
+    /// The files of the next index, without the results.
+    fn records<'x>(&'x self, p: &'x Program, blobs: &'x [Vec<u8>]) -> Vec<OldFile<'x>> {
         let mut records: Vec<OldFile<'x>> = (0..self.complete.len()).map(|i| {
             let (file, facts, known) = (&self.files.all[i], &self.facts[i], self.known(i));
             let record = OldFile {
@@ -881,6 +1077,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 inputs: 0,
                 types: vec![],
                 waiting: vec![],
+                parts: &[],
                 // A file without declarations has no blob.
                 items: if blobs[i].is_empty() { &[0; 4] } else { &blobs[i] },
                 parsed: OnceCell::new(),
@@ -890,6 +1087,18 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 None => record,
             }
         }).collect();
+        for f in p.funcs[..p.declared as usize].iter().filter(|f| f.waits) {
+            let file = p.file_at(f.span.start) as usize;
+            if self.complete[file] {
+                records[file].waiting.push(&f.name);
+            }
+        }
+        records
+    }
+
+    /// Adds the results of the functions in complete files.
+    fn add_results<'x>(&self, p: &'x Program, funcs: &[u32], examples: &Examples, outcomes: &[Outcome], records: &mut [OldFile<'x>]) {
+        let file_of = |func: u32| p.file_at(p.funcs[func as usize].span.start) as usize;
         for (func, o) in funcs.iter().zip(outcomes) {
             let (f, record) = (&p.funcs[*func as usize], &mut records[file_of(*func)]);
             record.functions += 1;
@@ -899,15 +1108,12 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             if !f.type_params.is_empty() {
                 record.types.push(f.type_params.iter().map(String::as_str).collect());
             }
-            if f.waits {
-                record.waiting.push(&f.name);
-            }
         }
         examples.found.iter().for_each(|f| records[file_of(f.func)].runs_always = true);
-        records
     }
 
-    fn index(&self, records: &[OldFile], copies: [u32; 2], outcomes: &[Outcome], displaced: &[Entry]) -> Vec<u8> {
+    /// The part of the next index that is for files.
+    fn index(&self, records: &[OldFile], copies: [u32; 2]) -> Vec<u8> {
         let mut out = vec![0; 4];
         out.extend(self.opts.seed.to_le_bytes());
         write_text(&self.opts.file, &mut out);
@@ -916,11 +1122,21 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         records.iter().for_each(|r| r.write(&mut out));
         let size = out.len() as u32 - 4;
         out[..4].copy_from_slice(&size.to_le_bytes());
-        // The results in the files count too.
-        let most = (KEPT - 1) * records.iter().map(|r| r.functions as usize).sum::<usize>();
-        let now = outcomes.iter().filter(|o| o.bytes.is_some()).map(|o| o.key).collect();
-        write_entries(displaced.iter().chain(self.others).copied(), now, most, &mut out);
         out
+    }
+}
+
+/// Everything that an item in this file names.
+fn named(p: &Program, hashes: &Hashes, item: usize, file: usize) -> Vec<Named> {
+    let uses = &p.files[file].uses;
+    let line = |prefix: Option<&str>| prefix.and_then(|prefix| uses.iter().position(|u| u.prefix == prefix)).map_or(OWN, |line| line as u32);
+    hashes.named_by(item).map(|(prefix, item)| (line(prefix), short(&p.items[item as usize].0))).collect()
+}
+
+/// Writes the number of items before them.
+fn write_counts(blobs: &mut [Vec<u8>], counts: &[u32]) {
+    for (blob, count) in blobs.iter_mut().zip(counts).filter(|(_, count)| **count > 0) {
+        blob[..4].copy_from_slice(&count.to_le_bytes());
     }
 }
 
@@ -955,7 +1171,7 @@ mod tests {
     use crate::parser::parse;
 
     fn facts_of(text: &str) -> Facts {
-        facts(&parse(&Source::new("t.vet", text)).expect("it parses"), 0)
+        facts(&parse(&Source::new("t.vet", text)).expect("it parses"), 0, false)
     }
 
     /// What another file can see of a file, and what it cannot.
@@ -1006,7 +1222,7 @@ mod tests {
         item("f", Some(func)).write(&mut items);
         item("S", None).write(&mut items);
         let stamp = Stamp { id: (1, 2), size: 3, modified: -4, changed: 5 };
-        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, inputs: 14, types: vec![vec!["T", "U"]], waiting: vec!["f"], items: &items, parsed: OnceCell::new() };
+        let file = |name, uses: Vec<usize>, shown| OldFile { name, head: "use a;", stamp: Some(stamp), hash: 8, uses, shown, declared: 9, key: 10, names: 11, runs_always: true, has_reports: false, functions: 12, inputs: 14, types: vec![vec!["T", "U"]], waiting: vec!["f"], parts: b"cd", items: &items, parsed: OnceCell::new() };
         let mut bytes = vec![];
         bytes.extend(15u64.to_le_bytes());
         write_text("main.vet", &mut bytes);
@@ -1019,7 +1235,7 @@ mod tests {
         let f = &old.files[1];
         assert_eq!((f.name, f.head, f.stamp == Some(stamp), f.hash, &f.uses[..], f.shown), ("main.vet", "use a;", true, 8, &[0][..], &[1][..]));
         assert_eq!((f.declared, f.key, f.names, f.runs_always, f.has_reports), (9, 10, 11, true, false));
-        assert_eq!((f.functions, f.inputs, &f.types, &f.waiting), (12, 14,&vec![vec!["T", "U"]], &vec!["f"]));
+        assert_eq!((f.functions, f.inputs, &f.types, &f.waiting, f.parts), (12, 14, &vec![vec!["T", "U"]], &vec!["f"], &b"cd"[..]));
         let items = f.items().expect("they are right");
         let first = items[0].func.as_ref().expect("a function");
         assert_eq!((items[0].name, items[0].own, items[0].hash, &items[0].names[..], items[1].func.is_none()), ("f", 1, 2, &[(OWN, 3), (0, 4)][..], true));

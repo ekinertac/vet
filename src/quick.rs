@@ -3,7 +3,12 @@
 //
 // Called by: `cli.rs` for `vet run` and `vet build --quick`, and tests.
 // Depends on: `parts.rs` for the C text of each part, `cache.rs` for the finished parts,
-// `load.rs` to start them, `native.rs` for Clang, and the `clang` command in PATH.
+// `skip.rs` to look only at the files that a change reaches, `load.rs` to start the parts,
+// `native.rs` for Clang, and the `clang` command in PATH.
+//
+// `vet run` of several files has two ways. The short one (`run_files`) knows most parts only by their
+// keys. If one of them is nowhere any more, the long one (`Builder::run`) writes all C text again.
+// A program of one file, and `vet build --quick`, always take the long one.
 //
 // Why there is no normal program file: macOS looks for malware in each new file before it
 // runs for the first time. That takes 90 ms when the computer is quiet and more than a second when
@@ -27,13 +32,19 @@
 // - `VET_CFLAGS` works as for `native.rs`.
 
 use crate::cache::{key, Cache};
-use crate::lexer::Source;
+use crate::files::{load_from, read_text, Loading};
+use crate::lexer::{Source, Span};
 use crate::load::{self, Block, IMAGE_PLACE};
 use crate::native::{self, run_clang, run_from, TempFolder, NO_CLANG};
 use crate::parallel;
-use crate::parts::{parts, runtime_part};
-use crate::remember::VERSION;
+use crate::parts::{parts, runtime_part, Part};
+use crate::remember::{Store, VERSION};
+use crate::report::{to_text, Report};
+use crate::skip::{make, Maker};
 use crate::typed::Program;
+use crate::types::check_types;
+use crate::verify::CheckOptions;
+use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -62,14 +73,75 @@ const VARIABLES: [&str; 10] = [
 /// Where `xcode-select` keeps its choice, as a link.
 const CHOICE: &str = "/var/db/xcode_select_link";
 
-/// The program that `vet run` starts with `args`. Returns only a message, when that failed.
-pub fn run(p: Program, src: &Source, args: &[OsString]) -> String {
+/// Why a program did not start.
+pub(crate) enum Failure {
+    /// The program has compile errors.
+    Reports(Source, Vec<Report>),
+    Message(String),
+}
+
+/// The program that `vet run` starts with `args`. Returns only if that failed. `start` is the file
+/// that the user named.
+pub(crate) fn run(start: Loading, args: &[OsString]) -> Failure {
     let cache = Cache::open();
-    let start = p.files.last().map_or(String::new(), |f| f.name.clone());
-    match Builder::new(&cache).and_then(|builder| builder.run(p, src, &start, args)) {
+    let (name, is_alone) = (start.name.clone(), start.is_alone());
+    // Without Clang, compile errors come first.
+    let builder = Builder::new(&cache);
+    let store = builder.as_ref().ok().filter(|_| !is_alone).and_then(|builder| builder.store(&name));
+    let start = match (&builder, store) {
+        (Ok(builder), Some(store)) => match builder.run_files(start, &store, args) {
+            Err(Some(failure)) => return failure,
+            Ok(never) => match never {},
+            // A finished part was damaged, or somebody removed it after we saw it.
+            Err(None) => match std::fs::read(&name) {
+                Ok(bytes) => read_text(&name, bytes),
+                Err(e) => return Failure::Message(format!("cannot read {name}: {e}")),
+            },
+        },
+        _ => start,
+    };
+    let (src, ast) = load_from(start);
+    let p = match ast.and_then(|ast| check_types(&ast)).and_then(has_main) {
+        Ok(p) => p,
+        Err(reports) => return Failure::Reports(src, reports),
+    };
+    match builder.and_then(|builder| builder.run(p, &src, &name, args)) {
         Ok(never) => match never {},
-        Err(message) => message,
+        Err(message) => Failure::Message(message),
     }
+}
+
+/// Not a rule of the type checker, because `vet check` also takes files that only
+/// have functions for others.
+pub(crate) fn has_main(p: Program) -> Result<Program, Vec<Report>> {
+    if p.main().is_some() {
+        return Ok(p);
+    }
+    let start = p.files.last().map_or(0, |f| f.start);
+    let fix = "add `fn main()`, with `effects Console` if it prints, or use `vet check` for a file without a program".to_string();
+    Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start, end: start }, Some(fix))])
+}
+
+/// What `vet run` would start, without Clang, for tests: the names of the parts except the runtime, or
+/// the text of the compile errors. Also the files that were complete, or `None` if all were. Each
+/// part of the index counts as finished.
+pub fn names_of_parts(file: &str, cache: &Cache) -> (Result<Vec<String>, String>, Option<Vec<String>>) {
+    let start = read_text(file, std::fs::read(file).expect("the file is there"));
+    let store = Store::open(cache, "test of the parts", Path::new(file)).expect("a cache");
+    let key_of = |part: &Part| u128::from_str_radix(&key(&[part.text.as_bytes(), &[u8::from(part.has_large)]]), 16).expect("32 digits");
+    let answer = make(&options(file, 2), start, &store, &Maker { key: &key_of, has: &|_| true });
+    let found = match answer.found {
+        Ok(made) => {
+            made.index.iter().for_each(|index| store.write(index));
+            Ok(made.parts.iter().map(|(key, _)| format!("{key:032x}")).collect())
+        }
+        Err(reports) => Err(reports.iter().map(|r| to_text(r, &answer.src)).collect()),
+    };
+    (found, answer.files)
+}
+
+fn options(file: &str, jobs: usize) -> CheckOptions {
+    CheckOptions { file: file.to_string(), seed: 0, only: None, replay: None, examples_only: false, jobs }
 }
 
 /// Writes the program into the file `out`.
@@ -77,9 +149,9 @@ pub fn build(p: &Program, src: &Source, out: &Path) -> Result<(), String> {
     let cache = Cache::open();
     let builder = Builder::new(&cache)?;
     let parts = builder.wanted(p, src);
-    let objects = builder.objects(&parts, |_| false);
+    let objects = builder.objects(&parts);
     cache.clean();
-    link(&objects?.into_iter().flatten().collect::<Vec<_>>(), out, "")
+    link(&objects.map_err(|message| message.expect("each part has its text"))?, out, "")
 }
 
 /// So many parts can be new before a new image is written, or one of 16. Each of them costs about
@@ -92,8 +164,15 @@ const READERS: usize = 4;
 /// A part that the program needs, with its key.
 struct Wanted {
     key: u128,
-    text: String,
-    level: &'static str,
+    /// The C text and the level of optimization. `None` if nobody wrote the text now, and then only
+    /// the cache or the image can have the part.
+    c: Option<(String, &'static str)>,
+}
+
+impl Wanted {
+    fn new(key: u128, part: Option<Part>) -> Wanted {
+        Wanted { key, c: part.map(|part| (level(&part), part.text)).map(|(level, text)| (text, level)) }
+    }
 }
 
 /// Makes finished parts, and remembers them.
@@ -120,20 +199,58 @@ impl Builder<'_> {
         });
         // The program gets the memory of the tree.
         drop(p);
+        self.start(&name, image, parts, || (), args).map_err(|message| message.expect("each part has its text"))
+    }
+
+    /// The same for a program of several files. Only the ones that a change reaches are read. The
+    /// error is `None` if a part is missing that the index has.
+    fn run_files(&self, start: Loading, store: &Store, args: &[OsString]) -> Result<Infallible, Option<Failure>> {
+        let name = self.image_name(&start.name);
+        let opts = options(&start.name, self.jobs);
+        // The thread has no end that somebody waits for: a compile error comes before it.
+        let reading = Cell::new(self.cache.get_file(&name).map(|file| std::thread::spawn(move || Block::read(&file, READERS))));
+        let read = || reading.take().and_then(|thread| thread.join().ok().flatten());
+        let image = OnceCell::new();
+        let in_image = LazyCell::new(|| image.get_or_init(read).iter().flat_map(Block::keys).collect::<HashSet<u128>>());
+        let has = |key| in_image.contains(&key) || self.cache.get_file(&name_of(key)).is_some();
+        let answer = make(&opts, start, store, &Maker { key: &|part| self.key(&part.text, level(part)), has: &has });
+        let made = answer.found.map_err(|reports| Failure::Reports(answer.src, reports))?;
+        let image = image.into_inner().unwrap_or_else(read);
+        let parts = made.parts.into_iter().map(|(key, part)| Wanted::new(key, part)).chain([self.runtime()]).collect();
+        let keep = || made.index.iter().for_each(|index| store.write(index));
+        self.start(&name, image, parts, keep, args).map_err(|message| message.map(Failure::Message))
+    }
+
+    /// Starts the program of these parts. `meanwhile` runs while Clang works. The error is `None` if
+    /// there is a part that is nowhere and has no text.
+    fn start(&self, name: &str, image: Option<Block>, parts: Vec<Wanted>, meanwhile: impl FnOnce(), args: &[OsString]) -> Result<Infallible, Option<String>> {
         let in_image: HashSet<u128> = image.iter().flat_map(Block::keys).collect();
         let outside = parts.iter().filter(|part| !in_image.contains(&part.key)).count();
         let is_old = outside > MOST_OUTSIDE.max(parts.len() / 16);
-        let objects = self.objects(&parts, |key| !is_old && in_image.contains(&key));
+        let objects = std::thread::scope(|scope| {
+            let objects = scope.spawn(|| {
+                let all = |is_elsewhere: &(dyn Fn(u128) -> bool + Sync)| -> Result<Vec<Option<Vec<u8>>>, Option<String>> {
+                    parallel::map(self.jobs, parts.len(), |i| if is_elsewhere(parts[i].key) { Ok(None) } else { self.object(&parts[i]).map(Some) }).into_iter().collect()
+                };
+                match is_old.then(|| all(&|_| false)) {
+                    // The cache has removed some that are in the image, so there is no new one.
+                    None | Some(Err(None)) => all(&|key| in_image.contains(&key)).map(|some| (some, false)),
+                    Some(all) => all.map(|all| (all, true)),
+                }
+            });
+            meanwhile();
+            objects.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
         // Also if Clang failed: others are finished, and count.
         self.cache.clean();
-        let objects = objects?;
+        let (objects, is_new_image) = objects?;
         let keys: HashSet<u128> = parts.iter().map(|part| part.key).collect();
         let more: Vec<(u128, &[u8])> = parts.iter().zip(&objects).filter_map(|(part, object)| Some((part.key, object.as_deref()?))).collect();
-        let blocks = if is_old {
+        let blocks = if is_new_image {
             // The new one needs its address.
             drop(image);
             Block::link(&more, IMAGE_PLACE).map(|block| {
-                self.keep_image(&name, &block);
+                self.keep_image(name, &block);
                 vec![block]
             })
         } else {
@@ -145,8 +262,15 @@ impl Builder<'_> {
             match never {}
         }
         // The linker needs all of them.
-        let objects = self.objects(&parts, |_| false)?.into_iter().flatten().collect::<Vec<_>>();
-        Err(run_from(args, |program, remove| link(&objects, program, remove)))
+        let objects = self.objects(&parts)?;
+        Err(Some(run_from(args, |program, remove| link(&objects, program, remove))))
+    }
+
+    /// Where `make` keeps what it knows about the files of this program. `VERSION` does not change
+    /// with the runtime, which each part includes.
+    fn store(&self, start: &str) -> Option<Store<'_>> {
+        let version = key(&[b"run", VERSION.as_bytes(), runtime_part().as_bytes(), self.clang.id.as_bytes(), self.flags.as_bytes()]);
+        Store::open(self.cache, &version, Path::new(start))
     }
 
     /// The name in the cache of the image for the program that starts with this file.
@@ -165,34 +289,53 @@ impl Builder<'_> {
     /// All parts of a program. The last one is the runtime.
     fn wanted(&self, p: &Program, src: &Source) -> Vec<Wanted> {
         let parts = parts(p, src, self.jobs);
-        parallel::map(self.jobs, parts.len() + 1, |i| match parts.get(i) {
-            Some(part) => self.part(part.text.clone(), if part.has_large { "-O1" } else { "-O0" }),
-            None => self.part(runtime_part(), "-O2"),
-        })
+        let keys = parallel::map(self.jobs, parts.len(), |i| self.key(&parts[i].text, level(&parts[i])));
+        parts.into_iter().zip(keys).map(|(part, key)| Wanted::new(key, Some(part))).chain([self.runtime()]).collect()
     }
 
-    fn part(&self, text: String, level: &'static str) -> Wanted {
-        let key = object_key(env!("CARGO_PKG_VERSION"), &self.clang.id, &format!("{} {level} {}", FLAGS.join(" "), self.flags), &text);
-        Wanted { key: u128::from_str_radix(&key, 16).expect("32 digits"), text, level }
+    fn runtime(&self) -> Wanted {
+        let text = runtime_part();
+        Wanted { key: self.key(&text, RUNTIME), c: Some((text, RUNTIME)) }
     }
 
-    /// The finished parts, from the cache or from Clang, and `None` for one that is somewhere else.
-    fn objects(&self, parts: &[Wanted], is_elsewhere: impl Fn(u128) -> bool + Sync) -> Result<Vec<Option<Vec<u8>>>, String> {
-        parallel::map(self.jobs, parts.len(), |i| if is_elsewhere(parts[i].key) { Ok(None) } else { self.object(&parts[i]).map(Some) }).into_iter().collect()
+    fn key(&self, text: &str, level: &str) -> u128 {
+        let key = object_key(env!("CARGO_PKG_VERSION"), &self.clang.id, &format!("{} {level} {}", FLAGS.join(" "), self.flags), text);
+        u128::from_str_radix(&key, 16).expect("32 digits")
     }
 
-    fn object(&self, part: &Wanted) -> Result<Vec<u8>, String> {
-        let name = format!("{:032x}", part.key);
+    /// The finished parts, from the cache or from Clang. The error is `None` as for `object`.
+    fn objects(&self, parts: &[Wanted]) -> Result<Vec<Vec<u8>>, Option<String>> {
+        parallel::map(self.jobs, parts.len(), |i| self.object(&parts[i])).into_iter().collect()
+    }
+
+    /// The error is `None` if the part is not in the cache and has no text.
+    fn object(&self, part: &Wanted) -> Result<Vec<u8>, Option<String>> {
+        let name = name_of(part.key);
         if let Some(object) = self.cache.get(&name) {
             return Ok(object);
         }
+        let (text, level) = part.c.as_ref().ok_or(None)?;
         // The headers of the system need the normal command.
-        let mut clang = native::clang(if part.level == "-O2" { &self.clang.command } else { &self.clang.fast });
-        clang.args(FLAGS).arg(part.level).args(self.flags.split_whitespace()).args(["-x", "c", "-", "-o", "-"]);
-        let object = run_clang(clang, &part.text, "Clang could not build a part of the program")?;
+        let mut clang = native::clang(if *level == RUNTIME { &self.clang.command } else { &self.clang.fast });
+        clang.args(FLAGS).arg(level).args(self.flags.split_whitespace()).args(["-x", "c", "-", "-o", "-"]);
+        let object = run_clang(clang, text, "Clang could not build a part of the program")?;
         self.cache.put(&name, &object);
         Ok(object)
     }
+}
+
+/// How much Clang improves a part. `Part::has_large` explains the second one.
+const SMALL: &str = "-O0";
+const LARGE: &str = "-O1";
+const RUNTIME: &str = "-O2";
+
+fn level(part: &Part) -> &'static str {
+    if part.has_large { LARGE } else { SMALL }
+}
+
+/// The name of a part in the cache.
+fn name_of(key: u128) -> String {
+    format!("{key:032x}")
 }
 
 struct Clang {

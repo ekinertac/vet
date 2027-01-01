@@ -1,9 +1,9 @@
 // Programs with several files: finds the file that each `use` line names, puts the text of all
 // files into one `Source`, and parses them into one tree.
 //
-// Called by: `cli.rs` (`load`), `skip.rs` (`Files`: a tree with only a part of the files, and
-// `declaration`), `uses.rs`, `parser.rs` and `types.rs` (`Near`, for a fix that names a file), `report.rs` and the
-// checker (`File`), and tests.
+// Called by: `cli.rs` and `quick.rs` (`load_from`), `skip.rs` (`Files`: a tree with only a part of
+// the files, and `declaration`), `uses.rs`, `parser.rs` and `types.rs` (`Near`, for a fix that names a
+// file), `report.rs` and the checker (`File`), and tests (`load`).
 // Depends on: `uses.rs` for the lines, `lexer.rs` (`Source`), `parser.rs` (the tree of
 // each file), `cache.rs` (`hash`), `parallel.rs`.
 // Reports C022: a file in `use` is missing, or files use each other in a circle.

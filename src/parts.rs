@@ -1,8 +1,8 @@
 // Splits the C text of a program into parts for a quick build, so that a change of one
 // function changes the text of one part. Clang then builds only this part again.
 //
-// Called by: `quick.rs`. Depends on: `emit_c.rs` for the code of each type and function, and
-// `parallel.rs`.
+// Called by: `quick.rs`, for all files of a program, and `skip.rs`, for those that a change reaches.
+// Depends on: `emit_c.rs` for the code of each type and function, and `parallel.rs`.
 //
 // How a part stays the same when something else changes:
 // - The parts have no list of members. A function begins a new part if the hash of its name
@@ -218,7 +218,8 @@ impl Stable {
             Stable::hash_type(p, ty, types);
             types[ty as usize].clone()
         };
-        let declared = |name: &str, span: Span| if p.files.len() < 2 { name.to_string() } else { format!("{}.{name}", p.path_at(span.start)) };
+        // `Option` is declared nowhere. With the path of the first file, a new first one would change it.
+        let declared = |name: &str, span: Span| if p.files.len() < 2 || span.end == 0 { name.to_string() } else { format!("{}.{name}", p.path_at(span.start)) };
         let text = match p.types[ty as usize] {
             Ty::Array { elem, len } => format!("[{}; {len}]", part(elem)),
             Ty::List { elem } => format!("List<{}>", part(elem)),
@@ -654,6 +655,11 @@ fn with_parts(p: &Program, declared: &[TyId], needed: HashSet<TyId>, hashes: &St
     let mut all: Vec<TyId> = found.into_iter().collect();
     all.sort_unstable_by_key(|ty| &hashes.types[*ty as usize]);
     all
+}
+
+/// The name of the table of the file with this path, without `.vet`.
+pub(crate) fn table_of(path: &str) -> String {
+    table_name(&hash(path))
 }
 
 /// The name of the table of a file. `file` is the hash of its path.

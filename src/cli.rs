@@ -2,7 +2,7 @@
 // code: `vet check`, `vet run`, `vet build` and `vet fmt`.
 //
 // Called by: `main.rs` (on a thread with a big stack, ruling P8) and tests.
-// Depends on: `files.rs` (`load`: FILE and all files that it uses), `lexer.rs` (`Source`),
+// Depends on: `files.rs` (`load_from`: FILE and all files that it uses), `lexer.rs` (`Source`),
 // `parser.rs` (`parse`, `dump`: `vet fmt` needs only the file itself), `types.rs`,
 // `verify.rs` (the runs of `vet check`), `remember.rs` (its earlier results), `skip.rs` (the same
 // for several files, where only the files that a change reaches are checked), `quick.rs`
@@ -32,12 +32,12 @@
 
 use crate::cache::Cache;
 use crate::emit_c::emit_c;
-use crate::files::{load, load_from, read_text};
+use crate::files::{load_from, read_text, Loading};
 use crate::format::format;
-use crate::lexer::{Source, Span, BYTE_ORDER_MARK};
+use crate::lexer::{Source, BYTE_ORDER_MARK};
 use crate::native;
 use crate::parser::{dump, parse};
-use crate::quick;
+use crate::quick::{self, has_main, Failure};
 use crate::remember::{Store, VERSION};
 use crate::report::{to_json, to_text, Report, Severity};
 use crate::skip;
@@ -80,7 +80,7 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
 work that is done stays in ~/Library/Caches/vet-cache (on Linux ~/.cache/vet-cache),
 which you can delete at any time; VET_CACHE names another folder in the place of
 ~/Library/Caches, or no cache if it is empty; VET_CACHE_MB is the limit in
-megabytes (default 200)";
+megabytes (default 1000)";
 
 /// Formatted text of `src`, or the text of the errors that stopped it. An error
 /// is either a syntax error in `src` or a formatter result that failed its own
@@ -244,8 +244,11 @@ pub fn check_file(opts: CheckOptions, json: bool, cache: impl FnOnce() -> Cache)
     let (src, checked) = match if can_skip { open() } else { None } {
         Some(store) => {
             let answer = skip::check(&opts, start, &store);
-            work = Work { ran: answer.ran, files: answer.files };
-            (answer.src, answer.checked.map(Ok))
+            work.files = answer.files;
+            (answer.src, answer.found.map(|(checked, ran)| {
+                work.ran = ran;
+                Ok(checked)
+            }))
         }
         None => {
             let (src, ast) = load_from(start);
@@ -331,12 +334,22 @@ fn run_command(args: &[String], program_args: &[OsString]) -> i32 {
     if file.starts_with('-') {
         return usage(format!("unknown option `{file}`; the arguments of the program come after FILE"));
     }
-    let (program, src) = match program(file) {
-        Ok(both) => both,
-        Err(code) => return code,
-    };
     // A program that starts takes the place of this process.
-    let message = if is_release { native::run(&emit_c(&program, &src), program_args) } else { quick::run(program, &src, program_args) };
+    let message = if is_release {
+        match program(file) {
+            Ok((program, src)) => native::run(&emit_c(&program, &src), program_args),
+            Err(code) => return code,
+        }
+    } else {
+        let start = match start_file(file) {
+            Ok(start) => start,
+            Err(code) => return code,
+        };
+        match quick::run(start, program_args) {
+            Failure::Reports(src, reports) => return print_errors(&reports, &src),
+            Failure::Message(message) => message,
+        }
+    };
     eprintln!("vet: {message}");
     2
 }
@@ -391,28 +404,24 @@ fn build_command(args: &[String]) -> i32 {
 
 /// The checked program and its source, or the exit code after a message.
 fn program(file: &str) -> Result<(Program, Source), i32> {
-    if !file.ends_with(".vet") {
-        return Err(usage(format!("`{file}` is not a .vet file")));
-    }
-    let bytes = read(file).ok_or(2)?;
-    let (src, ast) = load(file, bytes);
-    let program = ast.and_then(|ast| check_types(&ast)).and_then(has_main).map_err(|reports| {
-        let texts: Vec<String> = reports.iter().map(|r| to_text(r, &src)).collect();
-        eprint!("{}", texts.join("\n"));
-        1
-    })?;
+    let (src, ast) = load_from(start_file(file)?);
+    let program = ast.and_then(|ast| check_types(&ast)).and_then(has_main).map_err(|reports| print_errors(&reports, &src))?;
     Ok((program, src))
 }
 
-/// Not a rule of the type checker, because `vet check` also takes files that only
-/// have functions for others.
-fn has_main(p: Program) -> Result<Program, Vec<Report>> {
-    if p.main().is_some() {
-        return Ok(p);
+/// The start file of a program, or the exit code after a message.
+fn start_file(file: &str) -> Result<Loading, i32> {
+    if !file.ends_with(".vet") {
+        return Err(usage(format!("`{file}` is not a .vet file")));
     }
-    let start = p.files.last().map_or(0, |f| f.start);
-    let fix = "add `fn main()`, with `effects Console` if it prints, or use `vet check` for a file without a program".to_string();
-    Err(vec![Report::error("C015", "there is no function `main` to run".to_string(), Span { start, end: start }, Some(fix))])
+    Ok(read_text(file, read(file).ok_or(2)?))
+}
+
+/// Prints compile errors and returns the exit code.
+fn print_errors(reports: &[Report], src: &Source) -> i32 {
+    let texts: Vec<String> = reports.iter().map(|r| to_text(r, src)).collect();
+    eprint!("{}", texts.join("\n"));
+    1
 }
 
 // -------------------------------------------------------------------- fmt

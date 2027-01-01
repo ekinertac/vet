@@ -1,28 +1,33 @@
-// Tests that `vet check` of a program with several files prints the same with remembered results
-// as without them, and that a change runs exactly what it can reach.
+// Tests that `vet check` and `vet run` of a program with several files do the same with remembered
+// results as without them, and that a change reaches exactly what it can.
 //
-// Related: tests/store.rs (the same for one file), src/remember.rs, src/cli.rs (`check_file`),
+// Related: tests/store.rs (the same check for one file), src/skip.rs, src/remember.rs, src/cli.rs
+// (`check_file`), src/quick.rs, tests/quick.rs (the finished parts and the image of `vet run`),
 // tests/files.rs (programs with several files without a store).
 //
-// `random_changes_print_the_same` is the most important one. `VET_CHANGES=5000 cargo test --test
-// store_files random` makes more changes than the usual run, and `VET_SEED=7` makes others. A
-// change can break the program, and the next ones can repair it, because an agent works like that.
+// The random tests are the most important ones: `random_changes_print_the_same` for the check,
+// `random_changes_make_the_same_parts` for `vet run` without Clang, and `random_changes_run_the_same`
+// for its programs. `VET_CHANGES=5000 VET_RUNS=5000 cargo test --test store_files random` makes more
+// changes than the usual run, and `VET_SEED=7` makes others. A change can break the program, and the
+// next ones can repair it, because an agent works like that.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use common::{end, folder, vet_command};
+use common::{end, feed, folder, vet_command, End};
 use vet::cache::Cache;
 use vet::cli::{check_file, Printed, Work};
 use vet::files::SETTLED;
 use vet::inputs::Rng;
 use vet::lexer::Source;
 use vet::parser::parse;
+use vet::quick::names_of_parts;
 use vet::verify::CheckOptions;
 
 /// Files by their path in the folder of the program.
@@ -685,9 +690,41 @@ fn an_error_with_the_text_of_another_one() {
     let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
     // `caught(13)` divides by zero as soon as `made` calls `old.step` for it. Before that there is no
     // report, whose key would have the names of the files.
-    let ([same, files], printed) = after("twin-errors", &files, &[("f.vet", "use new as x;\nuse old as y;", "use old as x;\nuse new as y;")]);
+    let ([same, complete], printed) = after("twin-errors", &files, &[("f.vet", "use new as x;\nuse old as y;", "use old as x;\nuse new as y;")]);
     assert!(printed.out.contains("R002"), "{}", printed.out);
-    assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
+    assert_eq!((same, complete), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
+
+    // Files with one name: both errors are `v.Bad`, and only the folder is another one. In the second
+    // case one of them is above the folder of the start file.
+    for (name, start, twins) in [("twin-names", "main.vet", ["a/v", "b/v"]), ("twin-above", "a/start.vet", ["a/v", "v"])] {
+        let mut f = Folder::new(name);
+        for part in ["a", "b"] {
+            std::fs::create_dir_all(f.dir.join(part)).expect("writable");
+        }
+        // The path of a file from the one that uses it.
+        let path = |twin: &str| match (start, twin.strip_prefix("a/")) {
+            ("main.vet", _) => twin.to_string(),
+            (_, Some(near)) => near.to_string(),
+            _ => format!("../{twin}"),
+        };
+        let folder = start.trim_end_matches("main.vet").trim_end_matches("start.vet");
+        let text = |from: &str| files.iter().find(|(name, _)| *name == from).expect("it is there").1;
+        let (old, new) = (path(twins[0]), path(twins[1]));
+        let program = |x: &str, y: &str| -> Texts {
+            let mut all: Texts = files.iter().filter(|(name, _)| !["old.vet", "new.vet", "main.vet"].contains(name)).map(|(name, text)| (format!("{folder}{name}"), text.to_string())).collect();
+            all.insert(format!("{}.vet", twins[0]), step.to_string());
+            all.insert(format!("{}.vet", twins[1]), step.to_string());
+            all.insert(format!("{folder}f.vet"), text("f.vet").replace("use new as x;\nuse old as y;", &format!("use {x} as x;\nuse {y} as y;")));
+            all.insert(format!("{folder}u.vet"), text("u.vet").replace("use old;\nuse new;", &format!("use {old} as old;\nuse {new} as new;")));
+            all.insert(start.to_string(), text("main.vet").to_string());
+            all
+        };
+        for (x, y, is_bug) in [(&new, &old, false), (&old, &new, true), (&new, &old, false)] {
+            f.write(&program(x, y));
+            let (_, printed) = f.check_all(start, options(), false);
+            assert_eq!(printed.out.contains("R002"), is_bug, "{name}, x is {x}: {}", printed.out);
+        }
+    }
 }
 
 /// A `use` line of `m.vet` leads to a function that can fail, and `main.vet` has a new call of a
@@ -837,6 +874,33 @@ fn types_and_functions_have_their_own_limit() {
     let main = "use part;\n\nfn g(n: Int) -> Int {\n  return part.low(n % 2);\n}\n";
     let ([same, files], printed) = after("limits", &[("part.vet", &part), ("main.vet", main)], &[("main.vet", "n % 2", "n % 3")]);
     assert_eq!((same, files), (some(&[]), some(&["main.vet"])), "{}", printed.out);
+}
+
+/// A small program has few copies of types, and the whole one has too many. The last one that is
+/// allowed, and the first one that is not.
+#[test]
+fn one_type_too_many_in_another_file() {
+    const LIMIT: usize = 10_000;
+    let rows = |from: usize, to: usize| -> (String, String) {
+        ((from..to).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect(), (from..to).map(|i| format!("    sum = sum + Box {{ value: S{i} {{ n: {i} }} }}.value.n;\n")).collect())
+    };
+    let boxes = "struct Box<T> {\n  value: T,\n}\n\n";
+    let (types, sums) = rows(0, LIMIT - 10);
+    let part = format!("{boxes}{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n");
+    let main = |more: usize| {
+        let (types, sums) = rows(0, more);
+        format!("use part;\n\n{boxes}{types}\nfn g(n: Int) -> Int {{\n  var sum = part.low(n);\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n")
+    };
+    let mut f = Folder::new("type-limit");
+    let mut check = |more: usize| {
+        f.write(&[("part.vet".to_string(), part.clone()), ("main.vet".to_string(), main(more))].into());
+        f.check_all("main.vet", options(), false)
+    };
+    check(1);
+    for (more, is_right) in [(2, true), (11, false), (10, true), (11, false), (3, true)] {
+        let printed = check(more).1;
+        assert_eq!(!printed.out.contains("error C013"), is_right, "{more} more: {}", &printed.out[..printed.out.len().min(2000)]);
+    }
 }
 
 /// The name `l` leads to another file, and no text of a function changes.
@@ -1500,19 +1564,23 @@ fn by_command(f: &Folder, step: usize) -> String {
     with.0
 }
 
-#[test]
-fn random_changes_print_the_same() {
-    let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().expect("a number"));
-    let (count, seed) = (number("VET_CHANGES", 1600), number("VET_SEED", 1));
-    let kinds = Mutex::new(BTreeMap::<&str, [usize; 3]>::new());
-    // Right ones, functions that ran, all of them, and those that did not check every file.
-    let ran = Mutex::new([0; 4]);
-    const WORKERS: usize = 4;
+/// A number for a longer run by hand.
+fn number(name: &str, usual: usize) -> usize {
+    std::env::var(name).map_or(usual, |n| n.parse().expect("a number"))
+}
+
+const WORKERS: usize = 4;
+
+/// Changes the program of `random_shop` or of another one so often, in a folder for each thread. `look` gets the
+/// folder, the kind of the last change and the number of the step, and says whether the program is
+/// without a compile error.
+fn random_changes(name: &str, count: usize, random_shop: fn() -> Texts, look: impl Fn(&Folder, &mut Changes, &'static str, usize) -> bool + Sync) {
+    let seed = number("VET_SEED", 1);
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
-            let (kinds, ran) = (&kinds, &ran);
+            let look = &look;
             scope.spawn(move || {
-                let mut f = Folder::new(&format!("random-{worker}"));
+                let mut f = Folder::new(&format!("{name}-{worker}"));
                 for part in ["left", "right"] {
                     std::fs::create_dir_all(f.dir.join(part)).expect("writable");
                 }
@@ -1520,7 +1588,7 @@ fn random_changes_print_the_same() {
                 // The last program without a compile error, and how many had one since.
                 let (mut right, mut broken) = (random_shop(), 0);
                 f.write(&right);
-                f.check("main.vet", options(), false);
+                look(&f, &mut changes, "nothing", 0);
                 for step in 0..count / WORKERS {
                     if step % 40 == 39 {
                         right = random_shop();
@@ -1542,47 +1610,450 @@ fn random_changes_print_the_same() {
                     if !is_checked {
                         continue;
                     }
-                    let start = if changes.below(8) == 0 { "tool.vet" } else { "main.vet" };
-                    let mut opts = options();
-                    opts.seed = u64::from(changes.below(20) == 0);
-                    if changes.below(10) == 0 {
-                        let all: Vec<String> = decls(&new[start]).into_iter().filter(|d| d.1).map(|d| d.0).collect();
-                        opts.only = changes.pick(&all);
-                    }
-                    let is_all = opts.only.is_none() && opts.seed == 0;
-                    let (work, printed) = f.check_all(start, opts, changes.below(4) == 0);
-                    let again = work.ran;
-                    // Often from the folder itself: then a file can be shown as a prefix of others.
-                    if changes.below(3) == 0 {
-                        by_command(&f, if step % 6 == 0 { step + 1 } else { 0 });
-                    }
-                    let is_right = !printed.out.contains("error C") && !printed.out.contains("\"code\":\"C") && printed.code != 2;
-                    if is_right {
+                    if look(&f, &mut changes, kind, step) {
                         right = new;
                         broken = 0;
                         changes.history.push(right.clone());
                     } else {
                         broken += 1;
                     }
-                    let mut kinds = kinds.lock().expect("no panic");
-                    let entry = kinds.entry(kind).or_default();
-                    entry[0] += 1;
-                    entry[1] += usize::from(is_right);
-                    entry[2] += usize::from(!again.is_empty());
-                    let mut ran = ran.lock().expect("no panic");
-                    if is_right && is_all {
-                        ran[0] += 1;
-                        ran[1] += again.len();
-                    }
-                    ran[2] += 1;
-                    ran[3] += usize::from(work.files.is_some());
                 }
             });
         }
+    });
+}
+
+#[test]
+fn random_changes_print_the_same() {
+    let kinds = Mutex::new(BTreeMap::<&str, [usize; 3]>::new());
+    // Right ones, functions that ran, all of them, and those that did not check every file.
+    let ran = Mutex::new([0; 4]);
+    random_changes("random", number("VET_CHANGES", 1600), random_shop, |f, changes, kind, step| {
+        let start = if changes.below(8) == 0 { "tool.vet" } else { "main.vet" };
+        let mut opts = options();
+        opts.seed = u64::from(changes.below(20) == 0);
+        if changes.below(10) == 0 {
+            let all: Vec<String> = decls(&f.files[start]).into_iter().filter(|d| d.1).map(|d| d.0).collect();
+            opts.only = changes.pick(&all);
+        }
+        let is_all = opts.only.is_none() && opts.seed == 0;
+        let (work, printed) = f.check_all(start, opts, changes.below(4) == 0);
+        let again = work.ran;
+        // Often from the folder itself: then a file can be shown as a prefix of others.
+        if changes.below(3) == 0 {
+            by_command(f, if step % 6 == 0 { step + 1 } else { 0 });
+        }
+        let is_right = !printed.out.contains("error C") && !printed.out.contains("\"code\":\"C") && printed.code != 2;
+        let mut kinds = kinds.lock().expect("no panic");
+        let entry = kinds.entry(kind).or_default();
+        entry[0] += 1;
+        entry[1] += usize::from(is_right);
+        entry[2] += usize::from(!again.is_empty());
+        let mut ran = ran.lock().expect("no panic");
+        if is_right && is_all {
+            ran[0] += 1;
+            ran[1] += again.len();
+        }
+        ran[2] += 1;
+        ran[3] += usize::from(work.files.is_some());
+        is_right
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
     // About a quarter is right, most of the 57 functions stay remembered, and about half of the
     // checks do not look at all files.
-    assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 14 &&ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
+    assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 14 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
+}
+
+// ---------------------------------------------------------------- the parts for `vet run`
+
+impl Folder {
+    /// The parts that `vet run` would start, or the compile errors, with the index of this folder.
+    /// They must be the same as without an index. Also the complete files.
+    fn parts(&self, file: &str) -> (Result<Vec<String>, String>, Option<Vec<String>>) {
+        let path = format!("{}/{file}", self.dir.display());
+        let (with, files) = names_of_parts(&path, &Cache::at(Some(self.dir.join("cache-of-parts")), 100 << 20));
+        let empty = self.dir.join("empty");
+        let _ = std::fs::remove_dir_all(&empty);
+        let (without, all) = names_of_parts(&path, &Cache::at(Some(empty), 100 << 20));
+        assert_eq!(all, None);
+        assert!(with == without, "{files:?} are complete\nwith an index:\n{with:?}\n\nwithout it:\n{without:?}\n\n{:#?}", self.files);
+        let folder = format!("{}/", self.dir.display());
+        (with, files.map(|names| names.iter().map(|name| name.replace(&folder, "")).collect()))
+    }
+}
+
+/// As `COMPLETE`, for `vet run`. A body reaches only its own file, because the others have only calls
+/// to it.
+const COMPLETE_FOR_RUN: &[Case] = &[
+    ("nothing", &[], &[]),
+    ("a line above", &[("base/num.vet", "fn less", "// new\n\nfn less")], &["base/num.vet"]),
+    ("a body that others reach", &[("base/num.vet", "- STEP", "- STEP - 1")], &["base/num.vet"]),
+    ("a mistake in a body", &[("left/part.vet", "n % 100 + 1", "n % 100 + 1.5")], &["left/part.vet", "mid.vet", "main.vet"]),
+    // A declaration in `mid.vet` names `num`, so `main.vet` can have something of it too.
+    ("a contract", &[("base/num.vet", "price > 1\n", "price > 2\n")], &["base/num.vet", "left/part.vet", "mid.vet", "main.vet"]),
+    ("a comment in a contract", &[("base/num.vet", "price > 1\n", "price > 1 // new\n")], &["base/num.vet", "left/part.vet", "mid.vet", "main.vet"]),
+    ("a contract that no other declaration names", &[("mid.vet", "requires token != r.token(5)", "requires token != r.token(6)")], &["mid.vet", "main.vet"]),
+    ("a body with type parameters", &[("words.vet", "len(items) - 1]", "len(items) - 1 + 0]")], &["words.vet", "main.vet"]),
+    // The copies in `main.vet` have the line inside the function.
+    ("a line in a body with type parameters", &[("words.vet", "  return copy(items[len(items) - 1]);", "\n  return copy(items[len(items) - 1]);")], &["words.vet", "main.vet"]),
+    ("another length of an array in a struct", &[("base/num.vet", "COUNT = 3", "COUNT = 4")], &["base/num.vet", "left/part.vet", "mid.vet", "main.vet"]),
+    ("no `main`", &[("main.vet", "fn main()", "fn other()")], &["main.vet"]),
+    // The same declarations, but from another file.
+    ("another file behind a prefix", &[("main.vet", "use right/part as p;", "use left/part as p;")], &["main.vet"]),
+];
+
+#[test]
+fn only_files_that_a_change_reaches_are_built() {
+    let mut wrong = vec![];
+    for (what, changes, files) in COMPLETE_FOR_RUN {
+        let mut f = Folder::new("built");
+        f.write(&shop());
+        assert_eq!(f.parts("main.vet").1, None, "{what}: the first build");
+        f.write(&changed(&shop(), changes));
+        let complete = f.parts("main.vet").1;
+        if complete.as_ref().is_none_or(|complete| complete != files) {
+            wrong.push(format!("{what}: {complete:?} and not {files:?}"));
+        }
+        f.write(&shop());
+        assert!(f.parts("main.vet").1.is_some(), "{what}: back");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn random_changes_make_the_same_parts() {
+    // All, the right ones, and those of each that did not look at all files.
+    let counts = Mutex::new([0; 4]);
+    random_changes("random-parts", number("VET_CHANGES", 1600), random_shop, |f, changes, _, _| {
+        let (parts, files) = f.parts(if changes.below(8) == 0 { "tool.vet" } else { "main.vet" });
+        let mut counts = counts.lock().expect("no panic");
+        for (count, is_one) in counts.iter_mut().zip([true, parts.is_ok(), files.is_some(), parts.is_ok() && files.is_some()]) {
+            *count += usize::from(is_one);
+        }
+        parts.is_ok()
+    });
+    let [all, right, short, both] = counts.into_inner().expect("no panic");
+    println!("{all} builds, {right} of them right, {short} not of all files, {both} of these right");
+    assert!(right * 5 > all && short * 2 > all && both * 2 > right);
+}
+
+// ---------------------------------------------------------------- `vet run` as a command
+
+const STORE: &str = "cache-of-runs";
+
+impl Folder {
+    fn run_command(&self, file: &str, count: usize, cache: &Path) -> Command {
+        let mut c = vet_command(&self.dir, &["run", file]);
+        c.args(vec!["x"; count]).env("VET_CACHE", cache);
+        c
+    }
+
+    /// What `vet run` does with `count` arguments and two keys. It must be the same as without an
+    /// index and an image. Then only finished parts are in the cache, and their names are hashes of
+    /// their whole C text. With `is_empty` there are none of these either.
+    fn run(&self, file: &str, count: usize, is_empty: bool) -> End {
+        let run = |cache: &str| end(&feed(&mut self.run_command(file, count, &self.dir.join(cache)), b"gh"));
+        let with = run(STORE);
+        let plain = if is_empty { "no-parts" } else { "only-parts" };
+        let without = run(plain);
+        assert!(with == without, "{file} with {count} arguments\nwith an index:\n{with:?}\n\nwithout it:\n{without:?}\n\n{:#?}", self.files);
+        for entry in entries(&self.dir.join(plain)) {
+            // The numbers at the start of a cache entry and of an object of macOS.
+            if is_empty || !std::fs::read(&entry).expect("readable").get(16..20).is_some_and(|b| b == [0xcf, 0xfa, 0xed, 0xfe]) {
+                std::fs::remove_file(entry).expect("it is ours");
+            }
+        }
+        with
+    }
+}
+
+/// The finished parts, the index, the image and the version of Clang.
+fn entries(cache: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(cache.join("vet-cache")).into_iter().flatten().map(|e| e.expect("readable").path()).collect();
+    all.retain(|path| path.extension().is_some_and(|e| e == "vet-part"));
+    all.sort();
+    all
+}
+
+const BASE: &str = "\
+pub const COUNT = 3;
+pub const STEP = 10;
+
+pub struct Item {
+  n: Int,
+}
+
+pub fn made(n: Int) -> Item {
+  return Item { n: n };
+}
+
+pub fn small(n: Int) -> Int {
+  return n + 1;
+}
+
+pub fn half(n: Int) -> Int
+  requires n != 4
+{
+  return n / 2;
+}
+
+pub fn first<T>(read items: List<T>, at: Int) -> T {
+  return copy(items[at]);
+}
+";
+
+const ROWS: &str = "\
+use base as b;
+
+pub struct Row {
+  item: b.Item,
+  cells: [Int; b.COUNT],
+}
+
+pub fn row(n: Int) -> Row {
+  return Row { item: b.made(n), cells: [b.STEP; b.COUNT] };
+}
+
+pub fn size(all: Row) -> Int {
+  return len(all.cells) * 1000 + all.cells[0];
+}
+
+pub fn halves(n: Int) -> Int {
+  return b.half(n) + b.half(n + 1);
+}
+";
+
+const CAUGHT: &str = "\
+use old as x;
+use new as y;
+
+pub fn made(n: Int) -> Int
+  errors x.Bad, y.Bad
+{
+  if n < 0 {
+    return y.hard(n)?;
+  }
+  return x.hard(n)?;
+}
+";
+
+/// Each number of arguments runs another part of the program.
+const START: &str = "\
+use base;
+use rows;
+use caught;
+use old;
+use new;
+use old as twin;
+
+fn next(n: Int) -> Int {
+  return caught.made(n) catch {
+    old.Bad.Low => 100,
+    new.Bad.Low => 200,
+  };
+}
+
+fn main(read args: List<Text>)
+  effects Console
+{
+  let n = len(args);
+  if n == 0 {
+    print(rows.size(rows.row(7)));
+    print(rows.row(7).item.n);
+  }
+  if n == 1 {
+    print(base.small(1));
+    print(base.first(list [5, 6], 1));
+    print(base.first(list [\"a\", \"b\"], 0));
+  }
+  if n == 2 {
+    print(rows.halves(8));
+  }
+  if n == 3 {
+    print(next(1));
+    print(twin.step(17));
+  }
+  if n == 4 {
+    print(base.first(list [1], n));
+  }
+  if n == 5 {
+    var left = 500;
+    for i in 0..3 {
+      match wait_byte(edit left) {
+        Option.Some { value } => {
+          print(value);
+        }
+        Option.None => {
+          print(0);
+        }
+      }
+    }
+  }
+  if n == 6 {
+    for i in 0..100000 {
+      print(\"a line of some length \");
+    }
+  }
+}
+";
+
+fn program() -> Texts {
+    let (old, new) = (twin(" {\n  return n % 9;"), twin(" {\n  return n % 8;"));
+    with_pads(&[("base.vet", BASE), ("rows.vet", ROWS), ("caught.vet", CAUGHT), ("old.vet", &old), ("new.vet", &new), ("main.vet", START)])
+        .into_iter().map(|(name, text)| (name.to_string(), text)).collect()
+}
+
+/// A change, the number of arguments, and a piece of the output before it and after it.
+type RunCase = (&'static str, &'static [(&'static str, &'static str, &'static str)], usize, &'static str, &'static str);
+
+const RUNS: &[RunCase] = &[
+    ("the length of an array in a far type", &[("base.vet", "COUNT = 3", "COUNT = 5")], 0, "3010\n7\n", "5010\n7\n"),
+    ("a far constant", &[("base.vet", "STEP = 10", "STEP = 20")], 0, "3010\n7\n", "3020\n7\n"),
+    ("a field before the others of a far type", &[("base.vet", "  n: Int,\n}", "  more: Float,\n  n: Int,\n}"), ("base.vet", "{ n: n }", "{ more: 1.5, n: n }")], 0, "3010\n7\n", "3010\n7\n"),
+    ("the order of fields", &[("rows.vet", "  item: b.Item,\n  cells: [Int; b.COUNT],\n", "  cells: [Int; b.COUNT],\n  item: b.Item,\n")], 0, "3010\n7\n", "3010\n7\n"),
+    ("a small function", &[("base.vet", "n + 1;", "n + 2;")], 1, "2\n6\na\n", "3\n6\na\n"),
+    ("a function with a type parameter", &[("base.vet", "items[at]", "items[1 - at]")], 1, "2\n6\na\n", "2\n5\nb\n"),
+    ("a contract of a far function", &[("base.vet", "n != 4", "n != 9")], 2, "8\n", "error R012: contract broken: n != 9"),
+    ("the same contract with other spaces", &[("base.vet", "n != 4", "n  != 9")], 2, "8\n", "n  != 9"),
+    ("no contract", &[("base.vet", "  requires n != 4\n", "")], 2, "8\n", "8\n"),
+    ("a line above a function with a type parameter", &[("base.vet", "pub fn first", "\n\npub fn first")], 4, "base.first, line 23: items[at]", "base.first, line 25: items[at]"),
+    ("a line in a function with a type parameter", &[("base.vet", "  return copy", "  // why\n  return copy")], 4, "base.first, line 23: items[at]", "base.first, line 24: items[at]"),
+    ("two files exchanged, with equal errors", &[("caught.vet", "use old as x;\nuse new as y;", "use new as x;\nuse old as y;")], 3, "100\n8\n", "200\n8\n"),
+    ("another file with an equal function", &[("main.vet", "use old as twin;", "use new as twin;")], 3, "100\n8\n", "100\n1\n"),
+    ("a new function", &[("base.vet", "n + 1;\n}", "more(n);\n}\n\nfn more(n: Int) -> Int {\n  return n * 7;\n}")], 1, "2\n6\na\n", "7\n6\na\n"),
+    ("a mistake", &[("base.vet", "n + 1;", "n + 1.5;")], 1, "2\n6\na\n", "error C"),
+    ("a mistake in a far file", &[("base.vet", "pub fn half(n: Int)", "pub fn half(n: Int, m: Int)")], 1, "2\n6\na\n", "rows.halves"),
+    ("a program that waits for keys", &[("main.vet", "print(value);", "print(value + 1);")], 5, "103\n104\n0\n", "104\n105\n0\n"),
+    ("a program that prints much", &[("main.vet", "a line of some", "one line of some")], 6, "a line of some length \na line", "one line of some length \none line"),
+    ("no `main`", &[("main.vet", "fn main(read args: List<Text>)", "fn start(read args: List<Text>)")], 1, "2\n6\na\n", "error C015"),
+    ("the mark of a line in a text", &[("main.vet", "list [\"a\"", "list [\"\u{fdd0}0123456789abcdef7\"")], 1, "2\n6\na\n", "\u{fdd0}0123456789abcdef7\n"),
+];
+
+#[test]
+fn a_change_reaches_the_program_that_runs() {
+    let mut f = Folder::new("runs");
+    for (what, changes, count, before, after) in RUNS {
+        f.write(&program());
+        let first = f.run("main.vet", *count, false);
+        assert!(format!("{}{}", first.0, first.1).contains(before), "{what}: {first:?}");
+        f.write(&changed(&program(), changes));
+        let second = f.run("main.vet", *count, true);
+        assert!(format!("{}{}", second.0, second.1).contains(after), "{what}: {second:?}");
+        f.write(&program());
+        assert_eq!(f.run("main.vet", *count, false), first, "{what}: back");
+    }
+}
+
+/// The same text at another path, and another text at the same one.
+#[test]
+fn files_with_new_names_run() {
+    let mut f = Folder::new("run-names");
+    f.write(&program());
+    let first = f.run("main.vet", 3, false);
+    let mut files = changed(&program(), &[("caught.vet", "use old as x", "use older as x"), ("main.vet", "use old;", "use older as old;")]);
+    files.insert("older.vet".to_string(), files["old.vet"].clone());
+    f.write(&files);
+    assert_eq!(f.run("main.vet", 3, false), first);
+    // The errors have their place from the path: the one that is caught has another file now.
+    let files = changed(&files, &[("main.vet", "use new;", "use old as new;"), ("caught.vet", "use new as y", "use old as y")]);
+    f.write(&files);
+    assert_eq!(f.run("main.vet", 3, false), first);
+    // `old.vet` and `new.vet` exchange their texts.
+    let mut files = program();
+    let (old, new) = (files["old.vet"].clone(), files["new.vet"].clone());
+    files.insert("old.vet".to_string(), new);
+    files.insert("new.vet".to_string(), old);
+    f.write(&files);
+    assert_eq!(f.run("main.vet", 3, false).0, "100\n1\n");
+}
+
+/// The next run must see the last text, also if the one before read a part of the old files.
+#[test]
+fn a_change_while_a_build_runs() {
+    let mut f = Folder::new("run-during");
+    f.write(&program());
+    f.run("main.vet", 1, false);
+    for round in 0..30 {
+        let step = |n: usize| changed(&program(), &[("base.vet", "n + 1;", &format!("n + {n};")), ("rows.vet", "* 1000", &format!("* {}", 1000 + n))]);
+        f.write(&step(round * 2 + 10));
+        let slow = f.run_command("main.vet", 1, &f.dir.join(STORE)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("vet runs");
+        std::thread::sleep(Duration::from_millis(round as u64 * 2));
+        f.write(&step(round * 2 + 11));
+        assert_eq!(f.run("main.vet", 1, false).0, format!("{}\n6\na\n", round * 2 + 12));
+        let slow = end(&slow.wait_with_output().expect("it ends"));
+        assert!([11, 12].iter().any(|n| slow.0 == format!("{}\n6\na\n", round * 2 + n)), "{slow:?}");
+        assert_eq!(f.run("main.vet", 0, false).0, format!("{}\n7\n", (1000 + round * 2 + 11) * 3 + 10));
+    }
+}
+
+/// `random_shop` with a `main` that calls much of it, and so many more functions that there is an
+/// image.
+fn shop_to_run() -> Texts {
+    let calls = ["print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
+    let arms: String = calls.iter().enumerate().map(|(i, call)| format!("  if len(args) == {i} {{\n    for n in 0..9 {{\n      {call}\n    }}\n  }}\n")).collect();
+    let mut files = changed(&random_shop(), &[
+        ("main.vet", "fn main()\n  effects Console\n{\n  print(alone(4));\n  print(unseen(8));\n}\n", &format!("fn main(read args: List<Text>)\n  effects Console\n{{\n{arms}}}\n")),
+        ("main.vet", "use mid;\n", "use mid;\nuse rows;\n"),
+    ]);
+    let rows: String = (1..=800).map(|i| format!("\npub fn row_{i}(n: Int) -> Int {{\n  return (row_{}(n) * 3 + {}) % 1000;\n}}\n", i - 1, i % 17)).collect();
+    files.insert("rows.vet".to_string(), format!("pub fn row_0(n: Int) -> Int {{\n  return n;\n}}\n{rows}"));
+    files
+}
+
+/// After each change, `vet run` must do the same as without the index and the image. This is the
+/// test that would see old code. Sometimes an entry of the cache is damaged, or a build is killed,
+/// or two run at the same time.
+#[test]
+fn random_changes_run_the_same() {
+    // All, without a compile error, of these with the code 0, and truly empty caches.
+    let counts = Mutex::new([0; 4]);
+    random_changes("random-run", number("VET_RUNS", 160), shop_to_run, |f, changes, _, step| {
+        let store = f.dir.join(STORE);
+        let all = entries(&store);
+        match changes.below(24) {
+            0 => {
+                if let Some(entry) = changes.pick(&all) {
+                    std::fs::remove_file(entry).expect("it is ours");
+                }
+            }
+            1 => {
+                if let Some(entry) = changes.pick(&all) {
+                    let mut bytes = std::fs::read(&entry).expect("readable");
+                    let at = changes.below(bytes.len().max(1));
+                    if let Some(byte) = bytes.get_mut(at) {
+                        *byte ^= 1 << changes.below(8);
+                    }
+                    std::fs::write(entry, bytes).expect("writable");
+                }
+            }
+            2 => {
+                let mut child = f.run_command("main.vet", 0, &store).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs");
+                std::thread::sleep(Duration::from_millis(changes.below(60) as u64));
+                let _ = child.kill();
+                child.wait().expect("it ends");
+            }
+            _ => {}
+        }
+        let other = (changes.below(12) == 0).then(|| f.run_command("main.vet", 0, &store).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs"));
+        let is_empty = step % 50 == 7;
+        let first = f.run("main.vet", changes.below(13), is_empty);
+        let is_right = first.2 != 1 && first.2 != 2;
+        if is_right {
+            for _ in 0..2 {
+                f.run("main.vet", changes.below(13), false);
+            }
+        }
+        if let Some(mut other) = other {
+            other.wait().expect("it ends");
+        }
+        let mut counts = counts.lock().expect("no panic");
+        for (count, is_one) in counts.iter_mut().zip([true, is_right, first.2 == 0, is_empty]) {
+            *count += usize::from(is_one);
+        }
+        is_right
+    });
+    let [all, right, ended, empty] = counts.into_inner().expect("no panic");
+    println!("{all} programs, {right} without a compile error, {ended} ended with 0, {empty} times against an empty cache");
+    assert!(right * 5 > all && ended * 20 > all);
 }

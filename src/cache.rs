@@ -36,9 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const FOLDER: &str = "vet-cache";
-/// All parts of a program with 100,000 lines need about 30 MB, and a change of one function
-/// about 50 KB. So this holds the work of days, and nobody has to think about its size.
-const LIMIT_MB: u64 = 200;
+/// A program with 100,000 lines needs about 65 MB, half of it for its image, and a change of one
+/// function about 50 KB. One with 1,000,000 lines needs about 650 MB. With a limit below that, each
+/// run would remove what the next one needs, and take as long as the first one. After a clean-up
+/// three quarters stay, so it must fit in those.
+const LIMIT_MB: u64 = 1000;
 const HOUR: Duration = Duration::from_secs(3600);
 const TOTAL: &str = "total.vet-cache";
 const ENTRY: &str = ".vet-part";
@@ -150,9 +152,9 @@ impl Cache {
         self.put_pieces(key, &[MAGIC, &check_value(key, content), content]);
     }
 
-    /// Whether an entry of this size leaves enough room for others.
+    /// Whether an image of this size leaves enough room for the parts in it, which need about as much.
     pub fn has_room_for(&self, bytes: usize) -> bool {
-        self.is_open() && bytes as u64 <= self.limit / 4
+        self.is_open() && bytes as u64 <= self.limit / 3
     }
 
     /// An entry without the head of `put`, for a large one that several threads read.
