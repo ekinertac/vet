@@ -180,11 +180,12 @@ fn full_rows_give_points_and_levels() {
     // Rows 1 and 3 from the bottom are full, and what lies between and above moves down.
     let seen = players.step(&state(0, "I 1 -2 0", &["..L.......", ".ZZZZZZZZZ", ".T.T.T.T.T", ".JJJJJJJJJ"]), 0, " ");
     assert_eq!((seen.rows(), seen.points(), seen.lines()), (vec!["I.L.......", "IT.T.T.T.T"], 332, 2));
-    // A block in the first row moves down too, and the first rows are empty then.
-    let full = "ZZZZZZZZZ.";
-    let high = [&["Z........."][..], &[".........."; 15], &[full; 4]].concat();
+    // Blocks in the first and the fourth row move down too, and the first four rows are empty then.
+    let (empty, full) = ("..........", "ZZZZZZZZZ.");
+    let high = [&["Z.........", empty, empty, "T........."][..], &[empty; 12], &[full; 4]].concat();
     let seen = players.step(&state(0, "I 1 7 0", &high), 0, " ");
-    assert_eq!((seen.rows().len(), &seen.word(13)[40..41]), (16, "Z"));
+    let want = [&["Z.........", empty, empty, "T........."][..], &[empty; 12]].concat();
+    assert_eq!(seen.rows(), want);
     // The soft drop gives one point for each row and never locks the piece.
     let seen = players.step(&state(0, "O 0 0 15", &[]), 0, "sssss\x1b[B");
     assert_eq!((seen.piece(), seen.points(), seen.rows().len()), ([0, 0, 18], 3, 0));
