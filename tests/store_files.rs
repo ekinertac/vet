@@ -1968,6 +1968,30 @@ fn files_with_new_names_run() {
     assert_eq!(f.run("main.vet", 3, false).0, "100\n1\n");
 }
 
+/// The index has the parts for the flags and the Clang of before. They are still in the cache, so they
+/// would start.
+#[test]
+fn other_flags_or_another_clang_run_nothing_old() {
+    let mut f = Folder::new("run-flags");
+    f.write(&program());
+    let first = f.run("main.vet", 1, false);
+    let bin = f.dir.join("bin");
+    std::fs::create_dir(&bin).expect("writable");
+    std::fs::write(bin.join("clang"), "#!/bin/sh\nexec /usr/bin/clang \"$@\"\n").expect("writable");
+    std::fs::set_permissions(bin.join("clang"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("it is ours");
+    let flags = format!("{} -DANOTHER", common::flags());
+    for (name, value) in [("VET_CFLAGS", flags), ("PATH", format!("{}:/usr/bin:/bin", bin.display()))] {
+        let store = f.dir.join(STORE);
+        let before = entries(&store);
+        for new in [true, false] {
+            assert_eq!(end(&f.run_command("main.vet", 1, &store).env(name, &value).output().expect("vet runs")), first, "{name}");
+            let parts = entries(&store).into_iter().filter(|e| !before.contains(e)).count();
+            // At least one for each of the files, and the runtime.
+            assert!(parts >= program().len(), "{name}, {new}: {parts}");
+        }
+    }
+}
+
 /// The next run must see the last text, also if the one before read a part of the old files.
 #[test]
 fn a_change_while_a_build_runs() {

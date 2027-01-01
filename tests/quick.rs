@@ -734,6 +734,14 @@ fn a_program_that_is_larger_than_the_cache() {
     assert_eq!(want, printed(&format!("{CHAIN}\n")));
     assert_eq!(f.entries().len(), 0);
     assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE_MB", "0"); }).0, want);
+    // The parts fit one after the other and not all together, and an image does not fit at all.
+    let numbers = |i: usize| i;
+    for _ in 0..2 {
+        let (got, starts) = f.run_with(&large(numbers), |c| { c.env("VET_CACHE_MB", "1"); });
+        assert_eq!(got, sum(numbers));
+        assert!(starts > 0);
+        assert!(f.image().is_none() && size(&f.cache()) <= 1 << 20);
+    }
 }
 
 // ---------------------------------------------------------------- other ways to start
