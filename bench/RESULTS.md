@@ -144,7 +144,7 @@ How to read this:
 
 ## The memory of the compiler
 
-All times of `vet check` and `vet run` below and above are from before 2027-01-01 or from that morning, when the compiler still used the default memory zone of macOS. That zone can give one block to two owners, so the compiler now has free lists for each thread over a zone of its own (`src/memory.rs`). It is also faster. The three ways in turns on 2027-01-01, with a load average between 13 and 20, as medians of 20 runs (100 for `cut.vet`, 5 for the first check):
+All times of `vet check` and `vet run` below and above, except in the first table of the next section, are from before 2027-01-01 or from that morning, when the compiler still used the default memory zone of macOS. That zone can give one block to two owners, so the compiler now has free lists for each thread over a zone of its own (`src/memory.rs`). It is also faster. The three ways in turns on 2027-01-01, with a load average between 13 and 20, as medians of 20 runs (100 for `cut.vet`, 5 for the first check):
 
 | `vet check` | default zone | own zone alone | with free lists |
 | --- | --- | --- | --- |
@@ -160,18 +160,18 @@ Only `vet check` is measured. Other systems than macOS keep the allocator of Rus
 
 ## Time from a change to the first line for a program with many files
 
-Measured on 2027-01-01 with `python3 bench/files.py run` and `python3 bench/files.py rust --run 10000 100000`, on the same computer. It is the program of the last section: files of about 500 lines in folders of 50. The numbers are the median in milliseconds of 10 runs, from the start of the command to the first line that the program prints. Each first build is a single run with an empty cache. `before` is the version that read all files for each `vet run`.
+Measured on 2027-01-01 with `python3 bench/files.py run` and `python3 bench/files.py rust --run 10000 100000`, on the same computer. It is the program of the last section of this file: files of about 500 lines in folders of 50. The numbers are the median in milliseconds of 10 runs, from the start of the command to the first line that the program prints. Each first build is a single run with an empty cache. `before` is the version that read all files for each `vet run`.
 
 | Change | 10,631 lines | before | 109,728 lines | before | 1,103,696 lines | before |
 | --- | --- | --- | --- | --- | --- | --- |
-| first build | 688 | 506 | 3,361 | 3,231 | 34,430 | 36,780 |
-| body of a function that 10 others reach | 31 | 43 | 36 | 215 | 63 | 35,018 |
-| a new line | 31 | 43 | 35 | 216 | 64 | 39,603 |
-| signature of a function with 20 callers | 101 | 91 | 143 | 280 | 181 | 44,413 |
-| mistake in the body | 8 | 11 | 16 | 89 | 49 | 1,010 |
-| nothing | 5 | 23 | 8 | 191 | 42 | 43,281 |
+| first build | 703 | 657 | 3,257 | 3,279 | 32,457 | 34,681 |
+| body of a function that 10 others reach | 32 | 38 | 35 | 177 | 61 | 36,288 |
+| a new line | 29 | 38 | 35 | 172 | 66 | 37,307 |
+| signature of a function with 20 callers | 92 | 86 | 127 | 231 | 215 | 37,303 |
+| mistake in the body | 7 | 9 | 15 | 71 | 54 | 887 |
+| nothing | 5 | 17 | 8 | 143 | 46 | 38,269 |
 
-Before, a million lines needed more than the 200 MB of the cache, so each run built many parts again. With a larger limit, that version needed about 5,400 ms for each of these rows, except for the mistake. The four slow values of that column are single runs.
+Both versions have the memory of the section above. Before, a million lines needed more than the 200 MB of the cache, so each run built many parts again. With a larger limit, an earlier form of that version needed about 5,400 ms for each of these rows, except for the mistake. The four slow values of that column are single runs.
 
 | Command | 10,324 lines, one crate | 3 crates | 106,348 lines, one crate | 6 crates |
 | --- | --- | --- | --- | --- |
@@ -182,7 +182,7 @@ Before, a million lines needed more than the 200 MB of the cache, so each run bu
 | mistake | 85 | 85 | 532 | 173 |
 | nothing | 149 | 149 | 195 | 186 |
 
-Where the time of `vet run` goes after a changed body, in milliseconds, measured inside the compiler. Medians of 11 runs. Before the first row, the process starts and reads the start file, and that takes a few milliseconds more:
+Where the time of `vet run` goes after a changed body, in milliseconds, measured inside the compiler with its old memory. Medians of 11 runs. Before the first row, the process starts and reads the start file, and that takes a few milliseconds more:
 
 | Part | 10,631 lines | 109,728 lines | 1,103,696 lines |
 | --- | --- | --- | --- |
@@ -197,10 +197,10 @@ The image of the largest program has 300 MB. Several threads read it while the o
 
 How to read this:
 
-- The load average of the last minute was 14 at the start for Vet, 13 for Rust, and 3 for `before`. Two other runs of Vet, which started with 8 and with 5, gave 40, 56 and 68 ms, and 30, 35 and 96 ms for the body.
+- The load average of the last minute was between 3 and 10 for Vet, between 11 and 18 for `before`, and between 5 and 13 for Rust. Three other runs of Vet on the same day, with the old memory, gave 30 to 40, 35 to 56, and 63 to 96 ms for the body.
 - About 170 ms of each Rust row with a change are the search of macOS for malware in the new program file, as above.
-- The first builds were measured again in turns with the version before, because one run says little: 475 and 470 ms for 10,631 lines (9 runs), 3,679 and 3,649 ms for 109,728 lines (3 runs), and 163 and 159 ms for a program of 4 lines (9 runs).
-- A new signature makes about 20 parts new in each of the three programs, and Clang needs most of that time. So the smallest program did not get faster: 101 and 91 ms are from runs with a different load.
+- The first builds were measured again in turns with the version before, because one run says little: 403 and 399 ms for 10,631 lines (9 runs), 3,401 and 3,367 ms for 109,728 lines (11 runs), and 121 and 119 ms for a program of 4 lines (9 runs).
+- A new signature makes about 20 parts new in each of the three programs, and Clang needs most of that time. So the smallest program did not get faster with it, and was 6 ms slower in this measurement.
 - When the cache does not fit, all this does not help. With a limit of 200 MB, each run of the largest program took 41 s or more.
 - A change that makes more than 64 parts and more than one of 16 new also writes a new image. That takes about 30 ms more for 109,728 lines, and about 400 ms more for 1,103,696 lines.
 - The largest program needs 330 MB of memory when it starts, because all its code is in memory.
