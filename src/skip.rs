@@ -30,9 +30,10 @@
 // `vet run` has an index of its own, because the last check and the last run can have seen different
 // files. It has the keys of the finished parts of each file in place of results, and they follow from
 // less. The body of a function is in no part of another file, so the third point does not count
-// before a mistake (`Plan::spread_later`). The fourth one always counts, because the code has the
-// reports in it. And the declarations count with each space (`facts`), and each part must still be
-// finished (`Maker`).
+// before a mistake (`Plan::spread_later`). The code has the text of each report, and it takes names
+// only from this file and from the declarations of the used ones, so the fourth point does not count
+// either. But the declarations count with each space (`facts`), and each part must still be finished
+// (`Maker`).
 //
 // Constraints:
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
@@ -626,7 +627,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     fn complete_reached(&mut self) {
         for i in 0..self.complete.len() {
             let Some(was) = self.known(i) else { continue };
-            self.complete[i] |= self.has_new_key(i, was) || self.names[i] != was.names;
+            self.complete[i] |= self.has_new_key(i, was);
         }
     }
 

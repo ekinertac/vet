@@ -1699,6 +1699,7 @@ const COMPLETE_FOR_RUN: &[Case] = &[
     ("a line in a body with type parameters", &[("words.vet", "  return copy(items[len(items) - 1]);", "\n  return copy(items[len(items) - 1]);")], &["words.vet", "main.vet"]),
     ("another length of an array in a struct", &[("base/num.vet", "COUNT = 3", "COUNT = 4")], &["base/num.vet", "left/part.vet", "mid.vet", "main.vet"]),
     ("no `main`", &[("main.vet", "fn main()", "fn other()")], &["main.vet"]),
+    ("a new prefix in a far file", &[("base/num.vet", "pub const LIMIT = 40", "use ../right/part as more;\n\npub const LIMIT = 40")], &["base/num.vet"]),
     // The same declarations, but from another file.
     ("another file behind a prefix", &[("main.vet", "use right/part as p;", "use left/part as p;")], &["main.vet"]),
 ];
@@ -1719,6 +1720,32 @@ fn only_files_that_a_change_reaches_are_built() {
         assert!(f.parts("main.vet").1.is_some(), "{what}: back");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A text with the mark that stands for a line in the C text changes the parts of all files.
+#[test]
+fn the_mark_of_a_line_makes_all_parts_new() {
+    let mut f = Folder::new("mark");
+    f.write(&shop());
+    f.parts("main.vet");
+    for (text, files) in [("fn alone", some(&["main.vet"])), ("// \u{fdd0}0\nfn alone", None), ("// \u{fdd0}1\nfn alone", None), ("// 2\nfn alone", some(&["main.vet"]))] {
+        f.write(&changed(&shop(), &[("main.vet", "fn alone", text), ("main.vet", "n - 3", "n - 2")]));
+        assert_eq!(f.parts("main.vet").1, files, "{text}");
+    }
+}
+
+/// A rule looks at `main` and whether something far behind it waits for keys. Only a body says so.
+#[test]
+fn a_far_body_that_waits_is_a_mistake_in_main() {
+    let mut f = Folder::new("far-key");
+    let main = "use mid;\n\nfn main(read input: Text)\n  effects Console\n{\n  print(mid.half(len(input)));\n}\n";
+    let mid = "use key;\n\npub fn half(n: Int) -> Int\n  effects Console\n{\n  return key.quiet(n) / 2;\n}\n";
+    let files: Texts = with_pads(&[("key.vet", KEY), ("mid.vet", mid), ("main.vet", main)]).into_iter().map(|(name, text)| (name.to_string(), text)).collect();
+    f.write(&files);
+    f.parts("main.vet").0.expect("no mistake");
+    f.write(&changed(&files, &[("key.vet", "  print(n);\n", "  key(n);\n")]));
+    let (found, files) = f.parts("main.vet");
+    assert!(found.is_err_and(|text| text.contains("main.main")) && files.is_some());
 }
 
 #[test]
@@ -1966,6 +1993,43 @@ fn files_with_new_names_run() {
     files.insert("new.vet".to_string(), old);
     f.write(&files);
     assert_eq!(f.run("main.vet", 3, false).0, "100\n1\n");
+}
+
+/// `mid.made` gives a value of the other file with the same name and the same text. Nothing in
+/// `main.vet` says so, and it compares such values.
+#[test]
+fn twins_in_two_folders_run() {
+    let item = "pub struct Item {\n  n: Int,\n}\n";
+    let mid = "use a/z;\n\npub fn made(n: Int) -> z.Item {\n  return z.Item { n: n };\n}\n";
+    let main = "use mid;\n\nfn main()\n  effects Console\n{\n  print(mid.made(1) == mid.made(2));\n}\n";
+    let mut f = Folder::new("run-folders");
+    let program = |folder: &str| -> Texts {
+        // Only the one that `mid.vet` uses is in the program.
+        let mid = mid.replace("a/z", &format!("{folder}/z"));
+        with_pads(&[("a/z.vet", item), ("b/z.vet", item), ("mid.vet", &mid), ("main.vet", main)]).into_iter().map(|(name, text)| (name.to_string(), text)).collect()
+    };
+    for folder in ["a", "b", "a"] {
+        f.write(&program(folder));
+        f.parts("main.vet").0.expect("no mistake");
+        assert_eq!(f.run("main.vet", 0, false), ("false\n".to_string(), String::new(), 0));
+    }
+}
+
+/// The index names finished parts that turn out to be damaged only when they are needed.
+#[test]
+fn damaged_parts_of_several_files() {
+    let mut f = Folder::new("run-damaged");
+    f.write(&program());
+    let first = f.run("main.vet", 3, false);
+    for entry in entries(&f.dir.join(STORE)) {
+        let mut bytes = std::fs::read(&entry).expect("readable");
+        // Not the index, and not the version of Clang.
+        if bytes.get(16..20).is_some_and(|b| b == [0xcf, 0xfa, 0xed, 0xfe]) {
+            *bytes.last_mut().expect("not empty") ^= 1;
+            std::fs::write(&entry, bytes).expect("writable");
+        }
+    }
+    assert_eq!(f.run("main.vet", 3, false), first);
 }
 
 /// The index has the parts for the flags and the Clang of before. They are still in the cache, so they
