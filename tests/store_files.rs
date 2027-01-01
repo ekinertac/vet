@@ -585,8 +585,8 @@ fn another_file_behind_a_prefix_that_prints() {
     assert!(printed.out.contains("mid.g, line") && !printed.out.contains("main.f, line"), "{}", printed.out);
 }
 
-/// The same with an error that `g` does not declare, and with four files that stay out, so that
-/// `main.vet` is surely not checked.
+/// The same with an error that `g` does not declare. Its text can be the same, and `main.vet` is
+/// checked also then.
 #[test]
 fn another_file_behind_a_prefix_that_fails() {
     let pad = "pub fn pad(n: Int) -> Int {\n  return n % 3;\n}\n";
@@ -603,8 +603,7 @@ fn another_file_behind_a_prefix_that_fails() {
         ];
         let ([_, files], printed) = after(&format!("fails-{i}"), &files, &[("mid.vet", "use a as l;\nuse b as r;", "use b as l;\nuse a as r;"), ("mid.vet", "l.step(n)", call)]);
         assert!(printed.out.contains("error C00") && printed.out.contains("mid.g, line") && !printed.out.contains("main."), "{}", printed.out);
-        let expected = if i == 0 { some(&["mid.vet"]) } else { some(&["mid.vet", "main.vet"]) };
-        assert_eq!(files, expected, "only a new text of `g` reaches `main.vet`");
+        assert_eq!(files, some(&["mid.vet", "main.vet"]), "a new call in `main.vet` could need what `g` does now");
     }
 }
 
@@ -631,7 +630,7 @@ fn a_type_with_the_text_of_another_one() {
     let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
     let ([same, files], printed) = after("twin-types", &files, &[("f.vet", "use old", "use new")]);
     assert!(printed.out.contains("error C003") && printed.out.contains("found `new.Item` and `old.Item`"), "{}", printed.out);
-    assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet"])));
+    assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
 }
 
 /// The same with two errors, where it is no mistake: another arm of `catch` handles the error now,
@@ -651,6 +650,26 @@ fn an_error_with_the_text_of_another_one() {
     let ([same, files], printed) = after("twin-errors", &files, &[("f.vet", "use new as x;\nuse old as y;", "use old as x;\nuse new as y;")]);
     assert!(printed.out.contains("R002"), "{}", printed.out);
     assert_eq!((same, files), (some(&[]), some(&["f.vet", "u.vet", "main.vet"])));
+}
+
+/// A `use` line of `m.vet` leads to a function that can fail, and `main.vet` has a new call of a
+/// function two files behind it. `m.f` has a mistake now, but the new call is right.
+#[test]
+fn a_new_caller_behind_a_changed_use_line() {
+    let files = with_pads(&[
+        ("left.vet", "pub fn step(n: Int) -> Int {\n  return n % 5;\n}\n"),
+        ("right.vet", "pub error Bad {\n  Low,\n}\n\npub fn step(n: Int) -> Int\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 5;\n}\n"),
+        ("m.vet", "use left as l;\n\npub fn f(n: Int) -> Int {\n  return l.step(n);\n}\n"),
+        ("u.vet", "use m;\n\npub fn g(n: Int) -> Int {\n  return m.f(n);\n}\n\npub fn other(n: Int) -> Int {\n  return n % 4;\n}\n"),
+        ("main.vet", "use u;\nuse left;\nuse right;\n\nfn a(n: Int) -> Int {\n  return left.step(n) + u.other(n);\n}\n\nfn b(n: Int) -> Int\n  errors right.Bad\n{\n  return right.step(n)?;\n}\n"),
+    ]);
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, &t[..])).collect();
+    for (i, mark) in ["?", ""].iter().enumerate() {
+        let new = format!("fn c(n: Int) -> Int\n  errors right.Bad\n{{\n  return u.g(n){mark};\n}}\n\nfn a(");
+        let ([same, _], printed) = after(&format!("caller-{i}"), &files, &[("m.vet", "use left", "use right"), ("main.vet", "fn a(", &new)]);
+        assert_eq!(same, some(&[]));
+        assert!(printed.out.contains("m.f, line") && !printed.out.contains("cannot fail") && !printed.out.contains("error C008"), "{}", printed.out);
+    }
 }
 
 /// A message for a wrong name in `main.vet` also reads the files behind the used ones.

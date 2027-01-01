@@ -30,14 +30,16 @@
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
 //   that saves time, such as the bodies that a run enters. Which declarations are stale is such a
 //   guess too: after the type check the real hashes are compared, and then more files become
-//   complete. A function whose run came to a stub runs again from its start.
+//   complete. That never happens after a mistake, so the guess must have each function that can
+//   print, fail or wait in another way than before: also one behind a prefix that leads to another
+//   file now. A function whose run came to a stub runs again from its start.
 // - Each fact that a caller reads in the body of another function must be in the index, because a
 //   stub has none: its literals, and whether it waits for keys. The second one changes the inputs
 //   of a caller also if no run comes to the stub, and it is an error for a `main` with the input.
 // - A complete file is the only one that can have a compile error, because the program of the index
 //   had none. What a body does counts for its callers too (`facts` in `rules.rs`), but always on top
-//   of what its signature says. So it can only take a mistake away from a caller, and a right one
-//   stays right. A message can also name a declaration of a file behind a used one, so after a
+//   of what its signature says. So a caller that was right stays right. A new caller can be right only
+//   through the body, so a function with another body is never a stub. A message can also name a declaration of a file behind a used one, so after a
 //   mistake the small program is made again with those. The index stays as it is then.
 // - `None` from `Plan::run` means the slow way, where every file is complete. It is always right,
 //   so it is the answer to each doubt and to each rare case.
@@ -56,6 +58,7 @@ use crate::remember::{find_or_run, functions_in, hashes, keys_of, names_in_file,
 use crate::report::Report;
 use crate::typed::Program;
 use crate::types::check_and_count;
+use crate::uses::{header, Line};
 use crate::verify::{merge_with, run_examples, runner, types_in, verify, CheckOptions, Checked, Examples, Found};
 
 /// What `cli.rs` prints, and what only tests see.
@@ -371,7 +374,6 @@ struct Plan<'p, 'a, 'f> {
     facts: Vec<Facts>,
     keys: Vec<u128>,
     names: Vec<u128>,
-    by_name: HashMap<String, usize>,
     /// By `short` of the path.
     by_path: HashMap<u32, usize>,
 }
@@ -397,11 +399,10 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             (was.hash == f.hash && was.uses.len() == f.found.len() && f.found.iter().zip(&was.uses).all(is_same_line)).then_some(known)
         };
         let same: Vec<Option<usize>> = files.all.iter().map(same_as).collect();
-        let by_name = files.all.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
         let by_path = files.all.iter().enumerate().map(|(i, f)| (short(f.path()), i)).collect();
         let bodies = vec![HashSet::new(); same.len()];
         let complete = same.iter().map(Option::is_none).collect();
-        Plan { opts, old, others, files, is_whole, same, complete, stale: HashSet::new(), bodies, facts: vec![], keys: vec![], names: vec![], by_name, by_path }
+        Plan { opts, old, others, files, is_whole, same, complete, stale: HashSet::new(), bodies, facts: vec![], keys: vec![], names: vec![], by_path }
     }
 
     /// What the index knows about a file that did not change.
@@ -555,8 +556,19 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
                 let has_new_key = self.files.all[i].found.iter().flatten().zip(&was.uses).any(|(now, then)| self.keys[*now] != old.files[*then].key);
                 self.complete[i] |= has_new_key || was.runs_always || was.has_reports && self.names[i] != was.names;
             }
-            // `None` for a file that is gone: what names it is stale.
-            let used: Vec<Option<usize>> = was.uses.iter().map(|u| self.by_name.get(old.files[*u].name).copied()).collect();
+            // `None` for a file that is gone, or that the prefix does not lead to any more: what
+            // names it is stale.
+            let used: Vec<Option<usize>> = if self.known(i).is_some() {
+                self.files.all[i].found.clone()
+            } else {
+                let now: HashMap<&str, usize> = self.files.all[i].prefixes().zip(&self.files.all[i].found).filter_map(|(prefix, file)| Some((prefix, (*file)?))).collect();
+                let lines = header(was.head);
+                if lines.len() != was.uses.len() {
+                    return None;
+                }
+                let is_there = |(line, then): (&Line, &usize)| now.get(line.prefix()).copied().filter(|now| self.files.all[*now].name == old.files[*then].name);
+                lines.iter().zip(&was.uses).map(is_there).collect()
+            };
             if !has_stale[i] && used.iter().all(|u| u.is_some_and(|u| !has_stale[u])) {
                 continue;
             }
