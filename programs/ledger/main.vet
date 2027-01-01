@@ -37,7 +37,7 @@ fn add_line(edit sums: Sums, read line: Text) -> Text
   }
   let found = entry.parse(line)?;
   let amount = entry.signed(found);
-  let before = tables.get(sums.names, found.name, money.Money { cents: ZERO });
+  let before = tables.get_or(sums.names, found.name, money.Money { cents: ZERO });
   // Always true, but a generated table can have any amount.
   if !money.is_valid(before) {
     fail money.MoneyError.TooMuch;

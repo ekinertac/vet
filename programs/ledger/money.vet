@@ -35,7 +35,7 @@ pub fn parse(read text: Text) -> Money
   if size >= 3 && byte_at(text, size - 3) == '.' {
     cents = digits.parse(text[0..size - 3])? * 100 + digits.parse(text[size - 2..size])?;
   } else {
-    if digits.has(text, '.') {
+    if digits.has_byte(text, '.') {
       fail MoneyError.NoAmount { text: copy(text) };
     }
     cents = digits.parse(text)? * 100;

@@ -9,9 +9,9 @@ pub error DigitError {
   TooLong,
 }
 
-pub fn has(read text: Text, byte: Int) -> Bool
-  example has("a.b", '.')
-  example !has("ab", '.')
+pub fn has_byte(read text: Text, byte: Int) -> Bool
+  example has_byte("a.b", '.')
+  example !has_byte("ab", '.')
 {
   for i in 0..len(text) {
     if byte_at(text, i) == byte {

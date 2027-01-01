@@ -24,10 +24,10 @@ pub fn find<K, V>(read rows: List<Row<K, V>>, read key: K) -> Option<Int>
 }
 
 // The value of the key, or `other` if the table does not have it.
-pub fn get<K, V>(read rows: List<Row<K, V>>, read key: K, take other: V) -> V
+pub fn get_or<K, V>(read rows: List<Row<K, V>>, read key: K, take other: V) -> V
   where K: Equal
-  example get(list [Row { key: 'x', value: "ex" }], 'x', "none") == "ex"
-  example get(list [Row { key: 'x', value: "ex" }], 'y', "none") == "none"
+  example get_or(list [Row { key: 'x', value: "ex" }], 'x', "none") == "ex"
+  example get_or(list [Row { key: 'x', value: "ex" }], 'y', "none") == "none"
 {
   return match find(rows, key) {
     Option.Some { value: i } => copy(rows[i].value),

@@ -17,15 +17,15 @@ pub fn is_valid(read bag: Bag) -> Bool
   example is_valid(Bag { kinds: list [pieces.Kind.I, pieces.Kind.I], seed: 1 }) == false
 {
   for i in 0..len(bag.kinds) {
-    if has(bag.kinds[0..i], bag.kinds[i]) {
+    if has_kind(bag.kinds[0..i], bag.kinds[i]) {
       return false;
     }
   }
   return bag.seed > 0 && bag.seed < MODULUS;
 }
 
-fn has(read kinds: List<pieces.Kind>, kind: pieces.Kind) -> Bool
-  example has(list [pieces.Kind.I, pieces.Kind.L], pieces.Kind.L)
+fn has_kind(read kinds: List<pieces.Kind>, kind: pieces.Kind) -> Bool
+  example has_kind(list [pieces.Kind.I, pieces.Kind.L], pieces.Kind.L)
 {
   for other in kinds {
     if other == kind {
@@ -73,7 +73,7 @@ fn fill(edit bag: Bag)
 pub fn draw(edit bag: Bag) -> pieces.Kind
   requires is_valid(bag)
   ensures is_valid(bag)
-  ensures !has(bag.kinds, result)
+  ensures !has_kind(bag.kinds, result)
   ensures len(bag.kinds) == (old(len(bag.kinds)) + pieces.KINDS - 1) % pieces.KINDS
   example draw(edit Bag { kinds: list [pieces.Kind.S, pieces.Kind.T], seed: 1 }) == pieces.Kind.T
 {
