@@ -1763,9 +1763,13 @@ fn only_files_that_a_change_reaches_are_built() {
         f.write(&shop());
         assert_eq!(f.parts("main.vet").1, None, "{what}: the first build");
         f.write(&changed(&shop(), changes));
-        let complete = f.parts("main.vet").1;
+        let (found, complete) = f.parts("main.vet");
         if complete.as_ref().is_none_or(|complete| complete != files) {
             wrong.push(format!("{what}: {complete:?} and not {files:?}"));
+        }
+        let again = f.parts("main.vet").1;
+        if found.is_ok() && again != Some(vec![]) {
+            wrong.push(format!("{what}: {again:?} a second time"));
         }
         f.write(&shop());
         assert!(f.parts("main.vet").1.is_some(), "{what}: back");
