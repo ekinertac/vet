@@ -27,12 +27,13 @@
 //   loop is never much longer than the map, and the memory does not grow when keys come and go.
 
 use crate::emit_c::{sized, value_line, Emitter, NUMBER};
+use crate::interp::is_written_out;
 use crate::lexer::Span;
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
 use std::fmt::Write;
 
-/// The holes that a map may have besides two for each entry, as `FEW_HOLES` in `map.rs`.
+/// The holes that a map may have besides one for each entry, as `FEW_HOLES` in `map.rs`.
 const FEW_HOLES: usize = 8;
 
 impl Emitter<'_> {
@@ -42,16 +43,16 @@ impl Emitter<'_> {
     pub(crate) fn map_body(&self, ty: TyId, out: &mut String) -> String {
         let (key, value) = self.p.map_parts(ty).expect("a map");
         let _ = writeln!(out, "typedef struct {{\n  {} k;\n  {} v;\n}} E{ty};", self.type_name(key), self.type_name(value));
-        format!("  int64_t cap;\n  E{ty} *a;\n  int64_t used;\n  int64_t len;\n  uint64_t mask;\n")
+        format!("  int64_t cap;\n  E{ty} *a;\n  int64_t first;\n  int64_t used;\n  int64_t len;\n  uint64_t mask;\n")
     }
 
     fn empty_map(&self, ty: TyId) -> String {
-        format!("(M{ty}){{.cap = 0, .a = (void *)(vet_no_keys + 1), .used = 0, .len = 0, .mask = 0}}")
+        format!("(M{ty}){{.cap = 0, .a = (void *)(vet_no_keys + 1), .first = 0, .used = 0, .len = 0, .mask = 0}}")
     }
 
     /// The start of a loop over the entries of the map `m`, with the number `i`.
     fn open_entries(&mut self, m: &str) {
-        self.open(&format!("for (int64_t i = 0; i < {m}.used; i++) {{"));
+        self.open(&format!("for (int64_t i = {m}.first; i < {m}.used; i++) {{"));
         self.line(&format!("if (vet_is_hole({m}.a, {m}.mask, i)) continue;"));
     }
 
@@ -117,6 +118,7 @@ impl Emitter<'_> {
         self.line("count += 1;");
         self.close("}");
         self.line("vet_clear_holes(m->a, m->mask, m->used);");
+        self.line("m->first = 0;");
         self.line("m->used = count;");
         self.close("}");
 
@@ -128,7 +130,7 @@ impl Emitter<'_> {
         self.line("return m;");
         self.close("}");
         self.line("uint64_t mask = m.cap == 0 ? 7 : m.mask * 2 + 1;");
-        self.line(&format!("M{ty} out = {{.cap = vet_map_cap(mask), .a = vet_alloc_map(mask, sizeof(E{ty}), memory), .used = 0, .len = m.len, .mask = mask}};"));
+        self.line(&format!("M{ty} out = {{.cap = vet_map_cap(mask), .a = vet_alloc_map(mask, sizeof(E{ty}), memory), .first = 0, .used = 0, .len = m.len, .mask = mask}};"));
         self.open_entries("m");
         self.line("out.a[out.used] = m.a[i];");
         let hash = hash_of(self, "m.a[i]");
@@ -173,6 +175,9 @@ impl Emitter<'_> {
         }
         self.line("vet_drop_key(m->a, m->mask, hash, entry);");
         self.line("m->len -= 1;");
+        // Each hole is passed here once. Without this, a loop that only takes the first key passes
+        // all of them each time.
+        self.line("while (m->first < m->used && vet_is_hole(m->a, m->mask, m->first)) m->first += 1;");
         self.line(&format!("if (VET_RARE(m->used > 2 * m->len + {FEW_HOLES})) pack{ty}(m);"));
         self.line("return true;");
         self.close("}");
@@ -239,7 +244,7 @@ impl Emitter<'_> {
         let (key, value) = self.p.map_parts(ty).expect("a map");
         self.line(&format!("if ({x}.len == 0) return {};", self.empty_map(ty)));
         self.line(&format!("uint64_t mask = vet_map_mask({x}.len);"));
-        self.line(&format!("M{ty} out = {{.cap = vet_map_cap(mask), .a = vet_alloc_map(mask, sizeof(E{ty}), site), .used = 0, .len = {x}.len, .mask = mask}};"));
+        self.line(&format!("M{ty} out = {{.cap = vet_map_cap(mask), .a = vet_alloc_map(mask, sizeof(E{ty}), site), .first = 0, .used = 0, .len = {x}.len, .mask = mask}};"));
         self.open_entries(x);
         for (ty, part) in [(key, "k"), (value, "v")] {
             let place = format!("{x}.a[i].{part}");
@@ -287,7 +292,8 @@ impl Emitter<'_> {
         let (head, rest) = head.split_once(NUMBER).expect("the message has the key");
         let value = self.param_place(ty, "key");
         let show = self.show(ty, &value, "&left");
-        let (line, length) = (self.operand_line(key), value_line(&format!("len({name})")));
+        let line = if is_written_out(self.p, key) { String::new() } else { self.operand_line(key) };
+        let length =value_line(&format!("len({name})"));
         let mut body = String::new();
         let mut shown = |before: &str, after: &str| {
             let _ = writeln!(body, "  {{\n    int left = {SHOWN_NUMBERS};\n    vet_err({});\n    {show}\n    vet_err_str((vet_str){{{}}});\n  }}", sized(before), sized(after));
@@ -375,7 +381,7 @@ impl Emitter<'_> {
         let (key, _) = self.p.map_parts(ty).expect("a map");
         let map = self.temp(ty, place);
         let at = format!("i{}", self.number());
-        self.open(&format!("for (int64_t {at} = 0; {at} < {map}.used; {at}++) {{"));
+        self.open(&format!("for (int64_t {at} = {map}.first; {at} < {map}.used; {at}++) {{"));
         self.line(&format!("if (vet_is_hole({map}.a, {map}.mask, {at})) continue;"));
         self.line(&format!("{} {name} = {map}.a[{at}].k;", self.type_name(key)));
     }

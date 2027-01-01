@@ -67,7 +67,7 @@ use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
 use crate::report::Report;
-use crate::types::foreign_type;
+use crate::types::{contains_in, foreign_type};
 use crate::uses::{chain, file_in_chain, right_line, wrong_line, wrong_pub, InChain, Wrong};
 
 const MAX_DEPTH: u32 = 200;
@@ -814,7 +814,7 @@ impl<'a> Parser<'a> {
                 None => "write `Option.Some { value: .. }`".to_string(),
             },
             (NamePlace::Value, ["Vec" | "List", "new" | "with_capacity" | "default"]) => EMPTY_LIST.to_string(),
-            (NamePlace::Value, [.., ty, "new" | "with_capacity" | "default"]) if is_map(ty) =>EMPTY_MAP.to_string(),
+            (NamePlace::Value, [.., ty, "new" | "with_capacity" | "default"]) if is_map(ty) => EMPTY_MAP.to_string(),
             // Only for a type of this program: `Int::MAX` is not `Int.MAX`.
             (NamePlace::Value, [.., ty, variant]) if has_variants(ty) && is_upper(variant) => {
                 if self.peek_at(n) == Some(&T::LParen) {
@@ -2169,6 +2169,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.no_foreign_fail()?;
+                self.no_foreign_entry()?;
                 let first = self.pos;
                 if self.at(&T::LParen) || self.at(&T::LBracket) {
                     if let Some(r) = self.two_assignments(first) {
@@ -2855,6 +2856,11 @@ impl<'a> Parser<'a> {
         let (message, fix) = if is_made {
             let is_variant = |e: ExprId| matches!(self.ast.exprs[e as usize].kind, ExprKind::TypedName { .. });
             let fix = match &self.ast.exprs[whole as usize].kind {
+                // The parser does not know whether the value is owned.
+                ExprKind::Call { callee, .. } if callee.name == "get" => {
+                    let fix = format!("write `copy({text})` for an owned value, because `get` only looks at it, or remove `take` for a plain one");
+                    return Ok(report("C021", "`take` works on a variable or on a field of one, not on a value in a map".to_string(), self.span_from(start), Some(fix)));
+                }
                 ExprKind::Call { .. } | ExprKind::Try(_) | ExprKind::Catch { .. } => "remove `take`: a call already gives its value away",
                 ExprKind::StructLit { .. } if in_header => "remove `take`, and write the made value in parentheses",
                 ExprKind::Field { base, .. } if !is_variant(*base) => "store the made value in a `let` first",
@@ -3206,6 +3212,7 @@ impl<'a> Parser<'a> {
             self.expect(&T::Gt)?;
             Some((key, value))
         } else if self.at(&T::LBracket) || self.at(&T::LBrace) {
+            self.no_map_of_go()?;
             None
         } else {
             let mut r = self.expected("`[` or `<` after `map`");
@@ -3275,6 +3282,53 @@ impl<'a> Parser<'a> {
             Some(T::Text(_) | T::Int(_) | T::Char(_) | T::True | T::False) => self.peek_at(2) == Some(&T::Colon),
             _ => false,
         }
+    }
+
+    /// At a statement: the reports for `delete m[key]`, `del m[key]` and `*m.entry(key).or_insert(0) += 1`.
+    /// Each other statement that starts like these gets its usual report.
+    fn no_foreign_entry(&mut self) -> R<()> {
+        let word = match (self.peek(), self.peek_at(1)) {
+            (Some(T::Ident(word)), Some(T::Ident(_))) if matches!(word.as_str(), "delete" | "del") => word.clone(),
+            (Some(T::Star), Some(T::Ident(_))) => {
+                let mut rest = self.toks[self.pos..].iter().take_while(|t| t.kind != T::Semi);
+                if !rest.any(|t| matches!(&t.kind, T::Ident(n) if n == "entry")) {
+                    return Ok(());
+                }
+                String::new()
+            }
+            _ => return Ok(()),
+        };
+        let (first, at) = (self.pos, self.here());
+        self.pos += 1;
+        let e = self.postfix()?;
+        if let (false, ExprKind::Index { base, index }) = (word.is_empty(), &self.ast.exprs[e as usize].kind) {
+            let fix = format!("write `remove(edit {}, {})`", self.expr_text(*base), self.expr_text(*index));
+            return Err(c001(format!("Vet has no `{word}`"), at, Some(fix)));
+        }
+        self.pos = first;
+        Ok(())
+    }
+
+    /// The report for `map[K]V`, `make(map[K]V)` and `map[K]V{..}` of Go, behind the word `map`.
+    fn no_map_of_go(&mut self) -> R<()> {
+        let Some((key, end)) = self.types_in_brackets(0) else { return Ok(()) };
+        let Some(behind) = self.type_end(end, 1) else { return Ok(()) };
+        let right = |name: &str| {
+            let own = match name {
+                "int" => "Int",
+                "bool" => "Bool",
+                other => other,
+            };
+            foreign_type(name).unwrap_or(own).to_string()
+        };
+        let (key, value) = (right(key), right(self.text_of(&self.toks[self.pos + end..self.pos + behind])));
+        let head = format!("map<{key}, {value}>");
+        if self.peek_at(behind) == Some(&T::LBrace) {
+            self.pos += behind;
+            return Err(self.entries_in_braces(&head)?);
+        }
+        let at = self.here();
+        Err(c001("the types of a map stand between `<` and `>`".to_string(), at, Some(format!("write `{head} []` for an empty map"))))
     }
 
     /// Called behind the sides of a comparison, where `in` cannot stand: the report for
@@ -3539,6 +3593,18 @@ impl<'a> Parser<'a> {
                 format!("write `match get({x}, {key}) {{ Option.Some {{ value }} => value, Option.None => {other} }}`")
             }
             ("has" | "contains_key" | "containsKey" | "has_key" | "ContainsKey", [key]) => format!("write `has({x}, {})`", self.expr_text(*key)),
+            ("contains", [part]) => contains_in(x, self.expr_text(*part)),
+            ("entry", [key]) => {
+                // `m.entry(key).or_insert(0)` has the first value behind it.
+                let first = match [1, 2, 3, 4].map(|n| self.peek_at(n)) {
+                    [Some(T::Ident(or)), Some(T::LParen), Some(_), Some(T::RParen)] if or == "or_insert" => self.text(self.toks[self.pos + 3].span),
+                    _ => "..",
+                };
+                let is_name = !matches!(self.ast.exprs[*key as usize].kind, ExprKind::Text(_) | ExprKind::Int(_));
+                let key = self.expr_text(*key);
+                let owned = if is_name { format!(" An owned key needs `copy({key})` in `insert`") } else { String::new() };
+                format!("write `if !has({x}, {key}) {{ insert(edit {x}, {key}, {first}); }}`, and then change `{x}[{key}]`.{owned}").trim_end_matches('.').to_string()
+            }
             ("set" | "put", [key, value]) => format!("write `insert(edit {x}, {}, {})`", self.expr_text(*key), self.expr_text(*value)),
             ("keys", []) => format!("write `for key in {x}`: a loop over a map gives its keys"),
             ("values", []) if !x.contains('(') => format!("write `for key in {x}`, and use `{x}[key]` for the value"),

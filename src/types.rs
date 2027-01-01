@@ -374,6 +374,11 @@ pub(crate) fn similar<'n>(name: &str, candidates: impl IntoIterator<Item = &'n s
     Some(format!("did you mean `{}`?", best.1))
 }
 
+/// The fix for `m.contains(key)` and `contains(m, key)`. Lists and texts of other languages have it too.
+pub(crate) fn contains_in(whole: &str, part: &str) -> String {
+    format!("write `has({whole}, {part})` for the keys of a map. In a list or a text, look for the value with a loop")
+}
+
 /// Type names from other languages that a writer is likely to try.
 pub(crate) fn foreign_type(name: &str) -> Option<&'static str> {
     match name {
@@ -1002,13 +1007,13 @@ impl<'a> Checker<'a> {
                 let e = self.layout(*elem)?;
                 Some(Layout { levels: e.levels + 1, largest: e.largest.max(24), ..Layout::new(24, 8) })
             }
-            // Two pointers and three numbers, see `emit_map.rs`.
+            // A pointer and five numbers, see `emit_map.rs`.
             Ty::Map { key, value } => {
                 let (k, v) = (self.layout(*key)?, self.layout(*value)?);
                 // An entry is one value in C, as an element of a list is.
                 let entry = k.size + v.size;
-                let largest = k.largest.max(v.largest).max(40).max(if entry > MAX_SIZE { entry } else { 0 });
-                Some(Layout { levels: k.levels.max(v.levels) + 1, largest, ..Layout::new(40, 8) })
+                let largest = k.largest.max(v.largest).max(48).max(if entry > MAX_SIZE { entry } else { 0 });
+                Some(Layout { levels: k.levels.max(v.levels) + 1, largest, ..Layout::new(48, 8) })
             }
             Ty::Struct(_) | Ty::Enum(_) | Ty::Error(_) => self.layouts.get(&ty).copied().flatten(),
         }
@@ -3880,6 +3885,19 @@ impl<'a> Checker<'a> {
         self.add(TExprKind::Old(local), ty, at)
     }
 
+    /// What to write for a function that other languages have for their maps.
+    fn of_map(&self, name: &str, args: &[typed::ExprId]) -> Option<String> {
+        let map = self.source(*args.first()?);
+        let map = map.strip_prefix("edit ").unwrap_or(&map);
+        match (name, args) {
+            ("contains" | "contains_key", [_, key]) => Some(contains_in(map, &self.source(*key))),
+            ("keys", [_]) => Some(format!("write `for key in {map}`: a loop over a map gives its keys")),
+            ("values", [_]) => Some(format!("write `for key in {map}`, and use `{map}[key]` for the value")),
+            ("delete" | "del", [_, key]) => Some(format!("write `remove(edit {map}, {})`", self.source(*key))),
+            _ => None,
+        }
+    }
+
     fn call(&mut self, callee: &Ident, args: &[typed::ExprId], at: Span, want: Option<TyId>) -> typed::ExprId {
         let name = &callee.name;
         if self.is_old(name) {
@@ -3943,6 +3961,7 @@ impl<'a> Checker<'a> {
                     let fix = fix.or_else(|| match name.as_str() {
                         "exit" | "abort" | "quit" => Some(self.of_exit(args)),
                         "panic" => Some("write `fail` with an error that the caller handles, or `requires` if the caller has the bug".to_string()),
+                        "contains" | "contains_key" | "keys" | "values" | "delete" | "del" => self.of_map(name, args),
                         "before" | "pre" | "prev" | "previous" | "original" | "Old" if self.part == Part::Ensures => Some(USE_OLD.to_string()),
                         _ => Self::of_main(name).map(str::to_string),
                     });

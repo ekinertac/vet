@@ -732,9 +732,10 @@ VET_INLINE int64_t vet_len_text(vet_str s) {
 // What all types of maps share. `src/emit_map.rs` writes the functions that know the types of the
 // keys and the values.
 //
-// The struct of a map has `cap`, `a`, `used`, `len` and `mask`. `a` points to the entries in the
-// order in which their keys were added. `used` counts them with the ones that were removed (the
-// holes), and `len` without them. All memory of a map is one block:
+// The struct of a map has `cap`, `a`, `first`, `used`, `len` and `mask`. `a` points to the entries
+// in the order in which their keys were added. `used` counts them with the ones that were removed
+// (the holes), and `len` without them. All entries before `first` are holes. All memory of a map is
+// one block:
 //
 //   bits of the holes | slots | entries
 //

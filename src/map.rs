@@ -64,6 +64,10 @@ pub struct Entries {
     slots: Vec<Value>,
     /// The place of each value in `slots`.
     index: HashMap<Key, u32, BuildHasherDefault<DefaultHasher>>,
+    /// The number of entries before the first one that is no hole. A map keeps its order, so it is
+    /// a natural queue, and a program that takes the first key again and again must not pass
+    /// all the holes each time.
+    first: usize,
 }
 
 impl Entries {
@@ -95,9 +99,14 @@ impl Entries {
         &mut self.slots
     }
 
+    /// Where a loop over the entries starts, as a number of entries with the holes.
+    pub fn first(&self) -> usize {
+        self.first
+    }
+
     /// The entries in their order.
     pub fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
-        self.slots.chunks_exact(2).map(|entry| (&entry[0], &entry[1])).filter(|(key, _)| !matches!(key, Value::Unit))
+        self.slots[2 * self.first..].chunks_exact(2).map(|entry| (&entry[0], &entry[1])).filter(|(key, _)| !matches!(key, Value::Unit))
     }
 
     /// The place of the value of this key in `slots`.
@@ -130,6 +139,9 @@ impl Entries {
         let at = self.index.remove(&Key(key.clone()))? as usize;
         self.slots[at - 1] = Value::Unit;
         let value = std::mem::replace(&mut self.slots[at], Value::Unit);
+        while matches!(self.slots.get(2 * self.first), Some(Value::Unit)) {
+            self.first += 1;
+        }
         if self.slots.len() / 2 > 2 * self.len() + FEW_HOLES {
             self.close_holes();
         }
@@ -137,6 +149,7 @@ impl Entries {
     }
 
     fn close_holes(&mut self) {
+        self.first = 0;
         self.slots.retain(|v| !matches!(v, Value::Unit));
         for (i, entry) in self.slots.chunks_exact(2).enumerate() {
             *self.index.get_mut(&Key(entry[0].clone())).expect("each key has a place") = 2 * i as u32 + 1;

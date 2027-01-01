@@ -4,8 +4,9 @@
 //
 // Called by: `verify.rs` with generated inputs and for each `example`, `remember.rs` (`entered_by`:
 // which functions a run entered, for `skip.rs`), and tests.
-// Depends on: `typed.rs` (input), `value.rs`, `map.rs`,`report.rs`, `output.rs` (the output that an
-// `example` of `main` expects), `keys.rs` (what `wait_byte` gets), and `children` of `rules.rs`. The C output (Task 8) must give the same results and bugs.
+// Depends on: `typed.rs` (input), `value.rs`, `map.rs`, `report.rs`, `output.rs` (the output that an
+// `example` of `main` expects), `keys.rs` (what `wait_byte` gets), and `children` of `rules.rs`.
+// The C output (Task 8) must give the same results and bugs.
 //
 // How it works: there is no Rust recursion over the program. The work that
 // remains is a stack of small `Task`s, and results go on a stack of values. To
@@ -717,17 +718,19 @@ impl<'a> Machine<'a, '_> {
             Task::NextElement { stmt, at } => {
                 let TStmtKind::ForEach { local, body, exit_frees, .. } = self.stmt(stmt) else { unreachable!("only a `for` over elements") };
                 let slot = self.slot(*local);
-                let (mut at, mut found) = (at, None);
+                let (mut at, mut found, mut holes) = (at, None, 0);
                 match self.values.last() {
                     Some(items @ (Value::List(..) | Value::Array(_))) => found = items.parts().get(at as usize),
-                    // `at` counts the entries with the holes. Few are holes, so they cost nothing.
+                    // `at` counts the entries with the holes.
                     Some(Value::Map(map, _)) => {
+                        at = at.max(map.first() as u32);
                         while let Some(key) = map.slots().get(2 * at as usize) {
                             if !matches!(key, Value::Unit) {
                                 found = Some(key);
                                 break;
                             }
                             at += 1;
+                            holes += 1;
                         }
                     }
                     _ => unreachable!("what the loop goes over is the last value"),
@@ -737,8 +740,8 @@ impl<'a> Machine<'a, '_> {
                     self.free(exit_frees);
                     return Ok(());
                 };
-                // One for the round, and what `load` costs for the element.
-                let Some(left) = self.steps.checked_sub(1 + found.size() / COPY_PER_STEP) else {
+                // One for the round, what `load` costs for the element, and the way over the holes.
+                let Some(left) = self.steps.checked_sub(1 + (found.size() + holes) / COPY_PER_STEP) else {
                     return Err(Box::new(Outcome::NotFinished));
                 };
                 self.slots[slot] = found.clone();
@@ -1934,7 +1937,8 @@ impl<'a> Machine<'a, '_> {
         if let Some(place) = entries.find(value) {
             return Ok(Value::Int(place as i64, *made));
         }
-        let (mut values, origin) = self.operands(&[(key, value.clone())]);
+        // The message has this key already.
+        let (mut values, origin) = if is_written_out(self.p, key) { (vec![], None) } else { self.operands(&[(key, value.clone())]) };
         let length = format!("len({})", name());
         // In `m[len(m)]` the key has the same name.
         if values.iter().all(|(n, _)| *n != length) {
@@ -1943,7 +1947,7 @@ impl<'a> Machine<'a, '_> {
         let (key_ty, _) = self.p.map_parts(ty).expect("a map");
         let message = format!("the key {} is not in the map", value_text(self.p, self.func(), key_ty, value));
         // As for an index: a literal shows itself, and the question is what the map has.
-        let origin = if self.is_literal(key) { Some(*made) } else { origin };
+        let origin = if is_literal(self.p, key) || is_written_out(self.p, key) { Some(*made) } else { origin };
         Err(self.bug("R018", message, at, values, origin))
     }
 
@@ -2109,6 +2113,14 @@ fn is_literal(p: &Program, id: ExprId) -> bool {
         TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Text(_) => true,
         TExprKind::Unary { op: UnOp::Neg, operand } => matches!(p.exprs[operand as usize].kind, TExprKind::Float(_)),
         _ => false,
+    }
+}
+
+/// A variant without fields, or a struct of these and literals: its source says its value.
+pub(crate) fn is_written_out(p: &Program, id: ExprId) -> bool {
+    match &p.exprs[id as usize].kind {
+        TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().all(|f| is_written_out(p, f.value)),
+        _ => !is_listed(p, id),
     }
 }
 

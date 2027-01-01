@@ -37,8 +37,9 @@
 //   change such a parameter, and the caller waits, so nobody sees the difference.
 // - An `edit` parameter is a pointer to the variable of the caller for each type, also for
 //   an Int. `place` writes the argument, and never a temporary, which would lose the
-//   change. A `[T]` is a `V` by value instead, which points to the elements of the caller. Nothing reads the value before the call, because a nested call in another
-//   argument can change it first. All pointers are `restrict`: no two arguments of a call
+//   change. A `[T]` is a `V` by value instead, which points to the elements of the caller.
+//   Nothing reads the value before the call, because a nested call in another argument can
+//   change it first. All pointers are `restrict`: no two arguments of a call
 //   have the same value, because of C018 and the temporaries above. A mistake there shows
 //   only in optimized code, and no sanitizer finds it.
 //
@@ -58,8 +59,9 @@
 //   q2_NAME       checks the public `requires` of function 2, for the caller
 //   c3            stops because a contract is broken; `eq5` and `show5` for type 5, and
 //                 `free5` and `copy5` if it is owned, `grow7`, `push7`, `insert7` and `remove7` for
-//                 a list. A map also has `hash7`, `find7` and `pack7`. `show5_1` is `show5` for the reports of file 1, which has its own
-//                 way to write the names of types (`show_name`)
+//                 a list. A map also has `hash7`, `find7` and `pack7`. `show5_1` is `show5`
+//                 for the reports of file 1, which has its own way to write the names of
+//                 types (`show_name`)
 //
 // Constraints:
 // - Native code has only the contracts of `pub` functions, without `debug`, and each

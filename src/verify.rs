@@ -994,15 +994,51 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
             }
             let (target, n) = changed_place(p, report.at)?;
             let StepKind::Key(key) = target.steps[n].kind else { return None };
-            let (map, key_text) = (before_step(p, target, n, report.at)?.0, text(key));
+            let ((map, map_ty), key_text) = (before_step(p, target, n, report.at)?, text(key));
             let assigned = p.stmts_near(report.at).find_map(|(_, s)| match &s.kind {
                 TStmtKind::Assign { place, value, .. } if std::ptr::eq(place, target) && n + 1 == place.steps.len() => Some(*value),
                 _ => None,
             });
-            Some(match assigned {
-                Some(value) => format!("write `insert(edit {map}, {key_text}, {});`, which also adds a key", text(value)),
-                None => format!("check `has({map}, {key_text})` before it, or first add the key with `insert(edit {map}, ..)`"),
-            })
+            // `insert` keeps the key, so an owned one that stands in a place needs a copy.
+            let own_key = if p.is_owned(p.exprs[key as usize].ty) && !p.makes_value(key) { format!("copy({key_text})") } else { key_text.clone() };
+            // A loop over the map, or over a value in it, lets nothing add a key (C018).
+            let over = p.stmts_near(report.at).find_map(|(_, s)| {
+                let TStmtKind::ForEach { items, .. } = s.kind else { return None };
+                let items = text(items);
+                let is_in_map = items.strip_prefix(&map).is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '.']));
+                (is_in_map && holds(s.span)).then_some(items)
+            });
+            let start = over.map_or(String::new(), |items| format!("loop over `copy({items})`, and "));
+            // `m[k] = m[k] + 1;` in an `insert` would read the same missing key.
+            let reads_it = |value: ExprId| {
+                let inside = p.exprs[value as usize].span;
+                p.exprs_near(report.at).any(|(_, e)| {
+                    let TExprKind::Key { base, key } = e.kind else { return false };
+                    inside.start <= e.span.start && e.span.end <= inside.end && text(base) == map && text(key) == key_text
+                })
+            };
+            if let Some(value) = assigned.filter(|value| !reads_it(*value)) {
+                return Some(format!("{start}write `insert(edit {map}, {own_key}, {});`, which also adds a key", text(value)));
+            }
+            // The next fix has the place two times more.
+            let indexes = target.steps[..=n].iter().flat_map(|s| match s.kind {
+                StepKind::Index(e) | StepKind::Key(e) => vec![e],
+                StepKind::Part(from, to) => vec![from, to],
+                StepKind::Field(_) => vec![],
+            });
+            if indexes.into_iter().any(|e| !changes(p, e, false).is_empty()) {
+                return Some(format!("{start}store the key in a `let` first. Then add it with `insert(edit {map}, ..)` if `has` does not find it"));
+            }
+            let first = match p.map_parts(map_ty).map(|(_, value)| &p.types[value as usize])? {
+                Ty::Int => "0",
+                Ty::Float => "0.0",
+                Ty::Bool => "false",
+                Ty::Text => "\"\"",
+                Ty::List { .. } => "list []",
+                Ty::Map { .. } => "map []",
+                _ => "..",
+            };
+            Some(format!("{start}first add the key: write `if !has({map}, {key_text}) {{ insert(edit {map}, {own_key}, {first}); }}` before this statement, with the right first value"))
         }
         "R004" => {
             let TExprKind::Builtin { args, .. } = at(|k| matches!(k, TExprKind::Builtin { func: Builtin::ToInt, .. }))? else { return None };

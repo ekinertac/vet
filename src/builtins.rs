@@ -86,7 +86,15 @@ impl Checker<'_> {
                 return self.foreign_output(Refused { code: "C003", message, call: at, mark: at }, name, args);
             }
             let inside = self.values_of_mistake(args.iter().copied());
+            let map = args.first().filter(|_| self.p.map_parts(self.value_ty(inside[0])).is_some()).map(|map| self.source(*map));
+            let map = map.as_deref().map(|map| map.strip_prefix("edit ").unwrap_or(map));
             let fix = match func {
+                Builtin::Push | Builtin::Append | Builtin::Pop if map.is_some() => map.map(|map| match (func, args) {
+                    (Builtin::Pop, [_, key]) => format!("write `remove(edit {map}, {})`", self.source(*key)),
+                    (Builtin::Pop, _) => format!("write `remove(edit {map}, key)`"),
+                    (_, [_, key, value]) => format!("write `insert(edit {map}, {}, {})`", self.source(*key), self.source(*value)),
+                    _ => format!("write `insert(edit {map}, key, value)`"),
+                }),
                 Builtin::Append => Some("write `append(edit text, more)`".to_string()),
                 Builtin::Push => Some("write `push(edit items, value)`, or `push(edit text, c)`".to_string()),
                 Builtin::Pop => Some("write `pop(edit items)`".to_string()),

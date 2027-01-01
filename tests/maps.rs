@@ -16,9 +16,11 @@
 mod common;
 
 use common::*;
+use vet::emit_c::emit_c;
 use vet::format::format;
-use vet::interp::{call_counted, Limits, MAX_DEPTH};
+use vet::interp::{call_counted, Limits, Outcome, MAX_DEPTH};
 use vet::lexer::Source;
+use vet::native::build_with;
 use vet::parser::parse;
 use vet::report::Report;
 use vet::stack::on_big_stack;
@@ -150,6 +152,7 @@ fn forms_of_other_languages() {
     const BRACES: &str = "the entries of a map stand between `[` and `]`";
     const EMPTY: &str = "write `map<Text, Int> []` with the right types for an empty map";
     const CALL: &str = "only a function name can be called";
+    const GO: &str = "the types of a map stand between `<` and `>`";
     for (body, code, message, fix) in [
         ("let m = {\"a\": 1};", "C001", BRACES, "write `map [\"a\": 1]`"),
         ("let m = {};", "C001", BRACES, EMPTY),
@@ -177,6 +180,24 @@ fn forms_of_other_languages() {
         ("var m = map [1: 2]; let x = pop(edit m);", "C003", "`pop` takes a list, not `Map<Int, Int>`", "write `remove(edit m, key)`"),
         ("let m = map [1: 2]; print(m.len);", "C003", "`Map<Int, Int>` has no fields", "write `len(m)`"),
         ("let m = map [1: 2]; print(m < m);", "C003", "`<` works on `Int`, `Float` and `Text`, not on `Map<Int, Int>`", ""),
+        ("var m = map [1: 2]; push(edit m, 3, 4);", "C003", "`push` takes 2 arguments, found 3", "write `insert(edit m, 3, 4)`"),
+        ("var m = map [1: 2]; let x = pop(edit m, 1);", "C003", "`pop` takes 1 argument, found 2", "write `remove(edit m, 1)`"),
+        ("let m = map [1: \"a\"]; let x = take get(m, 1);", "C021", "`take` works on a variable or on a field of one, not on a value in a map", "write `copy(get(m, 1))` for an owned value, because `get` only looks at it, or remove `take` for a plain one"),
+        ("let m = make(map[Text]Int);", "C001", GO, "write `map<Text, Int> []` for an empty map"),
+        ("let m = make(map[string]int);", "C001", GO, "write `map<Text, Int> []` for an empty map"),
+        ("let m = map[string]bool{};", "C001", BRACES, "write `map<Text, Bool> []`"),
+        ("let m = map[Text]Int{\"a\": 1};", "C001", BRACES, "write `map<Text, Int> [\"a\": 1]`"),
+        ("let m = map [Text];", "C001", "expected `:` and a value after the key of a map, found `]`", "write `map [Text: ..]` with the value of the key, or `list [..]` for values without keys"),
+        ("let m = map [1: 2]; print(m.contains(1));", "C001", CALL, "write `has(m, 1)` for the keys of a map. In a list or a text, look for the value with a loop"),
+        ("let m = map [1: 2]; print(contains(m, 1));", "C002", "unknown function `contains`", "write `has(m, 1)` for the keys of a map. In a list or a text, look for the value with a loop"),
+        ("let m = map [1: 2]; for k in keys(m) { print(k); }", "C002", "unknown function `keys`", "write `for key in m`: a loop over a map gives its keys"),
+        ("let m = map [1: 2]; for v in values(m) { print(v); }", "C002", "unknown function `values`", "write `for key in m`, and use `m[key]` for the value"),
+        ("var m = map [1: 2]; *m.entry(1).or_insert(0) += 1;", "C001", CALL, "write `if !has(m, 1) { insert(edit m, 1, 0); }`, and then change `m[1]`"),
+        ("var m = map [1: 2]; let k = 1; m.entry(k).or_default();", "C001", CALL, "write `if !has(m, k) { insert(edit m, k, ..); }`, and then change `m[k]`. An owned key needs `copy(k)` in `insert`"),
+        ("var m = map [1: 2]; delete m[1];", "C001", "Vet has no `delete`", "write `remove(edit m, 1)`"),
+        ("var m = map [1: 2]; del m[1];", "C001", "Vet has no `del`", "write `remove(edit m, 1)`"),
+        ("var m = map [1: 2]; delete(m, 1);", "C002", "unknown function `delete`", "write `remove(edit m, 1)`"),
+        ("var m = map [1: 2]; del(edit m, 1);", "C002", "unknown function `del`", "write `remove(edit m, 1)`"),
         ("let xs = list [1]; print(has(xs, 1));", "C003", "`has` takes a map first, not `List<Int>`", "compare each element in a loop"),
         ("let m = map [1: 2]; let x = get(m, 1, 0);", "C003", "`get` takes 2 arguments, found 3", "write `match get(m, 1) { Option.Some { value } => value, Option.None => 0 }`"),
         ("var m = map [1: 2]; insert(edit m, 1);", "C003", "`insert` takes 3 arguments, found 2", "write `insert(edit items, i, value)`, or `insert(edit counts, key, value)` for a map"),
@@ -280,7 +301,7 @@ fn check_finds_a_missing_key() {
     for (i, (body, lines)) in [
         ("return m[n];", "  fix       check `has(m, n)` before this access, or use `get(m, n)`, which gives an `Option`\n"),
         ("m[n] = 5; return 1;", "  fix       write `insert(edit m, n, 5);`, which also adds a key\n"),
-        ("wait(edit m[n]); return 1;", "  fix       check `has(m, n)` before it, or first add the key with `insert(edit m, ..)`\n"),
+        ("wait(edit m[n]); return 1;", "  fix       first add the key: write `if !has(m, n) { insert(edit m, n, 0); }` before this statement, with the right first value\n"),
     ]
     .iter()
     .enumerate()
@@ -294,6 +315,77 @@ fn check_finds_a_missing_key() {
     assert!(out.contains("the key \"b\" is not in the map") && out.contains("  created   t.f, line 4: m = map [\"a\": 1]\n"), "{out}");
     let out = checked("missing-twice", "fn f() -> Int\n  example f() == 1\n{\n  var ks = list [7];\n  return map [1: 1][remove(edit ks, 0)];\n}\n");
     assert!(out.contains("  fix       write `get(map [1: 1], remove(edit ks, 0))` and use `match`, which has a case for a missing key\n"), "{out}");
+}
+
+/// The text between the first "`" behind `start` and the next one.
+fn quoted<'a>(fix: &'a str, start: &str) -> Option<&'a str> {
+    fix.split_once(&format!("{start} `"))?.1.split('`').next()
+}
+
+/// Follows the fix of each R018, as a reader does: the program must then have no compile error and
+/// not the same bug. `#` stands around the statement with the bug. `..` of a fix becomes `first`.
+#[test]
+fn fixes_of_a_missing_key_work() {
+    let shared = "struct Point {\n  x: Int,\n  names: List<Text>,\n}\n\nfn wait(edit n: Int) {\n  n = n + 1;\n}\n\n";
+    let ints = "var m = map [1: 2, 3: 4];";
+    for (i, (params, before, statement, behind, first, want)) in [
+        // Counting without `has`, as in other languages.
+        ("words", "var m = map<Text, Int> []; for word in words {", "m[word] = m[word] + 1;", "} return m[\"a\"];", "", 2),
+        ("words", "var m = map<Text, List<Text>> []; for word in words {", "push(edit m[word], copy(word));", "} return len(m[\"a\"]);", "", 2),
+        ("words", "var m = map<Text, Text> []; for word in words {", "append(edit m[word], word);", "} return len(m[\"a\"]);", "", 2),
+        ("words", "var m = map<Text, Text> []; for word in words {", "m[word] = copy(word);", "} return len(m);", "", 1),
+        ("words", "var m = map<Text, Int> []; for word in words {", "m[word[0..1]] = m[word[0..1]] + 1;", "} return m[\"a\"];", "", 2),
+        ("words", "var m = map<Text, Int> [];", "m[words[0]] = 5;", "return m[words[1]];", "", 5),
+        ("words", "var m = map<Text, Float> []; for word in words {", "m[word] = m[word] + 1.0;", "} return to_int(m[\"a\"]);", "", 2),
+        ("words", "var m = map<Text, Point> []; for word in words {", "m[word].x = m[word].x + 1;", "} return m[\"a\"].x;", "Point { x: 0, names: list [] }", 2),
+        ("words", "var m = map<Text, Map<Int, Int>> []; for word in words {", "insert(edit m[word], len(m[word]), 1);", "} return len(m[\"a\"]);", "", 2),
+        ("words", "var m = map [1: map<Text, Int> []]; for word in words {", "m[1][word] = m[1][word] + 1;", "} return m[1][\"a\"];", "", 2),
+        ("n: Int", ints, "m[n] = 5;", "return m[n];", "", 5),
+        ("n: Int", ints, "m[n] = m[n] * 2 + 1;", "return m[n];", "", 1),
+        ("n: Int", ints, "m[n + 1] = m[n] + 1;", "return m[n + 1];", "", 5),
+        ("n: Int", ints, "wait(edit m[n]);", "return m[n];", "", 1),
+        ("n: Int", ints, "print_nothing(m[n]);", "return 7;", "", 7),
+        // A loop over the map cannot add a key (C018).
+        ("n: Int", "var m = map [1: 2, 3: 4]; for k in m {", "m[k + n] = 2;", "} return len(m);", "", 4),
+        ("n: Int", "var m = map [1: 2, 3: 4]; for k in m {", "m[k + n] = m[k + n] + 2;", "} return len(m);", "", 4),
+        ("n: Int", "var m = map [1: map [1: 2]]; for k in m[1] {", "m[1][k + n] = 2;", "} return len(m[1]);", "", 2),
+        ("n: Int", "var m = map [1: map [1: 2]]; for k in m {", "m[k][n] = 2;", "} return len(m[1]);", "", 2),
+        ("n: Int", "let keys = map [7: 1]; var m = map [1: 2]; for k in keys {", "m[k] = n;", "} return len(m);", "", 2),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (param, arg) = if *params == "words" { ("read words: List<Text>", "list [\"a\", \"a\"]") } else { (*params, "5") };
+        // With 5, `m[n]` in the value is missing too, so this case has the key.
+        let arg = if *statement == "m[n + 1] = m[n] + 1;" { "3" } else { arg };
+        let program = |body: &str| format!("{shared}fn print_nothing(n: Int) {{\n}}\n\nfn f({param}) -> Int\n  example f({arg}) == {want}\n{{\n  {body}\n}}\n");
+        let out = checked(&format!("fix-{i}"), &program(&format!("{before}\n  {statement}\n  {behind}")));
+        let place_of = |report: &str| report.lines().find(|l| l.starts_with("  at ")).and_then(|l| l.split_once(": ")).map(|(_, place)| place.to_string());
+        let found = out.split("error R018").nth(1).unwrap_or_else(|| panic!("{statement}\n{out}")).to_string();
+        assert!(place_of(&found).is_some() && found.contains(", in the example f("), "{statement}\n{out}");
+        let fix = found.lines().find_map(|l| l.strip_prefix("  fix       ")).unwrap_or_else(|| panic!("no fix for {statement}"));
+        let before = match quoted(fix, "loop over") {
+            Some(copy) => {
+                let items = copy.strip_prefix("copy(").and_then(|c| c.strip_suffix(')')).expect("a copy");
+                assert!(before.contains(&format!(" in {items} {{")), "{fix}");
+                before.replace(&format!(" in {items} {{"), &format!(" in {copy} {{"))
+            }
+            None => before.to_string(),
+        };
+        let fixed = match (quoted(fix, "write"), quoted(fix, "check")) {
+            (Some(guard), _) if guard.starts_with("if ") => format!("{}\n  {statement}", guard.replace(", ..)", &format!(", {first})"))),
+            (Some(insert), _) => insert.to_string(),
+            (None, Some(check)) => format!("if {check} {{ {statement} }}"),
+            _ => panic!("a fix that this test cannot follow: {fix}"),
+        };
+        let out = checked(&format!("fixed-{i}"), &program(&format!("{before}\n  {fixed}\n  {behind}")));
+        // Generated inputs can find another bug, such as the key "a" for an empty list.
+        let is_same = out.split("error R018").skip(1).any(|r| place_of(r) == place_of(&found));
+        assert!(!is_same && !out.contains("error C") && !out.contains(", in the example f("), "{statement}\n{fix}\n{fixed}\n{out}");
+    }
+    // To write this key three times would take three elements.
+    let out = checked("fix-changes", "fn f() -> Int\n  example f() == 1\n{\n  var ks = list [7, 8];\n  var m = map [1: 1];\n  m[remove(edit ks, 0)] = m[remove(edit ks, 0)] + 1;\n  return m[1];\n}\n");
+    assert!(out.contains("  fix       store the key in a `let` first. Then add it with `insert(edit m, ..)` if `has` does not find it\n"), "{out}");
 }
 
 #[test]
@@ -419,6 +511,74 @@ fn keys_that_come_and_go_need_no_more_memory() {
     let start = std::time::Instant::now();
     assert_eq!(ends(&program, &[], b""), ("100000\n".to_string(), String::new(), 0));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// The steps of `main` in the interpreter.
+fn steps(body: &str) -> u64 {
+    let src = Source::new("t.vet", &main_with(body));
+    let p = program(&src);
+    let run = call_counted(&p, index_of(&p, "main"), vec![], &Limits { steps: 1_000_000_000, depth: MAX_DEPTH }, &mut String::new());
+    assert!(matches!(run.outcome, Outcome::Done(_)), "{body}");
+    run.steps
+}
+
+/// A map keeps its order, so it is a natural queue. The removed keys at its start must not make each
+/// later loop longer.
+#[test]
+fn a_map_is_a_fast_queue() {
+    let body = |n: u32| {
+        format!("  var m = map<Int, Int> [];\n  for i in 0..{n} {{\n    insert(edit m, i, i);\n  }}\n  var sum = 0;\n  while len(m) > 0 {{\n    var first = 0;\n    for k in m {{\n      first = k;\n      break;\n    }}\n    sum = sum + first;\n    remove(edit m, first);\n  }}\n  insert(edit m, 5, 6);\n  for k in m {{\n    sum = sum + m[k];\n  }}\n  print(sum);")
+    };
+    assert_eq!(prints("queue", "", &body(1000)), "499506\n");
+    // With all holes in the way, 1,000,000 keys need more than a minute.
+    let program_file = build("long-queue", &main_with(&body(1_000_000)), "");
+    let start = std::time::Instant::now();
+    assert_eq!(ends(&program_file, &[], b"").0, "499999500006\n");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    let (short, long) = (steps(&body(1000)), steps(&body(10_000)));
+    assert!(long < 11 * short, "{short} steps for 1,000 keys and {long} for 10,000");
+    // The interpreter counts holes that stand between two keys.
+    let between = |n: u32| format!("  var m = map<Int, Int> [];\n  for i in 0..{n} {{\n    insert(edit m, i, i);\n  }}\n  for i in 1..{n} / 2 {{\n    remove(edit m, i);\n  }}\n  var sum = 0;\n  for i in 0..1000 {{\n    for k in m {{\n      if k > 0 {{\n        break;\n      }}\n      sum = sum + k;\n    }}\n  }}\n  print(sum);");
+    let (few, many) = (steps(&between(100)), steps(&between(10_000)));
+    assert!(many > few + 100_000, "{few} steps for 50 holes and {many} for 5,000");
+}
+
+/// Nobody can choose keys with equal hashes, because each run has another start. No output depends
+/// on it, so this program prints it.
+#[test]
+fn the_hash_starts_at_random() {
+    let src = Source::new("t.vet", "pub fn main()\n  effects Console\n{\n  print(1);\n}\n");
+    let c = emit_c(&program(&src), &src);
+    let first = "vet_main();\n";
+    assert_eq!(c.matches(first).count(), 1);
+    let c = c.replace(first, "printf(\"%llx %llx %x\\n\", (unsigned long long)vet_seed[0], (unsigned long long)vet_seed[1], (unsigned)vet_hash_int(vet_hash_start(), 1)); fflush(stdout);\n");
+    let program_file = folder("hash-start").join("t");
+    let _core = Core::take();
+    build_with(&c, &program_file, &flags()).expect("Clang builds it");
+    let runs = [(); 2].map(|()| ends(&program_file, &[], b"").0.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+    assert_eq!(runs[0].len(), 3);
+    for (a, b) in runs[0].iter().zip(&runs[1]) {
+        assert_ne!(a, b, "{runs:?}");
+    }
+}
+
+/// A loop in the interpreter shares the map with its variable. The first change in the loop makes a
+/// copy, which must cost its steps, or `vet check` would take a long time for few of them.
+#[test]
+fn a_change_of_a_shared_map_costs_steps() {
+    let body = |n: u32, change: &str| format!("  var m = map<Int, Int> [];\n  for i in 0..{n} {{\n    insert(edit m, i, i);\n  }}\n  for i in 0..100 {{\n    for k in m {{\n      {change}\n      break;\n    }}\n  }}\n  print(len(m));");
+    let cost = |n: u32| steps(&body(n, "m[k] = i;")) - steps(&body(n, ""));
+    let (small, large) = (cost(10), cost(10_000));
+    assert!(large > small + 100 * 1000, "{small} steps for 10 keys and {large} for 10,000");
+}
+
+/// With 44 to 45 keys, the place for 96 entries is full before `remove` closes the holes, so the
+/// next `insert` must close them. A larger block would need 5,152 bytes.
+#[test]
+fn a_full_map_with_many_holes_does_not_grow() {
+    let body = "  var m = map<Int, Int> [];\n  for i in 0..10000 {\n    insert(edit m, i, i);\n    if i >= 44 {\n      remove(edit m, i - 44);\n    }\n  }\n  print(len(m));\n  var sum = 0;\n  for k in m {\n    sum = sum + k - m[k];\n  }\n  print(sum);";
+    let program_file = build("holes", &main_with(body), "-DVET_LIMIT=4000");
+    assert_eq!(ends(&program_file, &[], b""), ("44\n0\n".to_string(), String::new(), 0));
 }
 
 /// Each way in which a key or a value with memory ends.
