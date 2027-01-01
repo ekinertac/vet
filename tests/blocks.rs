@@ -180,6 +180,11 @@ fn full_rows_give_points_and_levels() {
     // Rows 1 and 3 from the bottom are full, and what lies between and above moves down.
     let seen = players.step(&state(0, "I 1 -2 0", &["..L.......", ".ZZZZZZZZZ", ".T.T.T.T.T", ".JJJJJJJJJ"]), 0, " ");
     assert_eq!((seen.rows(), seen.points(), seen.lines()), (vec!["I.L.......", "IT.T.T.T.T"], 332, 2));
+    // A block in the first row moves down too, and the first rows are empty then.
+    let full = "ZZZZZZZZZ.";
+    let high = [&["Z........."][..], &[".........."; 15], &[full; 4]].concat();
+    let seen = players.step(&state(0, "I 1 7 0", &high), 0, " ");
+    assert_eq!((seen.rows().len(), &seen.word(13)[40..41]), (16, "Z"));
     // The soft drop gives one point for each row and never locks the piece.
     let seen = players.step(&state(0, "O 0 0 15", &[]), 0, "sssss\x1b[B");
     assert_eq!((seen.piece(), seen.points(), seen.rows().len()), ([0, 0, 18], 3, 0));
@@ -310,6 +315,9 @@ fn the_picture_shows_the_game() {
         want[row] = format!("{}   {text}", want[row]);
     }
     assert_eq!(seen.picture, want);
+    // One row above its place, the piece covers a part of where it will land.
+    let seen = players.step(&state(0, "O 0 0 17", &[]), 0, "");
+    assert_eq!(seen.picture[18..21].iter().map(|r| &r[3..7]).collect::<Vec<_>>(), ["[][]", "[][]", "::::"]);
 }
 
 #[test]

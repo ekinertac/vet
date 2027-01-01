@@ -88,6 +88,21 @@ fn from_bag(take first: bags.Bag) -> Game
   };
 }
 
+// The long piece upright in a hole of one column at the left wall, for examples. It fills four
+// rows when it falls, and it has no place to turn.
+fn in_a_hole() -> Game
+  ensures is_valid(result)
+{
+  var game = new(1);
+  for row in 8..fields.HEIGHT {
+    for column in 1..fields.WIDTH {
+      game.field.cells[row * fields.WIDTH + column] = Option.Some { value: pieces.Kind.Z };
+    }
+  }
+  game.piece = pieces.Piece { kind: pieces.Kind.I, turn: 1, column: -2, row: 14 };
+  return game;
+}
+
 // Ten lines for each level.
 pub fn level(lines: Int) -> Int
   requires lines >= 0
@@ -214,7 +229,7 @@ pub fn pass(edit game: Game, time: Int)
 
 // Puts the piece there if it has a place.
 fn try_piece(edit game: Game, piece: pieces.Piece) -> Bool
-  requires is_valid(game)
+  requires is_valid(game) && game.status == Status.Playing
   ensures is_valid(game)
   ensures result == (game.piece == piece)
 {
@@ -230,6 +245,7 @@ fn turn(edit game: Game)
   requires is_valid(game) && game.status == Status.Playing
   ensures is_valid(game)
   example turn(edit new(1))
+  example turn(edit in_a_hole())
 {
   let piece = pieces.right_turn(game.piece);
   for columns in [0, -1, 1, -2, 2] {
@@ -264,6 +280,7 @@ fn drop(edit game: Game)
   ensures fields.blocks(game.field) == old(fields.blocks(game.field)) + 4
     || game.lines > old(game.lines)
   example drop(edit new(1))
+  example drop(edit in_a_hole())
 {
   let low = fields.landed(game.field, game.piece);
   add_points(edit game, 2 * (low.row - game.piece.row));
