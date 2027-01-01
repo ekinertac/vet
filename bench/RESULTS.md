@@ -197,7 +197,7 @@ The 354 is a single check, maybe with the search of macOS for malware. In 14 che
 
 These programs have no types or functions with type parameters. The whole program can have 10,000 copies of types and 10,000 of functions. The index only has an upper bound for each of the two counts, which grows with each check by the copies in the files that were read. At the limit, one check looks at all files and counts again. With 100 copies in these files, this is about one check in 100.
 
-A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
+A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. Two more runs on the same day, after some corrections and with a load average between 7 and 18, gave 54, 95 and 112 ms, and 55, 80 and 118 ms. The signature took 82, 254 and 442 ms in the first of these, and the mistake 11, 24 and 60 ms. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
 
 | Part | Time |
 | --- | --- |
