@@ -66,6 +66,10 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
         }
         (Value::Array(items), Ty::Array { elem, .. }) => format!("[{}]", items.iter().map(|v| literal(p, elem, v)).collect::<Vec<_>>().join(", ")),
         (Value::List(items, _), Ty::List { elem }) => format!("list<{}> [{}]", p.type_name(elem), items.as_slice().iter().map(|v| literal(p, elem, v)).collect::<Vec<_>>().join(", ")),
+        (Value::Map(entries, _), Ty::Map { key, value }) => {
+            let all: Vec<String> = entries.iter().map(|(k, v)| format!("{}: {}", literal(p, key, k), literal(p, value, v))).collect();
+            format!("map<{}, {}> [{}]", p.type_name(key), p.type_name(value), all.join(", "))
+        }
         (Value::Struct(values), Ty::Struct(s)) => {
             let def = &p.structs[s as usize];
             format!("{}{}", def.name, braces(&def.fields, values))
@@ -107,6 +111,8 @@ fn show_functions(p: &Program) -> String {
         let body = match *ty {
             // The length shows where a list inside a list ends.
             Ty::Array { elem, .. } | Ty::List { elem } => format!("  print(len(all));\n  for place in 0..len(all) {{\n    {}\n  }}\n", show(elem, "all[place]")),
+            // The loop also shows the order of the keys.
+            Ty::Map { key, value } => format!("  print(len(all));\n  for key in all {{\n    {}\n    {}\n  }}\n", show(key, "key"), show(value, "all[key]")),
             Ty::Struct(s) => p.structs[s as usize].fields.iter().map(|f| format!("  {}\n", show(f.ty, &format!("all.{}", f.name)))).collect(),
             Ty::Enum(e) => {
                 let mut arms = String::new();
