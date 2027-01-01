@@ -632,6 +632,11 @@ pub(crate) fn functions_in(result: &[u8]) -> Option<Vec<String>> {
 }
 
 impl<'a> Store<'a> {
+    /// The name of the index in the cache.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn read(&self) -> Vec<u8> {
         self.cache.get(&self.name).unwrap_or_default()
     }

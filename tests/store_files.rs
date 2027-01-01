@@ -2208,6 +2208,64 @@ fn damaged_parts_of_several_files() {
     assert_eq!(f.run("main.vet", 3, false), first);
 }
 
+/// The objects of parts in the image can be gone. When so much is new that a new image is due, they are
+/// built again once, and then the new image has them.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_new_image_without_the_old_objects() {
+    let mut f = Folder::new("run-image");
+    let store = f.dir.join(STORE);
+    let run = |f: &Folder| end(&f.run_command("main.vet", 2, &store).output().expect("vet runs"));
+    let objects = || -> Vec<PathBuf> {
+        let is_object = |e: &PathBuf| std::fs::read(e).expect("readable").get(16..20).is_some_and(|b| b == [0xcf, 0xfa, 0xed, 0xfe]);
+        entries(&store).into_iter().filter(is_object).collect()
+    };
+    f.write(&shop_to_run());
+    let first = run(&f);
+    assert!(objects().len() > 64, "{first:?}");
+    for count in [7, 11] {
+        objects().into_iter().for_each(|object| std::fs::remove_file(object).expect("it is ours"));
+        f.write(&changed(&shop_to_run(), &[("rows.vet", "(n) * 3", &format!("(n) * {count}"))]));
+        assert_eq!(run(&f), first);
+        assert!(objects().len() > 100, "all of them are there again");
+    }
+    objects().into_iter().for_each(|object| std::fs::remove_file(object).expect("it is ours"));
+    assert_eq!(run(&f), first);
+    assert_eq!(objects().len(), 0, "the image has all parts");
+}
+
+/// The cache is too small for the program. Each run leaves old parts behind, and only those go away, also
+/// when the parts of the program are only in the image and look old.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn the_parts_of_a_large_program_stay() {
+    let mut f = Folder::new("run-limit");
+    let store = f.dir.join(STORE);
+    let run = |f: &Folder| end(&f.run_command("main.vet", 2, &store).env("VET_CACHE_MB", "1").output().expect("vet runs"));
+    let size = || entries(&store).iter().map(|e| std::fs::metadata(e).expect("it is there").len()).sum::<u64>();
+    f.write(&shop_to_run());
+    let first = run(&f);
+    let needed = size();
+    assert!(needed > 1 << 20, "{first:?} {needed}");
+    for round in 0..40 {
+        // About as many parts as an image can miss.
+        let rows: Vec<(String, String)> = (1..40).map(|i| (format!("return (row_{}(n) * 3", 700 + i), format!("return (row_{}(n) * {}", 700 + i, 11 + round * 10))).collect();
+        f.write(&changed(&shop_to_run(), &rows.iter().map(|(old, new)| ("rows.vet", &old[..], &new[..])).collect::<Vec<_>>()));
+        assert_eq!(run(&f), first);
+        assert!(size() < needed + (3 << 20) / 2, "round {round}: {} and {needed}", size());
+        // All but the objects: the index, the image and the version of Clang.
+        let is_object = |e: &PathBuf| std::fs::read(e).expect("readable").get(16..20).is_some_and(|b| b == [0xcf, 0xfa, 0xed, 0xfe]);
+        assert_eq!(entries(&store).iter().filter(|e| !is_object(e)).count(), 3, "round {round}");
+        let old = std::time::SystemTime::now() - Duration::from_secs(1_000_000);
+        entries(&store).iter().for_each(|e| set_time(e, old));
+    }
+    let before = entries(&store);
+    let image = before.iter().find(|e| std::fs::read(e).expect("readable").starts_with(&0x1000_0000_0000u64.to_le_bytes())).expect("an image");
+    std::fs::remove_file(image).expect("it is ours");
+    assert_eq!(run(&f), first);
+    assert_eq!(entries(&store), before, "nothing was missing");
+}
+
 /// The index has the parts for the flags and the Clang of before. They are still in the cache, so they
 /// would start.
 #[test]

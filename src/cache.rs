@@ -23,24 +23,30 @@
 //   has check values of its own.
 // - Vet runs what is in here. So the folder must belong to the user, and nobody else may
 //   write to it or replace it. Otherwise there is no cache.
-// - The oldest entries go away when all together are larger than the limit. `get` renews the
-//   time of an entry at most once an hour, because that costs more than to read it.
+// - What the program of `vet run` needs now always stays (`keep`). All other entries have the limit,
+//   and the oldest of them go away when they are larger together. `get` renews the time of an entry at
+//   most once an hour, because that costs more than to read it. The time says nothing about the parts
+//   in an image, because nobody reads their own entries.
 // - To list the folder takes some ms with thousands of entries. So `TOTAL` holds the size of all,
-//   and each run that adds something adds to it, under a lock.
+//   and each run that adds something adds to it, under a lock. It also has the size of what the last
+//   large program needed. Else each run of a program above the limit would make the list.
+// - `vet check` does not know what the last program of `vet run` needs. It leaves room for it, but if
+//   there is too much, it can remove some old parts of this program. Then `vet run` builds them again.
 
+use std::collections::HashSet;
 use std::fs::{DirEntry, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 const FOLDER: &str = "vet-cache";
-/// A program with 100,000 lines needs about 65 MB, half of it for its image, and a change of one
-/// function about 50 KB. One with 1,000,000 lines needs about 650 MB. With a limit below that, each
-/// run would remove what the next one needs, and take as long as the first one. After a clean-up
-/// three quarters stay, so it must fit in those.
-const LIMIT_MB: u64 = 1000;
+/// For all that the present program does not need: other programs, and old forms of this one. A
+/// change of one function adds about 50 KB. A program with 100,000 lines needs about 65 MB itself, and
+/// one with 1,000,000 lines about 650 MB.
+const LIMIT_MB: u64 = 200;
 const HOUR: Duration = Duration::from_secs(3600);
 const TOTAL: &str = "total.vet-cache";
 const ENTRY: &str = ".vet-part";
@@ -54,10 +60,28 @@ pub struct Cache {
     folder: Option<PathBuf>,
     /// In bytes on the disk.
     limit: u64,
+    kept: OnceLock<Kept>,
     /// The bytes that this process added.
     added: AtomicU64,
     /// The number of the next temporary file.
     next: AtomicU64,
+}
+
+/// What the present program needs.
+struct Kept {
+    program: String,
+    names: HashSet<String>,
+}
+
+/// What `TOTAL` says. The size of all entries is its first number.
+#[derive(Default)]
+struct State {
+    /// The second when the entries were listed.
+    listed: u64,
+    /// The program that had `keep` then, and the size of its entries. Nothing if it was another
+    /// command.
+    kept: u64,
+    program: String,
 }
 
 /// The name of an entry: `hash` as text.
@@ -119,7 +143,17 @@ impl Cache {
     /// The cache in the subfolder of `place`.
     pub fn at(place: Option<PathBuf>, limit: u64) -> Cache {
         let folder = place.map(|p| p.join(FOLDER)).filter(|f| is_safe(f));
-        Cache { folder, limit, added: AtomicU64::new(0), next: AtomicU64::new(0) }
+        Cache { folder, limit, kept: OnceLock::new(), added: AtomicU64::new(0), next: AtomicU64::new(0) }
+    }
+
+    /// The entries of the program that this command starts, before the first of them is new. They
+    /// stay, and they do not count. `program` is a word that is the same in its next run. With the
+    /// limit 0 nothing stays.
+    pub fn keep(&self, program: &str, names: HashSet<String>) {
+        if self.limit > 0 {
+            // The second way of `vet run` needs the same.
+            let _ = self.kept.set(Kept { program: program.to_string(), names });
+        }
     }
 
     /// Whether anything can be kept, so that nobody works for a cache that is not there.
@@ -152,11 +186,6 @@ impl Cache {
         self.put_pieces(key, &[MAGIC, &check_value(key, content), content]);
     }
 
-    /// Whether an image of this size leaves enough room for the parts in it, which need about as much.
-    pub fn has_room_for(&self, bytes: usize) -> bool {
-        self.is_open() && bytes as u64 <= self.limit / 3
-    }
-
     /// An entry without the head of `put`, for a large one that several threads read.
     pub fn put_pieces(&self, key: &str, pieces: &[&[u8]]) {
         let Some(folder) = &self.folder else { return };
@@ -179,11 +208,11 @@ impl Cache {
         let Some(folder) = &self.folder else { return };
         let added = self.added.swap(0, Ordering::Relaxed);
         if added > 0 && self.count(folder, added).is_err() {
-            self.remove_oldest(folder);
+            self.remove_oldest(folder, &mut State::default());
         }
     }
 
-    /// `TOTAL` has two numbers: the size of all entries, and the second when they were listed.
+    /// Adds to the number in `TOTAL`, or makes a new list of the folder.
     fn count(&self, folder: &Path, added: u64) -> std::io::Result<()> {
         let mut file = private().read(true).create(true).truncate(false).open(folder.join(TOTAL))?;
         // Another `vet` holds it for some ms at most, and the system gives it back after a kill.
@@ -191,45 +220,66 @@ impl Cache {
         let _ = file.lock();
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        let mut numbers = text.split(' ').map_while(|n| n.parse::<u64>().ok());
+        let mut words = text.split(' ');
+        let mut number = || words.next().and_then(|n| n.parse::<u64>().ok());
+        let (total, listed, kept) = (number(), number(), number());
+        let mut state = State { listed: listed.unwrap_or(0), kept: kept.unwrap_or(0), program: words.next().unwrap_or("").to_string() };
+        // Another program than before must fit without the room of the one before.
+        if self.limit == 0 || self.kept.get().is_some_and(|kept| kept.program != state.program) {
+            state.kept = 0;
+        }
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_secs());
-        let (total, listed) = match (numbers.next(), numbers.next()) {
+        let total = match total.map(|total| total.saturating_add(added)) {
             // The list corrects what kills, damaged entries and the user changed.
-            (Some(total), Some(listed)) if total.saturating_add(added) <= self.limit && now.saturating_sub(listed) < HOUR.as_secs() => (total + added, listed),
-            _ => (self.remove_oldest(folder), now),
+            Some(total) if total <= self.limit.saturating_add(state.kept) && now.saturating_sub(state.listed) < HOUR.as_secs() => total,
+            _ => {
+                state.listed = now;
+                self.remove_oldest(folder, &mut state)
+            }
         };
         file.rewind()?;
         file.set_len(0)?;
-        write!(file, "{total} {listed}")
+        write!(file, "{total} {} {} {}", state.listed, state.kept, state.program)
     }
 
-    /// Lists the folder and returns the size of what stays.
-    fn remove_oldest(&self, folder: &Path) -> u64 {
+    /// Lists the folder and returns the size of what stays. Writes what it finds about the present
+    /// program into `state`.
+    fn remove_oldest(&self, folder: &Path, state: &mut State) -> u64 {
         let mut entries = vec![];
+        let mut kept = 0;
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let Some((name, data)) = file(&entry) else { continue };
-            if is_entry(&name) {
+            if self.kept.get().is_some_and(|kept| name.strip_suffix(ENTRY).is_some_and(|key| kept.names.contains(key))) {
+                kept += on_disk(data.len());
+            } else if is_entry(&name) {
                 entries.push((data.modified().unwrap_or(SystemTime::UNIX_EPOCH), on_disk(data.len()), entry.path()));
             } else if is_temporary(&name) && is_old(&data) {
                 // Left by a kill. A young one can belong to a `vet` that runs.
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
-        if total <= self.limit {
-            return total;
-        }
-        entries.sort();
-        for (_, size, path) in entries {
-            // More than needed, or each build would have to remove something.
-            if total <= self.limit / 4 * 3 {
-                break;
+        // Without `keep`, the entries of the last program are between the others, so they get its room.
+        let room = match self.kept.get() {
+            Some(now) => {
+                (state.kept, state.program) = (kept, now.program.clone());
+                0
             }
-            if std::fs::remove_file(path).is_ok() {
-                total -= size;
+            None => state.kept,
+        };
+        let mut others: u64 = entries.iter().map(|(_, size, _)| size).sum();
+        if others > self.limit.saturating_add(room) {
+            entries.sort();
+            for (_, size, path) in entries {
+                // More than needed, or each build would have to remove something.
+                if others <= (self.limit / 4 * 3).saturating_add(room) {
+                    break;
+                }
+                if std::fs::remove_file(path).is_ok() {
+                    others -= size;
+                }
             }
         }
-        total
+        others + kept
     }
 }
 

@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -728,6 +729,76 @@ fn old_entries_go_away() {
     assert!(dir.join("1-1.vet-tmp").exists() && !dir.join("1-2.vet-tmp").exists());
 }
 
+/// What the present program needs is no part of the limit, and it always stays.
+#[test]
+fn the_entries_of_the_present_program_stay() {
+    let above = folder("limit-kept").join("cache");
+    let dir = above.join("vet-cache");
+    let limit = 120_000;
+    let open = || Cache::at(Some(above.clone()), limit);
+    let name = |program: &str, i: usize| key(&[program.as_bytes(), &i.to_le_bytes()]);
+    let count = |program: &str| (0..30).filter(|i| dir.join(format!("{}.vet-part", name(program, *i))).exists()).count();
+    let build = |program: &str, count: usize| {
+        let cache = open();
+        cache.keep(&name(program, 0), (0..count).map(|i| name(program, i)).collect());
+        for i in 0..count {
+            cache.put(&name(program, i), &[1; 10_000]);
+            // The entries of the program are the oldest ones.
+            make_older(&dir.join(format!("{}.vet-part", name(program, i))), 1_000_000);
+        }
+        cache.clean();
+        count
+    };
+    // Three times the limit.
+    assert_eq!((build("large", 30), count("large")), (30, 30));
+    build("large", 30);
+    // `vet check` has no list, and it leaves room for the program.
+    for i in 0..8 {
+        open().put(&name("check", i), &[2; 10_000]);
+        open().clean();
+    }
+    assert_eq!((count("large"), count("check")), (30, 8));
+    // Old forms of the program add up to the limit and more, and only they go away.
+    for i in 0..40 {
+        let cache = open();
+        cache.keep(&name("large", 0), (0..30).map(|i| name("large", i)).collect());
+        cache.put(&name("other", i), &[2; 10_000]);
+        cache.clean();
+        assert!(count("large") == 30 && size(&dir) <= 30 * 12_288 + limit, "after {i}: {} of {} bytes", count("large"), size(&dir));
+        assert_eq!(total(&dir), size(&dir));
+    }
+    // Now another program is the present one, and it is small.
+    build("small", 3);
+    assert!(count("small") == 3 && size(&dir) <= 3 * 12_288 + limit, "{}", size(&dir));
+    // No limit for what is there counts as nothing to keep.
+    let cache = Cache::at(Some(above.clone()), 0);
+    cache.keep(&name("none", 0), HashSet::from([name("none", 0)]));
+    cache.put(&name("none", 0), &[1; 10_000]);
+    assert_eq!(size(&dir), 0);
+}
+
+/// To list the folder takes some ms, so a program above the limit must not do it in each run.
+#[test]
+fn a_large_program_does_not_list_the_folder_each_time() {
+    let above = folder("limit-lists").join("cache");
+    let dir = above.join("vet-cache");
+    let names: HashSet<String> = (0..30usize).map(|i| key(&[&i.to_le_bytes()])).collect();
+    let run = |new: &[&String]| {
+        let cache = Cache::at(Some(above.clone()), 120_000);
+        cache.keep("large", names.clone());
+        new.iter().for_each(|name| cache.put(name, &[1; 10_000]));
+        cache.clean();
+    };
+    // The second one has the size of the whole program from its list.
+    run(&names.iter().collect::<Vec<_>>());
+    run(&[&key(&[b"more"])]);
+    // Only a list would see that this file is gone.
+    std::fs::remove_file(dir.join(format!("{}.vet-part", key(&[&7usize.to_le_bytes()])))).expect("it is there");
+    let before = total(&dir);
+    run(&[&key(&[&8usize.to_le_bytes()])]);
+    assert_eq!(total(&dir), before + 12_288);
+}
+
 /// The same through `vet run`, with a limit that one program goes over.
 #[test]
 fn a_program_that_is_larger_than_the_cache() {
@@ -736,14 +807,27 @@ fn a_program_that_is_larger_than_the_cache() {
     assert_eq!(want, printed(&format!("{CHAIN}\n")));
     assert_eq!(f.entries().len(), 0);
     assert_eq!(f.run_with(&chain(), |c| { c.env("VET_CACHE_MB", "0"); }).0, want);
-    // The parts fit one after the other and not all together, and an image does not fit at all.
-    let numbers = |i: usize| i;
-    for _ in 0..2 {
+    // The parts and the image need more than this, and the next run finds all of them.
+    let run = |numbers: fn(usize) -> usize| {
         let (got, starts) = f.run_with(&large(numbers), |c| { c.env("VET_CACHE_MB", "1"); });
         assert_eq!(got, sum(numbers));
-        assert!(starts > 0);
-        assert!(f.image().is_none() && size(&f.cache()) <= 1 << 20);
+        starts
+    };
+    assert!(run(|i| i) > 64);
+    let needed = size(&f.cache());
+    assert!(needed > 1 << 20, "{needed}");
+    assert_eq!(run(|i| i), 0);
+    // Changes leave old parts behind, and those have the limit.
+    for numbers in [|i: usize| i * 3, |i| i * 5, |i| i * 7, |i| i * 9] {
+        assert!(run(numbers) > 64);
+        assert!(size(&f.cache()) <= needed / 10 * 11 + (1 << 20), "{} and {needed}", size(&f.cache()));
+        assert_eq!(run(numbers), 0);
     }
+    // A small program does not keep the large one.
+    std::fs::write(f.dir.join("small.vet"), chain()).expect("writable");
+    assert_eq!(end(&f.command(&["run", "small.vet"]).env("VET_CACHE_MB", "1").output().expect("vet runs")), want);
+    let small = size(&f.cache());
+    assert!(small <= 3 << 19, "{small}");
 }
 
 // ---------------------------------------------------------------- other ways to start

@@ -80,7 +80,7 @@ usage: vet check FILE[.FUNCTION] [--seed N] [--replay TOKEN] [--examples-only] [
 work that is done stays in ~/Library/Caches/vet-cache (on Linux ~/.cache/vet-cache),
 which you can delete at any time; VET_CACHE names another folder in the place of
 ~/Library/Caches, or no cache if it is empty; VET_CACHE_MB is the limit in
-megabytes (default 1000)";
+megabytes (default 200) for all but the program that `vet run` starts";
 
 /// Formatted text of `src`, or the text of the errors that stopped it. An error
 /// is either a syntax error in `src` or a formatter result that failed its own

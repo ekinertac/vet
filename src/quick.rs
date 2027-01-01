@@ -7,7 +7,8 @@
 // `native.rs` for Clang, and the `clang` command in PATH.
 //
 // `vet run` of several files has two ways. The short one (`run_files`) knows most parts only by their
-// keys. If one of them is nowhere any more, the long one (`Builder::run`) writes all C text again.
+// keys. If one of them is nowhere any more, or is missing for a new image, the long one
+// (`Builder::run`) writes all C text again.
 // A program of one file, and `vet build --quick`, always take the long one.
 //
 // Why there is no normal program file: macOS looks for malware in each new file before it
@@ -149,6 +150,7 @@ pub fn build(p: &Program, src: &Source, out: &Path) -> Result<(), String> {
     let cache = Cache::open();
     let builder = Builder::new(&cache)?;
     let parts = builder.wanted(p, src);
+    builder.keep(&src.name, &parts);
     let objects = builder.objects(&parts);
     cache.clean();
     link(&objects.map_err(|message| message.expect("each part has its text"))?, out, "")
@@ -199,14 +201,15 @@ impl Builder<'_> {
         });
         // The program gets the memory of the tree.
         drop(p);
+        self.keep(start, &parts);
         self.start(&name, image, parts, || (), args).map_err(|message| message.expect("each part has its text"))
     }
 
     /// The same for a program of several files. Only the ones that a change reaches are read. The
     /// error is `None` if a part is missing that the index has.
     fn run_files(&self, start: Loading, store: &Store, args: &[OsString]) -> Result<Infallible, Option<Failure>> {
-        let name = self.image_name(&start.name);
-        let opts = options(&start.name, self.jobs);
+        let (start_name, name) = (start.name.clone(), self.image_name(&start.name));
+        let opts = options(&start_name, self.jobs);
         // The thread has no end that somebody waits for: a compile error comes before it.
         let reading = Cell::new(self.cache.get_file(&name).map(|file| std::thread::spawn(move || Block::read(&file, READERS))));
         let read = || reading.take().and_then(|thread| thread.join().ok().flatten());
@@ -216,41 +219,47 @@ impl Builder<'_> {
         let answer = make(&opts, start, store, &Maker { key: &|part| self.key(&part.text, level(part)), has: &has });
         let made = answer.found.map_err(|reports| Failure::Reports(answer.src, reports))?;
         let image = image.into_inner().unwrap_or_else(read);
-        let parts = made.parts.into_iter().map(|(key, part)| Wanted::new(key, part)).chain([self.runtime()]).collect();
-        let keep = || made.index.iter().for_each(|index| store.write(index));
-        self.start(&name, image, parts, keep, args).map_err(|message| message.map(Failure::Message))
+        let parts: Vec<Wanted> = made.parts.into_iter().map(|(key, part)| Wanted::new(key, part)).chain([self.runtime()]).collect();
+        self.keep(&start_name, &parts);
+        let write = || made.index.iter().for_each(|index| store.write(index));
+        self.start(&name, image, parts, write, args).map_err(|message| message.map(Failure::Message))
+    }
+
+    /// Tells the cache what this program needs, before the first new entry: its parts, its image, its
+    /// index and the version of Clang. The entries of the parts stay also if the image has them, for
+    /// the next image.
+    fn keep(&self, start: &str, parts: &[Wanted]) {
+        let image = self.image_name(start);
+        let index = self.store(start).map(|store| store.name().to_string());
+        self.cache.keep(&image, parts.iter().map(|part| name_of(part.key)).chain(index).chain([image.clone(), self.clang.asked.clone()]).collect());
     }
 
     /// Starts the program of these parts. `meanwhile` runs while Clang works. The error is `None` if
-    /// there is a part that is nowhere and has no text.
+    /// there is a part that is nowhere and has no text, or that is missing for a new image.
     fn start(&self, name: &str, image: Option<Block>, parts: Vec<Wanted>, meanwhile: impl FnOnce(), args: &[OsString]) -> Result<Infallible, Option<String>> {
         let in_image: HashSet<u128> = image.iter().flat_map(Block::keys).collect();
         let outside = parts.iter().filter(|part| !in_image.contains(&part.key)).count();
         let is_old = outside > MOST_OUTSIDE.max(parts.len() / 16);
         let objects = std::thread::scope(|scope| {
             let objects = scope.spawn(|| {
-                let all = |is_elsewhere: &(dyn Fn(u128) -> bool + Sync)| -> Result<Vec<Option<Vec<u8>>>, Option<String>> {
-                    parallel::map(self.jobs, parts.len(), |i| if is_elsewhere(parts[i].key) { Ok(None) } else { self.object(&parts[i]).map(Some) }).into_iter().collect()
-                };
-                match is_old.then(|| all(&|_| false)) {
-                    // The cache has removed some that are in the image, so there is no new one.
-                    None | Some(Err(None)) => all(&|key| in_image.contains(&key)).map(|some| (some, false)),
-                    Some(all) => all.map(|all| (all, true)),
-                }
+                let object = |i: usize| if !is_old && in_image.contains(&parts[i].key) { Ok(None) } else { self.object(&parts[i]).map(Some) };
+                parallel::map(self.jobs, parts.len(), object).into_iter().collect::<Result<Vec<_>, _>>()
             });
             meanwhile();
             objects.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
         // Also if Clang failed: others are finished, and count.
         self.cache.clean();
-        let (objects, is_new_image) = objects?;
+        let objects = objects?;
         let keys: HashSet<u128> = parts.iter().map(|part| part.key).collect();
         let more: Vec<(u128, &[u8])> = parts.iter().zip(&objects).filter_map(|(part, object)| Some((part.key, object.as_deref()?))).collect();
-        let blocks = if is_new_image {
+        let blocks = if is_old {
             // The new one needs its address.
             drop(image);
             Block::link(&more, IMAGE_PLACE).map(|block| {
-                self.keep_image(name, &block);
+                if let Some((head, tables, memory)) = block.as_image() {
+                    self.cache.put_pieces(name, &[&head, tables, memory]);
+                }
                 vec![block]
             })
         } else {
@@ -266,24 +275,21 @@ impl Builder<'_> {
         Err(Some(run_from(args, |program, remove| link(&objects, program, remove))))
     }
 
-    /// Where `make` keeps what it knows about the files of this program. `VERSION` does not change
-    /// with the runtime, which each part includes.
+    /// Where `make` keeps what it knows about the files of this program.
     fn store(&self, start: &str) -> Option<Store<'_>> {
-        let version = key(&[b"run", VERSION.as_bytes(), runtime_part().as_bytes(), self.clang.id.as_bytes(), self.flags.as_bytes()]);
-        Store::open(self.cache, &version, Path::new(start))
+        Store::open(self.cache, &self.index_version(&runtime_part()), Path::new(start))
+    }
+
+    /// Everything that changes the keys of parts and is in no file of the program. `VERSION` does not
+    /// change with the runtime, and each part includes a piece of it.
+    fn index_version(&self, runtime: &str) -> String {
+        key(&[b"run", VERSION.as_bytes(), runtime.as_bytes(), self.clang.id.as_bytes(), self.flags.as_bytes()])
     }
 
     /// The name in the cache of the image for the program that starts with this file.
     fn image_name(&self, start: &str) -> String {
         let path = std::fs::canonicalize(start).unwrap_or_default();
         key(&[b"image", VERSION.as_bytes(), self.clang.id.as_bytes(), self.flags.as_bytes(), path.as_os_str().as_encoded_bytes()])
-    }
-
-    fn keep_image(&self, name: &str, block: &Block) {
-        let Some((head, tables, memory)) = block.as_image() else { return };
-        if self.cache.has_room_for(head.len() + tables.len() + memory.len()) {
-            self.cache.put_pieces(name, &[&head, tables, memory]);
-        }
     }
 
     /// All parts of a program. The last one is the runtime.
@@ -345,6 +351,8 @@ struct Clang {
     fast: PathBuf,
     /// Tells two versions apart.
     id: String,
+    /// The name of its version in the cache.
+    asked: String,
 }
 
 impl Clang {
@@ -373,7 +381,7 @@ impl Clang {
             id += &format!("{}\n", state(Path::new(settings)));
         }
         let fast = real.filter(|real| command == Path::new("/usr/bin/clang") && real.is_file()).unwrap_or_else(|| command.clone());
-        Ok(Clang { command, fast, id })
+        Ok(Clang { command, fast, id, asked })
     }
 }
 
@@ -414,4 +422,23 @@ fn link(objects: &[Vec<u8>], out: &Path, more: &str) -> Result<(), String> {
     }
     let more = format!("#include <unistd.h>\n{more}");
     run_clang(clang, &more, &format!("Clang could not build {}", out.display())).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One `vet` has one runtime and gives one text always the same level, so no program shows that
+    /// these two count. The next `vet` can differ in both, with the same folder of finished parts.
+    #[test]
+    fn a_new_runtime_or_level_finds_nothing_old() {
+        let cache = Cache::at(None, 0);
+        let clang = Clang { command: PathBuf::new(), fast: PathBuf::new(), id: "clang".to_string(), asked: String::new() };
+        let builder = Builder { cache: &cache, clang, flags: String::new(), jobs: 1 };
+        let mut keys = [SMALL, LARGE, RUNTIME].map(|level| builder.key("int x;", level)).to_vec();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 3);
+        assert_ne!(builder.index_version("one"), builder.index_version("two"));
+    }
 }
