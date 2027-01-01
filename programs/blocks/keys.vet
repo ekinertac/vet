@@ -24,7 +24,13 @@ const ESCAPE = 27;
 
 pub fn from_letter(byte: Int) -> Option<Key>
   example from_letter('a') == (Option.Some { value: Key.Left })
+  example from_letter('A') == (Option.Some { value: Key.Left })
+  example from_letter('D') == (Option.Some { value: Key.Right })
   example from_letter('W') == (Option.Some { value: Key.Turn })
+  example from_letter('S') == (Option.Some { value: Key.Down })
+  example from_letter('P') == (Option.Some { value: Key.Pause })
+  example from_letter('R') == (Option.Some { value: Key.New })
+  example from_letter('Q') == (Option.Some { value: Key.Quit })
   example from_letter('x') == Option.None
 {
   return match byte {

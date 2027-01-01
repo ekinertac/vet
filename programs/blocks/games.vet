@@ -168,7 +168,10 @@ pub fn wait(read game: Game) -> Int
 // The points for full rows on the first level.
 fn row_points(rows: Int) -> Int
   requires rows >= 0 && rows <= 4
+  example row_points(0) == 0
   example row_points(1) == 100
+  example row_points(2) == 300
+  example row_points(3) == 500
   example row_points(4) == 800
 {
   return match rows {
@@ -265,6 +268,7 @@ fn step_down(edit game: Game)
   requires is_valid(game) && game.status == Status.Playing
   ensures is_valid(game)
   ensures game.field == old(game.field)
+  ensures game.piece == old(game.piece) || game.since == 0
   example step_down(edit new(1))
 {
   if try_piece(edit game, pieces.moved(game.piece, 0, 1)) {
