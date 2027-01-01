@@ -404,8 +404,9 @@ fn the_first_key_gives_the_seed() {
 fn a_game_in_a_terminal() {
     let dir = copied("terminal");
     assert_eq!(end(&vet(&dir, &["build", "main.vet", "-o", "game"])), (String::new(), String::new(), 0));
-    let game = ["want:Q    end", "want:\\e[?2026l", "keys", "send:\\e[D é", "want:Points  36", "send:\\e[200~q\\e[201~p", "want:PAUSED"];
-    for (way, code, last) in [(&["send:p", "want:\\e[?2026l", "send:q"][..], 0, "Points 36, lines 0, level 1\r\n"), (&["send:\x03"], -2, ""), (&["send:p", "signal:SIGTERM"], -15, "")] {
+    // The drop gives 36 points, and 2 less for each 800 ms that a busy computer needs before it.
+    let game = ["want:Q    end", "want:\\e[?2026l", "keys", "send:\\e[D é", "want:Points  3", "send:\\e[200~q\\e[201~p", "want:PAUSED"];
+    for (way, code, last) in [(&["send:p", "want:\\e[?2026l", "send:q"][..], 0, "Points 3_, lines 0, level 1\r\n"), (&["send:\x03"], -2, ""), (&["send:p", "signal:SIGTERM"], -15, "")] {
         let built = Command::new(dir.join("game"));
         for mut command in [vet_command(&dir, &["run", "main.vet"]), vet_command(&dir, &["run", "--release", "main.vet"]), built] {
             command.arg("7");
@@ -413,7 +414,9 @@ fn a_game_in_a_terminal() {
             assert!(played.is_same && played.code == code, "{way:?} {command:?} {played:?}");
             // The runtime also cleans up, and that shows nothing after the last line.
             let (_, shown) = played.output.split_once("\x1b[?1049l").expect("the first screen comes back");
-            assert_eq!(shown.split("\x1b[?2026l").next(), Some(last), "{way:?} {command:?}");
+            let shown = shown.split("\x1b[?2026l").next().expect("the first part");
+            let is_last = shown.len() == last.len() && shown.bytes().zip(last.bytes()).all(|(a, b)| a == b || b == b'_' && b"0246".contains(&a));
+            assert!(is_last, "{way:?} {command:?} {shown:?}");
         }
     }
 }
