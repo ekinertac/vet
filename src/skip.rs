@@ -31,10 +31,10 @@
 //   guess too: after the type check the real hashes are compared, and then more files become
 //   complete. A function whose run came to a stub runs again from its start.
 // - A complete file is the only one that can have a compile error, because the program of the index
-//   had none. What a body does can be a mistake in its callers (`facts` in `rules.rs`), so a file is
-//   complete if it names a function that could do something else. A message can also name a
-//   declaration of a file behind a used one, so after a mistake the small program is made again
-//   with those. The index stays as it is then.
+//   had none. What a body does counts for its callers too (`facts` in `rules.rs`), but always on top
+//   of what its signature says. So it can only take a mistake away from a caller, and a right one
+//   stays right. A message can also name a declaration of a file behind a used one, so after a
+//   mistake the small program is made again with those. The index stays as it is then.
 // - `None` from `Plan::run` means the slow way, where every file is complete. It is always right,
 //   so it is the answer to each doubt and to each rare case.
 // - The index is not trusted: each number in it is checked before something is found with it.
@@ -501,16 +501,13 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             keys.push(key);
             names.push(names_of_file);
             all_facts.push(facts);
-            let (Some(was), Some(old)) = (self.earlier(i).filter(|_| known.is_none() && !self.is_whole), self.old) else { continue };
-            // Behind other `use` lines each name can mean something else.
-            let now_used = file.found.iter().flatten().map(|f| &self.files.all[*f].name[..]);
-            let has_same_lines = file.head() == Some(was.head) && now_used.eq(was.uses.iter().map(|f| old.files[*f].name));
+            let Some(was) = self.earlier(i).filter(|_| known.is_none() && !self.is_whole) else { continue };
             let mut now: HashMap<&str, u64> = items_of(ast, i).map(|item| {
                 let text = &ast.text[item.span().start as usize..item.span().end as usize];
                 (item.name().expect("a declaration"), own_hash(text, matches!(item, Item::Fn(_))))
             }).collect();
             for item in was.items()? {
-                if now.remove(item.name) != Some(item.own) || !has_same_lines {
+                if now.remove(item.name) != Some(item.own) {
                     stale.insert((i, short(item.name)));
                 }
             }

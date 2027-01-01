@@ -179,9 +179,39 @@ Measured on 2026-12-31 with `python3 bench/files.py check` and `python3 bench/fi
 
 The 168 is the median of 15 other runs. In the run of this table that check was the first start of a new `vet`, and macOS looks for malware in each new program file, so it took 616 ms.
 
-`vet check` remembers the results of functions that did not change. It still reads, parses and checks the types of all files, and that is the time of the last row. Before, it remembered nothing for a program with several files, and each row was like the first one: 15,175 ms for a changed body in the largest program, also measured once.
+This `vet check` remembers the results of functions that did not change. It still reads, parses and checks the types of all files, and that is the time of the last row. Before, it remembered nothing for a program with several files, and each row was like the first one: 15,175 ms for a changed body in the largest program, also measured once.
 
-Where the time goes after one changed body, in milliseconds, measured inside the compiler. All three columns are measured only once:
+Since 2027-01-01, files that a change does not reach are not parsed and not checked. The same programs, measured on that day with a load average between 9 and 10. `mistake` is a number of the wrong type in the same body, so nothing runs and the compile error is printed:
+
+| Change | 10,631 lines in 23 files | 109,728 lines in 206 files | 1,103,696 lines in 2,042 files |
+| --- | --- | --- | --- |
+| no store | 179 | 1,632 | 15,994 |
+| first check, with an empty store | 354 | 1,569 | 15,221 |
+| body of a function that 10 others reach | 52 | 76 | 111 |
+| a new line | 52 | 74 | 110 |
+| signature of a function with 20 callers | 77 | 211 | 399 |
+| mistake in the body | 10 | 23 | 46 |
+| nothing | 3 | 5 | 23 |
+
+A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
+
+| Part | Time |
+| --- | --- |
+| read the index (12 MB) | 5 |
+| ask the disk about 2,042 files | 9 |
+| find what changed, and read the text of 93 files | 5 |
+| parse 1 MB: 6 complete files, and the declarations of 87 | 11 |
+| names, types and ownership of them | 13 |
+| hashes, examples, and the numbers and texts for the inputs | 4 |
+| the runs of 11 functions | 48 |
+| put the reports together, and write the index | 8 |
+| free the memory | 3 |
+
+Almost half is the runs. Four of the 11 functions call 8 others in each of their 250 runs. One of them needs about 33 ms when it runs alone, and one function runs on one core. Inputs on several cores, or a faster interpreter, would make this part shorter.
+
+The signature costs more, because about 40 files are complete then, and they use the declarations of 738 others.
+
+Where the time went after one changed body before this change, in milliseconds, measured inside the compiler. All three columns are measured only once:
 
 | Part | 10,631 lines | 109,728 lines | 1,103,696 lines |
 | --- | --- | --- | --- |
@@ -192,7 +222,7 @@ Where the time goes after one changed body, in milliseconds, measured inside the
 | the runs, the index and the rest of the check | 41 | 51 | 88 |
 | free the memory | 1 | 7 | 68 |
 
-The runs do not depend on the size of the program. Three of the 11 functions call 8 others in each of their 250 runs and need about 20 ms with small numbers alone, and one function runs on one core. So a change in the small program costs more than its size suggests. The other rows grow with the program, and only a check that does not read the files without a change could remove them.
+The runs do not depend on the size of the program. Three of the 11 functions call 8 others in each of their 250 runs and need about 20 ms with small numbers alone, and one function runs on one core. So a change in the small program costs more than its size suggests. The other rows grow with the program, and a check that does not read the files without a change removes most of them.
 
 The same program in Rust, once as one crate with a module for each file, and once with a crate for each folder. Cargo works on whole crates, so both forms are fair in their own way: a program of this size normally has several.
 

@@ -524,20 +524,38 @@ fn inputs_have_the_texts_of_a_file_that_is_not_checked() {
     }
 }
 
-/// The report in `user.vet` names `far/count.vet`, which shows as `count` until `near.vet` also
-/// uses another file with this name. Nothing that `user.vet` names changes.
+/// The bug is in `words.vet`, and the run of `gives` finds it. For the reader of `words.vet` it is
+/// `user.gives`, until `side.vet` uses another file with this name. Nothing that `gives` names
+/// changes.
 #[test]
 fn a_report_with_another_name_for_a_file_is_made_again() {
+    let sum_of = &WORDS[..WORDS.find("\n\n").expect("more functions") + 1];
+    let words = format!("use side;\n\n{sum_of}\npub fn other(n: Int) -> Int {{\n  return side.low(n);\n}}\n");
     let files = [
-        ("far/count.vet", "pub fn low(n: Int) -> Int {\n  return n % 5;\n}\n"),
-        ("count.vet", "pub fn one(n: Int) -> Int {\n  return n % 3;\n}\n"),
-        ("near.vet", "use far/count;\n\npub fn size(n: Int) -> Int\n  requires count.low(n) != 1\n{\n  return n % 7;\n}\n\npub fn other(n: Int) -> Int {\n  return n % 2;\n}\n"),
-        ("user.vet", "use near;\n\npub fn f(n: Int) -> Int {\n  return near.size(n);\n}\n"),
-        ("main.vet", "use user;\n\nfn g(n: Int) -> Int {\n  if n == 2 {\n    return user.f(7);\n  }\n  return n;\n}\n"),
+        ("far/user.vet", "pub fn one(n: Int) -> Int {\n  return n % 3;\n}\n"),
+        ("side.vet", "pub fn low(n: Int) -> Int {\n  return n % 5;\n}\n"),
+        ("words.vet", &words),
+        ("user.vet", "use words;\n\npub fn gives(n: Int) -> Int {\n  if n != 8 {\n    return 0;\n  }\n  return words.sum_of(\"123456789\"[0..n]);\n}\n"),
+        ("main.vet", "use user;\n\nfn g(n: Int) -> Int {\n  if n == 2 {\n    return user.gives(7);\n  }\n  return n;\n}\n"),
     ];
-    let ([same, files], printed) = after("names", &files, &[("far/count.vet", "pub fn low", "use ../count as c;\n\nfn more(n: Int) -> Int {\n  return c.one(n);\n}\n\npub fn low")]);
-    assert_eq!(same, some(&["user.vet"]), "its fix has no form in the index\n{}", printed.out);
-    assert!(files.is_some_and(|f| f.contains(&"user.vet".to_string())));
+    let ([same, files], printed) = after("names", &files, &[("side.vet", "pub fn low", "use far/user as u;\n\nfn more(n: Int) -> Int {\n  return u.one(n);\n}\n\npub fn low")]);
+    assert_eq!(same, some(&[]));
+    assert!(printed.out.contains("store_files-names/user.gives)"), "{}", printed.out);
+    assert!(files.is_some_and(|files| files.contains(&"user.vet".to_string())));
+}
+
+/// `g` prints through another file now and does not say so. Its text is the same, and the mistake is
+/// only there: a caller that was right stays right.
+#[test]
+fn another_file_behind_a_prefix_that_prints() {
+    let files = [
+        ("a.vet", "pub fn step(n: Int) -> Int {\n  return n;\n}\n"),
+        ("b.vet", "pub fn step(n: Int) -> Int\n  effects Console\n{\n  print(n);\n  return n;\n}\n"),
+        ("mid.vet", "use a as l;\n\npub fn g(n: Int) -> Int {\n  return l.step(n);\n}\n"),
+        ("main.vet", "use mid;\n\nfn f(n: Int) -> Int {\n  return mid.g(n);\n}\n"),
+    ];
+    let (_, printed) = after("prints", &files, &[("mid.vet", "use a", "use b")]);
+    assert!(printed.out.contains("mid.g, line") && !printed.out.contains("main.f, line"), "{}", printed.out);
 }
 
 /// A message for a wrong name in `main.vet` also reads the files behind the used ones.
@@ -570,6 +588,20 @@ fn a_mistake_reads_files_that_did_not_change() {
     // The index still has the right program.
     f.write(&shop());
     assert_eq!(f.ran(), [""; 0]);
+}
+
+/// `mid.vet` names `low.vet` only in a body that `f` does not reach, so usually nobody needs the
+/// declarations of `low.vet`.
+#[test]
+fn a_mistake_reads_a_file_that_only_a_body_uses() {
+    let files = [
+        ("low.vet", "pub fn one(n: Int) -> Int {\n  return n % 9;\n}\n"),
+        ("mid.vet", "use low;\n\npub fn two(n: Int) -> Int {\n  return n % 2;\n}\n\npub fn three(n: Int) -> Int {\n  return low.one(n) * 3;\n}\n"),
+        ("main.vet", "use mid;\n\nfn f(n: Int) -> Int {\n  return mid.two(n);\n}\n"),
+    ];
+    let ([_, files], printed) = after("behind", &files, &[("main.vet", "mid.two", "mid.one")]);
+    assert!(printed.out.contains("passes nothing on") && printed.out.contains("write `low.one`"), "{}", printed.out);
+    assert_eq!(files, some(&["main.vet"]));
 }
 
 /// `is_even` without `pub` is nothing for other files, but a contract shows it.
@@ -655,6 +687,23 @@ fn another_file_behind_a_prefix() {
     assert_eq!(ran, ["right/part.step", "right/part.token", "mid.both", "main.run"]);
     // The first step gives 1 to 100, and the second one 2 to 101.
     assert!(first.contains("n = 1\n") && second.out.contains("n = 0\n"), "{first}\n{}", second.out);
+}
+
+/// The same with only a part of the files checked. Two files between `main.vet` and the changed line
+/// have no new text, so only the behaviour hashes show that `run` does something else.
+#[test]
+fn another_file_behind_a_prefix_far_away() {
+    let step = |n: u32| format!("pub fn step(n: Int) -> Int {{\n  return n % 100 + {n};\n}}\n");
+    let files = [
+        ("a.vet", &step(1)[..]), ("b.vet", &step(2)), ("c.vet", &step(3)),
+        ("low.vet", "use a as l;\nuse b as r;\n\npub fn one(n: Int) -> Int {\n  return l.step(n);\n}\n\npub fn two(n: Int) -> Int {\n  return r.step(n);\n}\n"),
+        ("mid.vet", "use low;\n\npub fn both(n: Int) -> Int {\n  return low.one(n) * 1000 + low.two(n);\n}\n"),
+        ("main.vet", "use mid;\nuse c;\n\nfn run(n: Int) -> Int {\n  return 10 / (mid.both(n) - 8009) + c.step(n);\n}\n"),
+    ];
+    // At first `run(7)` gives 8009.
+    let ([same, files], printed) = after("far", &files, &[("low.vet", "use a as l;\nuse b as r;", "use b as l;\nuse a as r;"), ("main.vet", "8009", "8009")]);
+    assert_eq!((same, files), (some(&[]), some(&["low.vet", "mid.vet", "main.vet"])));
+    assert!(!printed.out.contains("R002"), "{}", printed.out);
 }
 
 /// Two files with one text, whose functions have the same bug: each report names its own file.

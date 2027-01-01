@@ -4,7 +4,8 @@
 // of the length of a run or a part, and C001 for the two syntax rules that need context
 // (`break` outside a loop, empty braces on a plain variant).
 //
-// Called by: `vet check`, `run` and `build` (Tasks 6 and 8), tests.
+// Called by: `vet check`, `run` and `build` (Tasks 6 and 8), `skip.rs` with a tree where some files
+// have no bodies or no text, tests.
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
 // (names and calls of the built-in functions), `infer.rs` (types with type parameters),
 // `copies.rs` (functions with type parameters, and why they need a second round),

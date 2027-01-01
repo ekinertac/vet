@@ -2,7 +2,8 @@
 // stops at the first bug with a report that names the values, where the bad one
 // was made, and who is to blame.
 //
-// Called by: `verify.rs` with generated inputs and for each `example`, and tests.
+// Called by: `verify.rs` with generated inputs and for each `example`, `remember.rs` (`entered_by`:
+// which functions a run entered, for `skip.rs`), and tests.
 // Depends on: `typed.rs` (input), `value.rs`, `report.rs`, `output.rs` (the output that an
 // `example` of `main` expects), `keys.rs` (what `wait_byte` gets), and `children` of `rules.rs`. The C output (Task 8) must give the same results and bugs.
 //
