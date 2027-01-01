@@ -133,19 +133,32 @@ pub(crate) fn shrink(list: Value, fails: &mut dyn FnMut(&Value) -> bool) -> Valu
 
 /// The input and the clock of one run.
 #[derive(Default)]
-pub(crate) struct Keys(VecDeque<Key>);
+pub(crate) struct Keys {
+    list: VecDeque<Key>,
+    /// How many calls got the end.
+    ends: u32,
+}
 
 impl Keys {
     pub(crate) fn new(list: &Value) -> Keys {
-        Keys(keys(list).into())
+        Keys { list: keys(list).into(), ends: 0 }
+    }
+
+    /// The program does not stop at the end of the input. One or two calls more can be the
+    /// loops around the first one, which still have to see it.
+    pub(crate) fn is_end_ignored(&self) -> bool {
+        self.ends > 3
     }
 
     /// `wait_byte` with this `left`, which is not below 0: the byte, and the new `left`.
     pub(crate) fn wait(&mut self, left: i64) -> (Option<u8>, i64) {
-        let Some((time, byte)) = self.0.front_mut() else { return (None, left.max(1)) };
+        let Some((time, byte)) = self.list.front_mut() else {
+            self.ends += 1;
+            return (None, left.max(1));
+        };
         if *time <= left {
             let found = (Some(*byte), left - *time);
-            self.0.pop_front();
+            self.list.pop_front();
             return found;
         }
         // Real time passes also for a program that only looks again and again.
@@ -202,6 +215,8 @@ mod tests {
         }
         assert!(count(&has(b" ")) > 80 && count(&has(b"\n")) > 50 && count(&has(b"~")) > 80, "space, enter and a key of the program");
         assert!((b'a'..=b'z').all(|c| lists.iter().flatten().any(|k| k.1 == c)) && (b'0'..=b'9').all(|c| lists.iter().flatten().any(|k| k.1 == c)));
+        // A part of a character such as `é`, which many programs forget.
+        assert!(count(&|l| l.iter().any(|k| k.1 > 127)) > 20);
         assert!(count(&|l| l.is_empty()) > 5 && count(&|l| l.iter().any(|k| k.0 == 700)) > 5 && lists.iter().flatten().all(|k| (0..=LONGEST).contains(&k.0)));
     }
 

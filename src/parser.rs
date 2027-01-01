@@ -78,6 +78,9 @@ const ARRAY_LENGTH: &str = "the length of an array is a number";
 /// these are the parameters and the result of `main`.
 pub(crate) const ARGS_OF_MAIN: &str = "give `main` the parameter `read args: List<Text>`, and use `args`, which has no program name, so the first argument is `args[0]`; another function gets it from its caller";
 pub(crate) const INPUT_OF_MAIN: &str = "give `main` the parameter `read input: Text`, and use `input`, which has the whole standard input; another function gets it from its caller";
+/// The advice in the place of `INPUT_OF_MAIN` for a program that calls `wait_byte`. C015 would
+/// refuse the parameter.
+pub(crate) const BYTES_OF_INPUT: &str = "use the bytes from `wait_byte`: `push(edit all, value)` collects them in a `var all = list<Int> [];`";
 pub(crate) const CODE_OF_MAIN: &str = "end the program with a `return` of the exit code, such as `return 1;` in `main`, which needs the result `-> Int`";
 /// What other languages write for `Option.None`. They are free names in Vet.
 pub(crate) const NULLS: [&str; 7] = ["None", "none", "null", "NULL", "nil", "undefined", "nullptr"];
@@ -776,7 +779,10 @@ impl<'a> Parser<'a> {
                 }
             }
             (NamePlace::Value, [.., "env", "args" | "args_os"]) => ARGS_OF_MAIN.to_string(),
-            (NamePlace::Value, [.., "io", "stdin" | "read_to_string"]) => INPUT_OF_MAIN.to_string(),
+            (NamePlace::Value, [.., "io", "stdin" | "read_to_string"]) => {
+                let waits = self.toks.iter().any(|t| matches!(&t.kind, T::Ident(name) if name == "wait_byte"));
+                if waits { BYTES_OF_INPUT } else { INPUT_OF_MAIN }.to_string()
+            }
             (NamePlace::Value, [.., "process", "exit"] | [.., "ExitCode", _]) => CODE_OF_MAIN.to_string(),
             (NamePlace::Value, _) => "write a variant as `Type.Variant`, and call a function by its plain name".to_string(),
         };

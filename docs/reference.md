@@ -418,8 +418,8 @@ fn main()
 ```
 
 - It waits at most `left` milliseconds and subtracts the time that passed from `left`. After `Option.None`, `left == 0` means no byte came in time, and `left > 0` means the input has ended: stop the loop then.
-- A terminal gives single keys without an echo, and is as before when the program ends. Enter is 10, an arrow is 27, 91 and 65 to 68.
-- `vet check` gives some bytes and then the end: `wait_byte = 27 '[' 'A' (500 ms) 'q' end`. In an `example`, the input has ended.
+- A terminal gives single keys without an echo. At its end, the program sets the terminal back, but not after `kill -9`. Enter is 10, an arrow is 27, 91 and 65 to 68.
+- `vet check` gives some bytes and then the end: `wait_byte = 27 '[' 'A' (500 ms) 'q' end`. It seldom finds a bug that needs several certain keys in order. In an `example`, the input has ended.
 
 ## Signatures
 

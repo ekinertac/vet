@@ -5,7 +5,8 @@
 //
 // Called by: `types.rs`, at the end of `check_types`. `own.rs` runs after it.
 // Other stages use `children`, `parts` and `uses_local` to walk over the tree.
-// Depends on: `typed.rs` (the tree), `report.rs`, and `builtin_name` of `builtins.rs`.
+// Depends on: `typed.rs` (the tree), `report.rs`, `builtin_name` of `builtins.rs`, and one
+// advice of `parser.rs`.
 //
 // Constraints:
 // - Also runs on programs with errors, so one run reports as much as possible.
@@ -19,6 +20,7 @@
 // - The order of the reports is not fixed here; `check_types` sorts them.
 
 use crate::builtins::builtin_name;
+use crate::parser::BYTES_OF_INPUT;
 use crate::report::Report;
 use crate::lexer::Span;
 use crate::typed::*;
@@ -564,7 +566,7 @@ impl<'a> Rules<'a> {
         let func = self.func;
         let Some(input) = func.params.iter().find(|l| func.name == "main" && func.waits && l.name == "input") else { return };
         let message = "`main` cannot have the parameter `input`, because the program calls `wait_byte`, and both read the standard input".to_string();
-        self.report("C015", message, input.span, Some("remove `read input: Text` from `main`, and get each byte from `wait_byte`".to_string()));
+        self.report("C015", message, input.span, Some(format!("remove `read input: Text` from `main`; where `input` was used, {BYTES_OF_INPUT}")));
     }
 
     /// C007, and C008 for the effect.

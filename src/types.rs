@@ -54,7 +54,7 @@ use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
 use crate::names::{Declared, Hidden, Names};
 use crate::own::{changes, check_owned};
-use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part, second_match, ARGS_OF_MAIN, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
+use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part, second_match, ARGS_OF_MAIN, BYTES_OF_INPUT, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
 use crate::report::{line_mark, Report};
 use crate::rules::{check_rules, children, find_waiting, uses_local};
 use crate::typed::{self, *};
@@ -297,6 +297,12 @@ fn check_round(ast: &Ast, is_second_round: bool) -> Result<Option<Program>, Vec<
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
     let Checker { mut p, mut reports, open, .. } = c;
     find_waiting(&mut p);
+    if p.funcs.iter().any(|f| f.waits) {
+        // Only now, because the call can come after the use of the input.
+        for fix in reports.iter_mut().filter_map(|r| r.fix.as_mut()).filter(|fix| *fix == INPUT_OF_MAIN) {
+            *fix = BYTES_OF_INPUT.to_string();
+        }
+    }
     reports.extend(check_rules(&p));
     // The last pass, because it writes into the tree where values are freed.
     reports.extend(check_owned(&mut p));

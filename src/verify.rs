@@ -377,8 +377,9 @@ impl Checker<'_> {
         // Without parameters and keys, each run is the same.
         let has_input = !f.params.is_empty() || f.waits;
         let mut bugs: Vec<Report> = vec![];
-        let mut unfinished: Vec<Vec<Value>> = vec![];
-        let mut round = |range, left: &mut u64, tally: &mut Tally, unfinished: &mut Vec<Vec<Value>>| {
+        // With the fix for each.
+        let mut unfinished: Vec<(Vec<Value>, Option<String>)> = vec![];
+        let mut round = |range, left: &mut u64, tally: &mut Tally, unfinished: &mut Vec<(Vec<Value>, Option<String>)>| {
             tally.rounds += 1;
             for _ in 0..TRIES {
                 let args = inputs.args(func, range, tally.rounds % 2 == 0);
@@ -392,7 +393,7 @@ impl Checker<'_> {
                     Outcome::Skipped if *left > 0 => continue,
                     Outcome::Skipped => return,
                     Outcome::Done(_) | Outcome::Failed(..) => {}
-                    Outcome::NotFinished => unfinished.push(args),
+                    Outcome::NotFinished => unfinished.push((args, run.is_end_ignored.then(stop_at_the_end))),
                     Outcome::Bug(bug) => self.add_bug(func, args, &bug, &mut bugs),
                 }
                 tally.ran += 1;
@@ -429,7 +430,8 @@ impl Checker<'_> {
             report.fix = fix;
             found.push(self.found(report, func, false));
         };
-        if let Some(first) = unfinished.first() {
+        // One with a known reason says more than the first one.
+        if let Some((args, fix)) = unfinished.iter().find(|(_, fix)| fix.is_some()).or(unfinished.first()) {
             let rest = match (before == MOST_UNFINISHED, gave_up) {
                 (true, true) => format!("; after the first {before}, only small numbers were tried, and {MOST_UNFINISHED} more did not finish, so no more were tried; the loop probably never ends"),
                 (true, false) if tiny.ran == 0 => "; no input with small numbers that satisfies `requires` was found".to_string(),
@@ -442,7 +444,7 @@ impl Checker<'_> {
                 1 => format!("the only input that ran did not finish in {STEPS} steps"),
                 _ => format!("{} of {ran} inputs did not finish in {STEPS} steps{rest}", unfinished.len()),
             };
-            note("N001", message, self.named(func, first), None);
+            note("N001", message, self.named(func, args), fix.clone());
         }
         // Counted in rounds. That most single tries break `requires` is normal, and
         // does not matter when another try finds an input. Small numbers can all
@@ -591,6 +593,7 @@ impl Checker<'_> {
             Outcome::NotFinished => {
                 let mut note = self.note("N001", func, self.func(func).span, self.one_unfinished());
                 note.values = self.named(func, &args);
+                note.fix = run.is_end_ignored.then(stop_at_the_end);
                 found.push(self.found(note, func, false));
             }
             Outcome::Done(_) => checked.gone = Some(format!("the bug is gone: `{name}` ends normally{with}")),
@@ -605,6 +608,11 @@ impl Checker<'_> {
 }
 
 // ---------------------------------------------------------------- fixes
+
+/// The fix of N001 for `Run::is_end_ignored`.
+fn stop_at_the_end() -> String {
+    "the input has ended, and the program still waits: stop when `left > 0` after `Option.None`".to_string()
+}
 
 /// Advice for a bug, or `None` when no advice is surely true. The report must
 /// come from the interpreter, before anything is added to its message.

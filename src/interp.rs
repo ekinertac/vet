@@ -105,6 +105,8 @@ pub struct Run {
     pub depth: usize,
     /// What the function wrote with `print_error`.
     pub errors: String,
+    /// It called `wait_byte` again and again after the end of the input.
+    pub is_end_ignored: bool,
 }
 
 /// Runs function `func` of a program that `check_types` returned. `args` must
@@ -135,7 +137,7 @@ pub fn call_counted(p: &Program, func: u32, mut args: Vec<Value>, limits: &Limit
     };
     let start = m.enter(func, None);
     let outcome = m.go(start);
-    Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len(), errors: m.errors }
+    Run { outcome, steps: limits.steps - m.steps, depth: m.frames.len(), errors: m.errors, is_end_ignored: m.keys.is_end_ignored() }
 }
 
 /// Runs one `example` of a function. `Done` means that it holds. A broken example
