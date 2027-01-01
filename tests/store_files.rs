@@ -887,32 +887,36 @@ fn types_and_functions_have_their_own_limit() {
     assert_eq!((same, files), (some(&[]), some(&["main.vet"])), "{}", printed.out);
 }
 
-const BOXES: &str = "struct Box<T> {\n  value: T,\n}\n\n";
+/// Something with a type parameter, and a number that needs a copy of it for the type `S#`.
+type Copied = (&'static str, &'static str);
 
-/// So many types, and lines that make a `Box` of each.
-fn boxed(count: usize) -> (String, String) {
-    ((0..count).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect(), (0..count).map(|i| format!("    sum = sum + Box {{ value: S{i} {{ n: {i} }} }}.value.n;\n")).collect())
+const BOXES: Copied = ("struct Box<T> {\n  value: T,\n}\n\n", "Box { value: S# { n: # } }.value.n");
+const CALLS: Copied = ("fn one<T>(read value: T) -> Int {\n  return 1;\n}\n\n", "one(S# { n: # })");
+
+/// So many types, and lines that need a copy for each.
+fn copied(of: Copied, count: usize) -> (String, String) {
+    ((0..count).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect(), (0..count).map(|i| format!("    sum = sum + {};\n", of.1.replace('#', &i.to_string()))).collect())
 }
 
-/// A file with ten copies of types less than the limit.
-fn part_of_limit() -> String {
-    let (types, sums) = boxed(10_000 - 10);
-    format!("{BOXES}{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n")
+/// A file with ten copies less than the limit.
+fn part_of_limit(of: Copied) -> String {
+    let (types, sums) = copied(of, 10_000 - 10);
+    format!("{}{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n", of.0)
 }
 
-fn main_of_limit(more: usize) -> String {
-    let (types, sums) = boxed(more);
-    format!("use part;\n\n{BOXES}{types}\nfn g(n: Int) -> Int {{\n  var sum = part.low(n);\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\nfn main() {{}}\n")
+fn main_of_limit(of: Copied, more: usize) -> String {
+    let (types, sums) = copied(of, more);
+    format!("use part;\n\n{}{types}\nfn g(n: Int) -> Int {{\n  var sum = part.low(n);\n  if n == 3 {{\n{sums}  }}\n  return sum;\n}}\n\nfn main() {{}}\n", of.0)
 }
 
 /// A small program has few copies of types, and the whole one has too many. The last one that is
 /// allowed, and the first one that is not.
 #[test]
 fn one_type_too_many_in_another_file() {
-    let part = part_of_limit();
+    let part = part_of_limit(BOXES);
     let mut f = Folder::new("type-limit");
     let mut check = |more: usize| {
-        f.write(&[("part.vet".to_string(), part.clone()), ("main.vet".to_string(), main_of_limit(more))].into());
+        f.write(&[("part.vet".to_string(), part.clone()), ("main.vet".to_string(), main_of_limit(BOXES, more))].into());
         f.check_all("main.vet", options(), false)
     };
     check(1);
@@ -2131,21 +2135,23 @@ fn two_files_with_one_recursive_function_each() {
     }
 }
 
-/// `one_type_too_many_in_another_file` for `vet run`: the small program has few copies, and the whole
-/// one has too many.
+/// `one_type_too_many_in_another_file` for `vet run`, and the same for functions: the small program has
+/// few copies, and the whole one has too many.
 #[test]
-fn one_type_too_many_for_a_program_that_runs() {
-    let mut f = Folder::new("run-type-limit");
-    let mut build = |more: usize| {
-        let files = with_pads(&[("part.vet", &part_of_limit()), ("main.vet", &main_of_limit(more))]);
-        f.write(&files.into_iter().map(|(name, text)| (name.to_string(), text)).collect());
-        f.parts("main.vet")
-    };
-    build(1).0.expect("no mistake");
-    for (more, is_right) in [(2, true), (11, false), (10, true), (11, false), (3, true)] {
-        let found = build(more).0;
-        assert_eq!(!found.as_ref().is_err_and(|text| text.contains("error C013")), is_right, "{more} more");
-        assert_eq!(found.is_ok(), is_right, "{more} more");
+fn one_copy_too_many_for_a_program_that_runs() {
+    for (of, name) in [(BOXES, "run-type-limit"), (CALLS, "run-function-limit")] {
+        let mut f = Folder::new(name);
+        let mut build = |more: usize| {
+            let files = with_pads(&[("part.vet", &part_of_limit(of)), ("main.vet", &main_of_limit(of, more))]);
+            f.write(&files.into_iter().map(|(name, text)| (name.to_string(), text)).collect());
+            f.parts("main.vet")
+        };
+        build(1).0.expect("no mistake");
+        for (more, is_right) in [(2, true), (11, false), (10, true), (11, false), (3, true)] {
+            let found = build(more).0;
+            assert_eq!(found.is_ok(), is_right, "{name}, {more} more");
+            assert!(is_right || found.is_err_and(|text| text.contains("error C013")), "{name}, {more} more");
+        }
     }
 }
 

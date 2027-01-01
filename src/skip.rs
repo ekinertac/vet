@@ -34,8 +34,8 @@
 // that can be in a file far behind. Such a name is a prefix of this file or the path of the type
 // (`Program::name_for`), and both are in the first two points. It must never depend on the other
 // files behind this one, because nothing here looks at them. But the declarations count with each
-// space, and those of a file with type parameters with all its `use` lines (`facts`). And each part
-// must still be finished (`Maker`).
+// space, and those of a file with type parameters with all its `use` lines (`facts`). A finished part
+// can be gone. Then `quick.rs` makes all of them again without the index.
 //
 // Constraints:
 // - What comes from the index is compared with a hash of the present text, or it is only a guess
@@ -99,19 +99,14 @@ const MOST_WITHOUT_STAMP: usize = 50;
 /// Checks the program that starts with the file `start`.
 pub(crate) fn check(opts: &CheckOptions, start: Loading, store: &Store) -> Answer<Judged> {
     let mut fresh = Fresh::new();
-    answer(opts, start, store, None, &mut |plan, _, p, copies| plan.judge(p, copies, &mut fresh, store)).unwrap_or_else(|(src, p)| {
+    answer(opts, start, store, false, &mut |plan, _, p, copies| plan.judge(p, copies, &mut fresh, store)).unwrap_or_else(|(src, p)| {
         // It cannot happen without stubs. But then the answer without a store is right.
         Answer { src, found: Ok((verify(&p, opts).expect("no function and no token"), vec![])), files: None }
     })
 }
 
-/// What `quick.rs` knows about finished parts.
-pub(crate) struct Maker<'m> {
-    /// The name of the finished part.
-    pub(crate) key: &'m (dyn Fn(&Part) -> u128 + Sync),
-    /// Whether a part with this key is finished.
-    pub(crate) has: &'m dyn Fn(u128) -> bool,
-}
+/// Gives a finished part its name.
+type KeyOf<'k> = dyn Fn(&Part) -> u128 + Sync + 'k;
 
 /// What the program of `vet run` is made of.
 pub(crate) struct Made {
@@ -122,8 +117,9 @@ pub(crate) struct Made {
 }
 
 /// The parts of the program that starts with the file `start`. `store` has an index only for this.
-pub(crate) fn make(opts: &CheckOptions, start: Loading, store: &Store, maker: &Maker) -> Answer<Made> {
-    answer(opts, start, store, Some(maker), &mut |plan, src, p, copies| plan.make(src, p, copies, maker)).unwrap_or_else(|_| unreachable!("without stubs, `make` needs no other round"))
+/// Nobody looks here whether the finished parts are still there.
+pub(crate) fn make(opts: &CheckOptions, start: Loading, store: &Store, key_of: &KeyOf) -> Answer<Made> {
+    answer(opts, start, store, true, &mut |plan, src, p, copies| plan.make(src, p, copies, key_of)).unwrap_or_else(|_| unreachable!("without stubs, `make` needs no other round"))
 }
 
 /// The end of a round: what the command wants to know, or that it needs more files or bodies, or
@@ -132,14 +128,14 @@ type Judge<'j, T> = dyn FnMut(&mut Plan, &Source, &Program, [u32; 2]) -> Option<
 
 /// The short way, or else the slow way. An error is a program that `judge` did not want on the slow
 /// way.
-fn answer<T>(opts: &CheckOptions, start: Loading, store: &Store, maker: Option<&Maker>, judge: &mut Judge<T>) -> Result<Answer<T>, (Source, Program)> {
+fn answer<T>(opts: &CheckOptions, start: Loading, store: &Store, is_for_parts: bool, judge: &mut Judge<T>) -> Result<Answer<T>, (Source, Program)> {
     let bytes = store.read();
     let (section, others) = split_index(&bytes);
     let old = Old::read(section);
     let known = |stamp: &Stamp| old.as_ref()?.known(stamp);
     let mut files = Files::follow(start, Some(&known));
     if old.as_ref().is_some_and(|old| old.seed == opts.seed && old.start == opts.file) {
-        if let Some(answer) = Plan::new(opts, old.as_ref(), &others, &mut files, false, maker.is_some()).run(judge) {
+        if let Some(answer) = Plan::new(opts, old.as_ref(), &others, &mut files, false, is_for_parts).run(judge) {
             return Ok(answer);
         }
     }
@@ -147,7 +143,7 @@ fn answer<T>(opts: &CheckOptions, start: Loading, store: &Store, maker: Option<&
         // A file changed since the search, so its `use` lines can be others too.
         files = files.again();
     }
-    Plan::new(opts, old.as_ref(), &others, &mut files, true, maker.is_some()).whole(judge)
+    Plan::new(opts, old.as_ref(), &others, &mut files, true, is_for_parts).whole(judge)
 }
 
 // ---------------------------------------------------------------- the index
@@ -885,19 +881,8 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     }
 
     /// Makes the parts of the complete files, and takes the keys of the others from the index.
-    fn make(&mut self, src: &Source, p: &Program, copies: [u32; 2], maker: &Maker) -> Option<Step<Made>> {
+    fn make(&mut self, src: &Source, p: &Program, copies: [u32; 2], key_of: &KeyOf) -> Option<Step<Made>> {
         if !self.is_whole && self.has_new_waiting(p) && self.spread_later()? {
-            return Some(Step::Again);
-        }
-        let mut known: Vec<Option<(bool, Vec<u128>)>> = vec![None; self.complete.len()];
-        let mut is_missing = false;
-        for i in (0..known.len()).filter(|i| !self.complete[*i]).collect::<Vec<_>>() {
-            let (has_table, keys) = read_parts(self.known(i)?.parts)?;
-            self.complete[i] = !keys.iter().all(|key| (maker.has)(*key));
-            is_missing |= self.complete[i];
-            known[i] = Some((has_table, keys));
-        }
-        if is_missing {
             return Some(Step::Again);
         }
         // With the mark of a line in a text of the program, its parts have the real lines.
@@ -905,27 +890,25 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         if !has_marks && !self.is_whole {
             return None;
         }
-        let complete: Vec<u32> = (0..known.len()).filter(|i| self.complete[*i]).map(|i| i as u32).collect();
+        let complete: Vec<u32> = (0..self.complete.len()).filter(|i| self.complete[*i]).map(|i| i as u32).collect();
         let mut made = parts_of_files(p, src, self.opts.jobs, &complete, has_marks).into_iter();
         let (mut parts, mut tables, mut blobs) = (vec![], vec![], vec![]);
-        for (file, known) in self.files.all.iter().zip(known) {
-            let (has_table, keys) = match known {
-                Some((has_table, keys)) => {
-                    parts.extend(keys.iter().map(|key| (*key, None)));
-                    (has_table, keys)
-                }
-                None => {
-                    let of_file = made.next().expect("one for each complete file");
-                    let keys: Vec<u128> = parallel::map(self.opts.jobs, of_file.parts.len(), |i| (maker.key)(&of_file.parts[i]));
-                    parts.extend(keys.iter().copied().zip(of_file.parts.into_iter().map(Some)));
-                    (of_file.table.is_some(), keys)
-                }
+        for (i, file) in self.files.all.iter().enumerate() {
+            let (has_table, keys) = if self.complete[i] {
+                let of_file = made.next().expect("one for each complete file");
+                let keys: Vec<u128> = parallel::map(self.opts.jobs, of_file.parts.len(), |i| key_of(&of_file.parts[i]));
+                parts.extend(keys.iter().copied().zip(of_file.parts.into_iter().map(Some)));
+                (of_file.table.is_some(), keys)
+            } else {
+                let (has_table, keys) = read_parts(self.known(i)?.parts)?;
+                parts.extend(keys.iter().map(|key| (*key, None)));
+                (has_table, keys)
             };
             tables.extend(has_table.then(|| table_of(file.path())));
             blobs.push(write_parts(has_table, &keys));
         }
         let of_program = program_part(tables.iter().map(String::as_str));
-        parts.push(((maker.key)(&of_program), Some(of_program)));
+        parts.push((key_of(&of_program), Some(of_program)));
         let index = (has_marks && self.has_news()).then(|| {
             let items = self.names_of_items(p);
             let mut records = self.records(p, &items);

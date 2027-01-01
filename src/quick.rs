@@ -41,11 +41,10 @@ use crate::parallel;
 use crate::parts::{parts, runtime_part, Part};
 use crate::remember::{Store, VERSION};
 use crate::report::{to_text, Report};
-use crate::skip::{make, Maker};
+use crate::skip::make;
 use crate::typed::Program;
 use crate::types::check_types;
 use crate::verify::CheckOptions;
-use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -93,7 +92,7 @@ pub(crate) fn run(start: Loading, args: &[OsString]) -> Failure {
         (Ok(builder), Some(store)) => match builder.run_files(start, &store, args) {
             Err(Some(failure)) => return failure,
             Ok(never) => match never {},
-            // A finished part was damaged, or somebody removed it after we saw it.
+            // A finished part is damaged or gone.
             Err(None) => match std::fs::read(&name) {
                 Ok(bytes) => read_text(&name, bytes),
                 Err(e) => return Failure::Message(format!("cannot read {name}: {e}")),
@@ -124,13 +123,12 @@ pub(crate) fn has_main(p: Program) -> Result<Program, Vec<Report>> {
 }
 
 /// What `vet run` would start, without Clang, for tests: the names of the parts except the runtime, or
-/// the text of the compile errors. Also the files that were complete, or `None` if all were. Each
-/// part of the index counts as finished.
+/// the text of the compile errors. Also the files that were complete, or `None` if all were.
 pub fn names_of_parts(file: &str, cache: &Cache) -> (Result<Vec<String>, String>, Option<Vec<String>>) {
     let start = read_text(file, std::fs::read(file).expect("the file is there"));
     let store = Store::open(cache, "test of the parts", Path::new(file)).expect("a cache");
     let key_of = |part: &Part| u128::from_str_radix(&key(&[part.text.as_bytes(), &[u8::from(part.has_large)]]), 16).expect("32 digits");
-    let answer = make(&options(file, 2), start, &store, &Maker { key: &key_of, has: &|_| true });
+    let answer = make(&options(file, 2), start, &store, &key_of);
     let found = match answer.found {
         Ok(made) => {
             made.index.iter().for_each(|index| store.write(index));
@@ -210,15 +208,11 @@ impl Builder<'_> {
     fn run_files(&self, start: Loading, store: &Store, args: &[OsString]) -> Result<Infallible, Option<Failure>> {
         let (start_name, name) = (start.name.clone(), self.image_name(&start.name));
         let opts = options(&start_name, self.jobs);
-        // The thread has no end that somebody waits for: a compile error comes before it.
-        let reading = Cell::new(self.cache.get_file(&name).map(|file| std::thread::spawn(move || Block::read(&file, READERS))));
-        let read = || reading.take().and_then(|thread| thread.join().ok().flatten());
-        let image = OnceCell::new();
-        let in_image = LazyCell::new(|| image.get_or_init(read).iter().flat_map(Block::keys).collect::<HashSet<u128>>());
-        let has = |key| in_image.contains(&key) || self.cache.get_file(&name_of(key)).is_some();
-        let answer = make(&opts, start, store, &Maker { key: &|part| self.key(&part.text, level(part)), has: &has });
+        // A compile error does not wait for this thread.
+        let image = self.cache.get_file(&name).map(|file| std::thread::spawn(move || Block::read(&file, READERS)));
+        let answer = make(&opts, start, store, &|part| self.key(&part.text, level(part)));
         let made = answer.found.map_err(|reports| Failure::Reports(answer.src, reports))?;
-        let image = image.into_inner().unwrap_or_else(read);
+        let image = image.and_then(|thread| thread.join().ok().flatten());
         let parts: Vec<Wanted> = made.parts.into_iter().map(|(key, part)| Wanted::new(key, part)).chain([self.runtime()]).collect();
         self.keep(&start_name, &parts);
         let write = || made.index.iter().for_each(|index| store.write(index));
