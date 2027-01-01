@@ -195,7 +195,7 @@ Since 2027-01-01, files that a change does not reach are not parsed and not chec
 
 The 354 is a single check, maybe with the search of macOS for malware. In 14 checks in turns with the version before, the first check of this program had a median of 159 ms, and 168 ms before.
 
-These programs have no types or functions with type parameters. Their copies have a limit of 10,000 for the whole program, and the index only has an upper bound for the count, which grows with each check by the copies in the files that were read. At the limit, one check looks at all files and counts again. With 100 copies in these files, this is about one check in 100.
+These programs have no types or functions with type parameters. The whole program can have 10,000 copies of types and 10,000 of functions. The index only has an upper bound for each of the two counts, which grows with each check by the copies in the files that were read. At the limit, one check looks at all files and counts again. With 100 copies in these files, this is about one check in 100.
 
 A second run with a load average between 7 and 14 gave 64, 87 and 127 ms for the body. The aims were 50, 60 and 100 ms for the body and for the mistake, and 30 ms for nothing in the largest program. The body misses them. Where its time goes in the largest program, in milliseconds, measured once inside the compiler:
 

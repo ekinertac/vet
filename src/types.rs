@@ -226,12 +226,13 @@ pub(crate) struct Checker<'a> {
 }
 
 pub fn check_types(ast: &Ast) -> Result<Program, Vec<Report>> {
-    check_and_count(ast, &mut 0)
+    check_and_count(ast, &mut [0; 2])
 }
 
-/// `copies` becomes the number of copies of types and of functions, in the larger one of the two
-/// rounds. Their limit counts over the whole program, so `skip.rs` must know it also after a mistake.
-pub(crate) fn check_and_count(ast: &Ast, copies: &mut u32) -> Result<Program, Vec<Report>> {
+/// `copies` becomes the number of copies of types and the one of functions, each in the larger one
+/// of the two rounds. `MAX_COPIES` limits each of them over the whole program, so `skip.rs` must know
+/// them also after a mistake.
+pub(crate) fn check_and_count(ast: &Ast, copies: &mut [u32; 2]) -> Result<Program, Vec<Report>> {
     if let Some(p) = check_round(ast, false, copies)? {
         return Ok(p);
     }
@@ -240,7 +241,7 @@ pub(crate) fn check_and_count(ast: &Ast, copies: &mut u32) -> Result<Program, Ve
 
 /// See `copies.rs`. `None` when the program is right, but has functions with type
 /// parameters, so it needs the second round.
-fn check_round(ast: &Ast, is_second_round: bool, copies: &mut u32) -> Result<Option<Program>, Vec<Report>> {
+fn check_round(ast: &Ast, is_second_round: bool, copies: &mut [u32; 2]) -> Result<Option<Program>, Vec<Report>> {
     let mut c = Checker {
         ast,
         p: Program {
@@ -294,7 +295,7 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut u32) -> Result<Opt
     c.declare_signatures();
     c.check_functions();
     c.check_unused();
-    *copies = (*copies).max((c.copies.len() + c.p.funcs.len()) as u32 - c.p.declared);
+    *copies = [copies[0].max(c.copies.len() as u32), copies[1].max(c.p.funcs.len() as u32 - c.p.declared)];
     let has_copies = (0..c.p.declared).any(|f| c.has_type_params(f));
     if is_second_round && !c.reports.is_empty() {
         // The first round accepted this program, so only the size of a type can be wrong.

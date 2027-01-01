@@ -102,8 +102,8 @@ struct Old<'a> {
     seed: u64,
     /// The path of the start file as the user wrote it. All others begin with its folder.
     start: &'a str,
-    /// At most so many copies of types and of functions are in the program. See `Plan::run`.
-    copies: u32,
+    /// At most so many copies of types are in the program, and so many of functions. See `Plan::run`.
+    copies: [u32; 2],
     /// In the order of the program.
     files: Vec<OldFile<'a>>,
     by_name: HashMap<&'a str, usize>,
@@ -177,7 +177,7 @@ impl<'a> Old<'a> {
     /// `None` if anything in it cannot be right.
     fn read(section: &'a [u8]) -> Option<Old<'a>> {
         let mut r = Reader(section);
-        let (seed, start, copies) = (r.long()?, r.str()?, r.number()?);
+        let (seed, start, copies) = (r.long()?, r.str()?, [r.number()?, r.number()?]);
         let files = r.list(OldFile::read)?;
         let is_right = |(i, f): (usize, &OldFile)| f.uses.iter().all(|u| *u < i) && f.uses.len() == f.shown.len();
         if !r.0.is_empty() || !files.iter().enumerate().all(is_right) {
@@ -423,7 +423,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     /// The slow way.
     fn whole(mut self, store: &Store) -> Answer {
         let (src, ast) = self.files.parse(&|_| &Want::All, self.opts.jobs);
-        let mut copies = 0;
+        let mut copies = [0; 2];
         let program = ast.and_then(|ast| {
             self.find_changes(&ast);
             check_and_count(&ast, &mut copies)
@@ -460,11 +460,12 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
             let want = self.wants(&wrong)?;
             let (src, ast) = self.parse(&want)?;
             let ast = ast.ok()?;
-            let mut copies = 0;
+            let mut copies = [0; 2];
             let program = check_and_count(&ast, &mut copies);
             // Each copy of the whole program was there before, or the small program has it too.
-            let copies = self.old?.copies.saturating_add(copies);
-            if copies as usize >= MAX_COPIES {
+            let before = self.old?.copies;
+            let copies = [0, 1].map(|i| before[i].saturating_add(copies[i]));
+            if copies.iter().any(|count| *count as usize >= MAX_COPIES) {
                 return None;
             }
             match program {
@@ -713,7 +714,7 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
     }
 
     /// Runs the functions of the complete files, and takes the rest from the index.
-    fn judge(&mut self, p: &Program, copies: u32, fresh: &mut Fresh, store: &Store) -> Option<Step> {
+    fn judge(&mut self, p: &Program, copies: [u32; 2], fresh: &mut Fresh, store: &Store) -> Option<Step> {
         let hashes = self.hashes(p)?;
         if !self.is_whole {
             let more = self.more_stale(p, &hashes)?;
@@ -922,11 +923,11 @@ impl<'p, 'a, 'f> Plan<'p, 'a, 'f> {
         records
     }
 
-    fn index(&self, records: &[OldFile], copies: u32, outcomes: &[Outcome], displaced: &[Entry]) -> Vec<u8> {
+    fn index(&self, records: &[OldFile], copies: [u32; 2], outcomes: &[Outcome], displaced: &[Entry]) -> Vec<u8> {
         let mut out = vec![0; 4];
         out.extend(self.opts.seed.to_le_bytes());
         write_text(&self.opts.file, &mut out);
-        write_number(copies, &mut out);
+        copies.iter().for_each(|count| write_number(*count, &mut out));
         write_number(records.len() as u32, &mut out);
         records.iter().for_each(|r| r.write(&mut out));
         let size = out.len() as u32 - 4;
@@ -1024,13 +1025,12 @@ mod tests {
         let mut bytes = vec![];
         bytes.extend(15u64.to_le_bytes());
         write_text("main.vet", &mut bytes);
-        write_number(16, &mut bytes);
-        write_number(2, &mut bytes);
+        [16, 17, 2].iter().for_each(|n| write_number(*n, &mut bytes));
         file("a.vet", vec![], &[]).write(&mut bytes);
         file("main.vet", vec![0], &[1]).write(&mut bytes);
 
         let old = Old::read(&bytes).expect("it is right");
-        assert_eq!((old.seed, old.start, old.copies, old.files.len()), (15, "main.vet", 16, 2));
+        assert_eq!((old.seed, old.start, old.copies, old.files.len()), (15, "main.vet", [16, 17], 2));
         let f = &old.files[1];
         assert_eq!((f.name, f.head, f.stamp == Some(stamp), f.hash, &f.uses[..], f.shown), ("main.vet", "use a;", true, 8, &[0][..], &[1][..]));
         assert_eq!((f.declared, f.key, f.names, f.runs_always, f.has_reports), (9, 10, 11, true, false));

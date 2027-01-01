@@ -787,6 +787,20 @@ fn the_count_of_copies_does_not_stay_too_high() {
     assert!(!ways[0] && ways[1] && ways[2..].contains(&false) && ways.iter().filter(|w| **w).count() > 12, "{ways:?}");
 }
 
+/// The limit counts types and functions each for itself. Half of it from both together is far away
+/// from it.
+#[test]
+fn types_and_functions_have_their_own_limit() {
+    const COUNT: usize = 5_400;
+    let types: String = (0..COUNT).map(|i| format!("struct S{i} {{\n  n: Int,\n}}\n")).collect();
+    let calls: String = (0..COUNT).map(|i| format!("    sum = sum + size(Box {{ value: S{i} {{ n: {i} }} }});\n")).collect();
+    let part = format!("struct Box<T> {{\n  value: T,\n}}\n\nfn size<T>(read box: Box<T>) -> Int {{\n  return 1;\n}}\n\n{types}\npub fn f(n: Int) -> Int {{\n  var sum = n % 5;\n  if n == 3 {{\n{calls}  }}\n  return sum;\n}}\n\npub fn low(n: Int) -> Int {{\n  return n % 5;\n}}\n");
+    // No run comes to `f`, so its copies are not made again.
+    let main = "use part;\n\nfn g(n: Int) -> Int {\n  return part.low(n % 2);\n}\n";
+    let ([same, files], printed) = after("limits", &[("part.vet", &part), ("main.vet", main)], &[("main.vet", "n % 2", "n % 3")]);
+    assert_eq!((same, files), (some(&[]), some(&["main.vet"])), "{}", printed.out);
+}
+
 /// The name `l` leads to another file, and no text of a function changes.
 #[test]
 fn another_file_behind_a_prefix() {
