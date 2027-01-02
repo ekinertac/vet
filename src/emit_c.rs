@@ -83,7 +83,6 @@ use crate::own::{changes, place_of};
 use crate::rules::{children, has_edit, uses_local};
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -460,12 +459,13 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// The fields in their order in C: first those that need the largest alignment, so that there are no
-    /// gaps between them. Only the definition of a type uses it. A value is made, compared and shown
+    /// The fields in their order in C: first those that need the smallest alignment. So all gaps are
+    /// together smaller than the largest alignment. The other direction gives the same size, because
+    /// each alignment divides the next one, but the lexer in `bench` ran over 1% more instructions. Only the definition of a type uses it. A value is made, compared and shown
     /// in the order of the source.
     fn in_memory<'f>(&self, fields: &'f [FieldDef]) -> Vec<&'f FieldDef> {
         let mut sorted: Vec<&FieldDef> = fields.iter().collect();
-        sorted.sort_by_key(|f| Reverse(self.p.aligns[f.ty as usize]));
+        sorted.sort_by_key(|f| self.p.aligns[f.ty as usize]);
         sorted
     }
 

@@ -65,7 +65,6 @@ use crate::rules::{check_rules, children, find_waiting, uses_local};
 use crate::typed::{self, *};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 /// The most bytes one type can use. `docs/reference.md` names it.
@@ -1103,7 +1102,7 @@ impl<'a> Checker<'a> {
             // One after another, as `in_memory` in `emit_c.rs` sorts them.
             let mut size = 0u64;
             let mut fields = fields.iter().map(|f| self.layout(f.ty)).collect::<Option<Vec<_>>>()?;
-            fields.sort_by_key(|f| Reverse(f.align));
+            fields.sort_by_key(|f| f.align);
             for field in fields {
                 size = size.next_multiple_of(field.align) + field.size;
                 all.align = all.align.max(field.align);

@@ -44,7 +44,8 @@ A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is fas
 | and the fields of a struct sorted in memory | 261.4 | 264.3 | 33 |
 
 - In one run of `bench/run.py`, Vet needs 0.070 s and Rust 0.061 s, which is 1.15. Before, it was 2.04. There both have 42 MB, because macOS also keeps a large block that is free.
-- The nine other programs have no limits. Eight of them have exactly the same machine code as before. The lexer has other code, because its enums are smaller, and the same speed: 0.998 of the lowest and 1.004 of the median cycles in 30 runs. Its memory is equal too.
+- The nine other programs have no limits. Eight of them have exactly the same machine code as before. The lexer has other code, because its enums are smaller, and the same speed: 4,843 million instructions, before 4,855, and 1.01 of the lowest and 0.98 of the median cycles in 25 runs. Its memory is equal too.
+- The fields with the smallest alignment come first. With the largest first, as in the last row, each struct has the same size and `small` the same speed, but the lexer ran over 1% more instructions.
 
 ## The three programs with lists and texts
 
