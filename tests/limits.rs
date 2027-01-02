@@ -440,6 +440,175 @@ fn the_check_runs_in_its_turn() {
     assert_eq!(out, "5035\n5\n");
 }
 
+// ---------------------------------------------------------------- generated inputs
+
+/// What `vet check` prints for a program with one seed, without the `replay` lines.
+fn with_seed(name: &str, code: &str, seed: u64) -> String {
+    let dir = folder(name);
+    std::fs::write(dir.join("t.vet"), code).expect("writable");
+    let out = vet(&dir, &["check", "t.vet", "--seed", &seed.to_string()]);
+    text(&out.stdout) + &text(&out.stderr)
+}
+
+/// The body looks for a number outside the limit in each kind of value. None may come, also not
+/// while an input gets smaller: the second function always has a bug.
+#[test]
+fn generated_inputs_stay_inside_the_limit() {
+    let limits = [("self >= 1 && self <= 12", "n < 1 || n > 12"), ("self % 6 == 5 && self > -40", "n % 6 != 5 || n <= -40"), ("self == 4 || self == 900 || self < -5000000000", "n != 4 && n != 900 && n >= -5000000000"), ("self > 9223372036854775800", "n <= 9223372036854775800")];
+    let values = [
+        ("m: A", "see(m);"),
+        ("m: [A; 3]", "for n in m { see(n); }"),
+        ("read m: List<A>", "for n in m { see(n); }"),
+        ("m: S", "see(m.a); for n in m.all { see(n); }"),
+        ("m: E", "match m { E.One { a } => { see(a); } E.Two { s } => { see(s.a); } E.Three => { } }"),
+        ("m: Option<A>", "match m { Option.Some { value } => { see(value); } Option.None => { } }"),
+        ("read m: Map<A, S>", "for n in m { see(n); see(m[n].a); }"),
+        ("read m: Map<K, Int>", "for k in m { see(k.a); }"),
+        ("read m: List<Option<A>>", "for o in m { match o { Option.Some { value } => { see(value); } Option.None => { } } }"),
+        ("edit m: List<A>", "for n in m { see(n); }"),
+        ("m: A, o: A", "if m < o { see(m); see(o); }"),
+        ("read m: G<A>", "see(m.a); for n in m.more { see(n); }"),
+    ];
+    let all: Vec<_> = limits.iter().enumerate().flat_map(|(i, limit)| values.iter().enumerate().map(move |(j, value)| (i * 100 + j, limit, value))).collect();
+    for_all(&all, |(i, (limit, outside), (param, body))| {
+        // `n` stays a name of an Int, so the function itself adds no limit.
+        let code = format!("type A = Int where {limit};\n\nstruct S {{\n  a: A,\n  all: [A; 2],\n}}\n\nstruct K {{\n  a: A,\n  on: Bool,\n}}\n\nstruct G<T> {{\n  a: T,\n  more: List<T>,\n}}\n\nenum E {{\n  One {{ a: A }},\n  Two {{ s: S }},\n  Three,\n}}\n\nfn see(n: Int)\n  requires !({outside})\n{{\n}}\n\nfn f({param}) {{\n  {body}\n}}\n\nfn always({param}) -> Int {{\n  {body}\n  return 1 / (2 - 2);\n}}\n");
+        for seed in 0..3 {
+            let out = with_seed(&format!("inside-{i}-{seed}"), &code, seed);
+            assert!(!out.contains("R012") && !out.contains("t.f,") && out.matches("error R002").count() == 1, "{out}\n{code}");
+        }
+    });
+}
+
+/// The ends of a range, the numbers next to them, and the literals of the source come with each seed.
+/// The smallest input that has the bug is shown.
+#[test]
+fn generated_inputs_find_the_ends_and_the_literals() {
+    let cases = [
+        ("self >= 1 && self <= 12", "10 / (m - 12)", "m = 12"),
+        ("self >= 1 && self <= 12", "10 / (m - 1)", "m = 1"),
+        ("self >= 1 && self <= 12", "10 / (m - 11)", "m = 11"),
+        ("self >= 1 && self <= 12", "10 / (m - 7)", "m = 7"),
+        ("self >= 0 && self <= 1000000", "10 / (m - 1000000)", "m = 1000000"),
+        ("self >= 0 && self <= 1000000", "10 / (m - 999999)", "m = 999999"),
+        ("self >= 0 && self <= 1000000", "10 / (m - 4711)", "m = 4711"),
+        ("self >= -500 && self < 70000000000", "10 / (m - 69999999999)", "m = 69999999999"),
+        ("self > 20 || self < -20", "10 / (m - 21)", "m = 21"),
+        ("self > 20 || self < -20", "10 / (m + 21)", "m = -21"),
+        ("self % 2 == 0", "10 / (m - 4)", "m = 4"),
+        ("self % 2 == 0", "10 / (m - 4712)", "m = 4712"),
+        ("self % 2 == 0 && self > 1000", "10 / (m - 1002)", "m = 1002"),
+        ("self * self <= 10000", "10 / (m - 100)", "m = 100"),
+        ("self == 3 || self == 17 || self == 5000", "10 / (m - 17)", "m = 17"),
+        ("self == 3 || self == 17 || self == 5000", "10 / (m - 5000)", "m = 5000"),
+        ("self >= 100 && self <= 200", "10 / (m / 200 - 1)", "m = 200"),
+        ("self >= 100 && self <= 200", "10 / (m / 130 - 1)", "m = 130"),
+        ("self >= -200 && self <= -100", "10 / (m / -1000)", "m = -100"),
+    ];
+    for_all(&cases.iter().enumerate().collect::<Vec<_>>(), |(i, (limit, body, want))| {
+        let code = format!("type A = Int where {limit};\n\nfn f(m: A) -> Int {{\n  return {body};\n}}\n");
+        for seed in 0..8 {
+            let out = with_seed(&format!("ends-{i}-{seed}"), &code, seed);
+            assert!(out.contains("error R002") && out.contains(&format!("  value     {want}\n")), "seed {seed}: {out}\n{code}");
+        }
+    });
+}
+
+/// Several parameters with one limit are also equal and next to each other, as for an `Int`.
+#[test]
+fn limited_numbers_relate_to_each_other() {
+    for (i, (params, body)) in [("a: A, b: A", "10 / (a - b)"), ("a: A, b: A", "10 / (a - b - 1)"), ("a: A, n: Int", "10 / (a - n)"), ("read items: List<A>, a: A", "10 / (len(items) - a)"), ("read m: Map<A, Int>, a: A", "10 / match has(m, a) { true => 0, false => 1 }")].iter().enumerate() {
+        for seed in 0..4 {
+            let out = with_seed(&format!("related-{i}-{seed}"), &format!("type A = Int where self >= 0 && self <= 100000;\n\nfn f({params}) -> Int {{\n  return {body};\n}}\n"), seed);
+            assert!(out.contains("error R002"), "{params}, seed {seed}: {out}");
+        }
+    }
+}
+
+/// An overflow with numbers that the limit names is a bug and no warning, because its author said
+/// that they come. Without an end, it is the same as with an `Int`.
+#[test]
+fn a_wide_limit_says_that_wide_numbers_come() {
+    for (limit, word) in [("self >= 0 && self <= 9000000000000000000", "error"), ("self >= 0", "warning"), ("self != 5", "warning")] {
+        let out = with_seed("wide", &format!("type A = Int where {limit};\n\nfn f(m: A) -> Int {{\n  return m * 4;\n}}\n"), 0);
+        assert!(out.contains(&format!("{word} R001")), "{limit}: {out}");
+    }
+    let out = with_seed("narrow", "type A = Int where self >= 0 && self <= 1000000;\n\nfn f(a: A, b: A, c: A) -> Int {\n  return a * b * c;\n}\n", 0);
+    assert!(out.ends_with(": no problems\n"), "{out}");
+}
+
+/// A token has values for one signature, and the limit is a part of it.
+#[test]
+fn a_token_belongs_to_the_limit() {
+    let dir = folder("token");
+    let code = |limit: &str, last: &str| format!("const LAST = {last};\n\ntype A = Int where {limit};\n\nstruct S {{\n  a: A,\n}}\n\nfn f(read all: List<S>) -> Int {{\n  for s in all {{\n    if s.a > 5 {{\n      return 1 / (s.a - s.a);\n    }}\n  }}\n  return 0;\n}}\n");
+    let write = |limit: &str, last: &str| std::fs::write(dir.join("t.vet"), code(limit, last)).expect("writable");
+    write("self >= 1 && self <= LAST", "12");
+    let out = end(&vet(&dir, &["check", "t.vet"])).0;
+    assert!(out.contains("  value     all = list [S { a: 6 }]\n"), "{out}");
+    let token = out.split("--replay ").nth(1).and_then(|t| t.split_whitespace().next()).expect("a token").to_string();
+    let replay = || end(&vet(&dir, &["check", "t.f", "--replay", &token]));
+    assert!(replay().0.contains("  value     all = list [S { a: 6 }]\n"));
+    for (limit, last) in [("self >= 1 && self < LAST", "12"), ("self >= 1 && self <= LAST", "4"), ("self >= 1 && self <= LAST", "13")] {
+        write(limit, last);
+        let (out, err, code) = replay();
+        assert!(out.is_empty() && err.starts_with("vet: cannot use this replay token: ") && code == 2, "{out}{err}{code}");
+    }
+}
+
+/// With the advice of the report, nothing is wrong any more.
+#[test]
+fn the_advice_for_r019_works() {
+    let month = "type Month = Int where self >= 1 && self <= 12;\n\n";
+    for (i, (code, fix, after)) in [
+        (
+            "fn f(month: Month) -> Int {\n  var m = month;\n  m = m + 1;\n  return m;\n}\n",
+            "`m` is a `Month`, because its first value is one. If it must hold other numbers, start it with `var m = Int(..)`. If not, check the number before this assignment",
+            "fn f(month: Month) -> Int {\n  var m = Int(month);\n  m = m + 1;\n  return m;\n}\n",
+        ),
+        (
+            "fn g(m: Month) -> Int {\n  return m;\n}\n\nfn f(n: Int) -> Int {\n  return g(n);\n}\n",
+            "declare the parameter as `n: Month`, so that the caller has the check, or check `n` before this",
+            "fn g(m: Month) -> Int {\n  return m;\n}\n\nfn f(n: Month) -> Int {\n  return g(n);\n}\n",
+        ),
+        (
+            "fn f(n: Int) -> Month {\n  return n + 1;\n}\n",
+            "check `n + 1` before it gets the type `Month`, or add a `requires` to `f` that keeps it inside the limit",
+            "fn f(n: Int) -> Month\n  requires n >= 0 && n < 12\n{\n  return n + 1;\n}\n",
+        ),
+        (
+            "fn f(read all: List<Int>) -> Month {\n  return len(all);\n}\n",
+            "check `len(all)` before it gets the type `Month`, or add a `requires` to `f` that keeps it inside the limit",
+            "fn f(read all: List<Int>) -> Month\n  requires len(all) > 0 && len(all) <= 12\n{\n  return len(all);\n}\n",
+        ),
+        (
+            "fn next(edit n: Int) -> Int\n  requires n < 1000000 && n > -1000000\n{\n  n = n + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month\n  requires n < 1000 && n > -1000\n{\n  return next(edit n);\n}\n",
+            "`requires` on line 11 allows `n = -1`, but `next(edit n)` must be inside the limit of `Month`: correct the number, or correct that `requires`",
+            "fn next(edit n: Int) -> Int\n  requires n < 1000000 && n > -1000000\n{\n  n = n + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month\n  requires n < 1000 && n > -1000\n{\n  let number = next(edit n);\n  if number < 1 || number > 12 {\n    return 1;\n  }\n  return number;\n}\n",
+        ),
+        (
+            "fn next(edit n: Int) -> Int {\n  n = n % 100 + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month {\n  return next(edit n);\n}\n",
+            "store `next(edit n)` in a `let`, and check it before it gets the type `Month`",
+            "fn next(edit n: Int) -> Int {\n  n = n % 100 + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month {\n  let number = next(edit n);\n  if number < 1 || number > 12 {\n    return 1;\n  }\n  return number;\n}\n",
+        ),
+        (
+            "fn bump(edit m: Month) {\n  m = m % 12 + 1;\n}\n\nfn f(n: Int) -> Int {\n  var all = map<Int, Month> [];\n  bump(edit all[n]);\n  return len(all);\n}\n",
+            "",
+            "fn bump(edit m: Month) {\n  m = m % 12 + 1;\n}\n\nfn f(n: Int) -> Int {\n  var all = map<Int, Month> [];\n  if !has(all, n) { insert(edit all, n, 1); }\n  bump(edit all[n]);\n  return len(all);\n}\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = with_seed(&format!("advice-{i}"), &format!("{month}{code}"), 0);
+        // The last one is a missing key. Its first value in the advice must be a right one.
+        let is_right = if fix.is_empty() { out.contains("error R018") && out.contains("{ insert(edit all, n, 1); }") } else { out.contains("error R019") && out.contains(&format!("  fix       {fix}\n")) };
+        assert!(is_right, "{out}");
+        let out = with_seed(&format!("advised-{i}"), &format!("{month}{after}"), 0);
+        assert!(out.ends_with(": no problems\n"), "{out}");
+    }
+}
+
 /// The C text of a condition decides as `LimitDef::holds` does, also at the ends of an Int and where
 /// the condition itself overflows or divides by zero.
 #[test]

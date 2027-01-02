@@ -715,6 +715,101 @@ fn all(read names: List<Text>) -> Int {
 }
 ";
 
+/// Types with a limit, also in functions that only get a value of one from somewhere else. `late`
+/// fails for one value of `Hour`, which comes from an example, and only `LAST` and `Hour` decide
+/// whether this argument and the value behind it exist.
+const CLOCK: &str = "\
+const LAST = 23;
+const STEP = 15;
+
+type Hour = Int where self >= 0 && self <= LAST;
+
+type Quarter = Int where self % STEP == 0 && self >= 0 && self < 60;
+
+type Size = Int where self > 2 || self == 0;
+
+struct Time {
+  hour: Hour,
+  minute: Quarter,
+}
+
+enum Alarm {
+  Off,
+  At { time: Time },
+}
+
+fn later(time: Time) -> Time {
+  return Time { hour: time.hour + 1, minute: time.minute };
+}
+
+fn wrapped(time: Time) -> Time
+  ensures result.minute == time.minute
+{
+  var hour = Int(time.hour) + 1;
+  if hour == 24 {
+    hour = 0;
+  }
+  return Time { hour: hour, minute: time.minute };
+}
+
+fn minutes(time: Time) -> Int
+  ensures result < 1440
+{
+  return time.hour * 60 + time.minute;
+}
+
+fn late(alarm: Alarm) -> Int {
+  return match alarm {
+    Alarm.Off => 0,
+    Alarm.At { time } => 10 / (minutes(time) - 1335),
+  };
+}
+
+fn sets(hour: Int) -> Int
+  example sets(22) == 2
+{
+  if hour != 22 {
+    return 0;
+  }
+  return late(Alarm.At { time: Time { hour: hour, minute: 15 } }) + 2;
+}
+
+fn sizes(read all: List<Size>) -> Int {
+  var sum = 0;
+  for size in all {
+    sum = sum + size % 50;
+  }
+  return 20 / (sum - 9);
+}
+
+fn counts(read rooms: Map<Hour, Int>, hour: Hour) -> Int {
+  if has(rooms, hour) {
+    return 10 / (hour - 7);
+  }
+  return len(rooms);
+}
+
+fn largest<T>(read items: List<T>, read other: T) -> T
+  where T: Order
+{
+  var best = copy(other);
+  for item in items {
+    if item > best {
+      best = copy(item);
+    }
+  }
+  return best;
+}
+
+fn last_hour(read times: List<Time>) -> Hour {
+  var hours = list<Hour> [];
+  for time in times {
+    push(edit hours, time.hour);
+  }
+  return largest(hours, 5);
+}
+";
+
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -769,6 +864,7 @@ impl Changes {
         let at_of = |name: &str| p.items.iter().find(|(item, _)| item == name).map(|(_, at)| *at);
         let functions: Vec<(String, Span)> = p.funcs[..p.declared as usize].iter().map(|f| (f.name.clone(), at_of(&f.name).expect("an item"))).collect();
         let others: Vec<(String, Span)> = p.items.iter().filter(|(name, _)| !functions.iter().any(|(f, _)| f == name)).cloned().collect();
+        let (limits, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|(name, _)| p.limits.iter().any(|l| l.name == *name));
         let (consts, types): (Vec<_>, Vec<_>) = others.into_iter().partition(|(name, at)| p.const_named(name, *at).is_some());
         let (name, at) = self.pick(&functions)?.clone();
         let (from, to) = (at.start as usize, at.end as usize);
@@ -776,7 +872,7 @@ impl Changes {
             let mut start = from;
             text[from..to].split_inclusive('\n').map(|line| { start += line.len(); (start - line.len(), start) }).filter(|(a, b)| words.iter().any(|w| text[*a..*b].starts_with(w))).collect()
         };
-        Some(match self.rng.below(22) {
+        Some(match self.rng.below(if limits.is_empty() { 22 } else { 28 }) {
             0..=2 => ("body", self.number(text, at)?),
             3 => {
                 const SAME: [&[&str]; 4] = [&[" < ", " <= ", " > ", " >= ", " == ", " != "], &[" + ", " - ", " * ", " / ", " % "], &[" && ", " || "], &[" 0 ", " 1 "]];
@@ -848,7 +944,21 @@ impl Changes {
                     format!("{}{}{moved}{}", &text[..a], text[to..b].trim_start_matches('\n'), &text[b..])
                 })
             }
-            _ => ("older text", self.pick(&self.history.clone())?.clone()),
+            22..=27 if !limits.is_empty() => {
+                let (_, at) = *self.pick(&limits)?;
+                let (from, to) = (at.start as usize, at.end as usize);
+                match self.rng.below(3) {
+                    0 => ("limit", self.number(text, at)?),
+                    1 => ("limit", format!("{} && self != {};{}", &text[..to - 1], self.rng.below(12), &text[to..])),
+                    _ => {
+                        let found: Vec<(usize, &str)> = [" < ", " <= ", " > ", " >= ", " == ", " && ", " || "].iter().flat_map(|op| text[from..to].match_indices(op).map(move |(i, op)| (from + i, op))).collect();
+                        let (i, old) = *self.pick(&found)?;
+                        let new = if old == " && " { " || " } else if old == " || " { " && " } else { *self.pick(&[" < ", " <= ", " > ", " >= ", " == ", " != "])? };
+                        ("limit", format!("{}{new}{}", &text[..i], &text[i + old.len()..]))
+                    }
+                }
+            }
+            _ => ("older text",self.pick(&self.history.clone())?.clone()),
         })
     }
 }
@@ -856,10 +966,10 @@ impl Changes {
 #[test]
 fn random_changes_print_the_same() {
     let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().expect("a number"));
-    let (count, seed) = (number("VET_CHANGES", 300), number("VET_SEED", 1));
+    let (count, seed) = (number("VET_CHANGES", 360), number("VET_SEED", 1));
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("a program of the repository");
-    let programs = [SHOP.to_string(), MARKET.to_string(), read("programs/bugs/27_initial.vet"), read("programs/bugs/06_win_rate.vet"), PANTRY.to_string()];
+    let programs = [SHOP.to_string(), MARKET.to_string(), read("programs/bugs/27_initial.vet"), read("programs/bugs/06_win_rate.vet"), PANTRY.to_string(), CLOCK.to_string()];
     let kinds = std::sync::Mutex::new(BTreeMap::<&str, [usize; 3]>::new());
     let ran = std::sync::Mutex::new([0; 3]);
     std::thread::scope(|scope| {
@@ -904,7 +1014,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} changes, {} of {} functions ran: {kinds:?}", ran[0], ran[1], ran[2]);
-    assert!(kinds.len() == 14 && ran[1] * 2 < ran[2] && ran[1] > ran[0] / 2, "{kinds:?} {ran:?}");
+    assert!(kinds.len() == 15 &&ran[1] * 2 < ran[2] && ran[1] > ran[0] / 2, "{kinds:?} {ran:?}");
 }
 
 /// The version comes from the source of the compiler (`build.rs`). A number that a person must

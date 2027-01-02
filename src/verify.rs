@@ -1206,7 +1206,7 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
                 let var = &func.locals[l as usize].name;
                 return Some(format!("`{var}` is a `{shown}`, because its first value is one. If it must hold other numbers, start it with `var {var} = Int(..)`. If not, check the number before this assignment"));
             }
-            if let Some(text) = disagree(&[value], &format!("that is outside the limit of `{shown}`"), "correct the number") {
+            if let Some(text) = disagree(&[value], &format!("`{number}` must be inside the limit of `{shown}`"), "correct the number") {
                 return Some(text);
             }
             let store = to_store(p, &[value]);

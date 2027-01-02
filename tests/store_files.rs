@@ -566,6 +566,83 @@ fn facts_about_maps_are_in_the_keys() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `main.vet` never writes the name of the limited type: it has the values from a field, a result
+/// and a type parameter. So only the types of other declarations say that it depends on the limit.
+const LIMITS: [(&str, &str); 4] = [
+    ("base.vet", "pub const MOST = 9;\n"),
+    ("unit.vet", "use base;\n\nconst LEAST = 0;\n\npub type Low = Int where self >= LEAST && self <= base.MOST;\n\npub type Other = Int where self > 0;\n\npub struct Cell {\n  at: Low,\n}\n\npub fn low(n: Int) -> Low {\n  return n % 7;\n}\n\npub fn cell(n: Int) -> Cell {\n  return Cell { at: 3 };\n}\n\npub fn other(n: Int) -> Other {\n  return n % 4 * (n % 4) + 1;\n}\n"),
+    ("pick.vet", "pub fn first<T>(read items: List<T>) -> T\n  requires len(items) > 0\n{\n  return copy(items[0]);\n}\n"),
+    (
+        "main.vet",
+        "use unit;\nuse pick;\n\nfn next(cell: unit.Cell) -> Int {\n  var at = cell.at;\n  at = at + 1;\n  return at;\n}\n\nfn twice(n: Int) -> Int {\n  var at = unit.cell(n).at;\n  at = at * 3;\n  return at;\n}\n\nfn divided(cell: unit.Cell) -> Int {\n  return 10 / (cell.at - 11);\n}\n\nfn picked(n: Int) -> Int {\n  var at = pick.first(list [unit.cell(n).at]);\n  at = at + 6;\n  return at;\n}\n\nfn others(n: Int) -> Int {\n  var at = unit.other(n);\n  at = at - 1;\n  return at;\n}\n\nfn alone(n: Int) -> Int {\n  return 10 / (n - 3);\n}\n\nfn main(read args: List<Text>)\n  effects Console\n{\n  let n = len(args);\n  print(twice(n) + picked(n));\n}\n",
+    ),
+];
+
+fn limits() -> Texts {
+    LIMITS.into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+}
+
+/// A change of a limit, also only through a constant, and what it means for `vet run`.
+const LIMIT_CHANGES: &[(&str, &[(&str, &str, &str)], &str)] = &[
+    ("the limit of a type", &[("unit.vet", "self <= base.MOST", "self < base.MOST")], "error R019: 9 is outside the limit of `unit.Low`: self >= LEAST && self < base.MOST"),
+    ("a limit with the same numbers", &[("unit.vet", "self <= base.MOST", "self < base.MOST + 1")], "18"),
+    ("a limit without an end", &[("unit.vet", "self <= base.MOST", "self != 1000 + base.MOST")], "18"),
+    ("a constant of a third file", &[("base.vet", "MOST = 9", "MOST = 8")], "error R019: 9 is outside the limit of `unit.Low`: self >= LEAST && self <= base.MOST"),
+    ("a larger constant of a third file", &[("base.vet", "MOST = 9", "MOST = 11")], "18"),
+    ("a constant that nobody else sees", &[("unit.vet", "LEAST = 0", "LEAST = 3")], "18"),
+];
+
+#[test]
+fn facts_about_limits_are_in_the_keys() {
+    // Those that have a value of the type, and not `others` and `alone`.
+    let again = ["unit.low", "unit.cell", "main.next", "main.twice", "main.divided", "main.picked", "main.main"];
+    let mut wrong = vec![];
+    for (what, changes, _) in LIMIT_CHANGES {
+        let mut f = Folder::new("limited-types");
+        f.write(&limits());
+        let (ran, before) = f.check("main.vet", options(), false);
+        assert_eq!(ran.len(), 11, "{what}: the first check\n{}", before.out);
+        f.write(&changed(&limits(), changes));
+        let (ran, after) = f.check("main.vet", options(), false);
+        assert!(!after.out.contains("error C"), "{what}: {}", after.out);
+        // The first two cases have other reports too, because these show the text of the limit.
+        if ran != again || before.out == after.out {
+            wrong.push(format!("{what}: {ran:?}\n{}", after.out));
+        }
+        assert_eq!(f.ran(), [""; 0], "{what}: the second check");
+        f.write(&limits());
+        assert_eq!(f.ran(), [""; 0], "{what}: back");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same for the finished parts of `vet run`. `main.vet` is as before, and its code has the check.
+#[test]
+fn a_changed_limit_reaches_the_program_that_runs() {
+    let mut f = Folder::new("run-limits");
+    for (what, changes, text) in LIMIT_CHANGES {
+        f.write(&limits());
+        assert_eq!(f.run("main.vet", 0, false).0, "18\n", "{what}");
+        f.write(&changed(&limits(), changes));
+        let (out, err, _) = f.run("main.vet", 0, true);
+        assert!(format!("{out}{err}").contains(text), "{what}: {out}{err}");
+    }
+}
+
+/// An `Int` that becomes a limited type in another file, and the other way round. The text of
+/// `main.vet` stays, but it must have its checks and its mistakes.
+#[test]
+fn a_type_of_another_file_gets_or_loses_its_limit() {
+    let files: Vec<(&str, &str)> = LIMITS.to_vec();
+    let (_, printed) = after("no-limit", &files, &[("unit.vet", "pub struct Cell {\n  at: Low,", "pub struct Cell {\n  at: Int,")]);
+    assert!(!printed.out.contains("main.next, line 6: at + 1\n  value     at + 1 = 10"), "{}", printed.out);
+    let (_, printed) = after("other-limit", &files, &[("unit.vet", "pub struct Cell {\n  at: Low,", "pub struct Cell {\n  at: Other,")]);
+    assert!(printed.out.contains("main.next, line 6: at + 1") && printed.out.contains("R001"), "{}", printed.out);
+    let low = [("low.vet", "pub struct Low {\n  n: Int,\n}\n\npub fn given(n: Int) -> Int {\n  return n;\n}\n"), ("main.vet", "use low;\n\nfn f(edit n: Int) -> Int {\n  return low.given(n);\n}\n")];
+    let (_, printed) = after("new-limit", &low, &[("low.vet", "pub struct Low {\n  n: Int,\n}", "pub type Low = Int where self > 4;"), ("low.vet", "given(n: Int)", "given(n: Low)")]);
+    assert!(printed.out.contains("error R019: ") && printed.out.contains("blame     caller") && printed.out.contains("main.f, line 4: n"), "{}", printed.out);
+}
+
 /// `main.vet` is as before, but its map is now wrong, or its prefix leads to another `Key`.
 #[test]
 fn a_key_from_another_file_can_become_another_type() {
@@ -1329,8 +1406,8 @@ pub fn quiet(n: Int) -> Int
 /// of `hears` waits for a key.
 fn random_shop() -> Texts {
     let mut files = changed(&shop(), &[
-        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\nuse way/look;\nuse way/box;\nuse way/same;\n"),
-        ("main.vet", "fn alone", "fn copies(n: Int) -> Int {\n  return same.same(box.make(n), box.make(3)).inner.n;\n}\n\nfn looks(n: Int) -> Bool {\n  return look.look(n) == box.make(3);\n}\n\nfn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
+        ("main.vet", "use words;\n", "use words;\nuse deep/rare;\nuse way/c;\nuse way/d;\nuse way/u;\nuse way/new as twin;\nuse way/rough;\nuse way/ask;\nuse way/look;\nuse way/box;\nuse way/same;\nuse way/unit;\nuse way/grid;\n"),
+        ("main.vet", "fn alone", "fn cells(n: Int) -> Int\n  requires n >= 0 && n < 9\n{\n  let size = same.same(unit.cell(n), unit.cell(1)).size;\n  return grid.moved(unit.cell(n)) + grid.sized(n) + unit.low(n) * size;\n}\n\nfn copies(n: Int) -> Int {\n  return same.same(box.make(n), box.make(3)).inner.n;\n}\n\nfn looks(n: Int) -> Bool {\n  return look.look(n) == box.make(3);\n}\n\nfn seldom(n: Int) -> Int {\n  return rare.rarely(n) + rare.first(list [n, 2]) + c.third(n) + d.fourth(d.made(n));\n}\n\nfn twins(n: Int) -> Int {\n  if u.is_made(n) {\n    return twin.step(n);\n  }\n  return rough.step(n) catch {\n    rough.Bad.Low => 0,\n  };\n}\n\nfn listen(n: Int) -> Int\n  effects Console\n{\n  if n % 4 != 1 {\n    return 10 / (n - 40);\n  }\n  return 20 / (ask.asked(n) - 103);\n}\n\nfn hears(n: Int) -> Int\n  effects Console\n{\n  if n % 5 == 9 {\n    return ask.asked(n);\n  }\n  return 10 / (n - 41);\n}\n\nfn alone"),
     ]);
     files.insert("way/key.vet".to_string(), KEY.to_string());
     for (stem, step) in TWINS.iter().zip([" {\n  return n % 9;", " {\n  return n % 8;", "\n  errors Bad\n{\n  if n == 3 {\n    fail Bad.Low;\n  }\n  return n % 7;"]) {
@@ -1351,6 +1428,9 @@ fn random_shop() -> Texts {
         ("way/look.vet", "use box;\n\npub fn look(n: Int) -> box.Box\n  ensures result == box.make(3)\n{\n  return box.make(n);\n}\n"),
         // The copy of `same` for `box.Box` is in the code of `main.vet`, with the names of this file.
         ("way/same.vet", "pub fn same<T>(read item: T, read other: T) -> T\n  where T: Equal\n  ensures result == other\n{\n  return copy(item);\n}\n\nfn own() -> Int {\n  return 7;\n}\n"),
+        // `grid` and `main.vet` have values with a limit, and neither says so.
+        ("way/unit.vet", "pub const TOP = 9;\n\nconst END = TOP + 2;\n\npub type Low = Int where self >= 0 && self <= TOP;\n\npub type Odd = Int where self % 2 == 1 && self < END;\n\npub struct Cell {\n  at: Low,\n  size: Odd,\n}\n\npub fn cell(n: Int) -> Cell\n  requires n >= 0 && n < 10\n{\n  return Cell { at: n, size: n % 3 * 2 + 1 };\n}\n\npub fn low(n: Low) -> Low {\n  return (n + 3) % 10;\n}\n"),
+        ("way/grid.vet", "use unit;\n\npub fn moved(cell: unit.Cell) -> Int {\n  var at = cell.at;\n  at = at + 1;\n  return at;\n}\n\npub fn sized(n: Int) -> Int\n  requires n >= 0 && n < 10\n{\n  var size = unit.cell(n).size;\n  size = size + 2;\n  return size;\n}\n\npub fn total(read cells: List<unit.Cell>) -> Int {\n  var all = 0;\n  for cell in cells {\n    all = all + unit.low(cell.at) * cell.size % 50;\n  }\n  return 10 / (all - 31);\n}\n"),
         ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
         ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n"),
         // Here no declaration has the prefix, so only the body says what changed.
@@ -1451,7 +1531,22 @@ impl Changes {
         let uses = Changes::lines(text, 0, text.len(), &["use "]);
         let function = self.pick(&functions);
         let of_function = || function.clone().map(|(f, _, from, to)| (f, from, to));
-        Some(match self.below(57) {
+        Some(match self.below(60) {
+            57..=59 => {
+                // A limit, or a constant in one. The files with its values stay as they are.
+                let mut files = files.clone();
+                let text = files.get_mut("way/unit.vet")?;
+                let changes = [("self >= 0", "self >= 1"), ("self <= TOP", "self < TOP"), ("self < END", "self <= END"), ("self % 2 == 1", "self % 2 != 0"), ("self <= TOP;", "self <= TOP && self != 4;"), ("at: Low", "at: Int"), ("size: Odd", "size: Low")];
+                if self.below(3) == 0 {
+                    let all: Vec<Decl> = decls(text).into_iter().filter(|d| !d.1 && !text[d.2..d.3].contains('{')).collect();
+                    let (_, _, from, to) = self.pick(&all)?;
+                    *text = self.number(text, from, to)?;
+                } else {
+                    let (old, new) = self.pick(&changes)?;
+                    *text = if text.contains(old) { text.replace(old, new) } else { text.replace(new, old) };
+                }
+                ("limit", files)
+            }
             0..=4 => {
                 let (_, from, to) = of_function()?;
                 ("body", with(self.number(text, from, to)?))
@@ -1628,7 +1723,8 @@ impl Changes {
                 ("exchanged paths", with(new))
             }
             35 => {
-                let at = self.below(text.len());
+                // Other changes can leave an empty file.
+                let at = self.below(text.len().max(1));
                 ("syntax", with(format!("{}{}", text.get(..at)?, text.get(at + 1..)?)))
             }
             36..=38 => {
@@ -1848,7 +1944,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} checks, {} of them not of all files, {} right ones ran {} functions, by kind (all, right, with runs): {kinds:?}", ran[2], ran[3], ran[0], ran[1]);
-    // About a quarter is right, most of the 63 functions stay remembered, and about half of the
+    // About a quarter is right, most of the 69 functions stay remembered, and about half of the
     // checks do not look at all files.
     assert!(ran[0] * 5 > ran[2] && ran[1] < ran[0] * 14 && ran[1] > 0 && ran[3] * 5 > ran[2] * 2, "{kinds:?} {ran:?}");
 }
@@ -2457,12 +2553,12 @@ fn a_change_while_a_build_runs() {
 }
 
 /// How many pieces `main` of `shop_to_run` has, one for each number of arguments.
-const ARMS: usize = 15;
+const ARMS: usize = 16;
 
 /// `random_shop` with a `main` that calls much of it, and so many more functions that there is an
 /// image.
 fn shop_to_run() -> Texts {
-    let calls: [&str; ARMS] = ["print(looks(n + 3));", "print(copies(n + 3));", "print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));"];
+    let calls: [&str; ARMS] = ["print(looks(n + 3));", "print(copies(n + 3));", "print(alone(n));", "print(unseen(n));", "print(weighed(n));", "print(stepped(n));", "print(run(n));", "print(seldom(n));", "print(twins(n));", "print(u.low_of(n));", "print(listen(n));", "print(u.caught(n));", "print(words.gives(n));", "print(mid.price_of(n * 2000));", "print(rows.row_800(n));", "print(cells(n));"];
     let arms: String = calls.iter().enumerate().map(|(i, call)| format!("  if len(args) == {i} {{\n    for n in 0..9 {{\n      {call}\n    }}\n  }}\n")).collect();
     let mut files = changed(&random_shop(), &[
         ("main.vet", "fn main()\n  effects Console\n{\n  print(alone(4));\n  print(unseen(8));\n}\n", &format!("fn main(read args: List<Text>)\n  effects Console\n{{\n{arms}}}\n")),
@@ -2510,7 +2606,12 @@ fn random_changes_run_the_same() {
         let other = (changes.below(12) == 0).then(|| f.run_command("main.vet", 0, &store).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("vet runs"));
         let is_empty = step % 50 == 7;
         // After a far `use` line, mostly a piece with a value that it could name in another way.
-        let arm = changes.below(if kind == "far use" && step % 4 > 0 { 2 } else { ARMS });
+        // After a changed limit, mostly the piece that has its checks.
+        let arm = match kind {
+            "limit" if step % 4 > 0 => ARMS - 1,
+            "far use" if step % 4 > 0 => changes.below(2),
+            _ => changes.below(ARMS),
+        };
         let first = f.run("main.vet", arm, is_empty);
         let is_right = first.2 != 1 && first.2 != 2;
         if is_right {

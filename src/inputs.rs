@@ -642,8 +642,8 @@ impl<'a> Inputs<'a> {
     }
 
     /// A number inside the limit: an end, a number beside an end or beside a number of the
-    /// condition, any number between the ends, or one that `number` gives for any Int, which knows
-    /// the literals of the function.
+    /// condition, any number between the ends, a literal of the function, or one that `number` gives
+    /// for any Int.
     fn limited(&mut self, limit: &LimitDef, range: Range) -> i64 {
         // A type such as `self >= 0` has numbers of 64 bits, but the small inputs must have none.
         let most = match range {
@@ -655,8 +655,11 @@ impl<'a> Inputs<'a> {
         if low > high {
             (low, high) = (limit.low, limit.high);
         }
-        let n = match self.rng.below(8) {
+        let n = match self.rng.below(10) {
             _ if self.is_related && !self.earlier.is_empty() && self.rng.below(2) == 0 => self.rng.pick(&self.earlier),
+            // The choices above take the place of half of the others, so the literals need their own.
+            8 | 9 if range == Range::Tiny => self.tiny_literal(),
+            8 | 9 => self.near_int(range),
             0 | 1 => self.rng.pick(&[low, high]),
             2 => self.rng.pick(&[low.saturating_add(1), high.saturating_sub(1)]),
             3 if !limit.samples().is_empty() => self.rng.pick(limit.samples()),
