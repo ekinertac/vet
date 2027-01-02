@@ -51,10 +51,10 @@ fn month_of(given: Int) -> Month
   example month_of(13) fails DateError.NoMonth
   example month_of(12) == 12
 {
-  if given < 1 || given > MONTHS {
-    fail DateError.NoMonth { given: given };
-  }
-  return given;
+  return match Month.from(given) {
+    Option.Some { value: month } => month,
+    Option.None => fail DateError.NoMonth { given: given },
+  };
 }
 
 fn date_of(year: Year, month: Int, day: Int) -> Date

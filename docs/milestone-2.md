@@ -98,6 +98,7 @@ type Month = Int where self >= 1 && self <= 12;
 
 - `Int` stays the only number type. A `Month` is read as an `Int` everywhere, and the result of arithmetic is an `Int`.
 - An `Int` becomes a `Month` by itself where one is stored, passed or returned, and is checked there, in every build. `Month(n)` does the same. A value outside the limit is the bug R019, and for a literal it is a compile error.
+- `Month.from(n)` asks whether a number is inside. It gives an `Option<Month>`, never stops, and is for a number from an input, which can be any one. Without it, a program repeats the condition by hand, and the copy gets wrong when the limit changes. `Month(n)` stays for a number that must be inside. `vet check` makes inputs for both answers. `from` is no reserved word.
 - The condition has `self`, literals, constants, arithmetic, comparisons, `&&`, `||` and `!`, and no calls. An overflow or a division by zero in it counts as outside. A limit that no number fulfills is a compile error. So is one for which `vet check` finds no number: it then needs a range.
 - A `Month` where a `Day` is expected is a mistake, and so is `month < day`. `Day(month)` and `Int(month)` say what is meant.
 - `List<Month>` and `List<Int>` are different types, and an `edit` parameter takes only its own type. Else a number could get into a `Month` without a check.

@@ -139,6 +139,7 @@ fn next(month: Month) -> Month {
 
 - The limit uses `self`, literals, constants and operators, no calls.
 - A `Month` is read as an `Int`, and a calculation gives an `Int`. An `Int` becomes a `Month` where one is stored, passed or returned, or with `Month(n)`. Outside the limit that is R019, and C003 for a literal.
+- A number from an input can be outside. `Month.from(n)` gives an `Option<Month>`: `match Month.from(n) { Option.Some { value } => value, Option.None => fail InputError.BadMonth }`.
 - After `var m = month;`, `m = m + 1` is checked. To calculate freely: `var n = Int(month);`.
 - For another limited type, write `Month(day)`. `month == day` is an error: write `Int(month) == Int(day)`. An `edit` parameter takes only its own type. `List<Month>` is no `List<Int>`: copy it in a loop.
 - `vet check` generates only values inside the limit.
