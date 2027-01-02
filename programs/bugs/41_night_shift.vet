@@ -1,0 +1,30 @@
+// bug: line 15
+// The length of a shift in full hours. A shift can go over midnight.
+type Hour = Int where self >= 0 && self <= 23;
+
+struct Shift {
+  start: Hour,
+  end: Hour,
+}
+
+fn hours(shift: Shift) -> Int
+  ensures result >= 0 && result < 24
+  example hours(Shift { start: 9, end: 17 }) == 8
+  example hours(Shift { start: 22, end: 6 }) == 8
+{
+  if shift.end > shift.start {
+    return shift.end - shift.start;
+  }
+  return shift.end + 24 - shift.start;
+}
+
+fn total(read shifts: List<Shift>) -> Int
+  ensures result >= 0
+  example total(list [Shift { start: 9, end: 17 }, Shift { start: 22, end: 6 }]) == 16
+{
+  var sum = 0;
+  for shift in shifts {
+    sum = sum + hours(shift);
+  }
+  return sum;
+}

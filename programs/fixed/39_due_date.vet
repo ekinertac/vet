@@ -1,0 +1,19 @@
+// The month in which the last payment of a loan is due.
+type Month = Int where self >= 1 && self <= 12;
+
+type Payments = Int where self >= 0 && self <= 600;
+
+struct Date {
+  year: Int,
+  month: Month,
+}
+
+fn last_payment(start: Date, payments: Payments) -> Date
+  requires start.year > 1900 && start.year < 3000
+  ensures result.year >= start.year
+  example last_payment(Date { year: 2026, month: 3 }, 2) == (Date { year: 2026, month: 5 })
+  example last_payment(Date { year: 2026, month: 11 }, 3) == (Date { year: 2027, month: 2 })
+{
+  let months = start.month - 1 + payments;
+  return Date { year: start.year + months / 12, month: months % 12 + 1 };
+}

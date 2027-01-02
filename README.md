@@ -82,7 +82,7 @@ Rust is faster than Vet in the lexer, where Vet has more checks, and in the siev
 ## What it does not do
 
 - **No proof that it helps agents.** In a small test, one model solved the same tasks in Vet, Rust and Python. Vet had no advantage and used about twice as many output tokens as Rust. [docs/benchmark.md](docs/benchmark.md)
-- **It does not find every bug.** `vet check` found 37 of 38 planted bugs in small programs, but only 20 of 29 in longer ones. A wrong result stays invisible when no contract and no example says what is right. [docs/bugs.md](docs/bugs.md)
+- **It does not find every bug.** `vet check` found 40 of 41 planted bugs in small programs, but only 20 of 29 in longer ones. A wrong result stays invisible when no contract and no example says what is right. [docs/bugs.md](docs/bugs.md)
 - **No packages, files, network or threads yet.** The [issues](https://github.com/ekinertac/vet/issues) have the plan.
 - **Tested on macOS only.**
 

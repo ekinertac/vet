@@ -1,0 +1,28 @@
+// A school has 400 lockers on 4 floors. Lockers 1 to 100 are on floor 1.
+type Locker = Int where self >= 1 && self <= 400;
+
+type Floor = Int where self >= 1 && self <= 4;
+
+fn floor_of(locker: Locker) -> Floor
+  example floor_of(1) == 1
+  example floor_of(250) == 3
+  example floor_of(399) == 4
+{
+  // Each floor has 100 lockers.
+  let before = (locker - 1) / 100;
+  return before + 1;
+}
+
+fn count_by_floor(read lockers: List<Locker>) -> Map<Floor, Int>
+  example count_by_floor(list [5, 120, 6]) == map [1: 2, 2: 1]
+{
+  var counts = map<Floor, Int> [];
+  for locker in lockers {
+    let floor = floor_of(locker);
+    if !has(counts, floor) {
+      insert(edit counts, floor, 0);
+    }
+    counts[floor] = counts[floor] + 1;
+  }
+  return counts;
+}

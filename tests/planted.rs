@@ -16,7 +16,7 @@ use std::process::Command;
 
 /// The code each planted bug must be reported with. `20_rare_id` needs one id out
 /// of 2^64 and is expected to be missed; the table states the code it would have.
-const EXPECTED: [(&str, &str); 38] = [
+const EXPECTED: [(&str, &str); 41] = [
     ("01_board_cell.vet", "R003"),
     ("02_largest_jump.vet", "R003"),
     ("03_ring_queue.vet", "R003"),
@@ -59,12 +59,17 @@ const EXPECTED: [(&str, &str); 38] = [
     ("36_recent_files.vet", "R013"),
     ("37_visitors.vet", "R013"),
     ("38_cheapest.vet", "R013"),
+    // The fourth set (39 to 41) has types with a limit. It was written after the generator for
+    // them, but before any of it ran.
+    ("39_due_date.vet", "R019"),
+    ("40_lockers.vet", "R019"),
+    ("41_night_shift.vet", "R013"),
 ];
 
 /// Each set: its first program, the first one behind it, and how many bugs `vet check` must find.
 /// The first set has the aim of milestone 1. The others have what it finds today, and a later
 /// change may only raise it.
-const SETS: [(&str, &str, usize); 3] = [("01", "21", 16), ("21", "33", 12), ("33", "99", 6)];
+const SETS: [(&str, &str, usize); 4] = [("01", "21", 16), ("21", "33", 12), ("33", "39", 6), ("39", "99", 3)];
 
 fn files(dir: &str) -> Vec<PathBuf> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs").join(dir);
