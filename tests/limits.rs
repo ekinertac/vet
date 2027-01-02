@@ -173,6 +173,14 @@ fn f(m: Month, d: Day, read names: [Text; 13], read by: Map<Int, Int>) -> Int
     right(&format!("{MONTH}fn f(m: Month, d: Day) -> Month {{ let a = Month(d); let b = Day(m); var c = a; c = m; return Month(c); }}"));
 }
 
+/// Each place of the language that wants an `Int` and stores nothing with a limit, in both engines.
+#[test]
+fn a_limited_value_is_an_index_and_a_length() {
+    let functions = "type At = Int where self >= 0 && self <= 2;\n\ntype Letter = Int where self >= 'a' && self <= 'z';\n\nfn bump(edit n: Int) {\n  n = n + 1;\n}\n\nfn size(edit xs: [Int]) -> Int {\n  return len(xs);\n}\n\nfn f(i: At, j: At, letter: Letter) -> Int\n  effects Console\n{\n  var xs = list [1, 2, 3, 4];\n  xs[i] = 5;\n  bump(edit xs[i]);\n  let t = \"abcdef\";\n  print(t[i..i + j]);\n  print(len(xs[i..4]));\n  print(byte_at(t, i));\n  insert(edit xs, i, 7);\n  let gone = remove(edit xs, i);\n  swap(edit xs, i, j);\n  var word = \"\";\n  push(edit word, letter);\n  print(word);\n  push(edit xs, letter);\n  var m = map [1: 2];\n  insert(edit m, i, j);\n  m[i] = j;\n  bump(edit m[i]);\n  print(has(m, i));\n  let zeros = list [0; i];\n  write(i);\n  print_error(i);\n  return size(edit xs[i..3]) + gone + len(zeros);\n}\n\n";
+    let (out, err) = assert_same("read", &format!("{functions}{}", main_with("  print(f(At(1), 2, 'q'));")));
+    assert_eq!((out.as_str(), err.as_str()), ("bc\n3\n98\nq\ntrue\n110\n", "1\n"));
+}
+
 #[test]
 fn another_limited_type_is_a_mistake() {
     mistake("fn g(d: Day) { }\nfn f(m: Month) { g(m); }", "expected `Day`, found `Month`", "write `Day(m)`");
@@ -296,6 +304,24 @@ fn a_limited_type_of_another_file() {
     assert!(out.contains("error C023") && out.contains("pub type Hidden"), "{out}");
     let out = checked(&dir, &[("user.vet", "use dates;\n\nfn f() -> dates.Month {\n  return 13;\n}\n")], "user.vet");
     assert!(out.contains("error C003: 13 is outside the limit of `dates.Month`: self >= 1 && self <= LAST"), "{out}");
+    // A public function that shows a private type, as for a struct.
+    let out = checked(&dir, &[("dates.vet", "type Low = Int where self > 0;\n\npub fn low(n: Low) -> Low {\n  return n;\n}\n"), ("user.vet", "use dates;\n\nfn f() -> Int {\n  return dates.low(3);\n}\n")], "user.vet");
+    assert!(out.contains("error C023: `dates.low` shows `Low`, which is private in `dates.vet`"), "{out}");
+}
+
+/// `vet build` and `vet build --quick` make a file, and it has the same checks as `vet run`.
+#[test]
+fn a_built_program_has_the_checks() {
+    let dir = folder("built");
+    std::fs::write(dir.join("t.vet"), format!("{MONTH}fn next(m: Month) -> Month {{\n  return m + 1;\n}}\n\npub fn main(read args: List<Text>)\n  effects Console\n{{\n  print(next(11 + len(args)));\n}}\n")).expect("writable");
+    for quick in [&["--quick"][..], &[]] {
+        let made = vet(&dir, &[&["build", "t.vet", "-o", "program"], quick].concat());
+        assert!(made.status.success(), "{}", text(&made.stdout));
+        let run = |args: &[&str]| end(&std::process::Command::new(dir.join("program")).args(args).output().expect("it starts"));
+        assert_eq!(run(&[]), ("12\n".to_string(), String::new(), 0));
+        let (out, err, code) = run(&["x"]);
+        assert!(out.is_empty() && err.starts_with("error R019: 13 is outside the limit of `Month`: ") && code == 101, "{quick:?}: {out}{err}{code}");
+    }
 }
 
 // ---------------------------------------------------------------- each place that stores a number
@@ -800,6 +826,35 @@ fn generated_inputs_stay_inside_the_limit() {
         for seed in 0..3 {
             let out = with_seed(&format!("inside-{i}-{seed}"), &code, seed);
             assert!(!out.contains("R012") && !out.contains("t.f,") && out.matches("error R002").count() == 1, "{out}\n{code}");
+        }
+    });
+}
+
+/// Here no check can refuse a number outside, so only the generator, the shrinker and the reader of a
+/// token keep them away. The reader takes no token with such a number. The example gives inputs that
+/// others are made from, to `f` itself and through `caller`.
+#[test]
+fn an_input_that_nothing_checks_is_still_inside() {
+    let shapes = [("m: A", "9"), ("m: [A; 3]", "[9, 8, 7]"), ("read m: List<A>", "list [9, 8]"), ("m: S", "S { a: 9, all: [8, 7] }"), ("m: Option<A>", "Option.Some { value: 9 }"), ("read m: Map<A, S>", "map [9: S { a: 8, all: [7, 9] }]"), ("read m: Map<K, Int>", "map [K { a: 9, on: true }: 3]"), ("read m: G<A>", "G { a: 9, more: list [8] }"), ("edit m: List<A>", "edit list [9, 8]")];
+    let types = "type A = Int where self >= 7 && self <= 9;\n\nstruct S {\n  a: A,\n  all: [A; 2],\n}\n\nstruct K {\n  a: A,\n  on: Bool,\n}\n\nstruct G<T> {\n  a: T,\n  more: List<T>,\n}\n\n";
+    for_all(&shapes.iter().enumerate().collect::<Vec<_>>(), |(i, (param, value))| {
+        for with_example in [false, true] {
+            let example = if with_example { format!("\n  example f({value}) == 1") } else { String::new() };
+            let caller = match with_example && !value.starts_with("edit") {
+                true => format!("\nfn caller(n: Int) -> Int\n  example caller(0) == 1\n{{\n  if n != 0 {{\n    return 1;\n  }}\n  return f({value});\n}}\n"),
+                false => String::new(),
+            };
+            // The bug is always there, but an example must not end with it.
+            let code = format!("{types}fn f({param}) -> Int{example}\n{{\n  return 1;\n}}\n{caller}\nfn always({param}) -> Int {{\n  return 1 / (2 - 2);\n}}\n");
+            let dir = folder(&format!("unchecked-{i}-{with_example}"));
+            std::fs::write(dir.join("t.vet"), &code).expect("writable");
+            let out = end(&vet(&dir, &["check", "t.vet"])).0;
+            assert!(out.contains("error R002") && out.matches("error").count() == 1, "{out}\n{code}");
+            let token = out.split("--replay ").nth(1).and_then(|t| t.split_whitespace().next()).expect("a token");
+            let (again, err, _) = end(&vet(&dir, &["check", "t.always", "--replay", token]));
+            assert!(again.contains("error R002"), "{again}{err}\n{code}");
+            let shown: Vec<&str> = out.lines().filter(|l| l.starts_with("  value     m")).collect();
+            assert!(shown.iter().all(|l| !l.contains("a: 0") && !l.contains("m = 0") && !l.contains("[0")), "{out}");
         }
     });
 }
