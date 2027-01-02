@@ -166,7 +166,7 @@ checked 8 functions with 2000 inputs: no problems</pre>
 <div class="facts"><span>No garbage collector, no lifetimes</span><span>250 inputs for each function</span><span>Native code through C</span><span>A reference of 4,800 words</span></div>
 
 <div class="book">
-<aside class="toc"><ol><li><a href="#signature">Signatures</a></li><li><a href="#check">Checking</a></li><li><a href="#blame">Blame</a></li><li><a href="#errors">Errors and effects</a></li><li><a href="#ownership">Ownership</a></li><li><a href="#release">Optimized programs</a></li><li><a href="#change">After a change</a></li><li><a href="#speed">Speed</a></li><li><a href="#rust">Vet and Rust</a></li><li><a href="#reference">Reference</a></li><li><a href="#self">Vet in Vet</a></li><li><a href="#status">Status</a></li></ol></aside>
+<aside class="toc"><ol><li><a href="#signature">Signatures</a></li><li><a href="#check">Checking</a></li><li><a href="#blame">Blame</a></li><li><a href="#limits">Limits</a></li><li><a href="#errors">Errors and effects</a></li><li><a href="#ownership">Ownership</a></li><li><a href="#release">Optimized programs</a></li><li><a href="#change">After a change</a></li><li><a href="#speed">Speed</a></li><li><a href="#rust">Vet and Rust</a></li><li><a href="#reference">Reference</a></li><li><a href="#self">Vet in Vet</a></li><li><a href="#status">Status</a></li></ol></aside>
 <div>
 
 <section id="signature">
@@ -216,6 +216,18 @@ checked 8 functions with 2000 inputs: no problems</pre>
 <span class="p">}</span></pre><pre class="box plain rep join"><span class="e">error R013</span>: contract broken: result &gt;= 0 &amp;&amp; result &lt;= price
 <span class="r"><span class="l">at</span><span>discount.discounted, line 4: result &gt;= 0 &amp;&amp; result &lt;= price</span></span><span class="r"><span class="l">value</span><span>result = 100</span></span><span class="r"><span class="l">value</span><span>price = 1</span></span><span class="r"><span class="l">value</span><span>percent = 0</span></span><span class="r"><span class="l">created</span><span>discount.discounted, line 6: return price * (100 - percent)</span></span><span class="r"><span class="l">blame</span><span>discounted</span></span><span class="r"><span class="l">fix</span><span>correct the body so that `result &gt;= 0 &amp;&amp; result &lt;= price` holds; change this `ensures` only if the rule itself is wrong; if callers must never pass this input, exclude it with a `requires`</span></span><span class="r"><span class="l">replay</span><span>vet check discount.discounted --replay r1_9d8402c170</span></span></pre></article>
   </div>
+</section>
+
+<section id="limits">
+  <h2>A number can have a limit.</h2>
+  <p>Vet checks the limit at each place that stores or passes the number, and generates only inputs inside it. A <code>Month</code> where a <code>Day</code> belongs does not compile.</p>
+  <div class="set"><pre class="box" tabindex="0"><span class="k">type</span> <span class="t">Month</span> = <span class="t">Int</span> <span class="k">where</span> <span class="k">self</span> &gt;= <span class="n">1</span> &amp;&amp; <span class="k">self</span> &lt;= <span class="n">12</span><span class="p">;</span>
+
+<span class="k">fn</span> <span class="f">next</span><span class="p">(</span>month<span class="p">:</span> <span class="t">Month</span><span class="p">)</span> -&gt; <span class="t">Month</span> <span class="p">{</span>
+  <span class="k">return</span> month + <span class="n">1</span><span class="p">;</span>
+<span class="p">}</span></pre><pre class="box plain rep"><span class="e">error R019</span>: 13 is outside the limit of `Month`: self &gt;= 1 &amp;&amp; self &lt;= 12
+<span class="r"><span class="l">at</span><span>months.next, line 4: month + 1</span></span><span class="r"><span class="l">value</span><span>month + 1 = 13</span></span><span class="r"><span class="l">value</span><span>month = 12</span></span><span class="r"><span class="l">created</span><span>months.next, line 4: return month + 1</span></span><span class="r"><span class="l">blame</span><span>next</span></span><span class="r"><span class="l">fix</span><span>check `month + 1` before it gets the type `Month`, or add a `requires` to `next` that keeps it inside the limit</span></span><span class="r"><span class="l">replay</span><span>vet check months.next --replay r1_44021802ce</span></span></pre></div>
+  <p>The limit also decides the size in memory. A number from 0 to 255 needs one byte in a list or a struct, and not eight. Our test with 16 million of them and a million small structs went from 177 MB to 42 MB, the same as in Rust.</p>
 </section>
 
 <section id="errors">
@@ -342,7 +354,7 @@ checked 13 functions with 3001 inputs: no problems
   <p>There is no ready program to download: you build Vet from its <a href="https://github.com/ekinertac/vet">source</a>, with Rust and Clang, and only macOS is tested. <code>vet check</code> tries about 250 inputs for each function and misses rare cases. No report does not mean no bug.</p>
   <ol class="road">
     <li><h3>Core, done</h3><p>Contracts, errors, generated inputs, native code.</p></li>
-    <li><h3>Memory, in progress</h3><p>Text, lists, maps, ownership, generics and several files work. Value limits as types are next.</p></li>
+    <li><h3>Memory, in progress</h3><p>Text, lists, maps, ownership, generics, several files and limits as types work.</p></li>
     <li><h3>Effects</h3><p>Files, clock and randomness, each with a fake version for checks.</p></li>
     <li><h3>Agent tools</h3><p>Show, replace and find callers by name. Packages.</p></li>
     <li><h3>Wider use</h3><p>Tasks, WebAssembly, model checking.</p></li>

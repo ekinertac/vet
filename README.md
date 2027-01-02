@@ -43,6 +43,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 ## The language
 
 - **Promises in the signature.** `requires`, `ensures` and `example` stand above the body. Optimized programs still check the contracts of `pub` functions, and each overflow and index.
+- **Limits as types.** `type Byte = Int where self >= 0 && self <= 255;` is checked at each place that stores such a number, and a `List<Byte>` needs one byte for each.
 - **Nothing in secret.** A function that prints or fails says so: `effects Console`, `errors OrderError`.
 - **No garbage collector and no lifetimes.** `read` looks, `edit` changes the value of the caller, `take` becomes the owner.
 - **One layout.** `vet fmt` has no options.
