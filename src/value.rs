@@ -196,6 +196,16 @@ impl Value {
         }
     }
 
+    /// For two values that are `same`: each map also has its entries in the same order. `==` of Vet
+    /// ignores the order, but a loop shows it, so these are different inputs for a function.
+    pub fn has_order_of(&self, other: &Value) -> bool {
+        match (self, other) {
+            // A key holds no map.
+            (Value::Map(a, _), Value::Map(b, _)) => a.iter().zip(b.iter()).all(|((k, v), (l, w))| k.same(l) && v.has_order_of(w)),
+            _ => self.parts().iter().zip(other.parts()).all(|(a, b)| a.has_order_of(b)),
+        }
+    }
+
     /// The values directly inside this one. For a map these are the keys and values with the
     /// holes between them, see `map.rs`.
     pub fn parts(&self) -> &[Value] {

@@ -1119,6 +1119,19 @@ fn a_requires_for_a_missing_key_works() {
     assert!(out.contains("  fix       check `has(m, n % 100)` before this access, or use"), "{out}");
 }
 
+/// Two examples give `first` equal maps in two orders. Only the one of `b` leads to the bug, and the
+/// one of `a` comes first. Both must be inputs, because a loop sees the order.
+#[test]
+fn the_order_of_a_map_from_an_example_counts() {
+    let first = "fn first(read m: Map<Text, Int>) -> Int {\n  for key in m {\n    if len(key) == 17 {\n      return 10 / (m[key] - 301);\n    }\n    return 0;\n  }\n  return 0;\n}\n";
+    let caller = |name: &str, entries: &str| format!("\nfn {name}(n: Int) -> Int\n  example {name}(0) != 500\n{{\n  if n != 0 {{\n    return 0;\n  }}\n  return first(map [{entries}]);\n}}\n");
+    let (a, b) = (caller("a", "\"ab\": 5, \"bcdefghijklmnopqr\": 300"), caller("b", "\"bcdefghijklmnopqr\": 300, \"ab\": 5"));
+    let dir = folder("two-orders");
+    std::fs::write(dir.join("t.vet"), format!("{first}{a}{b}")).expect("writable");
+    let found = (1..=30).filter(|seed| end(&vet(&dir, &["check", "t.vet", "--seed", &seed.to_string()])).0.contains("error R002")).count();
+    assert!(found >= 15, "only {found} of 30 seeds");
+}
+
 /// A map that grows for ever is no bug but a run without an end, as for a list. Maps with few
 /// possible keys end.
 #[test]

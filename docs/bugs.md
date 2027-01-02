@@ -16,7 +16,7 @@ We planted all of these bugs ourselves. A bug counts as found only if the report
 
 The next 12 work on lists and texts. All 12 were written before any of them ran, and none was changed to suit the checker. `vet check` found all 12, with each of the seeds 1 to 20. Each of them shows with an empty list, an empty text or a short list.
 
-The last 6 work on maps, and were written before `vet check` could generate a map. None was changed after a run. `vet check` found all 6, with each of the seeds 1 to 20. This says little about harder bugs: each one shows with a map of at most a few entries, and five of the six break an `ensures` that says what is right. The examples in these programs find none of them.
+The last 6 work on maps, and were written before `vet check` could generate a map. None was changed after a run. `vet check` found all 6, with each of the seeds 1 to 20. This says little about harder bugs: each one shows with a map of at most a few entries, and five of the six break an `ensures` that says what is right. The examples in these programs find none of them, but the only example of `34_count_votes` is an empty list, and any example with one vote would find its bug without a generated input.
 
 ## Longer programs
 

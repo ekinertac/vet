@@ -399,8 +399,10 @@ pub struct Inputs<'a> {
     /// See `key_types`. Empty for a function without a map, and then the next three stay empty.
     key_types: Vec<TyId>,
     /// The keys of this input so far and what is inside them, and other values of `key_types`.
-    keys: Vec<(TyId, Value)>,
-    others: Vec<(TyId, Value)>,
+    keys: Vec<Known>,
+    others: Vec<Known>,
+    /// The place in `keys` behind the value that `known_key` took last in this input.
+    next_key: Option<usize>,
     /// The value is a part of a key.
     is_in_key: bool,
     rng: Rng,
@@ -412,15 +414,18 @@ const MOST_VALUES: u32 = 5_000;
 /// The most values in `Inputs::keys` and in `Inputs::others`, because each choice looks at all.
 const MOST_KNOWN: usize = 64;
 
+/// A value in `Inputs::keys` or `Inputs::others`, and whether it is a field of the one before.
+type Known = (TyId, Value, bool);
+
 /// Adds a value to `Inputs::keys` or `Inputs::others`. The fields of a key count too: a function
 /// can get `x` and `y` and look for `Point { x: x, y: y }`.
-fn add_known(p: &Program, known: &mut Vec<(TyId, Value)>, ty: TyId, v: &Value) {
+fn add_known(p: &Program, known: &mut Vec<Known>, ty: TyId, v: &Value, is_field: bool) {
     if known.len() >= MOST_KNOWN {
         return;
     }
-    known.push((ty, v.clone()));
+    known.push((ty, v.clone(), is_field));
     if let Ty::Struct(s) = p.types[ty as usize] {
-        p.structs[s as usize].fields.iter().zip(v.parts()).for_each(|(f, v)| add_known(p, known, f.ty, v));
+        p.structs[s as usize].fields.iter().zip(v.parts()).for_each(|(f, v)| add_known(p, known, f.ty, v, true));
     }
 }
 
@@ -435,8 +440,8 @@ const LONGEST_FROM_LITERAL: i64 = 100;
 const COMMON: [char; 16] = ['a', 'a', 'b', 'z', 'A', 'Z', '0', '1', '9', ' ', ' ', '\n', '\t', '-', ',', 'é'];
 
 /// One of the values of this type, if there is one.
-fn pick_known(rng: &mut Rng, known: &[(TyId, Value)], ty: TyId) -> Option<Value> {
-    let found: Vec<&Value> = known.iter().filter(|(t, _)| *t == ty).map(|(_, v)| v).collect();
+fn pick_known(rng: &mut Rng, known: &[Known], ty: TyId) -> Option<Value> {
+    let found: Vec<&Value> = known.iter().filter(|(t, ..)| *t == ty).map(|(_, v, _)| v).collect();
     (!found.is_empty()).then(|| rng.pick(&found).clone())
 }
 
@@ -497,6 +502,7 @@ impl<'a> Inputs<'a> {
             key_types: vec![],
             keys: vec![],
             others: vec![],
+            next_key: None,
             is_in_key: false,
             rng,
         }
@@ -530,6 +536,7 @@ impl<'a> Inputs<'a> {
         self.texts.clear();
         self.keys.clear();
         self.others.clear();
+        self.next_key = None;
         let params = &self.p.funcs[func as usize].params;
         if !self.examples.is_empty() && self.rng.below(5) == 0 {
             return self.variant(params, range);
@@ -611,13 +618,13 @@ impl<'a> Inputs<'a> {
     /// Adds the keys and the other values of `key_types` in a value to those of this input.
     fn find_known(&mut self, v: &Value, ty: TyId) {
         if self.key_types.contains(&ty) {
-            add_known(self.p, &mut self.others, ty, v);
+            add_known(self.p, &mut self.others, ty, v, false);
         }
         let p = self.p;
         let fields: &[FieldDef] = match (v, p.types[ty as usize]) {
             (Value::Map(map, _), Ty::Map { key, value }) => {
                 for (k, v) in map.iter() {
-                    add_known(p, &mut self.keys, key, k);
+                    add_known(p, &mut self.keys, key, k, false);
                     self.find_known(v, value);
                 }
                 return;
@@ -706,7 +713,7 @@ impl<'a> Inputs<'a> {
         }
         let v = self.new_value(ty, range);
         if !self.is_in_key && self.key_types.contains(&ty) {
-            add_known(self.p, &mut self.others, ty, &v);
+            add_known(self.p, &mut self.others, ty, &v, false);
         }
         v
     }
@@ -745,8 +752,8 @@ impl<'a> Inputs<'a> {
 
     // ------------------------------------------------------------ maps
 
-    /// Draws more keys than it needs, and never more than that: an enum can have fewer. So a map
-    /// with such keys often has all of them, which is a case of its own.
+    /// Tries at most two times as many keys as it wants entries, because an enum can have fewer. So
+    /// a map with such keys often has all of them, which is a case of its own.
     fn entries(&mut self, key: TyId, value: TyId, range: Range) -> Entries {
         let mut entries = Entries::default();
         if self.made > MOST_VALUES {
@@ -763,7 +770,7 @@ impl<'a> Inputs<'a> {
             }
             let k = self.key(key, before, range);
             if keys.insert(k.clone(), Value::Unit) {
-                add_known(self.p, &mut self.keys, key, &k);
+                add_known(self.p, &mut self.keys, key, &k, false);
             }
         }
         for (k, _) in keys.iter() {
@@ -810,11 +817,27 @@ impl<'a> Inputs<'a> {
 
     /// In half of the cases a key of this input, or a part of one, if there is one of this type.
     /// The other half tests what happens without the key.
+    ///
+    /// After one field of a key, the next field of the same key comes in 7 of 8 cases. Otherwise a
+    /// key made from four parameters would almost never be in the map.
     fn known_key(&mut self, ty: TyId) -> Option<Value> {
-        if self.keys.is_empty() || !self.key_types.contains(&ty) || self.rng.below(2) == 0 {
+        if self.keys.is_empty() || !self.key_types.contains(&ty) {
             return None;
         }
-        let key = pick_known(&mut self.rng, &self.keys, ty)?;
+        let next = self.next_key.filter(|i| self.keys.get(*i).is_some_and(|(t, _, is_field)| *t == ty && *is_field));
+        let at = match next {
+            Some(i) if self.rng.below(8) != 0 => i,
+            _ if self.rng.below(2) == 0 => return None,
+            _ => {
+                let found: Vec<usize> = (0..self.keys.len()).filter(|i| self.keys[*i].0 == ty).collect();
+                if found.is_empty() {
+                    return None;
+                }
+                self.rng.pick(&found)
+            }
+        };
+        self.next_key = Some(at + 1);
+        let key = self.keys[at].1.clone();
         if let (true, Value::Int(n, _)) = (self.is_related, &key) {
             self.earlier.push(*n);
         }
@@ -2217,7 +2240,7 @@ mod tests {
             ("read m: Map<Color, Int>, key: Color", "", 0, 1, &arg, 50, 90),
             ("read m: Map<Bool, Int>, key: Bool", "", 0, 1, &arg, 50, 90),
             ("read m: Map<Text, Int>, read words: List<Text>", "", 0, 1, &first, 30, 65),
-            ("read m: Map<Point, Int>, x: Int, y: Int", "", 0, 1, &point, 8, 65),
+            ("read m: Map<Point, Int>, x: Int, y: Int", "", 0, 1, &point, 20, 65),
             ("read m: Map<Text, Int>", "  if has(m, \"total\") {\n    return;\n  }\n", 0, 0, &none, 8, 65),
         ] {
             let p = checked(&format!("fn f({params}) {{\n{body}}}\n{KEYED}"));
@@ -2349,6 +2372,42 @@ mod tests {
         let small = shrink(&p, 0, all, &mut |args| word_is_there(args));
         let want = [map(Entries::new(vec![point(0, 0), map(Entries::new(vec![text(String::new()), int(0)]))])), point(0, 0), list(vec![text(String::new())])];
         assert!(small.iter().zip(&want).all(|(a, b)| a.same(b)), "{small:?}");
+
+        // The bug needs three letters, so the key and the word of the list must lose the others
+        // together.
+        let p = checked("fn f(read m: Map<Text, Int>, read words: List<Text>) {\n}\n");
+        let word = || text("kettle and cups".to_string());
+        let small = shrink(&p, 0, vec![map(Entries::new(vec![word(), int(4)])), list(vec![word()])], &mut |args| {
+            args[1].parts().iter().any(|w| w.text_bytes() > 2 && entries_of(&args[0]).get(w).is_some())
+        });
+        let aaa = || text("aaa".to_string());
+        assert!(small[0].same(&map(Entries::new(vec![aaa(), int(0)]))) && small[1].same(&list(vec![aaa()])), "{small:?}");
+    }
+
+    /// In a related input, later numbers can repeat a number that came from a key.
+    #[test]
+    fn a_number_from_a_key_can_come_again() {
+        let p = checked("fn f(read m: Map<Int, Int>, n: Int) {\n}\n");
+        let literals = Literals::new(&p);
+        for is_related in [true, false] {
+            let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
+            inputs.is_related = is_related;
+            inputs.keys = vec![(INT, int(4711), false)];
+            while inputs.known_key(INT).is_none() {}
+            assert_eq!(inputs.earlier, if is_related { vec![4711] } else { vec![] });
+        }
+    }
+
+    /// Each choice looks at all known keys, so a thousand maps would take a long time.
+    #[test]
+    fn few_keys_are_known() {
+        let p = checked(&format!("fn f(read all: [Map<Point, Int>; 1000]) {{\n}}\n{KEYED}"));
+        let literals = Literals::new(&p);
+        let mut inputs = Inputs::new(&p, &literals, 0, &[], Rng::new(1));
+        for _ in 0..20 {
+            inputs.args(0, Range::Small, false);
+            assert!(inputs.keys.len() == MOST_KNOWN && inputs.others.len() <= MOST_KNOWN, "{} {}", inputs.keys.len(), inputs.others.len());
+        }
     }
 
     /// Each rule keeps its bug while the input gets smaller, with maps in each place, and no path

@@ -259,7 +259,7 @@ fn calls_of(p: &Program, funcs: &[u32], seen: Vec<Vec<(u32, Vec<Value>)>>) -> Ve
             continue;
         }
         let known = &mut calls[func as usize];
-        if known.len() < MOST_CALLS && !known.iter().any(|k| k.iter().zip(&args).all(|(a, b)| a.same(b))) {
+        if known.len() < MOST_CALLS && !known.iter().any(|k| k.iter().zip(&args).all(|(a, b)| a.same(b) && a.has_order_of(b))) {
             known.push(args);
         }
     }

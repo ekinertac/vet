@@ -114,7 +114,7 @@ total
 | `Text` | UTF-8 text: `"done"`. Escapes: `\n`, `\t`, `\r`, `\"` and `\\`. |
 | `[T; N]` | Array: `[1, 2, 3]` or `[0; 100]`. `N` is a number or a constant, and at least 1. |
 | `List<T>` | Elements of one type, any number: `list [1, 2]`, or `list [0; n]` for `n` zeros. Empty: `list<Int> []`. |
-| `Map<K, V>` | A value for each key: `map ["a": 1]`. See Maps. |
+| `Map<K, V>` | A value for each key: `map ["a": 1]` |
 | `Option<T>` | A built-in enum: `Option.None` or `Option.Some { value: x }` |
 | `struct`, `enum`, `error` | Your own types, with at least one field or variant |
 
@@ -149,7 +149,7 @@ fn lookup(id: Int) -> Reply<Pair<Int, Text>> {
 
 ## Text
 
-A `Text`, `List` or `Map` is **owned**, and so is each type with one inside. An owned value has one owner and is never copied silently.
+A `Text`, `List` or `Map` is **owned**, and so is each type with one inside. It has one owner and is never copied silently.
 
 ```vet
 fn is_short(read name: Text) -> Bool {
@@ -174,7 +174,7 @@ pub fn main()
 }
 ```
 
-- An owned parameter needs `read`, `take` or `edit` (next section). `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
+- An owned parameter needs `read`, `take` or `edit`. `read` only looks: the caller keeps the value and writes no word. `take` becomes the owner: the caller writes `take name`, or gives a new value such as a literal or a call.
 - `let` and `=` also need `take name`, or `copy(name)` to keep the variable. Without a word it is C016. Only `return name;` and `fail name;` need no `take`.
 - After `take name`, the variable is gone (C017) until a `var` gets a new value, also in the next round of a loop.
 - `t[from..to]` is a **part**: its bytes or elements `from` to `to - 1`, not copied. A part of an array is a list: `board[0..len(board)]`. It works where a value is only looked at, also as a `read` argument. To keep it, write `copy(t[0..2])`. A cut inside a character is R007, so test for the start `p` like this: `t == p || len(p) < len(t) && byte_at(t, len(p)) / 64 != 2 && t[0..len(p)] == p`.
@@ -265,9 +265,9 @@ fn count_words(read words: List<Text>) -> Map<Text, Int>
 ```
 
 - A key is an `Int`, `Bool`, `Text`, enum without fields, or struct of these. A type parameter can only be the value.
-- `m[key]` needs a key that is there. A missing one is R018, also in `m[key] = 1`: only `insert` adds one.
+- A missing key is R018 in `m[key]`, also in `m[key] = 1`: use `insert`. Else `m[key]` works as `xs[i]`: `push(edit m[key], x)`.
 - `insert` keeps its key, so an owned one needs `copy(word)`. The others only look: `has(m, line[0..2])`.
-- An owned value from `get` only looks. To keep it: `copy(get(m, key))`.
+- An owned value from `get` only looks, and `m` cannot change meanwhile (C018). Otherwise: `match copy(get(m, key))`.
 - `for key in m` goes in the order of adding. The loop can change `m[key]`, but to add or remove keys, loop over `copy(m)`. There is no `for key, value in m`.
 - `==` ignores the order.
 

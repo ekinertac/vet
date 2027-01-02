@@ -293,7 +293,7 @@ impl Emitter<'_> {
         let value = self.param_place(ty, "key");
         let show = self.show(ty, &value, "&left");
         let line = if is_written_out(self.p, key) { String::new() } else { self.operand_line(key) };
-        let length =value_line(&format!("len({name})"));
+        let length = value_line(&format!("len({name})"));
         let mut body = String::new();
         let mut shown = |before: &str, after: &str| {
             let _ = writeln!(body, "  {{\n    int left = {SHOWN_NUMBERS};\n    vet_err({});\n    {show}\n    vet_err_str((vet_str){{{}}});\n  }}", sized(before), sized(after));
