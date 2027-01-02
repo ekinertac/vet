@@ -23,7 +23,7 @@
 //   outside, but it never misses one that is inside. The size of a value in memory (`stored`)
 //   depends on it, so this must stay true: a number that is missed would be cut.
 
-use crate::ast::{BinOp, Else, ExprArm, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
+use crate::ast::{BinOp, Else, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
 use crate::consts::type_of;
 use crate::emit_c::int_text;
 use crate::lexer::Span;
@@ -1076,12 +1076,13 @@ impl<'a> Checker<'a> {
             return Some(format!("first store the index in a `let`, because the call in `{source}` must run only once"));
         }
         // The names in an index have another value when the change comes back.
+        let changes_index = |other| self.inside(place).any(|name| self.overlaps(other, name));
         for e in self.inside(self.span(call)) {
             let ExprKind::Edit(other) = self.ast.exprs[e as usize].kind else { continue };
             if other == x {
                 continue;
             }
-            let is_in_index = self.inside(place).any(|name| self.overlaps(other, name));
+            let is_in_index = changes_index(other);
             if is_in_index && self.span(other).start > place.start {
                 return Some(format!("first store the index in a `let`, because this call changes a name in the index of `{source}`"));
             }
@@ -1091,8 +1092,17 @@ impl<'a> Checker<'a> {
         }
         // A case runs before the change is back.
         let cases = self.ast.exprs.iter().find_map(|e| if let ExprKind::Catch { call: c, arms } = &e.kind { Some(arms).filter(|_| *c == call) } else { None });
-        let is_early = |arm: &ExprArm| self.inside(self.span(arm.value)).chain([arm.value]).any(|e| matches!(self.ast.exprs[e as usize].kind, ExprKind::Fail(_)) || self.overlaps(e, x));
-        cases.is_some_and(|arms| arms.iter().any(is_early)).then(|| format!("first let each case of this `catch` only give a value, without `{source}` and without `fail`, and do the rest in the statements after it, because the change must come back first"))
+        for arm in cases? {
+            for e in self.inside(self.span(arm.value)).chain([arm.value]) {
+                if matches!(self.ast.exprs[e as usize].kind, ExprKind::Edit(other) if changes_index(other)) {
+                    return Some(format!("first store the index in a `let`, because a case of this `catch` changes a name in the index of `{source}`"));
+                }
+                if matches!(self.ast.exprs[e as usize].kind, ExprKind::Fail(_)) || self.overlaps(e, x) {
+                    return Some(format!("first let each case of this `catch` only give a value, without `{source}` and without `fail`, and do the rest in the statements after it, because the change must come back first"));
+                }
+            }
+        }
+        None
     }
 
     /// The fix for a call that is the whole value of its statement, if the target of the assignment is a
