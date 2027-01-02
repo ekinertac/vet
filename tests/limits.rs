@@ -890,6 +890,7 @@ fn code_where_nothing_else_meets_the_change() {
         ("var m = Month(3);", "print(two(g(edit m), m));", "g(edit m)", "print(m);", 1),
         ("var m = Month(3);", "print(two(say(7), g(edit m)));", "g(edit m)", "print(m);", 1),
         (ms, "print(g(edit ms[i]) + g(edit i));", "g(edit ms[i])", "show(ms);", 1),
+        ("var ms = list<Month> [1, 3]; var i = 0; var j = 0;", "let r = bad(edit ms[i], 1) catch { Bad.A => i + g(edit j) };", "bad(edit ms[i], 1)", "show(ms);", 1),
         (ms, "var ns = list [0, 0]; ns[i] = 1 + g(edit ms[i]);", "g(edit ms[i])", "print(ns[0]); show(ms);", 1),
         (ms, "print(two(sum(ms), change(edit ms)));", "", "show(ms);", 1),
         (ms, "print(two(g(edit i), sum(ms)));", "", "show(ms);", 1),
@@ -936,7 +937,7 @@ fn no_code_changes_a_result() {
     // The lines before, the statement, the statements of the advice with the line that has the
     // mistake now, its call, the rest, and the output.
     let (pair, list) = ("var ms = [Month(1), 2];", "var ms = list<Month> [1, 2];");
-    let cases: [(&str, &str, &str, &str, &str, &str, &str); 11] = [
+    let cases: [(&str, &str, &str, &str, &str, &str, &str); 12] = [
         (list, "print(two(change(edit ms), sum(ms)));", "let a = change(edit ms);", "print(two(a, sum(ms)));", "sum(ms)", "show(ms);", "108\n6\n2\n"),
         (list, "print(change(edit ms) * 100 + sum(ms));", "let a = change(edit ms) * 100;", "print(a + sum(ms));", "sum(ms)", "show(ms);", "108\n6\n2\n"),
         (pair, "print(two(change_pair(edit ms), sum_pair(ms)));", "let a = change_pair(edit ms);", "print(two(a, sum_pair(ms)));", "sum_pair(ms)", "", "108\n"),
@@ -948,6 +949,7 @@ fn no_code_changes_a_result() {
         ("var m = Month(1);", "m = ten(edit m);", "", "let b = ten(edit m);", "ten(edit m)", "m = b;", "10\n"),
         ("var ms = list<Month> [1, 2, 3, 4, 5]; var i = 0;", "add(edit ms[g(edit i)], 1);", "let at = g(edit i);", "add(edit ms[at], 1);", "add(edit ms[at], 1)", "show(ms);", "1\n3\n3\n4\n5\n"),
         ("var ms = list<Month> [1, 2, 3]; var i = 0;", "i = g(edit ms[i]);", "", "let b = g(edit ms[i]);", "g(edit ms[i])", "i = b; show(ms);", "2\n2\n3\n"),
+        ("var ms = list<Month> [1, 3]; var i = 0;", "let r = bad(edit ms[i], 1) catch { Bad.A => g(edit i) };", "let at = i;", "let r = bad(edit ms[at], 1) catch { Bad.A => g(edit i) };", "bad(edit ms[at], 1)", "show(ms);", "2\n3\n"),
     ];
     for_all(&cases.iter().enumerate().collect::<Vec<_>>(), |(i, (before, statement, first, line, call, rest, want))| {
         let with = |body: &str| format!("{MONTH}\n{MOVED}\n{}", main_with(body));
