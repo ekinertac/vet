@@ -96,9 +96,15 @@ fn write_token(edit out: Text, read source: Text, token: Token)
 type Month = Int where self >= 1 && self <= 12;
 ```
 
-- `Month(n)` makes one from an `Int`. A value outside the limit is a bug with its own code, and for a literal it is a compile error.
-- A `Month` can be used where an `Int` is expected. The result of arithmetic is an `Int`.
-- Generated inputs always follow the limit, so fewer `requires` are needed.
+- `Int` stays the only number type. A `Month` is read as an `Int` everywhere, and the result of arithmetic is an `Int`.
+- An `Int` becomes a `Month` by itself where one is stored, passed or returned, and is checked there, in every build. `Month(n)` does the same. A value outside the limit is the bug R019, and for a literal it is a compile error.
+- The condition has `self`, literals, constants, arithmetic, comparisons, `&&`, `||` and `!`, and no calls. An overflow or a division by zero in it counts as outside. A limit that no number fulfills is a compile error. So is one for which `vet check` finds no number: it then needs a range.
+- A `Month` where a `Day` is expected is a mistake, and so is `month < day`. `Day(month)` and `Int(month)` say what is meant.
+- `List<Month>` and `List<Int>` are different types, and an `edit` parameter takes only its own type. Else a number could get into a `Month` without a check.
+- A variable keeps the type of its first value. After `var m = date.month;`, `m = m + 1` is checked, and the report says why. `var m = Int(date.month);` has no limit.
+- The blame is as for a contract: the caller for an argument, and the function that stores the value for all else.
+- Generated inputs always follow the limit, so fewer `requires` are needed. They have the ends of the range, the numbers next to them, the literals of the function and random numbers inside.
+- Without `where`, `type Id = Int;` is refused. It would check nothing, and a reader would expect that it does.
 
 ## Several files
 

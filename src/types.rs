@@ -9,7 +9,8 @@
 // Depends on: `ast.rs` (input), `typed.rs` (output), `report.rs`, `builtins.rs`
 // (names and calls of the built-in functions), `infer.rs` (types with type parameters),
 // `copies.rs` (functions with type parameters, and why they need a second round),
-// `consts.rs` (the values of constants, and what a use of one becomes),
+// `consts.rs` (the values of constants, and what a use of one becomes), `limits.rs` (types with a
+// limit: their declarations, and the check where an `Int` becomes one),
 // `foreign.rs` (calls such as `println!`), `parser.rs` (`NULLS`, `foreign_generic` and the
 // texts of fixes for patterns and for `main`), and two passes that it runs on the result:
 // `rules.rs` for C004 to C008 and C011, and `own.rs` for who owns each value.
@@ -30,6 +31,8 @@
 //   a position that wants nothing (C019 for `Option.None`), and `UNKNOWN` one whose type a
 //   mistake hides (silence). `list []` reads it in the same way.
 //   The wish never decides what is right: `expect` does that, after the value is known.
+// - `value` and `arms` are the only two ways to store or pass a value, and both ask `fit` of
+//   `limits.rs`. A new one must do so too: else an `Int` becomes a limited value without a check.
 // - `Option<Int>` and `Pair<Int, Text>` are copies of a declaration (`copy_of` in
 //   `infer.rs`), made when they are first used, and so is each `List<Int>` (`list_of`). So
 //   a program without them keeps the numbers of its types.

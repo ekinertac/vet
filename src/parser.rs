@@ -33,8 +33,9 @@
 //   So `mk` also refuses an expression tree higher than `MAX_DEPTH`.
 // - After an error the parser skips to the next top-level `fn`, `pub`,
 //   `struct`, `enum` or `error`, so one run reports an error per item.
-//   Keywords that start an item never appear inside a body, so this is safe. `const` is a
-//   name, so it counts only at the start of a line and before another name.
+//   Keywords that start an item never appear inside a body, so this is safe. `const` and `type`
+//   are names, so they count only at the start of a line and before another name.
+// - `self` is a name everywhere. `limits.rs` gives it its meaning in the condition of a `type`.
 // - Struct literals are not allowed in the header of `if`, `while`, `for`,
 //   `match` and in clauses (`no_struct`), because `{` starts a block there.
 //   Any bracket pair turns the rule off again: `f(R { a: 1 })` is fine.
