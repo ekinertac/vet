@@ -52,6 +52,8 @@ fn literal(p: &Program, ty: TyId, v: &Value) -> String {
         format!(" {{ {} }}", all.join(", "))
     };
     match (v, p.types[ty as usize]) {
+        // A variable for an `edit` and an array get the type from this.
+        (Value::Int(n, _), Ty::Limited(_)) => format!("{}({n})", p.type_name(ty)),
         (Value::Int(n, _), _) => n.to_string(),
         (Value::Bool(b, _), _) => b.to_string(),
         // The backslash is first, because the other escapes have one.
@@ -122,6 +124,7 @@ fn show_functions(p: &Program) -> String {
                 }
                 format!("  match all {{\n{arms}  }}\n")
             }
+            Ty::Limited(_) => "  print(all);\n".to_string(),
             _ => continue,
         };
         let _ = write!(out, "fn show_{i}({})\n  effects Console\n{{\n{body}}}\n", looks(p, "all", i as TyId));
