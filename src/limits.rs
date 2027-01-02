@@ -2,7 +2,10 @@
 // a small tree, the only place that decides whether a number is inside, its range, and the C text
 // of the same test.
 //
-// Called by: `types.rs` (`declare_limits`, and the check of a literal), the interpreter and
+// It also has the conversions between an `Int` and a limited type in the type checker, and the
+// fixes for the places where there is none.
+//
+// Called by: `types.rs` (`declare_limits`, `fit`, `limit_call`, the fixes), the interpreter and
 // `inputs.rs` (`holds`, `near`), `emit_c.rs` (`to_c`), and everything that shows a limit.
 // Depends on: `ast.rs` (the condition as written), `consts.rs` (the values of constants), `types.rs`
 // (`Checker`) and `typed.rs`.
@@ -19,11 +22,11 @@
 //   outside, but it never misses one that is inside. The size of a value in memory may depend on
 //   it, so this must stay true.
 
-use crate::ast::{BinOp, ExprId, ExprKind, Ident, Item, LimitDecl, TypeKind, UnOp};
+use crate::ast::{BinOp, Else, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
 use crate::consts::type_of;
 use crate::emit_c::int_text;
 use crate::lexer::Span;
-use crate::types::{similar, Checker, Sym};
+use crate::types::{place_name, similar, Checker, Part, Sym};
 use crate::typed::*;
 use std::fmt::Write;
 
@@ -484,7 +487,8 @@ impl<'a> Checker<'a> {
                 Ok(()) => {}
                 Err(Useless::Empty) => self.report("C003", format!("no number is inside this limit: {text}"), at, Some(fix)),
                 // `vet check` must have values for its inputs.
-                Err(Useless::NothingFound) => self.report("C003", format!("no number was found that is inside this limit: {text}"), at, Some("add a range to the condition, such as `self >= 0 && self <= 1000`".to_string())),
+                // In such a range, each number is tried.
+                Err(Useless::NothingFound) => self.report("C003", format!("no number was found that is inside this limit: {text}"), at, Some(format!("add `&& self >= a && self <= b` with a number inside the limit between `a` and `b`, and at most {} between them", MOST_TRIED - 1))),
             }
         }
     }
@@ -584,18 +588,31 @@ impl<'a> Checker<'a> {
     /// type and the other is `Int`. Returns its type now. All checks of a limit come from here and
     /// from `limit_call`: no other code may give an expression a limited type.
     ///
-    /// The variable of an `edit` keeps its type, because the called function changes it.
+    /// An `edit` never comes here from a parameter that changes its variable (`as_is`). So its word
+    /// is the mistake, which `own.rs` reports, and a report about its type would be a second one.
     pub(crate) fn fit(&mut self, e: ExprId, got: TyId, want: Option<TyId>) -> TyId {
         let Some(want) = want.filter(|want| *want != got) else { return got };
-        if got == INT && self.limit_of(want).is_some() && !matches!(self.p.exprs[e as usize].kind, TExprKind::Edit { .. }) {
+        if matches!(self.p.exprs[e as usize].kind, TExprKind::Edit { .. }) {
+            if !self.is_number(got) || !self.is_number(want) {
+                return got;
+            }
+            self.p.exprs[e as usize].ty = want;
+            return want;
+        }
+        if got == INT && self.limit_of(want).is_some() {
             self.check_limit(e, want, self.p.exprs[e as usize].span);
             return want;
         }
-        if want == INT && self.limit_of(got).is_some() && !matches!(self.p.exprs[e as usize].kind, TExprKind::Edit { .. }) {
+        if want == INT && self.limit_of(got).is_some() {
             self.p.exprs[e as usize].ty = INT;
             return INT;
         }
         got
+    }
+
+    /// Whether the type is `Int` or a limited type.
+    fn is_number(&self, ty: TyId) -> bool {
+        ty == INT || self.limit_of(ty).is_some()
     }
 
     /// The type `Int` for a limited value that is only read.
@@ -607,6 +624,8 @@ impl<'a> Checker<'a> {
     /// check now. The check takes the place of `e` in the tree, so who knows its number has it.
     fn check_limit(&mut self, e: ExprId, ty: TyId, at: Span) {
         let old = &mut self.p.exprs[e as usize];
+        // It has no value of its own: both engines would take one that is not there.
+        debug_assert!(!matches!(old.kind, TExprKind::Edit { .. }));
         match old.kind {
             TExprKind::Hole(_) | TExprKind::Fail(_) => old.ty = ty,
             TExprKind::Int(n) => {
@@ -638,8 +657,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The arguments of a call that is no declared function. That of `Month(x)` and `Int(m)` must be
+    /// a number, so a value without a type of its own, such as `Option.None`, has its report here.
+    /// It keeps its type for `limit_call`.
+    pub(crate) fn limit_arguments(&mut self, callee: &Ident, args: &[ExprId]) -> Vec<(ExprId, TyId)> {
+        let is_conversion = callee.name == "Int" || matches!(self.sym(&callee.name), Some(Sym::Limit(_)));
+        match args {
+            [arg] if is_conversion => vec![self.as_is(*arg, Some(INT))],
+            // Nobody knows which argument is meant for which parameter.
+            _ => args.iter().map(|a| self.value(*a, Some(UNKNOWN))).collect(),
+        }
+    }
+
+    /// Whether the wish of the position reaches a value inside this one and can make it an `Int`.
+    /// Then `Int(..)` around it is what gave it this type.
+    fn takes_wish(&self, id: ExprId) -> bool {
+        match &self.ast.exprs[id as usize].kind {
+            // In a contract, where the word `edit` has its own report.
+            ExprKind::Match { .. } | ExprKind::Edit(_) => true,
+            ExprKind::Call { callee, .. } => ["old", "copy"].contains(&callee.name.as_str()) || matches!(self.sym(&callee.name), Some(Sym::Func(f)) if self.has_type_params(f)),
+            _ => false,
+        }
+    }
+
     /// `Month(x)` for an `Int` or a limited value, and `Int(m)` for a limited value. `None` for
-    /// any other call.
+    /// any other call. `values` comes from `limit_arguments`.
     pub(crate) fn limit_call(&mut self, callee: &Ident, args: &[ExprId], values: &[(ExprId, TyId)], at: Span) -> Option<ExprId> {
         let name = &callee.name;
         let to_int = name == "Int";
@@ -656,7 +698,19 @@ impl<'a> Checker<'a> {
             self.report("C003", format!("`{name}(..)` takes 1 argument, found {}", values.len()), at, Some(format!("write `{name}(x)` with one number")));
             return Some(self.hole(want, at, inside()));
         };
-        let is_number = got == INT || self.limit_of(got).is_some();
+        if got == UNKNOWN {
+            return Some(self.hole(want, at, inside()));
+        }
+        let is_number = self.is_number(got);
+        let edited = if let TExprKind::Edit { place, .. } = &self.p.exprs[e as usize].kind { Some(place.span) } else { None };
+        if let Some(place) = edited.filter(|_| is_number) {
+            let text = self.source_of(place);
+            self.report("C021", format!("`{name}` does not change `{text}`"), self.span(arg), Some("remove `edit`".to_string()));
+            return Some(self.hole(want, at, inside()));
+        }
+        if to_int && got == INT && self.takes_wish(arg) {
+            return Some(e);
+        }
         if to_int && got == INT {
             let text = self.source(arg);
             self.report("C003", format!("`{text}` is already an `Int`"), at, Some(format!("write `{text}`")));
@@ -678,6 +732,17 @@ impl<'a> Checker<'a> {
         Some(e)
     }
 
+    /// The fix for `Month(n) catch ..` and `Month(n)?`: a number outside the limit is a bug (R019)
+    /// and no error that a program can handle.
+    pub(crate) fn no_error_of_limit(&self, id: ExprId, word: &str) -> Option<String> {
+        let ExprKind::Call { callee, args } = &self.ast.exprs[id as usize].kind else { return None };
+        match self.sym(&callee.name) {
+            Some(Sym::Limit(_)) => Some(format!("remove the `{word}`, and check `{}` with an `if` before: `{}` cannot fail, and a number outside the limit is a bug", self.source(*args.first()?), self.source(id))),
+            _ if callee.name == "Int" => Some(format!("remove the `{word}`")),
+            _ => None,
+        }
+    }
+
     /// C003 for `month == day`. The numbers can be compared, but that is rarely what was meant.
     pub(crate) fn compares_two_limits(&mut self, op: BinOp, sides: [ExprId; 2], types: [TyId; 2], at: Span) -> bool {
         let is_arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
@@ -695,58 +760,252 @@ impl<'a> Checker<'a> {
     /// way round, also inside another type. `fit` has done all that needs no fix.
     pub(crate) fn convert_limited(&self, id: ExprId, got: TyId, want: TyId) -> Option<String> {
         let is_limited = |ty: TyId| self.limit_of(ty).is_some();
-        let is_number = |ty: TyId| ty == INT || is_limited(ty);
-        let source = self.source(id);
-        let as_want = |value: &str| format!("{}({value})", self.p.type_name(want));
-        if is_number(got) && is_number(want) {
-            let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind else { return Some(format!("write `{}`", as_want(&source))) };
-            let (x, name) = (self.source(x), self.new_name("number"));
-            return Some(format!("write `var {name} = {};` before it, `edit {name}` here, and `{x} = {};` after it", as_want(&x), self.passed(&name, got, want)));
+        let (x, has_edit) = match self.ast.exprs[id as usize].kind {
+            ExprKind::Edit(x) => (x, true),
+            ExprKind::Take(x) => (x, false),
+            _ => (id, false),
+        };
+        let source = self.source(x);
+        if self.is_number(got) && self.is_number(want) {
+            return Some(self.convert_number(id, x, got, want));
         }
-        if is_limited(want) {
-            return match self.inside_option(got) {
-                Some(inner) if is_number(inner) => Some(self.unwrapped(id, want)),
-                _ => self.convert(id, got, INT),
-            };
-        }
-        if is_limited(got) {
-            return match self.inside_option(want) {
-                Some(inner) if is_number(inner) => Some(format!("write `Option.Some {{ value: {}({source}) }}`", self.p.type_name(inner))),
+        if is_limited(want) || is_limited(got) {
+            // The function must change a place of the right type.
+            if has_edit {
+                return None;
+            }
+            let inner = |ty: TyId| self.inside_option(ty).filter(|inner| self.is_number(*inner));
+            return match (inner(got), inner(want)) {
+                (Some(_), _) => Some(self.unwrapped(id, want)),
+                (_, Some(inner)) => Some(format!("write `Option.Some {{ value: {}({source}) }}`", self.p.type_name(inner))),
+                _ if is_limited(want) => self.convert(id, got, INT),
                 _ => self.convert(id, INT, want),
             };
         }
-        if let (Some(a), Some(b)) = (self.inside_option(got), self.inside_option(want)) {
-            let differs = a != b && is_number(a) && is_number(b);
-            return differs.then(|| {
-                let (inner, v) = (self.p.type_name(b), self.new_name("v"));
-                format!("write `match {source} {{ Option.Some {{ value: {v} }} => Option.Some {{ value: {inner}({v}) }}, Option.None => Option<{inner}>.None }}`")
-            });
-        }
-        if let Some(inner) = self.inside_option(want).filter(|inner| got == INT && is_limited(*inner)) {
+        if let Some(inner) = self.inside_option(want).filter(|inner| got == INT && is_limited(*inner) && !has_edit) {
             return Some(format!("write `Option.Some {{ value: {}({source}) }}`", self.p.type_name(inner)));
         }
-        let what = match (self.p.types.get(got as usize)?, self.p.types.get(want as usize)?) {
-            (Ty::List { elem: a }, Ty::List { elem: b }) if a != b && is_number(*a) && is_number(*b) => {
-                let (items, x) = (self.new_name("items"), self.new_name("x"));
-                let from = self.ast.exprs.get(id as usize).map(|e| if let ExprKind::Edit(x) = e.kind { self.source(x) } else { source.clone() })?;
-                let elem = self.p.type_name(*b);
-                return Some(format!("copy each number: write `var {items} = list<{elem}> [];` and `for {x} in {from} {{ push(edit {items}, {elem}({x})); }}` before it, and use `{items}`"));
-            }
-            (Ty::Array { elem: a, len }, Ty::Array { elem: b, len: other }) if a != b && len == other && is_number(*a) && is_number(*b) => {
-                let (items, i) = (self.new_name("items"), self.new_name("i"));
-                let elem = self.p.type_name(*b);
-                return Some(format!("copy each number: write `var {items} = [{elem}({source}[0]); {len}];` and `for {i} in 0..{len} {{ {items}[{i}] = {elem}({source}[{i}]); }}` before it, and use `{items}`"));
-            }
-            (Ty::Map { key: a, value: v }, Ty::Map { key: b, value: w }) if (a != b && is_number(*a) && is_number(*b)) || (v != w && is_number(*v) && is_number(*w)) => "copy each key and value into a new map in a loop",
-            _ => return None,
-        };
-        Some(what.to_string())
+        self.convert_values(id, got, want, false)
     }
 
-    /// The name with a conversion to `to`, if it needs one: an assignment makes a limited value
-    /// from an `Int` by itself.
-    fn passed(&self, name: &str, to: TyId, from: TyId) -> String {
-        if to != INT && from != INT { format!("{}({name})", self.p.type_name(to)) } else { name.to_string() }
+    fn convert_number(&self, id: ExprId, x: ExprId, got: TyId, want: TyId) -> String {
+        let (source, ty) = (self.source(x), self.p.type_name(want));
+        if !self.is_changed_by_call(id) {
+            // An earlier value gave the type to this one, and nothing around them wants it. So
+            // the author did perhaps not want it either.
+            let by = self.typed_by.flatten().filter(|by| want != INT && got != INT && self.stands_beside(*by, id));
+            return match by {
+                Some(by) => format!("write `Int({})` and `Int({source})`, or `{ty}({source})` if a `{ty}` is meant", self.source(by)),
+                None => format!("write `{ty}({source})`"),
+            };
+        }
+        if self.part != Part::Body {
+            return format!("write `edit {ty}({source})`");
+        }
+        let name = self.variable_for_fix("number");
+        // An assignment makes a limited value from an `Int` by itself.
+        let back = if got != INT && want != INT { format!("{}({name})", self.p.type_name(got)) } else { name.clone() };
+        self.around_call(id, &format!("write `var {name} = {ty}({source});`"), &name, &format!("`{source} = {back};`"))
+    }
+
+    /// `convert_limited` for two types that have numbers inside. Such a value is not converted,
+    /// so the fix makes a new one. If the function changes it, the numbers must go back after the
+    /// call: without that, the program compiles and the change is lost. `is_run` is for a parameter
+    /// `[Int]`, whose type is that of a list.
+    pub(crate) fn convert_values(&self, id: ExprId, got: TyId, want: TyId, is_run: bool) -> Option<String> {
+        let mut limits = vec![];
+        if !self.differs_in_limits(got, want, &mut limits) || limits.is_empty() {
+            return None;
+        }
+        let x = if let ExprKind::Edit(x) | ExprKind::Take(x) = self.ast.exprs[id as usize].kind { x } else { id };
+        let (source, changes) = (self.source(x), self.is_changed_by_call(id));
+        let is_body = self.part == Part::Body;
+        let (from, to) = (self.p.type_name(got), self.p.type_name(want));
+        let numbers = |ty: TyId| match *self.p.types.get(ty as usize)? {
+            Ty::List { elem } => Some((elem, None)),
+            Ty::Array { elem, len } => Some((elem, Some(len))),
+            _ => None,
+        }
+        .filter(|(elem, _)| self.is_number(*elem));
+        if let (Some(a), Some(b)) = (self.inside_option(got), self.inside_option(want)) {
+            if self.is_number(a) && self.is_number(b) && (is_body || !changes) {
+                let v = self.new_name("v");
+                let made = |of: &str, inner: TyId| {
+                    let inner = self.p.type_name(inner);
+                    format!("match {of} {{ Option.Some {{ value: {v} }} => Option.Some {{ value: {inner}({v}) }}, Option.None => Option<{inner}>.None }}")
+                };
+                if !changes {
+                    return Some(format!("write `{}`", made(&source, b)));
+                }
+                let name = self.variable_for_fix("option");
+                return Some(self.around_call(id, &format!("write `var {name} = {};`", made(&source, b)), &name, &format!("`{source} = {};`", made(&name, a))));
+            }
+        }
+        if self.part == Part::Example {
+            return Some(format!("write a value of the type `{to}`"));
+        }
+        if !is_body {
+            return Some(format!("a contract has no place for a copy: write a function that takes a `{from}`"));
+        }
+        // The code can name the value more than once.
+        let is_named = place_name(self.ast, x);
+        let values = self.new_name("values");
+        let stored = || if matches!(self.ast.exprs[x as usize].kind, ExprKind::Part { .. }) { format!("copy({source})") } else { source.clone() };
+        if let (Some((a, had)), Some((b, len))) = (numbers(got), numbers(want)) {
+            let (items, x_name, i) = (self.variable_for_fix("items"), self.new_name("x"), self.new_name("i"));
+            let (old, new) = (self.p.type_name(a), self.p.type_name(b));
+            let all = |to: &str, from: &str, ty: &str| format!("`for {x_name} in {from} {{ push(edit {to}, {ty}({x_name})); }}`");
+            let before = match len {
+                None => format!("copy each number: write `var {items} = list<{new}> [];` and {}", all(&items, &source, &new)),
+                Some(len) => {
+                    let (start, source) = if is_named { (String::new(), source.clone()) } else { (format!("`let {values} = {};`, ", stored()), values) };
+                    format!("copy each number: write {start}`var {items} = [{new}({source}[0]); {len}];` and `for {i} in 0..{len} {{ {items}[{i}] = {new}({source}[{i}]); }}`")
+                }
+            };
+            if !changes {
+                return Some(format!("{before} before it, and use `{items}`"));
+            }
+            let keeps_length = is_run || len.is_some();
+            let is_lent = matches!(&self.ast.exprs[x as usize].kind, ExprKind::Name(n) if self.is_lent_run(n));
+            if !keeps_length && is_lent {
+                return Some(format!("declare `edit {source}: {from}`, because the function can change the length of its list, and then copy the numbers"));
+            }
+            if !keeps_length && had.is_some() {
+                return Some(format!("{before} before it, `edit {items}` here, and use `{items}` after it, because `{source}` cannot get another length"));
+            }
+            let back = if keeps_length {
+                let end = len.map_or_else(|| format!("len({items})"), |len| len.to_string());
+                // An element of a part has its place in the whole value.
+                let target = match self.ast.exprs[x as usize].kind {
+                    ExprKind::Part { base, from, .. } if matches!(self.ast.exprs[from as usize].kind, ExprKind::Int(0)) => format!("{}[{i}]", self.source(base)),
+                    ExprKind::Part { base, from, .. } => format!("{}[{} + {i}]", self.source(base), self.source(from)),
+                    _ => format!("{source}[{i}]"),
+                };
+                format!("`for {i} in 0..{end} {{ {target} = {old}({items}[{i}]); }}`")
+            } else {
+                format!("`{source} = list<{old}> [];` and {}", all(&source, &items, &old))
+            };
+            return Some(self.around_call(id, &before, &items, &back));
+        }
+        if let (Some((a, v)), Some((b, w))) = (self.p.map_parts(got), self.p.map_parts(want)) {
+            let is_simple = |from: TyId, to: TyId| from == to || self.is_number(from) && self.is_number(to);
+            if is_simple(a, b) && is_simple(v, w) {
+                let (items, key) = (self.variable_for_fix("items"), self.new_name("key"));
+                let moved = |value: String, from: TyId, to: TyId| match from == to {
+                    true if self.p.is_owned(to) => format!("copy({value})"),
+                    true => value,
+                    false => format!("{}({value})", self.p.type_name(to)),
+                };
+                let all = |to: &str, of: &str, (a, b): (TyId, TyId), (v, w): (TyId, TyId)| format!("`for {key} in {of} {{ insert(edit {to}, {}, {}); }}`", moved(key.clone(), a, b), moved(format!("{of}[{key}]"), v, w));
+                let (start, of) = if is_named { (String::new(), source.clone()) } else { (format!("`let {values} = {};`, ", stored()), values) };
+                let empty = |key: TyId, value: TyId| format!("map<{}, {}> []", self.p.type_name(key), self.p.type_name(value));
+                let before = format!("copy each key and value: write {start}`var {items} = {};` and {}", empty(b, w), all(&items, &of, (a, b), (v, w)));
+                if !changes {
+                    return Some(format!("{before} before it, and use `{items}`"));
+                }
+                return Some(self.around_call(id, &before, &items, &format!("`{source} = {};` and {}", empty(a, v), all(&source, &items, (b, a), (w, v)))));
+            }
+        }
+        // No short code does it: the values are inside each other.
+        let back = if changes { format!(". After the call, copy the numbers back into `{source}`") } else { String::new() };
+        Some(format!("make a new `{to}` with `{}(..)` around each number{back}", self.p.type_name(limits[0])))
+    }
+
+    /// The fix for a comparison of two values that only differ in the limits of their numbers.
+    pub(crate) fn compare_values(&self, op: BinOp, [lhs, rhs]: [ExprId; 2], [lt, rt]: [TyId; 2]) -> Option<String> {
+        if !self.differs_in_limits(lt, rt, &mut vec![]) {
+            return None;
+        }
+        // The numbers of a literal on the right side get the type of the left side.
+        let is_open = |id: ExprId| matches!(self.ast.exprs[id as usize].kind, ExprKind::List { elem: None, .. } | ExprKind::ListRepeat { elem: None, .. } | ExprKind::Map { types: None, .. } | ExprKind::Array(_) | ExprKind::Repeat { .. });
+        if is_open(lhs) && !is_open(rhs) {
+            return Some(format!("write `{} {} {}`, so that the numbers have the type of `{0}`", self.source(rhs), op.symbol(), self.source(lhs)));
+        }
+        self.convert_values(rhs, rt, lt, false)
+    }
+
+    /// Whether the two types are equal except for the limits of numbers in them. `out` gets the
+    /// types of `want` at these places.
+    fn differs_in_limits(&self, got: TyId, want: TyId, out: &mut Vec<TyId>) -> bool {
+        if got == want {
+            return true;
+        }
+        if self.is_number(got) && self.is_number(want) {
+            out.push(want);
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.p.types.get(got as usize), self.p.types.get(want as usize)) else { return false };
+        match (*a, *b) {
+            (Ty::List { elem: a } | Ty::Array { elem: a, .. }, Ty::List { elem: b }) | (Ty::List { elem: a }, Ty::Array { elem: b, .. }) => self.differs_in_limits(a, b, out),
+            (Ty::Array { elem: a, len }, Ty::Array { elem: b, len: other }) => len == other && self.differs_in_limits(a, b, out),
+            (Ty::Map { key: a, value: v }, Ty::Map { key: b, value: w }) => self.differs_in_limits(a, b, out) && self.differs_in_limits(v, w, out),
+            _ => match (self.p.copy_of(got), self.p.copy_of(want)) {
+                (Some(a), Some(b)) => a.generic == b.generic && a.args.iter().zip(&b.args).all(|(a, b)| self.differs_in_limits(*a, *b, out)),
+                _ => false,
+            },
+        }
+    }
+
+    /// The fix for an argument that the function changes: the code `before` the call, the new
+    /// variable `name` as the argument, and the code that brings the change `back`.
+    fn around_call(&self, id: ExprId, before: &str, name: &str, back: &str) -> String {
+        let is_call = |e: ExprId| matches!(&self.ast.exprs[e as usize].kind, ExprKind::Call { args, .. } if args.contains(&id));
+        let is_alone = self.ast.stmts.iter().any(|s| match s.kind {
+            StmtKind::Expr(e) | StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } => match self.ast.exprs[e as usize].kind {
+                ExprKind::Try(call) | ExprKind::Catch { call, .. } => is_call(call),
+                _ => is_call(e),
+            },
+            _ => false,
+        });
+        if is_alone {
+            return format!("{before} before it, `edit {name}` here, and {back} after it");
+        }
+        // Where the call runs not once but never or many times, its new place must be one that the
+        // author chooses. Then the next report has the code.
+        let is_inside = |outer: ExprId| (self.span(outer).start..self.span(outer).end).contains(&self.span(id).start);
+        let is_repeated = self.ast.stmts.iter().any(|s| match s.kind {
+            StmtKind::While { cond, .. } => is_inside(cond),
+            StmtKind::If { otherwise: Some(Else::If(next)), .. } => matches!(self.ast.stmts[next as usize].kind, StmtKind::If { cond, .. } if is_inside(cond)),
+            _ => false,
+        });
+        let is_skipped = || {
+            self.ast.exprs.iter().any(|e| match &e.kind {
+                ExprKind::Binary { op: BinOp::And | BinOp::Or, rhs, .. } => is_inside(*rhs),
+                ExprKind::Match { arms, .. } | ExprKind::Catch { arms, .. } => arms.iter().any(|arm| is_inside(arm.value)),
+                _ => false,
+            })
+        };
+        if is_repeated || is_skipped() {
+            return "first move this call into a statement of its own, such as `let result = ..;`".to_string();
+        }
+        // Behind `return g(edit n);` no code would run.
+        format!("{before} before it, and store the result of the call with `edit {name}` in a `let`. Then write {back}, and use the result")
+    }
+
+    /// Whether `id` is an argument that the function changes for its caller, also if the word
+    /// `edit` is missing. Only used for reports, so a search is fast enough.
+    fn is_changed_by_call(&self, id: ExprId) -> bool {
+        self.ast.exprs.iter().any(|e| {
+            let ExprKind::Call { callee, args } = &e.kind else { return false };
+            let Some(n) = args.iter().position(|arg| *arg == id) else { return false };
+            match self.sym(&callee.name) {
+                Some(Sym::Func(f)) => self.p.funcs[f as usize].params.get(n).is_some_and(Local::is_edit),
+                _ => n == 0 && callee.name == "wait_byte",
+            }
+        })
+    }
+
+    /// Whether both are values of one literal, cases of one `match`, or arguments of one call, so
+    /// that they have the same type at the same depth.
+    fn stands_beside(&self, a: ExprId, b: ExprId) -> bool {
+        let both = |ids: &[ExprId]| ids.contains(&a) && ids.contains(&b);
+        a != b && self.ast.exprs.iter().any(|e| match &e.kind {
+            ExprKind::List { items, .. } | ExprKind::Array(items) => both(items),
+            ExprKind::Map { entries, .. } => both(entries),
+            ExprKind::Call { args, .. } => both(args) && !matches!(self.ast.exprs[a as usize].kind, ExprKind::Edit(_)),
+            ExprKind::Match { arms, .. } => both(&arms.iter().map(|arm| arm.value).collect::<Vec<_>>()),
+            _ => false,
+        })
     }
 }
 

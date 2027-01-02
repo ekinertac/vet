@@ -1332,6 +1332,11 @@ impl<'a> Parser<'a> {
             }
         }
         let condition = self.expr()?;
+        for (word, symbol) in [("and", "&&"), ("or", "||")] {
+            if self.at_word(word) {
+                return Err(c001(format!("Vet has no `{word}`"), self.here(), Some(format!("write `{symbol}`"))));
+            }
+        }
         self.expect(&T::Semi)?;
         Ok(Some(LimitDecl { is_pub, name, base, condition, span: self.span_from(start) }))
     }
@@ -1661,7 +1666,7 @@ impl<'a> Parser<'a> {
         if self.at_word("where") {
             return Err(self.limit_at_type(&name.name, None));
         }
-        Ok(FieldDecl {name, ty, span: self.span_from(start) })
+        Ok(FieldDecl { name, ty, span: self.span_from(start) })
     }
 
     fn variant_decl(&mut self) -> R<VariantDecl> {
@@ -1753,7 +1758,7 @@ impl<'a> Parser<'a> {
         if self.at_word("where") {
             return Err(self.limit_at_type(&name.name, Some("requires")));
         }
-        Ok(Param {mode, name, ty, span: self.span_from(start) })
+        Ok(Param { mode, name, ty, span: self.span_from(start) })
     }
 
     fn clauses(&mut self) -> R<Vec<Clause>> {

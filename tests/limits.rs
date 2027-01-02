@@ -85,7 +85,7 @@ fn what_a_limit_can_say() {
         ("Text where self != \"\"", "C003", "only an `Int` can have a limit, not `Text`", "write `Int`. For another type, check the value with `requires` in the functions that take it"),
         ("Int where self > 5 && self < 3", "C003", "no number is inside this limit: self > 5 && self < 3", "write a condition that some number fulfills, such as `self >= 1 && self <= 12`"),
         ("Int where self * self == 3 && self > 0 && self < 9", "C003", "no number is inside this limit: self * self == 3 && self > 0 && self < 9", "write a condition that some number fulfills, such as `self >= 1 && self <= 12`"),
-        ("Int where self * self == 1000003", "C003", "no number was found that is inside this limit: self * self == 1000003", "add a range to the condition, such as `self >= 0 && self <= 1000`"),
+        ("Int where self * self == 1000003", "C003", "no number was found that is inside this limit: self * self == 1000003", "add `&& self >= a && self <= b` with a number inside the limit between `a` and `b`, and at most 65535 between them"),
         ("Int where self > 9223372036854775807", "C003", "no number is inside this limit: self > 9223372036854775807", "write a condition that some number fulfills, such as `self >= 1 && self <= 12`"),
         ("Int where 3 > 2", "C003", "the limit says nothing about the value, which is `self`", &format!("write it with `self`, such as `{example}`")),
         ("Int where self + 1", "C003", "a limit is a condition, found a number", &format!("compare it, such as `{example}`")),
@@ -96,6 +96,11 @@ fn what_a_limit_can_say() {
         ("Int where self > 1.5", "C003", "a limit compares `Int` numbers: a limit has `self`, numbers, constants, arithmetic, comparisons, `&&`, `||` and `!`", "write an `Int`"),
     ] {
         only(&format!("type A = {limit};\nfn abs(n: Int) -> Int {{ return n; }}"), (code, message, fix));
+    }
+    // The advice for a number that was not found: 77000236 is the only one.
+    right("type A = Int where self / 1000003 == 77 && self % 1000003 == 5 && self >= 77000000 && self <= 77065535;\nfn f() -> A { return 77000236; }");
+    for (word, symbol) in [("and", "&&"), ("or", "||")] {
+        only(&format!("type A = Int where self >= 0 {word} self <= 100;"), ("C001", &format!("Vet has no `{word}`"), &format!("write `{symbol}`")));
     }
     only("type A = Int where self > 1;\ntype B = A where self > 3;", ("C003", "only an `Int` can have a limit, not `A`", "write `Int`, and the whole limit behind `where`"));
 }
@@ -190,7 +195,6 @@ fn another_limited_type_is_a_mistake() {
     mistake("fn f(m: Month, d: Day) -> Bool { return m == d; }", "`==` compares a `Month` with a `Day`", "if the numbers should be compared, write `Int(m) == Int(d)`");
     mistake("fn f(m: Month, d: Day) -> Bool { return m < d; }", "`<` compares a `Month` with a `Day`", "if the numbers should be compared, write `Int(m) < Int(d)`");
     mistake("fn f(m: Month, d: Day) -> [Month; 2] { return [m, d]; }", "expected `Month`, found `Day`", "write `Month(d)`");
-    mistake("fn f(b: Bool, m: Month, d: Day) -> Int { return Int(match b { true => m, false => d }); }", "expected `Month`, found `Day`", "write `Month(d)`");
 }
 
 #[test]
@@ -230,7 +234,7 @@ fn values_with_limited_values_inside_are_not_converted() {
     after("fn g(a: [Month; 3]) { }\nfn f(a: [Int; 3]) { var items = [Month(a[0]); 3]; for i in 0..3 { items[i] = Month(a[i]); } g(items); }");
     mistake("fn f(o: Option<Int>) -> Option<Month> { return o; }", "expected `Option<Month>`, found `Option<Int>`", "write `match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }`");
     after("fn f(o: Option<Int>) -> Option<Month> { return match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }; }");
-    mistake("fn g(read m: Map<Month, Int>) { }\nfn f(read m: Map<Int, Int>) { g(m); }", "expected `Map<Month, Int>`, found `Map<Int, Int>`", "copy each key and value into a new map in a loop");
+    mistake("fn g(read m: Map<Month, Int>) { }\nfn f(read m: Map<Int, Int>) { g(m); }", "expected `Map<Month, Int>`, found `Map<Int, Int>`", "copy each key and value: write `var items = map<Month, Int> [];` and `for key in m { insert(edit items, Month(key), m[key]); }` before it, and use `items`");
 }
 
 #[test]
@@ -380,6 +384,14 @@ fn second<T>(read a: T, take b: T) -> T {
   return b;
 }
 
+fn only<T>(take x: T) -> T {
+  return x;
+}
+
+fn second_month(n: Int) -> Month {
+  return only(n);
+}
+
 fn add<T>(edit items: List<T>, take x: T) {
   push(edit items, take x);
 }
@@ -392,7 +404,7 @@ fn set_first<T>(edit items: List<T>, take x: T) {
 /// The statements that store `n`, which is 13, and the text that the report shows. `^` stands for
 /// `blame caller`, as for a contract. A builtin has no signature that the author could change, so
 /// the function that calls it has the blame, as for an index outside a list. A 12 goes through each of them, and the same statements print nothing.
-const PLACES: [(&str, &str); 42] = [
+const PLACES: [(&str, &str); 43] = [
     ("print(given(n));", "^n"),
     ("print(given(n + 0));", "^n + 0"),
     ("print(made(n));", "n"),
@@ -435,6 +447,8 @@ const PLACES: [(&str, &str); 42] = [
     ("var a = list<Month> [1]; set_first(edit a, n); print(a[0]);", "^n"),
     ("let m = Month(number(n)); print(m);", "Month(number(n))"),
     ("let t = [[Month(1), 2], [3, n]]; print(t[1][1]);", "n"),
+    // The type of the result gives `T` its type, and the blame is the same as for `given(n)`.
+    ("print(second_month(n));", "^n"),
 ];
 
 #[test]
@@ -453,6 +467,366 @@ fn each_place_has_its_check() {
         let (_, err) = assert_same(&format!("place-{i}-inside"), &program(body, 12));
         assert_eq!(err, "", "{body}");
     });
+}
+
+/// A check needs a value, and `edit n` is the place of one. So no place with a check may accept the
+/// word, except the parameter that changes the variable. Each `n` of each place gets it once.
+#[test]
+fn no_place_checks_an_edit() {
+    let mut count = 0;
+    for (body, _) in PLACES {
+        let is_word = |at: usize| !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') && !body[at + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        for (at, _) in body.match_indices('n').filter(|(at, _)| is_word(*at)) {
+            let edited = format!("{}edit n{}", &body[..at], &body[at + 1..]);
+            let r = check(&format!("{MONTH}{WORLD}\npub fn main()\n  effects Console\n{{\n  var n = number(13);\n  {edited}\n}}\n"));
+            // C009 is for `edit n + 0`, which would change a value that nobody has.
+            assert!(r.len() == 1 && matches!(r[0].code, "C001" | "C009" | "C021"), "{edited}\n{r:#?}");
+            count += 1;
+        }
+    }
+    assert!(count >= PLACES.len() - 1, "{count}");
+}
+
+/// The same for the two conversions, and for each function that only looks at a number. There is
+/// one report, as for a variable of the right type.
+#[test]
+fn an_edit_of_a_value_that_is_only_read() {
+    let refused = |functions: &str, name: &str, text: &str| only(&format!("{MONTH}{functions}"), ("C021", &format!("`{name}` does not change `{text}`"), "remove `edit`"));
+    for (code, name, text) in [
+        ("fn f(edit n: Int) -> Month { return Month(edit n); }", "Month", "n"),
+        ("fn f(edit m: Month) -> Month { return Month(edit m); }", "Month", "m"),
+        ("fn f(edit m: Month) -> Day { return Day(edit m); }", "Day", "m"),
+        ("fn f(edit m: Month) -> Int { return Int(edit m); }", "Int", "m"),
+        ("fn f(edit n: Int) -> Int { return Int(edit n); }", "Int", "n"),
+        ("fn f(edit ms: [Month; 3]) -> [Int; 3] { return [Int(edit ms[0]); 3]; }", "Int", "ms[0]"),
+        ("fn f(edit ms: Map<Int, Month>) -> Int { return Int(edit ms[0]) + 1; }", "Int", "ms[0]"),
+        ("fn f(b: Bool, edit n: Int) -> Month { return match b { true => Month(edit n), false => 1 }; }", "Month", "n"),
+        ("fn f(edit n: Int) -> Month { return Month((Month(edit n))); }", "Month", "n"),
+        ("fn g(a: Int, m: Month) -> Int { return a + m; }\nfn f(edit n: Int) -> Int { return g(77, Month(edit n)); }", "Month", "n"),
+        ("fn g(m: Month) -> Int { return m; }\nfn f() example g(Month(edit 12)) == 12 { }", "Month", "12"),
+        ("fn g(n: Int) -> Int { return n; }\nfn f() example g(Int(edit Month(3))) == 3 { }", "Int", "Month(3)"),
+        ("fn f(edit m: Month) -> Text { return to_text(edit m); }", "to_text", "m"),
+        ("fn f(edit m: Month) effects Console { print(edit m); }", "print", "m"),
+        ("fn f(edit m: Month) -> Float { return to_float(edit m); }", "to_float", "m"),
+        ("fn f(edit m: Month) -> Int { return byte_at(\"abc\", edit m); }", "byte_at", "m"),
+        ("fn g(m: Month) { }\nfn f(edit n: Int) { g(edit n); }", "g", "n"),
+        ("fn g(n: Int) { }\nfn f(edit m: Month) { g(edit m); }", "g", "m"),
+        ("fn g(d: Day) { }\nfn f(edit m: Month) { g(edit m); }", "g", "m"),
+        ("fn f(edit l: List<Month>, edit n: Int) { push(edit l, edit n); }", "push", "n"),
+        ("fn f(edit l: List<Month>, edit m: Month) { insert(edit l, edit m, 2); }", "insert", "m"),
+        ("fn f(read all: Map<Month, Int>, edit n: Int) -> Bool { return has(all, edit n); }", "has", "n"),
+        ("fn two<T>(read a: T, read b: T) { }\nfn f(edit n: Int) { two(Month(1), edit n); }", "two", "n"),
+    ] {
+        refused(code, name, text);
+    }
+    // A contract has its own report for the word.
+    for code in ["fn f(edit m: Month) requires Int(edit m) > 0 { }", "fn f(edit n: Int) ensures Month(edit n) > 0 { }"] {
+        only(&format!("{MONTH}{code}"), ("C012", "a contract cannot change a value", ""));
+    }
+}
+
+/// `Option.None` and `list []` have no type of their own. Each form has a report: a hole without one
+/// would reach an engine.
+#[test]
+fn a_conversion_of_a_value_without_a_type() {
+    for name in ["Month", "Int"] {
+        for (value, code) in [
+            ("Option.None", "C003"),
+            ("list []", "C019"),
+            ("map []", "C019"),
+            ("[]", "C001"),
+            ("null", "C002"),
+            ("what", "C002"),
+            ("nothing()", "C003"),
+            ("id(Option.None)", "C003"),
+            ("copy(Option.None)", "C003"),
+            ("match true { true => Option.None, false => 1 }", "C003"),
+            ("match true { true => 1, false => list [] }", "C019"),
+            ("Month(Option.None)", "C003"),
+        ] {
+            for body in [format!("return {name}({value});"), format!("print({name}({value})); return 1;"), format!("let m = {name}({value}); return 1;")] {
+                let r = check(&format!("{MONTH}fn nothing() {{ }}\nfn id<T>(take x: T) -> T {{ return x; }}\nfn f() -> Int effects Console {{ {body} }}"));
+                assert!(r.len() == 1 && r[0].code == code, "{body}\n{r:#?}");
+            }
+        }
+    }
+    mistake("fn f() -> Month { return Month(Option.None); }", "expected `Int`, found `Option.None`", "if this can be missing, give it the type `Option<Int>` and write `Option.None`");
+    // The position inside gets the wish, and then `Int(..)` is what made it an `Int`.
+    let (out, _) = assert_same("wished", &format!("{MONTH}fn id<T>(take x: T) -> T {{\n  return x;\n}}\n\nfn f(b: Bool, m: Month, d: Day) -> Int\n  ensures Int(old(m)) == 3\n{{\n  return Int(match b {{ true => m, false => d }}) * 10 + Int(id(m));\n}}\n\n{}", main_with("  print(f(true, 3, 20));\n  print(f(false, 3, 20));")));
+    assert_eq!(out, "33\n203\n");
+}
+
+// ---------------------------------------------------------------- fixes
+
+/// The program after the fix of its only report, done word by word. `call` is the text of the call
+/// around the argument with the mistake.
+fn applied(text: &str, call: &str) -> String {
+    let src = Source::new("t.vet", text);
+    let r = check_types(&parse(&src).expect("it parses")).expect_err("a mistake");
+    assert_eq!(r.len(), 1, "{r:#?}\n{text}");
+    let (at, fix) = (r[0].at.start as usize..r[0].at.end as usize, r[0].fix.as_deref().expect("a fix"));
+    let code = |part: &str| part.split('`').skip(1).step_by(2).map(|c| format!("  {c}\n")).collect::<String>();
+    let start = text[..at.start].rfind('\n').expect("a line") + 1;
+    let end = at.end + text[at.end..].find('\n').expect("a line");
+    let (to, from) = (&text[start..at.start], &text[at.end..end]);
+    let (before, argument, after) = if let Some((before, rest)) = fix.split_once(" before it, and use ") {
+        (before, rest.trim_matches('`').to_string(), "")
+    } else if let Some((before, rest)) = fix.split_once(" before it, and store the result of the call with ") {
+        let (argument, back) = rest.split_once(" in a `let`. Then write ").expect("the way back");
+        let line = format!("{to}{}{from}", argument.trim_matches('`'));
+        let call = call.replace(&text[at.clone()], argument.trim_matches('`'));
+        let stored = format!("  let stored = {call};\n{}", code(back.strip_suffix(", and use the result").expect("the end")));
+        return format!("{}{}{stored}{}{}", &text[..start], code(before), line.replace(&call, "stored"), &text[end..]);
+    } else if let Some((before, rest)) = fix.split_once(" before it, ") {
+        let (argument, back) = rest.split_once(" here, and ").expect("the argument");
+        (before, argument.trim_matches('`').to_string(), if back.starts_with("use ") { "" } else { back })
+    } else {
+        ("", fix.strip_prefix("write `").and_then(|f| f.strip_suffix('`')).expect("code").to_string(), "")
+    };
+    format!("{}{}{to}{argument}{from}\n{}{}", &text[..start], code(before), code(after), &text[end + 1..])
+}
+
+/// What each fix for a value with limited values inside does. The program must not only compile:
+/// what the function changes must be in the variable of the caller.
+#[test]
+fn the_fix_for_another_type_keeps_the_change() {
+    let functions = "fn bump(edit n: Int) {
+  n = n + 1;
+}
+
+fn later(edit m: Month) {
+  m = m + 1;
+}
+
+fn later_day(edit d: Day) {
+  d = d + 2;
+}
+
+fn bumped(edit n: Int) -> Int {
+  n = n + 1;
+  return n * 10;
+}
+
+fn or_error(edit n: Int) -> Int
+  errors Bad
+{
+  n = n + 1;
+  if n > 100 {
+    fail Bad.Large;
+  }
+  return n * 10;
+}
+
+error Bad {
+  Large,
+}
+
+struct Year {
+  months: List<Month>,
+}
+
+fn sort_down(edit xs: List<Int>) {
+  for i in 0..len(xs) {
+    for k in i + 1..len(xs) {
+      if xs[k] > xs[i] {
+        swap(edit xs, i, k);
+      }
+    }
+  }
+}
+
+fn grow(edit xs: List<Int>) -> Int {
+  push(edit xs, 9);
+  return len(xs);
+}
+
+fn grow_months(edit xs: List<Month>) {
+  push(edit xs, 9);
+}
+
+fn first(edit xs: [Int]) {
+  xs[0] = 11;
+}
+
+fn first_month(edit xs: [Month]) {
+  xs[0] = 11;
+}
+
+fn three(edit xs: [Int; 3]) {
+  xs[2] = xs[0] + xs[1];
+}
+
+fn clear(edit o: Option<Int>) {
+  o = match o { Option.Some { value } => Option.Some { value: value + 1 }, Option.None => Option.Some { value: 12 } };
+}
+
+fn add_key(edit all: Map<Int, Int>) {
+  insert(edit all, 5, 6);
+  all[1] = 7;
+}
+
+fn add_word(edit all: Map<Text, Int>) {
+  insert(edit all, \"b\", 6);
+  all[\"a\"] = 7;
+}
+
+fn add_text(edit all: Map<Int, Text>) {
+  insert(edit all, 5, \"new\");
+}
+
+fn sum(read xs: List<Int>) -> Int {
+  var total = 0;
+  for x in xs {
+    total = total + x;
+  }
+  return total;
+}
+
+fn sum_months(read xs: List<Month>) -> Int {
+  var total = 0;
+  for x in xs {
+    total = total + x;
+  }
+  return total;
+}
+
+fn sum_three(xs: [Int; 3]) -> Int {
+  return xs[0] + xs[1] + xs[2];
+}
+
+fn made() -> [Month; 3] {
+  return [1, 2, 3];
+}
+
+fn some(o: Option<Int>) -> Int {
+  return match o { Option.Some { value } => value, Option.None => 0 };
+}
+
+fn weighted(read all: Map<Int, Int>) -> Int {
+  var out = 0;
+  for key in all {
+    out = out + key * all[key];
+  }
+  return out;
+}
+
+fn show(read xs: List<Month>)
+  effects Console
+{
+  for x in xs {
+    write(x);
+    write(\" \");
+  }
+  print(\"\");
+}
+";
+    // The lines of `main`, the line with the mistake with its call, the lines after it, the output.
+    let cases: [(&str, &str, &str, &str, &str); 36] = [
+        ("var m = Month(3);", "bump(edit m);", "bump(edit m)", "print(m);", "4\n"),
+        ("var n = 3;", "later(edit n);", "later(edit n)", "print(n);", "4\n"),
+        ("var m = Month(3);", "later_day(edit m);", "later_day(edit m)", "print(m);", "5\n"),
+        ("var m = Month(3);", "let r = bumped(edit m);", "bumped(edit m)", "print(r + m);", "44\n"),
+        ("var m = Month(3);", "print(bumped(edit m));", "bumped(edit m)", "print(m);", "40\n4\n"),
+        ("var m = Month(3);", "if bumped(edit m) > 30 {", "bumped(edit m)", "print(m); }", "4\n"),
+        ("var m = Month(3);", "let r = or_error(edit m) catch { _ => 0 };", "or_error(edit m)", "print(r + m);", "44\n"),
+        ("var m = [Month(3), 4];", "bump(edit m[1]);", "bump(edit m[1])", "print(m[1]);", "5\n"),
+        ("var m = map<Int, Month> [7: 3];", "bump(edit m[7]);", "bump(edit m[7])", "print(m[7]);", "4\n"),
+        ("var ms = list<Month> [3, 12, 7];", "sort_down(edit ms);", "sort_down(edit ms)", "show(ms);", "12 7 3 \n"),
+        ("var y = Year { months: list [3, 12, 7] };", "sort_down(edit y.months);", "sort_down(edit y.months)", "show(y.months);", "12 7 3 \n"),
+        ("var all = list [list<Month> [1], list<Month> [3, 7]];", "sort_down(edit all[1]);", "sort_down(edit all[1])", "show(all[1]);", "7 3 \n"),
+        ("var all = map [5: list<Month> [3, 7]];", "sort_down(edit all[5]);", "sort_down(edit all[5])", "show(all[5]);", "7 3 \n"),
+        ("var ms = list<Month> [3];", "let n = grow(edit ms);", "grow(edit ms)", "print(n); show(ms);", "2\n3 9 \n"),
+        ("var ms = list<Month> [3];", "print(grow(edit ms));", "grow(edit ms)", "show(ms);", "2\n3 9 \n"),
+        ("var ns = [1, 2];", "grow_months(edit ns);", "grow_months(edit ns)", "print(len(ns)); // later", "2\n1 2 9 \n"),
+        ("var ms = list<Month> [3, 4];", "first(edit ms);", "first(edit ms)", "show(ms);", "11 4 \n"),
+        ("var ms = [Month(3), 4];", "first(edit ms);", "first(edit ms)", "print(ms[0] + ms[1]);", "15\n"),
+        ("var ms = list<Month> [3, 4, 5];", "first(edit ms[1..3]);", "first(edit ms[1..3])", "show(ms);", "3 11 5 \n"),
+        ("var ms = list<Month> [3, 4, 5]; let k = 2;", "first(edit ms[k..3]);", "first(edit ms[k..3])", "show(ms);", "3 4 11 \n"),
+        ("var ms = list<Month> [3, 4, 5];", "first(edit ms[0..2]);", "first(edit ms[0..2])", "show(ms);", "11 4 5 \n"),
+        ("var ns = list [3, 4];", "first_month(edit ns);", "first_month(edit ns)", "print(ns[0]);", "11\n"),
+        ("var ms = [Month(3), 4, 5];", "three(edit ms);", "three(edit ms)", "print(ms[2]);", "7\n"),
+        ("var ms = list<Month> [3, 4, 5];", "three(edit ms);", "three(edit ms)", "show(ms);", "3 4 7 \n"),
+        ("var o = Option<Month>.Some { value: 3 };", "clear(edit o);", "clear(edit o)", "print(o == Option.Some { value: 4 });", "true\n"),
+        ("var o = Option<Month>.None;", "clear(edit o);", "clear(edit o)", "print(o == Option.Some { value: 12 });", "true\n"),
+        ("var m = map<Month, Day> [1: 2];", "add_key(edit m);", "add_key(edit m)", "print(m[1] * 10 + m[5]);", "76\n"),
+        ("var m = map<Text, Day> [\"a\": 2];", "add_word(edit m);", "add_word(edit m)", "print(m[\"a\"] * 10 + m[\"b\"]);", "76\n"),
+        ("var m = map<Month, Text> [1: \"old\"];", "add_text(edit m);", "add_text(edit m)", "print(m[1]); print(m[5]);", "old\nnew\n"),
+        ("let ms = list<Month> [3, 4];", "print(sum(ms));", "sum(ms)", "show(ms);", "7\n3 4 \n"),
+        ("let ns = [3, 4];", "print(sum_months(ns));", "sum_months(ns)", "", "7\n"),
+        ("let ms = list<Month> [3, 4, 5];", "print(sum(ms[1..3]));", "sum(ms[1..3])", "", "9\n"),
+        ("let ms = [Month(3), 4, 5];", "print(sum_three(ms));", "sum_three(ms)", "", "12\n"),
+        ("", "print(sum_three(made()));", "sum_three(made())", "", "6\n"),
+        ("let o = Option<Month>.Some { value: 3 };", "print(some(o));", "some(o)", "", "3\n"),
+        ("let m = map<Month, Day> [2: 3, 4: 5];", "print(weighted(m));", "weighted(m)", "", "26\n"),
+    ];
+    let cases: Vec<_> = cases.iter().enumerate().collect();
+    for_all(&cases, |(i, (before, line, call, after, want))| {
+        let text = format!("{MONTH}\n{functions}\n{}", main_with(&format!("  {before}\n  {line}\n  {after}")));
+        // Only the fix declares this name, and it takes another one if the text has it already.
+        let fixed = applied(&text, call).replace("// later", "\n  show(items);");
+        right(&fixed);
+        let (out, err) = assert_same(&format!("fixed-{i}"), &fixed);
+        assert_eq!((out.as_str(), err.as_str()), (*want, ""), "{fixed}");
+    });
+}
+
+/// Where no short code is right, the fix says what to do.
+#[test]
+fn a_fix_without_code() {
+    let declare = "declare `edit ms: List<Month>`, because the function can change the length of its list, and then copy the numbers";
+    mistake("fn g(edit xs: List<Int>) { }\nfn f(edit ms: [Month]) { g(edit ms); }", "expected `List<Int>`, found `List<Month>`", declare);
+    mistake("fn g(edit d: Month) { }\nfn f() example g(edit Day(13)) { }", "expected `Month`, found `Day`", "write `edit Month(Day(13))`");
+    mistake("fn g(edit xs: List<Int>) { }\nfn f() example g(edit list<Month> [1]) { }", "expected `List<Int>`, found `List<Month>`", "write a value of the type `List<Int>`");
+    mistake("fn g(read xs: List<Int>) -> Bool { return true; }\nfn f(read ms: List<Month>) requires g(ms) { }", "expected `List<Int>`, found `List<Month>`", "a contract has no place for a copy: write a function that takes a `List<Month>`");
+    mistake("fn g(read xs: List<List<Int>>) { }\nfn f(read ms: List<List<Month>>) { g(ms); }", "expected `List<List<Int>>`, found `List<List<Month>>`", "make a new `List<List<Int>>` with `Int(..)` around each number");
+    mistake("fn g(edit xs: List<List<Int>>) { }\nfn f(edit ms: List<List<Month>>) { g(edit ms); }", "expected `List<List<Int>>`, found `List<List<Month>>`", "make a new `List<List<Int>>` with `Int(..)` around each number. After the call, copy the numbers back into `ms`");
+    // Code before the statement would run once, and the call here runs never or many times.
+    let moved = "first move this call into a statement of its own, such as `let result = ..;`";
+    for body in ["while g(edit m) > 2 { }", "if m > 3 && g(edit m) > 2 { }", "if m > 3 { } else if g(edit m) > 2 { }","let r = match m { 1 => g(edit m), _ => 3 };"] {
+        mistake(&format!("fn g(edit n: Int) -> Int {{ return n; }}\nfn f(edit m: Month) {{ {body} }}"), "expected `Int`, found `Month`", moved);
+    }
+    // Two fixes in one function do not declare the same name.
+    let r = check(&format!("{MONTH}fn g(edit n: Int) {{ }}\nfn f(edit a: Month, edit b: Month) {{ g(edit a); g(edit b); }}"));
+    let fixes: Vec<&str> = r.iter().map(|r| r.fix.as_deref().unwrap_or("")).collect();
+    assert_eq!(fixes, ["write `var number = Int(a);` before it, `edit number` here, and `a = number;` after it", "write `var number2 = Int(b);` before it, `edit number2` here, and `b = number2;` after it"]);
+}
+
+/// The first value gives its type to the others, and nothing says that the author wanted it.
+#[test]
+fn values_of_two_limited_types_beside_each_other() {
+    let fix = "write `Int(m)` and `Int(d)`, or `Month(d)` if a `Month` is meant";
+    for body in ["let n = match b { true => m, false => d };", "let n = list [m, d];", "let n = [m, d];", "let n = map [m: 1, d: 2];", "let n = second(m, d);"] {
+        mistake(&format!("fn second<T>(take a: T, take b: T) -> T {{ return b; }}\nfn f(b: Bool, m: Month, d: Day) {{ {body} }}"), if body.contains("second") { "expected `Month`, found `Day`: an earlier argument makes `T` = `Month`" } else { "expected `Month`, found `Day`" }, fix);
+    }
+    right(&format!("{MONTH}fn f(b: Bool, m: Month, d: Day) -> Int {{ let n = match b {{ true => Int(m), false => Int(d) }}; let all = list [Int(m), Int(d)]; return n + len(all); }}"));
+    // Not the value inside the first one, and not a list that gave the type.
+    mistake("fn f(m: Month, d: Day) { let n = [[m], [d]]; }", "expected `[Month; 1]`, found `[Day; 1]`", "copy each number: write `let values = [d];`, `var items = [Month(values[0]); 1];` and `for i in 0..1 { items[i] = Month(values[i]); }` before it, and use `items`");
+    mistake("fn add<T>(edit items: List<T>, take x: T) { push(edit items, take x); }\nfn f(edit ms: List<Month>, d: Day) { add(edit ms, d); }", "expected `Month`, found `Day`: an earlier argument makes `T` = `Month`", "write `Month(d)`");
+}
+
+/// A comparison names the types as they are, and its fix has no needless conversion.
+#[test]
+fn a_comparison_with_another_type() {
+    let message = |a: &str, b: &str| format!("`==` needs the same type on both sides, found `{a}` and `{b}`");
+    let wrapped = "write `(Option.Some { value: m })`";
+    mistake("fn f(o: Option<Month>, m: Month) -> Bool { return o == m; }", &message("Option<Month>", "Month"), wrapped);
+    mistake("fn f(o: Option<Month>, m: Month) -> Bool { return m == o; }", &message("Month", "Option<Month>"), wrapped);
+    right(&format!("{MONTH}fn f(o: Option<Month>, m: Month) -> Bool {{ return o == (Option.Some {{ value: m }}); }}"));
+    mistake("fn f(x: Float, m: Month) -> Bool { return m == x; }", &message("Month", "Float"), "write `to_float(m)`");
+    mistake("fn f(read ms: List<Month>) -> Bool { return list [1, 2] == ms; }", &message("List<Int>", "List<Month>"), "write `ms == list [1, 2]`, so that the numbers have the type of `ms`");
+    right(&format!("{MONTH}fn f(read ms: List<Month>) -> Bool {{ return ms == list [1, 2]; }}"));
+    mistake("fn f(o: Option<Int>, p: Option<Month>) -> Bool { return p == o; }", &message("Option<Month>", "Option<Int>"), "write `match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }`");
+    right(&format!("{MONTH}fn f(o: Option<Int>, p: Option<Month>) -> Bool {{ return p == match o {{ Option.Some {{ value: v }} => Option.Some {{ value: Month(v) }}, Option.None => Option<Month>.None }}; }}"));
+    mistake("fn f(read ms: List<Month>, read ns: List<Int>) -> Bool { return ms == ns; }", &message("List<Month>", "List<Int>"), "copy each number: write `var items = list<Month> [];` and `for x in ns { push(edit items, Month(x)); }` before it, and use `items`");
+}
+
+/// A number outside the limit is a bug of the program, and no error that it can handle.
+#[test]
+fn a_conversion_cannot_fail() {
+    let fix = |word: &str| format!("remove the `{word}`, and check `n` with an `if` before: `Month(n)` cannot fail, and a number outside the limit is a bug");
+    mistake("fn f(n: Int) -> Month { return Month(n) catch { _ => 1 }; }", "`catch` must directly follow a call", &fix("catch"));
+    mistake("fn f(n: Int) -> Month { return Month(n)?; }", "`?` must directly follow a call", &fix("?"));
+    mistake("fn f(m: Month) -> Int { return Int(m)?; }", "`?` must directly follow a call", "remove the `?`");
 }
 
 /// The value is checked when its turn comes, before the next argument runs.
@@ -911,6 +1285,11 @@ fn a_wide_limit_says_that_wide_numbers_come() {
     for (limit, word) in [("self >= 0 && self <= 9000000000000000000", "error"), ("self >= 0", "warning"), ("self != 5", "warning")] {
         let out = with_seed("wide", &format!("type A = Int where {limit};\n\nfn f(m: A) -> Int {{\n  return m * 4;\n}}\n"), 0);
         assert!(out.contains(&format!("{word} R001")), "{limit}: {out}");
+    }
+    // A short range at an end of an Int: each number of the type gives an overflow.
+    for (limit, op) in [("self < -9223372036854775806", "-"), ("self == -9223372036854775808", "-"), ("self > 9223372036854775800", "+")] {
+        let out = with_seed("end", &format!("type A = Int where {limit};\n\nfn f(m: A) -> Int {{\n  return m {op} 9;\n}}\n"), 0);
+        assert!(out.contains("error R001"), "{limit}: {out}");
     }
     let out = with_seed("narrow", "type A = Int where self >= 0 && self <= 1000000;\n\nfn f(a: A, b: A, c: A) -> Int {\n  return a * b * c;\n}\n", 0);
     assert!(out.ends_with(": no problems\n"), "{out}");

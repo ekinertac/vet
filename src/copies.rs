@@ -413,7 +413,12 @@ impl<'a> Checker<'a> {
             match whole {
                 _ if p.hold == Hold::EditRun => self.expect_run(*arg, e, whole.unwrap_or(p.ty), &mut known),
                 Some(ty) => self.expect_argument(*arg, e, got, ty, looks),
-                None => self.infer_from(*arg, e, p.ty, &mut known, looks),
+                None => {
+                    // What the position wants can have given it the check. Who calls has the
+                    // blame, as if an earlier argument had fixed the type.
+                    self.note_argument(e);
+                    self.infer_from(*arg, e, p.ty, &mut known, looks);
+                }
             }
             if self.reports.len() > reports {
                 self.name_earlier_types(p.ty, &before);

@@ -216,7 +216,9 @@ impl Checker<'_> {
 
     /// `wait_byte(edit left)`. A contract cannot have the word `edit`, so it needs no check here.
     fn wait_call(&mut self, arg: typed::ExprId, at: Span) -> typed::ExprId {
-        let left = self.wanted(arg, INT);
+        let is_edit = matches!(self.ast.exprs[arg as usize].kind, ExprKind::Edit(_));
+        let (left, ty) = if is_edit { self.as_is(arg, Some(INT)) } else { self.value(arg, Some(INT)) };
+        self.expect(arg, ty, INT);
         let func = self.func;
         self.p.funcs[func].waits = true;
         let ret = self.copy_of(OPTION, &[INT], at);

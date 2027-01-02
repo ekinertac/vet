@@ -2526,13 +2526,20 @@ impl<'a> Checker<'a> {
     /// becomes (`fit`). The caller still compares the types, so a wish that was only a guess cannot
     /// hide a mistake.
     pub(crate) fn value(&mut self, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
+        let (e, ty) = self.as_is(id, want);
+        (e, self.fit(e, ty, want))
+    }
+
+    /// `value` with the type that the value has by itself: for an `edit` parameter, whose function
+    /// changes the variable, and for a conversion.
+    pub(crate) fn as_is(&mut self, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
         let e = self.expr(id, want);
         let ty = self.ty(e);
         if ty == UNIT {
             self.report("C003", "this gives no value, because the function has no result type".to_string(), self.span(id), None);
             return (e, UNKNOWN);
         }
-        (e, self.fit(e, ty, want))
+        (e, ty)
     }
 
     /// A value that must have the type `want`.
@@ -2613,7 +2620,8 @@ impl<'a> Checker<'a> {
             _ => got,
         };
         let message = format!("expected `[{}]`, found `{}`{}", self.p.type_name(elem), self.p.type_name(found), self.after_cut(shown, got));
-        self.report("C003", message, self.span(id), None);
+        let fix = self.convert_values(id, found, shown, true);
+        self.report("C003", message, self.span(id), fix);
         self.p.exprs[e as usize].ty = UNKNOWN;
     }
 
@@ -2640,6 +2648,11 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn type_of_local(&self, name: &str) -> Option<TyId> {
         self.lookup(name).map(|l| self.locals[l as usize].ty)
+    }
+
+    /// Whether the name is a parameter such as `edit xs: [Int]`, which keeps its length.
+    pub(crate) fn is_lent_run(&self, name: &str) -> bool {
+        self.lookup(name).is_some_and(|l| self.locals[l as usize].hold == Hold::EditRun)
     }
 
     /// Whether the program itself gives the name a meaning.
@@ -3375,6 +3388,7 @@ impl<'a> Checker<'a> {
                 let e = self.edit(*x, self.span(id), want, Change::List { function: f, param: n as u32 });
                 (e, self.ty(e))
             }
+            (Hold::Edit, ExprKind::Edit(_)) => self.as_is(id, want),
             (Hold::Look | Hold::Own, _) => self.looked(id, want),
             _ => self.value(id, want),
         }
@@ -3448,7 +3462,7 @@ impl<'a> Checker<'a> {
             (_, TExprKind::Hole(_)) => false,
             _ => {
                 if self.ty(checked) != UNKNOWN {
-                    let fix = self.inside_option(self.ty(checked)).filter(|_| word == "?").map(|inner| self.unwrapped(id, inner));
+                    let fix = self.inside_option(self.ty(checked)).filter(|_| word == "?").map(|inner| self.unwrapped(id, inner)).or_else(|| self.no_error_of_limit(id, word));
                     self.report("C003", format!("`{word}` must directly follow a call"), at, fix);
                 }
                 false
@@ -3601,7 +3615,7 @@ impl<'a> Checker<'a> {
         if self.is_type_param(&name.name) {
             let message = format!("`{}` can be any type, so no literal makes a value of it", name.name);
             self.report("C003", message, name.span, Some("take the value as a parameter".to_string()));
-        } else if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_) | Sym::Limit(_))) =sym.filter(|_| name.name != "Option") {
+        } else if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_) | Sym::Limit(_))) = sym.filter(|_| name.name != "Option") {
             self.report("C003", format!("`{}` is not a struct", name.name), name.span, self.form_of(&name.name, sym));
         } else if self.taken(&name.name).is_some() || self.is_local(&name.name) {
             let fix = (name.name == "Option").then(|| OPTION_FORMS.to_string());
@@ -3792,7 +3806,10 @@ impl<'a> Checker<'a> {
         if !is_logic && self.compares_two_limits(op, [lhs, rhs], [lt, rt], at) {
             return self.hole(BOOL, at, vec![l, r]);
         }
-        let (lt, rt) = (self.read_as_int(l, lt), self.read_as_int(r, rt));
+        let written = (lt, rt);
+        // The `Option` of its own type is a mistake, and the fix for it needs this type.
+        let lt = if self.inside_option(rt) == Some(lt) { lt } else { self.read_as_int(l, lt) };
+        let rt = if self.inside_option(lt) == Some(rt) { rt } else { self.read_as_int(r, rt) };
         if is_logic {
             self.expect(lhs, lt, BOOL);
             self.expect(rhs, rt, BOOL);
@@ -3843,10 +3860,10 @@ impl<'a> Checker<'a> {
                 (TEXT, INT) => self.as_character(op, rhs, lhs),
                 (INT, _) => self.convert(lhs, INT, rt),
                 (_, INT) => self.convert(rhs, INT, lt),
-                _ if equality => self.between_array_and_list(rhs, rt, lt, true).or_else(|| self.between_array_and_list(lhs, lt, rt, true)),
+                _ if equality => self.between_array_and_list(rhs, rt, lt, true).or_else(|| self.between_array_and_list(lhs, lt, rt, true)).or_else(|| self.compare_values(op, [lhs, rhs], [lt, rt])),
                 _ => None,
             };
-            let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`{}", op.symbol(), self.p.type_name(lt), self.p.type_name(rt), self.after_cut(lt, rt));
+            let message = format!("`{}` needs the same type on both sides, found `{}` and `{}`{}", op.symbol(), self.p.type_name(written.0), self.p.type_name(written.1), self.after_cut(lt, rt));
             self.report("C003", message, at, fix);
             ty = UNKNOWN;
         } else if ty != UNKNOWN && !equality {
@@ -3957,8 +3974,7 @@ impl<'a> Checker<'a> {
                 let wants: Vec<TyId> = self.p.funcs[f as usize].params.iter().map(|p| p.ty).collect();
                 args.iter().zip(wants).enumerate().map(|(n, (a, want))| self.argument(f, n, *a, Some(want))).collect()
             }
-            // Nobody knows which argument is meant for which parameter.
-            None => args.iter().map(|a| self.value(*a, Some(UNKNOWN))).collect(),
+            None => self.limit_arguments(callee, args),
         };
         if let Some(e) = self.limit_call(callee, args, &values, at) {
             return e;

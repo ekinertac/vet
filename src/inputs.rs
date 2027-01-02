@@ -158,9 +158,11 @@ fn all_ints_of(p: &Program, func: u32, args: &[Value], is_right: &dyn Fn(i64, Op
 }
 
 /// True when the arguments hold an Int outside the 32-bit range (ruling P20). A number of a type
-/// with two limits does not count: who wrote the limits says that such a number comes.
+/// with two limits does not count: who wrote the limits says that such a number comes. A short
+/// range at an end of an Int, as of `self < -9223372036854775806`, has two limits as well.
 pub fn is_wide(p: &Program, func: u32, args: &[Value]) -> bool {
-    !all_ints_of(p, func, args, &|n, limit| is_small(n) || limit.is_some_and(|l| l.low > i64::MIN && l.high < i64::MAX))
+    let has_two_ends = |l: &LimitDef| l.low > i64::MIN && l.high < i64::MAX || l.high.abs_diff(l.low) <= u64::from(u32::MAX);
+    !all_ints_of(p, func, args, &|n, limit| is_small(n) || limit.is_some_and(has_two_ends))
 }
 
 /// Whether each number is inside the limit of its type. Nothing may run a function with other
