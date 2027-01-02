@@ -311,8 +311,16 @@ fn each_size_keeps_each_number() {
     });
 }
 
+/// A `switch` of C on a small type refuses or warns about a case that this type cannot hold.
+#[test]
+fn a_case_can_be_outside_of_the_limit() {
+    let code = format!("type N = Int where self >= 0 && self <= 255;\n\n{WORLD}\nfn named(s: Wide) -> Int {{\n  return match s.a {{\n    -1 => 1,\n    256 => 2,\n    300 => 3,\n    255 => 4,\n    _ => 5,\n  }};\n}}\n\n{}", main_with("  for n in list [0, 44, 255] {\n    print(named(wide(n, n)));\n  }"));
+    assert_eq!(assert_same("outer-cases", &code), ("5\n5\n4\n".to_string(), String::new()));
+}
+
 /// C calculates with `uint32_t` without a sign: -1 would be larger than each of them, and 1 - 2 would
-/// be a large number. So stored numbers stand directly beside each other and beside literals here.
+/// be a large number. The functions of the runtime take an `int64_t`, so that cannot happen today. This
+/// test is for an emitter that writes an operator of C directly.
 #[test]
 fn stored_numbers_calculate_with_a_sign() {
     type Row = (&'static str, fn(i64, i64) -> String);

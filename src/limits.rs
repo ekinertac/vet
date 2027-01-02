@@ -23,7 +23,7 @@
 //   outside, but it never misses one that is inside. The size of a value in memory (`stored`)
 //   depends on it, so this must stay true: a number that is missed would be cut.
 
-use crate::ast::{BinOp, Else, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
+use crate::ast::{BinOp, Else, ExprArm, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
 use crate::consts::type_of;
 use crate::emit_c::int_text;
 use crate::lexer::Span;
@@ -475,6 +475,20 @@ fn test_to_c(test: &Test, next: &mut u32, out: &mut String) -> String {
 
 // ---------------------------------------------------------------- declarations
 
+fn is_in(inner: Span, outer: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// The values of a statement in their order, without its blocks, which run after them.
+fn header(s: &StmtKind) -> Vec<ExprId> {
+    match s {
+        StmtKind::Let { init: e, .. } | StmtKind::Expr(e) | StmtKind::Fail(e) | StmtKind::Return(Some(e)) => vec![*e],
+        StmtKind::If { cond: e, .. } | StmtKind::While { cond: e, .. } | StmtKind::ForEach { items: e, .. } | StmtKind::Match { scrutinee: e, .. } => vec![*e],
+        StmtKind::Assign { target: a, value: b } | StmtKind::For { start: a, end: b, .. } => vec![*a, *b],
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => vec![],
+    }
+}
+
 impl<'a> Checker<'a> {
     /// The conditions of all limited types. The constants have their values.
     pub(crate) fn declare_limits(&mut self) {
@@ -871,6 +885,9 @@ impl<'a> Checker<'a> {
         // The code can name the value more than once.
         let is_named = place_name(self.ast, x);
         let values = self.new_name("values");
+        // A name can always be read. An index, a part or a call can stop, and so can a check.
+        let can_stop = limits.iter().any(|ty| self.limit_of(*ty).is_some()) || !self.way_to(x).is_some_and(|way| !way.contains(&"["));
+        let before_it = |fix: String| Some(self.stays(x, can_stop).unwrap_or(fix));
         let stored = || if matches!(self.ast.exprs[x as usize].kind, ExprKind::Part { .. }) { format!("copy({source})") } else { source.clone() };
         if let (Some((a, had)), Some((b, len))) = (numbers(got), numbers(want)) {
             let (items, x_name, i) = (self.variable_for_fix("items"), self.new_name("x"), self.new_name("i"));
@@ -884,7 +901,7 @@ impl<'a> Checker<'a> {
                 }
             };
             if !changes {
-                return Some(format!("{before} before it, and use `{items}`"));
+                return before_it(format!("{before} before it, and use `{items}`"));
             }
             let keeps_length = is_run || len.is_some();
             let is_lent = matches!(&self.ast.exprs[x as usize].kind, ExprKind::Name(n) if self.is_lent_run(n));
@@ -892,7 +909,7 @@ impl<'a> Checker<'a> {
                 return Some(format!("declare `edit {source}: {from}`, because the function can change the length of its list, and then copy the numbers"));
             }
             if !keeps_length && had.is_some() {
-                return Some(format!("{before} before it, `edit {items}` here, and use `{items}` after it, because `{source}` cannot get another length"));
+                return before_it(format!("{before} before it, `edit {items}` here, and use `{items}` after it, because `{source}` cannot get another length"));
             }
             let back = if keeps_length {
                 let end = len.map_or_else(|| format!("len({items})"), |len| len.to_string());
@@ -922,7 +939,7 @@ impl<'a> Checker<'a> {
                 let empty = |key: TyId, value: TyId| format!("map<{}, {}> []", self.p.type_name(key), self.p.type_name(value));
                 let before = format!("copy each key and value: write {start}`var {items} = {};` and {}", empty(b, w), all(&items, &of, (a, b), (v, w)));
                 if !changes {
-                    return Some(format!("{before} before it, and use `{items}`"));
+                    return before_it(format!("{before} before it, and use `{items}`"));
                 }
                 return Some(self.around_call(id, &before, &items, &format!("`{source} = {};` and {}", empty(a, v), all(&source, &items, (b, a), (w, v)))));
             }
@@ -982,65 +999,144 @@ impl<'a> Checker<'a> {
             },
             _ => false,
         });
-        if is_alone {
-            return self.apart_first(id).unwrap_or_else(|| format!("{before} before it, `edit {name}` here, and {back} after it"));
+        let call = self.ids().find(|e| is_call(*e)).expect("only an argument is changed by a call");
+        let x = if let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind { x } else { id };
+        let stays = if is_alone { self.stays_in_statement(call, x) } else { self.stays(call, false) };
+        if let Some(fix) = stays.or_else(|| self.stays_in_call(call, x)) {
+            return fix;
         }
-        // Where the call runs not once but never or many times, its new place must be one that the
-        // author chooses. Then the next report has the code.
-        let is_inside = |outer: ExprId| (self.span(outer).start..self.span(outer).end).contains(&self.span(id).start);
-        let is_repeated = self.ast.stmts.iter().any(|s| match s.kind {
-            StmtKind::While { cond, .. } => is_inside(cond),
-            StmtKind::If { otherwise: Some(Else::If(next)), .. } => matches!(self.ast.stmts[next as usize].kind, StmtKind::If { cond, .. } if is_inside(cond)),
-            _ => false,
-        });
-        let is_skipped = || {
-            self.ast.exprs.iter().any(|e| match &e.kind {
-                ExprKind::Binary { op: BinOp::And | BinOp::Or, rhs, .. } => is_inside(*rhs),
-                ExprKind::Match { arms, .. } | ExprKind::Catch { arms, .. } => arms.iter().any(|arm| is_inside(arm.value)),
-                _ => false,
-            })
-        };
-        if is_repeated || is_skipped() {
-            return "first move this call into a statement of its own, such as `let result = ..;`".to_string();
+        if is_alone {
+            return format!("{before} before it, `edit {name}` here, and {back} after it");
         }
         // Behind `return g(edit n);` no code would run.
-        self.apart_first(id).unwrap_or_else(|| format!("{before} before it, and store the result of the call with `edit {name}` in a `let`. Then write {back}, and use the result"))
+        format!("{before} before it, and store the result of the call with `edit {name}` in a `let`. Then write {back}, and use the result")
     }
 
-    /// The fix where the copies of `around_call` would change the result, because they move the time of
-    /// the change or the place that gets it back: the statement uses the variable in another place,
-    /// changes the index, or has a call in the place, which would run twice.
-    fn apart_first(&self, id: ExprId) -> Option<String> {
-        let x = if let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind { x } else { id };
-        let source = self.source(x);
-        let is_in = |inner: Span, outer: Span| outer.start <= inner.start && inner.end <= outer.end;
-        let place = self.span(x);
-        if self.ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { .. }) && is_in(e.span, place)) {
+    fn ids(&self) -> std::ops::Range<ExprId> {
+        0..self.ast.exprs.len() as ExprId
+    }
+
+    /// All expressions in `at`, without `at` itself.
+    fn inside(&self, at: Span) -> impl Iterator<Item = ExprId> + use<'_, 'a> {
+        self.ids().filter(move |e| is_in(self.span(*e), at) && self.span(*e) != at)
+    }
+
+    /// The fix if the code of `moved` cannot run before its statement without another result, or
+    /// `None` if it can. It is the one rule for all fixes that put a part of a statement into code
+    /// before it. `can_stop` says that the new code can stop the program where `moved` ran late.
+    pub(crate) fn stays(&self, moved: ExprId, can_stop: bool) -> Option<String> {
+        let at = self.span(moved);
+        let has = |outer: ExprId| is_in(at, self.span(outer));
+        let (statement, values) = self.ast.stmts.iter().map(|s| (&s.kind, header(&s.kind))).find(|(_, values)| values.iter().any(|e| has(*e)))?;
+        // Where the part runs not once but never or many times, its new place must be one that the
+        // author chooses. Then the next report has the code.
+        let is_repeated = matches!(statement, StmtKind::While { .. })
+            || self.ast.stmts.iter().any(|s| matches!(s.kind, StmtKind::If { otherwise: Some(Else::If(next)), .. } if matches!(self.ast.stmts[next as usize].kind, StmtKind::If { cond, .. } if has(cond))));
+        let is_skipped = || self.ast.exprs.iter().any(|e| match &e.kind {
+            ExprKind::Binary { op: BinOp::And | BinOp::Or, rhs, .. } => has(*rhs),
+            ExprKind::Match { arms, .. } | ExprKind::Catch { arms, .. } => arms.iter().any(|arm| has(arm.value)),
+            _ => false,
+        });
+        if is_repeated || is_skipped() {
+            return Some(format!("first move `{}` into a statement of its own that runs exactly when it runs now, such as `let result = ..;`", self.around(moved)));
+        }
+        // An argument `edit x` of a call around the part gets its value after the part.
+        let is_late = |e: ExprId| self.ast.exprs.iter().any(|c| matches!(&c.kind, ExprKind::Call { args, .. } if args.contains(&e)) && is_in(at, c.span));
+        let target = if let StmtKind::Assign { target, .. } = statement { Some(*target) } else { None };
+        let earlier: Vec<ExprId> = values.iter().flat_map(|v| self.inside(self.span(*v)).chain([*v])).filter(|e| self.span(*e).end <= at.start && Some(*e) != target).filter(|e| !matches!(self.ast.exprs[*e as usize].kind, ExprKind::Edit(_)) || !is_late(*e)).collect();
+        let own: Vec<ExprId> = self.inside(at).chain([moved]).collect();
+        let is_ended = |all: &[ExprId]| all.iter().any(|e| matches!(self.ast.exprs[*e as usize].kind, ExprKind::Try(_) | ExprKind::Fail(_)));
+        let is_seen = |all: &[ExprId]| is_ended(all) || all.iter().any(|e| self.is_console(*e));
+        let changes = |all: &[ExprId], others: &[ExprId]| all.iter().any(|e| matches!(self.ast.exprs[*e as usize].kind, ExprKind::Edit(x) if others.iter().any(|o| self.overlaps(x, *o))));
+        let is_changing = own.iter().any(|e| matches!(self.ast.exprs[*e as usize].kind, ExprKind::Edit(_)));
+        let must_wait = changes(&earlier, &own) || changes(&own, &earlier) || is_seen(&earlier) && (is_seen(&own) || can_stop) || is_ended(&earlier) && is_changing;
+        must_wait.then(|| self.store_earlier(moved))
+    }
+
+    fn store_earlier(&self, part: ExprId) -> String {
+        format!("first store each value of this statement that runs before `{}` in a `let`, in their order, because one of them must run first", self.around(part))
+    }
+
+    /// The source of the part, or of the call or the comparison that gets it: an owned value itself
+    /// cannot move to another statement.
+    fn around(&self, part: ExprId) -> String {
+        let outer = self.ids().find(|e| match &self.ast.exprs[*e as usize].kind {
+            ExprKind::Call { args, .. } => args.contains(&part),
+            ExprKind::Binary { lhs, rhs, .. } => [*lhs, *rhs].contains(&part),
+            _ => false,
+        });
+        let is_call = matches!(self.ast.exprs[part as usize].kind, ExprKind::Call { .. });
+        self.source(outer.filter(|_| !is_call).unwrap_or(part))
+    }
+
+    /// The fix for a call whose argument `edit x` cannot become a copy that comes back after the call.
+    fn stays_in_call(&self, call: ExprId, x: ExprId) -> Option<String> {
+        let (source, place) = (self.source(x), self.span(x));
+        if self.inside(place).any(|e| matches!(self.ast.exprs[e as usize].kind, ExprKind::Call { .. })) {
             return Some(format!("first store the index in a `let`, because the call in `{source}` must run only once"));
         }
-        // Without the blocks of the statement: they run after the change is back.
-        let values: Vec<ExprId> = self.ast.stmts.iter().map(|s| match &s.kind {
-            StmtKind::Let { init: e, .. } | StmtKind::Expr(e) | StmtKind::Fail(e) | StmtKind::Return(Some(e)) => vec![*e],
-            StmtKind::If { cond: e, .. } | StmtKind::While { cond: e, .. } | StmtKind::ForEach { items: e, .. } | StmtKind::Match { scrutinee: e, .. } => vec![*e],
-            StmtKind::Assign { target: a, value: b } | StmtKind::For { start: a, end: b, .. } => vec![*a, *b],
-            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => vec![],
-        }).find(|values| values.iter().any(|e| is_in(place, self.span(*e))))?;
-        // The names in the place. The first one is the variable, and the others are in an index.
-        let names = |at: Span| self.ast.exprs.iter().filter_map(move |e| match &e.kind {
-            ExprKind::Name(name) if is_in(e.span, at) => Some((&name[..], e.span)),
-            _ => None,
-        });
-        let first = |at: Span| names(at).min_by_key(|(_, at)| at.start).map(|(name, _)| name);
-        let variable = first(place)?;
-        let is_used = values.iter().flat_map(|e| names(self.span(*e))).any(|(name, at)| name == variable && !is_in(at, place));
-        // What the statement changes besides the place: its target and each other `edit`.
-        let targets = self.ast.stmts.iter().filter_map(|s| if let StmtKind::Assign { target, .. } = s.kind { Some(target) } else { None });
-        let edits = self.ast.exprs.iter().filter_map(|e| if let ExprKind::Edit(x) = e.kind { Some(x) } else { None });
-        let changed: Vec<&str> = targets.chain(edits).map(|e| self.span(e)).filter(|at| !is_in(*at, place) && values.iter().any(|e| is_in(*at, self.span(*e)))).filter_map(first).collect();
-        if !is_used && !names(place).any(|(name, _)| changed.contains(&name)) {
-            return None;
+        // The names in an index have another value when the change comes back.
+        for e in self.inside(self.span(call)) {
+            let ExprKind::Edit(other) = self.ast.exprs[e as usize].kind else { continue };
+            if other == x {
+                continue;
+            }
+            let is_in_index = self.inside(place).any(|name| self.overlaps(other, name));
+            if is_in_index && self.span(other).start > place.start {
+                return Some(format!("first store the index in a `let`, because this call changes a name in the index of `{source}`"));
+            }
+            if is_in_index || self.overlaps(other, x) {
+                return Some(self.store_earlier(call));
+            }
         }
-        Some(format!("first store the other values of this statement and the result of this call in a `let` each, in the order in which they run, because the statement also uses or changes a name in `{source}`"))
+        // A case runs before the change is back.
+        let cases = self.ast.exprs.iter().find_map(|e| if let ExprKind::Catch { call: c, arms } = &e.kind { Some(arms).filter(|_| *c == call) } else { None });
+        let is_early = |arm: &ExprArm| self.inside(self.span(arm.value)).chain([arm.value]).any(|e| matches!(self.ast.exprs[e as usize].kind, ExprKind::Fail(_)) || self.overlaps(e, x));
+        cases.is_some_and(|arms| arms.iter().any(is_early)).then(|| format!("first let each case of this `catch` only give a value, without `{source}` and without `fail`, and do the rest in the statements after it, because the change must come back first"))
+    }
+
+    /// The fix for a call that is the whole value of its statement, if the target of the assignment is a
+    /// part of what comes back or of the way to it.
+    fn stays_in_statement(&self, call: ExprId, x: ExprId) -> Option<String> {
+        let at = self.span(call);
+        let target = self.ast.stmts.iter().find_map(|s| if let StmtKind::Assign { target, value } = s.kind { Some(target).filter(|_| is_in(at, self.span(value))) } else { None })?;
+        let is_met = |changed: ExprId| self.overlaps(changed, x) || self.inside(self.span(x)).any(|name| self.overlaps(changed, name));
+        // The index of the target runs before the copy is needed.
+        if self.inside(self.span(target)).any(|e| matches!(self.ast.exprs[e as usize].kind, ExprKind::Edit(other) if is_met(other))) {
+            return Some(self.store_earlier(call));
+        }
+        is_met(target).then(|| "first store the result of this call in a `let`, and assign it in the next statement, because the change comes back after this statement".to_string())
+    }
+
+    /// Whether a change of the place `a` can be seen in the place `b`. Two fields of one variable are
+    /// apart, and two elements may be the same.
+    fn overlaps(&self, a: ExprId, b: ExprId) -> bool {
+        let (Some(way), Some(other)) = (self.way_to(a), self.way_to(b)) else { return false };
+        // `s` in `s.m` is a place too, but the statement only reads `s.m`.
+        let is_base = || self.ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::Part { base, .. } if base == b));
+        way.iter().zip(&other).all(|(a, b)| a == b) && !is_base()
+    }
+
+    /// The variable, the fields and a `[` for each index. `None` for what is no place.
+    fn way_to(&self, id: ExprId) -> Option<Vec<&str>> {
+        let (base, step) = match &self.ast.exprs[id as usize].kind {
+            ExprKind::Name(name) => return Some(vec![name]),
+            ExprKind::Field { base, name } => (*base, &name.name[..]),
+            ExprKind::Index { base, .. } | ExprKind::Part { base, .. } => (*base, "["),
+            _ => return None,
+        };
+        let mut way = self.way_to(base)?;
+        way.push(step);
+        Some(way)
+    }
+
+    /// Whether others can see when this call runs.
+    fn is_console(&self, id: ExprId) -> bool {
+        let ExprKind::Call { callee, .. } = &self.ast.exprs[id as usize].kind else { return false };
+        match self.sym(&callee.name) {
+            Some(Sym::Func(f)) => self.p.funcs[f as usize].uses_console,
+            _ => callee.name == "wait_byte",
+        }
     }
 
     /// Whether `id` is an argument that the function changes for its caller, also if the word

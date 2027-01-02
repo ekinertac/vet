@@ -561,9 +561,14 @@ fn a_conversion_of_a_value_without_a_type() {
 /// The program after the fix of its only report, done word by word. `call` is the text of the call
 /// around the argument with the mistake.
 fn applied(text: &str, call: &str) -> String {
+    applied_of(text, call, 1)
+}
+
+/// The same for the first of `count` mistakes.
+fn applied_of(text: &str, call: &str, count: usize) -> String {
     let src = Source::new("t.vet", text);
     let r = check_types(&parse(&src).expect("it parses")).expect_err("a mistake");
-    assert_eq!(r.len(), 1, "{r:#?}\n{text}");
+    assert_eq!(r.len(), count, "{r:#?}\n{text}");
     let (at, fix) = (r[0].at.start as usize..r[0].at.end as usize, r[0].fix.as_deref().expect("a fix"));
     let code = |part: &str| part.split('`').skip(1).step_by(2).map(|c| format!("  {c}\n")).collect::<String>();
     let start = text[..at.start].rfind('\n').expect("a line") + 1;
@@ -770,30 +775,187 @@ fn show(read xs: List<Month>)
     });
 }
 
+/// Functions for the tests of fixes that move a part of a statement.
+const MOVED: &str = "struct St {
+  m: Month,
+  k: Month,
+}
+
+error Bad {
+  A,
+}
+
+fn g(edit n: Int) -> Int {
+  n = n + 1;
+  return n;
+}
+
+fn ten(edit n: Int) -> Int {
+  n = n + 1;
+  return 10;
+}
+
+fn add(edit n: Int, k: Int) {
+  n = n + k;
+}
+
+fn both(edit a: Int, edit b: Int) {
+  a = a + 1;
+  b = b + 1;
+}
+
+fn two(a: Int, b: Int) -> Int {
+  return a * 100 + b;
+}
+
+fn change(edit xs: List<Month>) -> Int {
+  xs[0] = xs[0] + 5;
+  return 1;
+}
+
+fn sum(read xs: List<Int>) -> Int {
+  var total = 0;
+  for x in xs {
+    total = total + x;
+  }
+  return total;
+}
+
+fn change_pair(edit xs: [Month; 2]) -> Int {
+  xs[0] = xs[0] + 5;
+  return 1;
+}
+
+fn sum_pair(xs: [Int; 2]) -> Int {
+  return xs[0] + xs[1];
+}
+
+fn risky(k: Int) -> Int
+  errors Bad
+{
+  if k == 1 {
+    fail Bad.A;
+  }
+  return k;
+}
+
+fn bad(edit n: Int, k: Int) -> Int
+  errors Bad
+{
+  n = n + 1;
+  return risky(k)?;
+}
+
+fn say(n: Int) -> Int
+  effects Console
+{
+  print(n);
+  return n;
+}
+
+fn said(edit n: Int) -> Int
+  effects Console
+{
+  n = n + 1;
+  print(\"said\");
+  return n;
+}
+
+fn show(read xs: List<Month>)
+  effects Console
+{
+  for x in xs {
+    print(x);
+  }
+}
+";
+
+/// The program with an `Int` in place of each `Month`. It says what the one with limits must print.
+fn without_limits(text: &str) -> String {
+    let text = text.replace("Month(1)", "1").replace("Month(3)", "3").replace("ist<Month>", "ist<Int>").replace("[Month;", "[Int;");
+    text.replace(": Month,", ": Int,").replace(": Month)", ": Int)")
+}
+
+/// These parts of a statement can move, and each fix keeps its code.
+#[test]
+fn code_where_nothing_else_meets_the_change() {
+    let s = "var s = St { m: 3, k: 5 };";
+    let ms = "var ms = list<Month> [1, 2, 3]; var i = 0;";
+    // The lines before, the statement, its call, the lines after it, and the number of mistakes.
+    let cases = [
+        (s, "both(edit s.m, edit s.k);", "", "print(two(s.m, s.k));", 2),
+        (s, "add(edit s.m, s.k);", "", "print(two(s.m, s.k));", 1),
+        (s, "print(s.k * 100 + g(edit s.m));", "g(edit s.m)", "print(two(s.m, s.k));", 1),
+        (s, "s.k = g(edit s.m);", "", "print(two(s.m, s.k));", 1),
+        ("var m = Month(3);", "print(two(g(edit m), m));", "g(edit m)", "print(m);", 1),
+        ("var m = Month(3);", "print(two(say(7), g(edit m)));", "g(edit m)", "print(m);", 1),
+        (ms, "print(g(edit ms[i]) + g(edit i));", "g(edit ms[i])", "show(ms);", 1),
+        (ms, "var ns = list [0, 0]; ns[i] = 1 + g(edit ms[i]);", "g(edit ms[i])", "print(ns[0]); show(ms);", 1),
+        (ms, "print(two(sum(ms), change(edit ms)));", "", "show(ms);", 1),
+        (ms, "print(two(g(edit i), sum(ms)));", "", "show(ms);", 1),
+    ];
+    for_all(&cases.iter().enumerate().collect::<Vec<_>>(), |(i, (before, statement, call, after, count))| {
+        let mut text = format!("{MONTH}\n{MOVED}\n{}", main_with(&format!("  {before}\n  {statement}\n  {after}")));
+        let (want, _) = assert_same(&format!("moved-int-{i}"), &without_limits(&text));
+        for left in (1..=*count).rev() {
+            text = applied_of(&text, call, left);
+        }
+        right(&text);
+        assert_eq!(assert_same(&format!("moved-{i}"), &text), (want, String::new()), "{text}");
+    });
+}
+
+/// The change must reach the caller also if the function ends early, and only if it happened.
+#[test]
+fn no_code_loses_a_change_at_an_error() {
+    // The body, the same after the advice with the line that has the mistake now, its call, the rest.
+    let cases = [
+        ("let r = bad(edit m, k) catch { Bad.A => fail Bad.A }; return r;", "", "let r = bad(edit m, k) catch { Bad.A => -1 };", "bad(edit m, k)", "if r == -1 { fail Bad.A; } return r;"),
+        ("return two(risky(k)?, g(edit m));", "let a = risky(k)?;", "return two(a, g(edit m));", "g(edit m)", ""),
+        ("return two(say(k), said(edit m));", "let a = say(k);", "return two(a, said(edit m));", "said(edit m)", ""),
+        ("let r = bad(edit m, k) catch { Bad.A => m * 2 }; return r;", "", "let r = bad(edit m, k) catch { Bad.A => -1 };", "bad(edit m, k)", "if r == -1 { return m * 2; } return r;"),
+    ];
+    for_all(&cases.iter().enumerate().collect::<Vec<_>>(), |(i, (body, first, line, call, rest))| {
+        let with = |body: &str| format!("{MONTH}\n{MOVED}\nfn f(edit m: Month, k: Int) -> Int\n  effects Console\n  errors Bad\n{{\n  {body}\n}}\n\n{}", main_with("  for k in 0..3 {\n    var m = Month(3);\n    print(f(edit m, k) catch { Bad.A => 50 });\n    print(m);\n  }"));
+        // Each body has the effect and the error that the signature names.
+        let with = |body: &str| with(&format!("print(k);\n  if k > 5 {{\n    fail Bad.A;\n  }}\n  {body}"));
+        let r = check(&with(body));
+        assert!(r.len() == 1 && r[0].fix.as_deref().is_some_and(|f| f.starts_with("first ")), "{body}\n{r:#?}");
+        let (want, _) = assert_same(&format!("error-int-{i}"), &without_limits(&with(body)));
+        let fixed = applied(&with(&format!("{first}\n  {line}\n  {rest}")), call);
+        right(&fixed);
+        assert_eq!(assert_same(&format!("error-{i}"), &fixed), (want, String::new()), "{fixed}");
+    });
+}
+
 /// Issue 114: with copies around the statement, each of these printed another result than the same
 /// statement with an `Int`. After the advice, done by hand here, the next fix has code again, and the
 /// output is that of the program with an `Int` in place of each `Month`.
 #[test]
 fn no_code_changes_a_result() {
-    let functions = "fn g(edit n: Int) -> Int {\n  n = n + 1;\n  return n;\n}\n\nfn ten(edit n: Int) -> Int {\n  n = n + 1;\n  return 10;\n}\n\nfn add(edit n: Int, k: Int) {\n  n = n + k;\n}\n\nfn show(read xs: List<Month>)\n  effects Console\n{\n  for x in xs {\n    print(x);\n  }\n}\n";
     // The lines before, the statement, the statements of the advice with the line that has the
     // mistake now, its call, the rest, and the output.
-    let cases: [(&str, &str, &str, &str, &str, &str, &str); 6] = [
+    let (pair, list) = ("var ms = [Month(1), 2];", "var ms = list<Month> [1, 2];");
+    let cases: [(&str, &str, &str, &str, &str, &str, &str); 11] = [
+        (list, "print(two(change(edit ms), sum(ms)));", "let a = change(edit ms);", "print(two(a, sum(ms)));", "sum(ms)", "show(ms);", "108\n6\n2\n"),
+        (list, "print(change(edit ms) * 100 + sum(ms));", "let a = change(edit ms) * 100;", "print(a + sum(ms));", "sum(ms)", "show(ms);", "108\n6\n2\n"),
+        (pair, "print(two(change_pair(edit ms), sum_pair(ms)));", "let a = change_pair(edit ms);", "print(two(a, sum_pair(ms)));", "sum_pair(ms)", "", "108\n"),
+        (list, "while sum(ms) < 10 { change(edit ms); }", "while true {", "let a = sum(ms);", "sum(ms)", "if a >= 10 { break; } change(edit ms); } show(ms);", "11\n2\n"),
+        (list, "if len(ms) > 5 && sum(ms[3..5]) > 0 { print(1); }", "if len(ms) > 5 {", "let a = sum(ms[3..5]);", "sum(ms[3..5])", "if a > 0 { print(1); } } show(ms);", "1\n2\n"),
+        ("var ms = list<Month> [1, 2, 3]; var i = 0;", "add(edit ms[i], g(edit i));", "let at = i;", "add(edit ms[at], g(edit i));", "", "show(ms);", "2\n2\n3\n"),
         ("var m = Month(3);", "print(m == g(edit m));", "let a = m;", "let b = g(edit m);", "g(edit m)", "print(a == b);", "false\n"),
         ("var m = Month(3);", "print(m * 100 + g(edit m));", "let a = m * 100;", "let b = g(edit m);", "g(edit m)", "print(a + b);", "304\n"),
         ("var m = Month(1);", "m = ten(edit m);", "", "let b = ten(edit m);", "ten(edit m)", "m = b;", "10\n"),
         ("var ms = list<Month> [1, 2, 3, 4, 5]; var i = 0;", "add(edit ms[g(edit i)], 1);", "let at = g(edit i);", "add(edit ms[at], 1);", "add(edit ms[at], 1)", "show(ms);", "1\n3\n3\n4\n5\n"),
         ("var ms = list<Month> [1, 2, 3]; var i = 0;", "i = g(edit ms[i]);", "", "let b = g(edit ms[i]);", "g(edit ms[i])", "i = b; show(ms);", "2\n2\n3\n"),
-        ("var ms = list<Month> [1, 2, 3]; var i = 0;", "print(g(edit ms[i]) + g(edit i));", "", "let a = g(edit ms[i]);", "g(edit ms[i])", "print(a + g(edit i)); show(ms);", "3\n2\n2\n3\n"),
     ];
     for_all(&cases.iter().enumerate().collect::<Vec<_>>(), |(i, (before, statement, first, line, call, rest, want))| {
-        let with = |body: &str| format!("{MONTH}\n{functions}\n{}", main_with(body));
+        let with = |body: &str| format!("{MONTH}\n{MOVED}\n{}", main_with(body));
         let after = if rest.contains("show") { "show(ms);" } else { "" };
         let whole = format!("  {before}\n  {statement}\n  {}", if statement.starts_with("m =") { "print(m);" } else { after });
         let r = check(&with(&whole));
-        assert!(r.len() == 1 && r[0].fix.as_deref().is_some_and(|f| f.starts_with("first store ")), "{whole}\n{r:#?}");
-        // `show` is for a `Month`, and an `Int` is another type.
-        let plain = with(&whole).replace("Month(1)", "1").replace("Month(3)", "3").replace("ist<Month>", "ist<Int>");
+        assert!(r.len() == 1 && r[0].fix.as_deref().is_some_and(|f| f.starts_with("first ")), "{whole}\n{r:#?}");
+        let plain = without_limits(&with(&whole));
         let (out, _) = assert_same(&format!("issue-114-int-{i}"), &plain);
         assert_eq!(out, *want, "{plain}");
         let rest = if statement.starts_with("m =") { format!("{rest} print(m);") } else { rest.to_string() };
@@ -815,7 +977,7 @@ fn a_fix_without_code() {
     mistake("fn g(read xs: List<List<Int>>) { }\nfn f(read ms: List<List<Month>>) { g(ms); }", "expected `List<List<Int>>`, found `List<List<Month>>`", "make a new `List<List<Int>>` with `Int(..)` around each number");
     mistake("fn g(edit xs: List<List<Int>>) { }\nfn f(edit ms: List<List<Month>>) { g(edit ms); }", "expected `List<List<Int>>`, found `List<List<Month>>`", "make a new `List<List<Int>>` with `Int(..)` around each number. After the call, copy the numbers back into `ms`");
     // Code before the statement would run once, and the call here runs never or many times.
-    let moved = "first move this call into a statement of its own, such as `let result = ..;`";
+    let moved = "first move `g(edit m)` into a statement of its own that runs exactly when it runs now, such as `let result = ..;`";
     for body in ["while g(edit m) > 2 { }", "if m > 3 && g(edit m) > 2 { }", "if m > 3 { } else if g(edit m) > 2 { }","let r = match m { 1 => g(edit m), _ => 3 };"] {
         mistake(&format!("fn g(edit n: Int) -> Int {{ return n; }}\nfn f(edit m: Month) {{ {body} }}"), "expected `Int`, found `Month`", moved);
     }
@@ -827,19 +989,26 @@ fn a_fix_without_code() {
         );
     }
     // Copies around these statements would compile and give another result (`no_code_changes_a_result`).
-    let apart = |place: &str| format!("first store the other values of this statement and the result of this call in a `let` each, in the order in which they run, because the statement also uses or changes a name in `{place}`");
-    for (body, place) in [
-        ("return Int(m) == g(edit m);", "m"),
-        ("return m * 100 + g(edit m) > 0;", "m"),
-        ("m = g(edit m); return true;", "m"),
-        ("i = g(edit ms[i]); return true;", "ms[i]"),
-        ("return g(edit ms[i]) > next(edit i);", "ms[i]"),
+    let earlier = |call: &str| format!("first store each value of this statement that runs before `{call}` in a `let`, in their order, because one of them must run first");
+    let result = "first store the result of this call in a `let`, and assign it in the next statement, because the change comes back after this statement".to_string();
+    for (body, fix) in [
+        ("return Int(m) == g(edit m);", earlier("g(edit m)")),
+        ("return m * 100 + g(edit m) > 0;", earlier("g(edit m)")),
+        ("m = g(edit m); return true;", result.clone()),
+        ("i = g(edit ms[i]); return true;", result),
+        ("return next(edit i) > g(edit ms[i]);", earlier("g(edit ms[i])")),
+        ("ns[next(edit i)] = g(edit ms[i]); return true;", earlier("g(edit ms[i])")),
     ] {
-        mistake(&format!("fn g(edit n: Int) -> Int {{ n = n % 9 + 1; return n; }}\nfn next(edit n: Int) -> Int {{ n = (n + 1) % 3; return n; }}\nfn f(edit m: Month, edit ms: [Month; 3], edit i: Int) -> Bool {{ {body} }}"), "expected `Int`, found `Month`", &apart(place));
+        mistake(&format!("fn g(edit n: Int) -> Int {{ n = n % 9 + 1; return n; }}\nfn next(edit n: Int) -> Int {{ n = (n + 1) % 3; return n; }}\nfn f(edit m: Month, edit ms: [Month; 3], edit ns: [Int; 3], edit i: Int) -> Bool {{ {body} }}"), "expected `Int`, found `Month`", &fix);
     }
     mistake("fn g(edit n: Int) { }\nfn next(edit n: Int) -> Int { n = n + 1; return n; }\nfn f(edit ms: [Month; 3], edit i: Int) { g(edit ms[next(edit i)]); }", "expected `Int`, found `Month`", "first store the index in a `let`, because the call in `ms[next(edit i)]` must run only once");
     let r = check(&format!("{MONTH}fn g(edit n: Int) -> Int {{ return n; }}\nfn add(edit n: Int, k: Int) {{ n = n + k; }}\nfn f(edit m: Month) {{ add(edit m, g(edit m)); }}"));
-    assert!(r.len() == 2 && r.iter().all(|r| r.fix == Some(apart("m"))), "{r:#?}");
+    // The inner call can move. Only the outer one must wait for it.
+    assert!(r.len() == 2 && r.iter().filter(|r| r.fix == Some(earlier("add(edit m, g(edit m))"))).count() == 1, "{r:#?}");
+    // The same rule for two fixes that are not about limits: here the new code would divide by zero.
+    let moved = |part: &str| format!("first move `{part}` into a statement of its own that runs exactly when it runs now, such as `let result = ..;`");
+    mistake("fn g(read xs: List<List<Int>>) -> Bool { return len(xs) > 2; }\nfn f(n: Int) -> Bool { return n > 0 && g(list [list [1]; 9 / n]); }", "an owned value cannot be repeated", &moved("g(list [list [1]; 9 / n])"));
+    mistake("fn g(read xs: List<Int>) -> Bool { return len(xs) > 2; }\nfn fixed(n: Int) -> [Int; 2] { return [9 / n, 1]; }\nfn f(n: Int) -> Bool { return n > 0 && g(fixed(n)); }", "expected `List<Int>`, found `[Int; 2]`", &moved("fixed(n)"));
     // Two fixes in one function do not declare the same name.
     let r = check(&format!("{MONTH}fn g(edit n: Int) {{ }}\nfn f(edit a: Month, edit b: Month) {{ g(edit a); g(edit b); }}"));
     let fixes: Vec<&str> = r.iter().map(|r| r.fix.as_deref().unwrap_or("")).collect();

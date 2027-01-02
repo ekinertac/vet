@@ -2831,7 +2831,7 @@ impl<'a> Checker<'a> {
                 Some(all) => format!("write `{}`", part(all)),
                 None => {
                     let name = self.new_name("items");
-                    format!("write `let {name} = {source};` before it, and `{}` here", part(format!("{name}[0..len({name})]")))
+                    self.stays(id, true).unwrap_or_else(|| format!("write `let {name} = {source};` before it, and `{}` here", part(format!("{name}[0..len({name})]"))))
                 }
             },
         })
@@ -3104,7 +3104,7 @@ impl<'a> Checker<'a> {
                     return self.hole(UNKNOWN, at, vec![v, n]);
                 }
                 if self.p.is_owned(elem) {
-                    let fix = self.repeated_in_a_loop(*value, v, *count, elem);
+                    let fix = self.repeated_in_a_loop(id, [*value, *count], v, elem);
                     self.report("C003", "an owned value cannot be repeated".to_string(), at, Some(fix));
                     return self.hole(UNKNOWN, at, vec![v, n]);
                 }
@@ -3247,13 +3247,16 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The fix for `list [x; n]` with an owned `x`, which is `value` in the tree.
-    fn repeated_in_a_loop(&self, x: typed::ExprId, value: typed::ExprId, n: typed::ExprId, elem: TyId) -> String {
+    /// The fix for `id`, which is `list [x; n]` with an owned `x`. `value` is `x` in the tree.
+    fn repeated_in_a_loop(&self, id: typed::ExprId, [x, n]: [typed::ExprId; 2], value: typed::ExprId, elem: TyId) -> String {
         // Each round makes the value again, so a change in it would come many times. A contract
         // has no place for a loop.
         let taken = if let ExprKind::Take(inner) = self.ast.exprs[x as usize].kind { Some(inner) } else { None };
         if self.part != Part::Body || taken.is_none() && !changes(&self.p, value, false).is_empty() {
             return "make each element on its own, and put it into the list with `push`".to_string();
+        }
+        if let Some(fix) = self.stays(id, true) {
+            return fix;
         }
         let x = taken.unwrap_or(x);
         let source = self.source(x);
