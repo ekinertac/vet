@@ -765,6 +765,10 @@ fn late(alarm: Alarm) -> Int {
   };
 }
 
+fn asked(n: Int) -> Int {
+  return match Hour.from(n) { Option.Some { value } => 10 / (value - 21), Option.None => n % 7 };
+}
+
 fn sets(hour: Int) -> Int
   example sets(22) == 2
 {

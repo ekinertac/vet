@@ -139,8 +139,8 @@ fn habits_of_other_languages() {
         (f("Int", "m as Int"), "Vet has no `as` for a value", "write `Int(m)` for a value with a limit, and `to_int(m)` for a `Float`".to_string(), f("Int", "Int(m)")),
         (f("Month", "n as Month"), "Vet has no `as` for a value", "write `Month(n)`".to_string(), f("Month", "Month(n)")),
         (f("Float", "n as Float"), "Vet has no `as` for a value", "write `to_float(n)`".to_string(), f("Float", "to_float(n)")),
-        (f("Month", "Month::new(n + 1)"), "Vet has no `::`", "write `Month(n + 1)`".to_string(), f("Month", "Month(n + 1)")),
-        (f("Month", "Month.new(n)"), "only a function name can be called", "write `Month(n)`".to_string(), f("Month", "Month(n)")),
+        (f("Month", "Month::new(n + 1)"), "Vet has no `::`", "write `Month(n + 1)`, or `Month.from(n + 1)` if the number can be outside the limit".to_string(), f("Month", "Month(n + 1)")),
+        (f("Month", "Month.new(n)"), "only a function name can be called", "write `Month(n)`, or `Month.from(n)` if the number can be outside the limit".to_string(), f("Month", "Month(n)")),
         ("fn f(n: Int where n > 0) { }".to_string(), "a limit belongs to a declared type", "declare `type N = Int where self > 0;` and write `n: N`, or write `requires n > 0` in the signature".to_string(), "type N = Int where self > 0;\nfn f(n: N) { }\nfn g(n: Int) requires n > 0 { }".to_string()),
         ("fn f(the_day: Int where self > 0 && self < 32, b: Int) { }".to_string(), "a limit belongs to a declared type", "declare `type TheDay = Int where self > 0 && self < 32;` and write `the_day: TheDay`, or write `requires the_day > 0 && the_day < 32` in the signature".to_string(), "type TheDay = Int where self > 0 && self < 32;\nfn f(the_day: TheDay, b: Int) { }".to_string()),
         ("fn f() -> Int where self > 0 { return 1; }".to_string(), "a limit belongs to a declared type", "declare `type Result = Int where self > 0;` and write `-> Result`, or write `ensures result > 0` in the signature".to_string(), "type Result = Int where self > 0;\nfn f() -> Result { return 1; }\nfn g() -> Int ensures result > 0 { return 1; }".to_string()),
@@ -505,6 +505,8 @@ fn an_edit_of_a_value_that_is_only_read() {
         ("fn g(a: Int, m: Month) -> Int { return a + m; }\nfn f(edit n: Int) -> Int { return g(77, Month(edit n)); }", "Month", "n"),
         ("fn g(m: Month) -> Int { return m; }\nfn f() example g(Month(edit 12)) == 12 { }", "Month", "12"),
         ("fn g(n: Int) -> Int { return n; }\nfn f() example g(Int(edit Month(3))) == 3 { }", "Int", "Month(3)"),
+        ("fn f(edit n: Int) -> Option<Month> { return Month.from(edit n); }", "Month.from", "n"),
+        ("fn f(edit d: Day) -> Bool { return Month.from(edit d) == Option.None; }", "Month.from", "d"),
         ("fn f(edit m: Month) -> Text { return to_text(edit m); }", "to_text", "m"),
         ("fn f(edit m: Month) effects Console { print(edit m); }", "print", "m"),
         ("fn f(edit m: Month) -> Float { return to_float(edit m); }", "to_float", "m"),
@@ -529,7 +531,7 @@ fn an_edit_of_a_value_that_is_only_read() {
 /// would reach an engine.
 #[test]
 fn a_conversion_of_a_value_without_a_type() {
-    for name in ["Month", "Int"] {
+    for name in ["Month", "Int", "Month.from"] {
         for (value, code) in [
             ("Option.None", "C003"),
             ("list []", "C019"),
@@ -544,7 +546,9 @@ fn a_conversion_of_a_value_without_a_type() {
             ("match true { true => 1, false => list [] }", "C019"),
             ("Month(Option.None)", "C003"),
         ] {
-            for body in [format!("return {name}({value});"), format!("print({name}({value})); return 1;"), format!("let m = {name}({value}); return 1;")] {
+            // The value of `from` is an `Option`, which has no place in the other two.
+            let places = if name == "Month.from" { [format!("return match {name}({value}) {{ Option.Some {{ value }} => value, Option.None => 1 }};"), format!("print({name}({value}) == Option.None); return 1;")] } else { [format!("return {name}({value});"), format!("print({name}({value})); return 1;")] };
+            for body in places.into_iter().chain([format!("let m = {name}({value}); return 1;")]) {
                 let r = check(&format!("{MONTH}fn nothing() {{ }}\nfn id<T>(take x: T) -> T {{ return x; }}\nfn f() -> Int effects Console {{ {body} }}"));
                 assert!(r.len() == 1 && r[0].code == code, "{body}\n{r:#?}");
             }
@@ -1047,9 +1051,9 @@ fn a_comparison_with_another_type() {
 /// A number outside the limit is a bug of the program, and no error that it can handle.
 #[test]
 fn a_conversion_cannot_fail() {
-    let fix = |word: &str| format!("remove the `{word}`, and check `n` with an `if` before: `Month(n)` cannot fail, and a number outside the limit is a bug");
-    mistake("fn f(n: Int) -> Month { return Month(n) catch { _ => 1 }; }", "`catch` must directly follow a call", &fix("catch"));
-    mistake("fn f(n: Int) -> Month { return Month(n)?; }", "`?` must directly follow a call", &fix("?"));
+    let fix = "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`: `Month(n)` cannot fail, and a number outside the limit is a bug";
+    mistake("fn f(n: Int) -> Month { return Month(n) catch { _ => 1 }; }", "`catch` must directly follow a call", fix);
+    mistake("fn f(n: Int) -> Month { return Month(n)?; }", "`?` must directly follow a call", fix);
     mistake("fn f(m: Month) -> Int { return Int(m)?; }", "`?` must directly follow a call", "remove the `?`");
 }
 
@@ -1186,6 +1190,19 @@ impl World {
         (text, n)
     }
 
+    /// An `Int` for `T.from`: often just beside a number that `T` has, and sometimes far away.
+    fn any(&mut self, t: usize) -> (String, i64) {
+        let n = match self.below(3) {
+            0 => return self.number(2),
+            1 => ENDS[self.below(ENDS.len())],
+            _ => {
+                let from = self.below(300) as i64 - 150;
+                self.near(t, from) + self.below(3) as i64 - 1
+            }
+        };
+        (format!("number({n})"), n)
+    }
+
     fn check(&mut self, t: usize, n: i64) {
         if self.bug.is_none() {
             if self.holds(t, n) {
@@ -1232,7 +1249,25 @@ impl World {
 
     fn statement(&mut self) {
         let (i, t) = (self.below(3), self.below(3));
-        match self.below(21) {
+        match self.below(25) {
+            // `T.from` has no check and decides for itself, so the number can be any one.
+            21 | 22 => {
+                let (e, n) = self.any(t);
+                self.line(format!("v{t} = match T{t}.from({e}) {{ Option.Some {{ value }} => value, Option.None => v{t} }};"));
+                if self.holds(t, n) {
+                    self.v[t] = n;
+                }
+            }
+            23 => {
+                let (e, n) = self.any(2);
+                self.line(format!("option = T2.from({e});"));
+                self.option = self.holds(2, n).then_some(n);
+            }
+            24 => {
+                let (e, n) = if self.below(2) == 0 { (format!("v{i}"), self.v[i]) } else { self.any(t) };
+                self.line(format!("print(T{t}.from({e}) != Option.None);"));
+                self.print(self.holds(t, n));
+            }
             0 | 1 => {
                 let (e, n) = self.number(3);
                 self.line(format!("n{i} = {e};"));
@@ -1391,7 +1426,7 @@ fn random_limits() {
             let mut w = World { rng, kinds, n: [3, 40, -9], v: [0; 3], s: [0; 2], list: vec![], array: [0; 3], map: vec![], option: None, code: String::new(), out: String::new(), checks: 0, bug: None };
             let first: Vec<i64> = (0..3).map(|t| w.near(t, 0)).collect();
             (w.v, w.s, w.array) = ([first[0], first[1], first[2]], [first[0], first[1]], [first[1]; 3]);
-            for _ in 0..150 {
+            for _ in 0..180 {
                 w.statement();
             }
             w.all();
@@ -1578,18 +1613,28 @@ fn the_advice_for_r019_works() {
         ),
         (
             "fn g(m: Month) -> Int {\n  return m;\n}\n\nfn f(n: Int) -> Int {\n  return g(n);\n}\n",
-            "declare the parameter as `n: Month`, so that the caller has the check, or check `n` before this",
-            "fn g(m: Month) -> Int {\n  return m;\n}\n\nfn f(n: Month) -> Int {\n  return g(n);\n}\n",
+            "declare the parameter as `n: Month`, so that the caller has the check. If the number comes from an input and nobody can promise it, write `match Month.from(n) { .. }` and say in `Option.None` what happens with a number outside the limit",
+            "fn g(m: Month) -> Int {\n  return m;\n}\n\nfn f(n: Month) -> Int {\n  return g(n);\n}\n\nfn h(n: Int) -> Int {\n  return match Month.from(n) { Option.Some { value } => g(value), Option.None => 0 };\n}\n",
         ),
         (
             "fn f(n: Int) -> Month {\n  return n + 1;\n}\n",
-            "check `n + 1` before it gets the type `Month`, or add a `requires` to `f` that keeps it inside the limit",
+            "write `match Month.from(n + 1) { .. }` and say in `Option.None` what happens with a number outside the limit, or add a `requires` to `f` that keeps it inside the limit",
             "fn f(n: Int) -> Month\n  requires n >= 0 && n < 12\n{\n  return n + 1;\n}\n",
         ),
         (
+            "fn f(n: Int) -> Month {\n  return n % 100 + 1;\n}\n",
+            "write `match Month.from(n % 100 + 1) { .. }` and say in `Option.None` what happens with a number outside the limit",
+            "fn f(n: Int) -> Month {\n  return match Month.from(n % 100 + 1) { Option.Some { value } => value, Option.None => 12 };\n}\n",
+        ),
+        (
             "fn f(read all: List<Int>) -> Month {\n  return len(all);\n}\n",
-            "check `len(all)` before it gets the type `Month`, or add a `requires` to `f` that keeps it inside the limit",
+            "write `match Month.from(len(all)) { .. }` and say in `Option.None` what happens with a number outside the limit, or add a `requires` to `f` that keeps it inside the limit",
             "fn f(read all: List<Int>) -> Month\n  requires len(all) > 0 && len(all) <= 12\n{\n  return len(all);\n}\n",
+        ),
+        (
+            "fn two() -> Int {\n  return 20;\n}\n\nfn f() -> Month {\n  return two();\n}\n",
+            "write `match Month.from(two()) { .. }` and say in `Option.None` what happens with a number outside the limit",
+            "fn two() -> Int {\n  return 20;\n}\n\nfn f() -> Month {\n  return match Month.from(two()) { Option.Some { value } => value, Option.None => 1 };\n}\n",
         ),
         (
             "fn next(edit n: Int) -> Int\n  requires n < 1000000 && n > -1000000\n{\n  n = n + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month\n  requires n < 1000 && n > -1000\n{\n  return next(edit n);\n}\n",
@@ -1598,8 +1643,8 @@ fn the_advice_for_r019_works() {
         ),
         (
             "fn next(edit n: Int) -> Int {\n  n = n % 100 + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month {\n  return next(edit n);\n}\n",
-            "store `next(edit n)` in a `let`, and check it before it gets the type `Month`",
-            "fn next(edit n: Int) -> Int {\n  n = n % 100 + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month {\n  let number = next(edit n);\n  if number < 1 || number > 12 {\n    return 1;\n  }\n  return number;\n}\n",
+            "store `next(edit n)` in a `let`, and ask `Month.from(..)` whether it is inside the limit",
+            "fn next(edit n: Int) -> Int {\n  n = n % 100 + 1;\n  return n;\n}\n\nfn f(edit n: Int) -> Month {\n  let number = next(edit n);\n  return match Month.from(number) { Option.Some { value } => value, Option.None => 1 };\n}\n",
         ),
         (
             "fn bump(edit m: Month) {\n  m = m % 12 + 1;\n}\n\nfn f(n: Int) -> Int {\n  var all = map<Int, Month> [];\n  bump(edit all[n]);\n  return len(all);\n}\n",
@@ -1656,7 +1701,12 @@ fn both_engines_decide_the_same() {
         let code = format!("{declared}\nfn number(n: Int) -> Int {{\n  return n;\n}}\n\n{}", main_with(&body.join("\n")));
         let (out, err) = assert_same(&format!("same-{i}"), &code);
         assert_eq!((out, err.as_str()), (held.iter().map(|n| format!("{n}\n")).collect::<String>(), ""), "{condition}");
-        // And all others stop it.
+        // `A.from` decides the same for each number, and stops at none.
+        let body: Vec<String> = numbers.iter().map(|n| format!("  print(A.from(number({})) != Option.None);", shown(*n))).collect();
+        let code = format!("{declared}\nfn number(n: Int) -> Int {{\n  return n;\n}}\n\n{}", main_with(&body.join("\n")));
+        let (out, err) = assert_same(&format!("asked-{i}"), &code);
+        assert_eq!((out, err.as_str()), (numbers.iter().map(|n| format!("{}\n", limit.holds(*n))).collect::<String>(), ""), "{condition}");
+        // And all others stop `A(n)`.
         let outside: Vec<i64> = numbers.iter().copied().filter(|n| !limit.holds(*n)).collect();
         for_all(&outside.iter().step_by(outside.len() / 4 + 1).collect::<Vec<_>>(), |n| {
             let (_, err) = assert_same(&format!("other-{i}-{n}"), &text(i, **n));

@@ -633,6 +633,43 @@ fn a_changed_limit_reaches_the_program_that_runs() {
     }
 }
 
+/// Functions that only ask with `from`. No signature names the type, no value of it leaves the
+/// function, and no check is in the code. So the limit must be in the keys for the question alone.
+const ASKED: [(&str, &str); 3] = [
+    ("base.vet", "pub const MOST = 9;\n"),
+    ("unit.vet", "use base;\n\npub type Low = Int where self >= 0 && self <= base.MOST;\n"),
+    ("main.vet", "use unit;\n\nfn is_low(n: Int) -> Bool {\n  return unit.Low.from(n) != Option.None;\n}\n\nfn divided(n: Int) -> Int {\n  return match unit.Low.from(n) { Option.Some { value } => 10 / (value - 11), Option.None => 1 };\n}\n\nfn alone(n: Int) -> Int {\n  return n % 5;\n}\n\nfn main(read args: List<Text>)\n  effects Console\n{\n  let n = len(args);\n  print(is_low(n + 9));\n  print(is_low(n + 11));\n  print(is_low(n + 300));\n  print(divided(n + 9));\n}\n"),
+];
+
+#[test]
+fn a_changed_limit_reaches_a_function_that_only_asks() {
+    let files: Texts = ASKED.into_iter().map(|(name, text)| (name.to_string(), text.to_string())).collect();
+    let first = "true\nfalse\nfalse\n-5\n";
+    let mut run = Folder::new("asked-run");
+    for (what, changes, printed, has_bug) in [
+        ("a smaller constant", &[("base.vet", "MOST = 9", "MOST = 8")][..], "false\nfalse\nfalse\n1\n", false),
+        ("a constant with room for the bug", &[("base.vet", "MOST = 9", "MOST = 11")], "true\ntrue\nfalse\n-5\n", true),
+        ("another condition", &[("unit.vet", "self >= 0", "self >= 0 && self % 2 == 0")], "false\nfalse\nfalse\n1\n", false),
+        // The stored value has another size then.
+        ("two bytes", &[("unit.vet", "self <= base.MOST", "self <= base.MOST + 300")], "true\ntrue\ntrue\n-5\n", true),
+        ("eight bytes", &[("unit.vet", "self <= base.MOST", "self <= base.MOST + 5000000000")],"true\ntrue\ntrue\n-5\n", true),
+    ] {
+        let mut f = Folder::new("asked");
+        f.write(&files);
+        let (ran, before) = f.check("main.vet", options(), false);
+        assert!(ran.len() == 4 && !before.out.contains("error"), "{what}: {ran:?}\n{}", before.out);
+        f.write(&changed(&files, changes));
+        // `check` compares with a check that has no old results.
+        let (ran, after) = f.check("main.vet", options(), false);
+        assert_eq!(ran, ["main.is_low", "main.divided", "main.main"], "{what}\n{}", after.out);
+        assert_eq!(after.out.contains("error R002"), has_bug, "{what}\n{}", after.out);
+        run.write(&files);
+        assert_eq!(run.run("main.vet", 0, false).0, first, "{what}");
+        run.write(&changed(&files, changes));
+        assert_eq!(run.run("main.vet", 0, false).0, printed, "{what}");
+    }
+}
+
 /// An `Int` that becomes a limited type in another file, and the other way round. The text of
 /// `main.vet` stays, but it must have its checks and its mistakes.
 #[test]

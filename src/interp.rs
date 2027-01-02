@@ -1528,6 +1528,8 @@ impl<'a> Machine<'a, '_> {
                     self.push_len(id, args[0]);
                     return Ok(());
                 }
+                // The number keeps its origin, as for `Limit`.
+                (Builtin::From, Value::Int(n, made)) => option(self.p.asked_limit(e.ty).holds(n).then_some(Value::Int(n, made))),
                 (Builtin::Sqrt, Value::Float(f, _)) => Value::Float(f.sqrt(), origin),
                 (Builtin::ToFloat, Value::Int(n, _)) => Value::Float(n as f64, origin),
                 (Builtin::ToInt, Value::Float(f, o)) => {

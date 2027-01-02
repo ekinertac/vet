@@ -51,6 +51,7 @@ use crate::inputs::{decode, encode, fits, has_limits, has_owned_input, is_wide, 
 use crate::interp::{call_counted, entered_by, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
+use crate::limits::FROM;
 use crate::own::changes;
 use crate::map::Entries;
 use crate::parallel;
@@ -1212,13 +1213,20 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
             let store = to_store(p, &[value]);
             if !store.is_empty() {
                 let what = if store.len() > 1 { "the number" } else { "it" };
-                return Some(advise(&store, &[value], quoted(&store), format!("check {what} before it gets the type `{shown}`"), format!("check `{number}`")));
+                return Some(advise(&store, &[value], quoted(&store), format!("ask `{shown}.{FROM}(..)` whether {what} is inside the limit"), format!("check `{number}`")));
             }
             Some(match p.exprs[value as usize].kind {
-                TExprKind::Local(l) if is_fixed_param(func, l) && may_help(&[value]) => format!("declare the parameter as `{number}: {shown}`, so that the caller has the check, or check `{number}` before this"),
-                _ if from_params(p, func, value) && may_help(&[value]) => format!("check `{number}` before it gets the type `{shown}`, or add a `requires` to `{name}` that keeps it inside the limit"),
                 _ if is_constant(p, value) => format!("write a number inside the limit of `{shown}`"),
-                _ => format!("check `{number}` before it gets the type `{shown}`"),
+                // No other statement gives the limit a second time. An input of the program can be
+                // any number, and then only the author knows what must happen.
+                ref kind => {
+                    let asked = format!("write `match {shown}.{FROM}({number}) {{ .. }}` and say in `Option.None` what happens with a number outside the limit");
+                    match kind {
+                        TExprKind::Local(l) if is_fixed_param(func, *l) && may_help(&[value]) => format!("declare the parameter as `{number}: {shown}`, so that the caller has the check. If the number comes from an input and nobody can promise it, {asked}"),
+                        _ if from_params(p, func, value) && may_help(&[value]) => format!("{asked}, or add a `requires` to `{name}` that keeps it inside the limit"),
+                        _ => asked,
+                    }
+                }
             })
         }
         "R014" => {
@@ -1261,7 +1269,8 @@ fn rule_for(p: &Program, viewer: u32, rule: ExprId) -> String {
             let funcs = p.funcs.iter().filter(|f| is_call && f.name == *name).map(|f| f.span);
             let types = p.structs.iter().map(|s| (s.plain_name(), s.span)).chain(p.enums.iter().map(|e| (e.plain_name(), e.span)));
             let consts = p.consts.iter().map(|c| (&c.name[..], c.span));
-            let others = types.chain(consts).filter(|(n, _)| n == name).map(|(_, span)| span);
+            let limits = p.limits.iter().map(|l| (&l.name[..], l.span));
+            let others = types.chain(consts).chain(limits).filter(|(n, _)| n == name).map(|(_, span)| span);
             if let Some(span) = funcs.chain(others).find(here) {
                 out += &text[from..tokens[i].span.start as usize];
                 out += &p.name_for(viewer, span, name);

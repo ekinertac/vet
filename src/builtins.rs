@@ -22,6 +22,7 @@ use crate::ast::ExprKind;
 use crate::foreign::Refused;
 use crate::infer::OPTION;
 use crate::lexer::Span;
+use crate::limits::FROM;
 use crate::typed::{self, *};
 use crate::types::{place_name, plural, Checker, Part};
 
@@ -67,6 +68,10 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
 }
 
 pub(crate) fn builtin_name(func: Builtin) -> &'static str {
+    // It has no row, because a function of the program can have this name. `limits.rs` checks its call.
+    if func == Builtin::From {
+        return FROM;
+    }
     TABLE.iter().find(|row| row.1 == func).expect("each function has a row").0
 }
 
@@ -207,6 +212,7 @@ impl Checker<'_> {
             Builtin::ToText => !matches!(ty, INT | FLOAT | BOOL | UNKNOWN),
             Builtin::Append | Builtin::Push | Builtin::Pop | Builtin::Insert | Builtin::Remove | Builtin::ByteAt | Builtin::Swap | Builtin::WaitByte => unreachable!("they have their own functions"),
             Builtin::Get | Builtin::Has | Builtin::MapInsert | Builtin::MapRemove => unreachable!("they have `map_call`"),
+            Builtin::From => unreachable!("it has `limit_call`"),
         };
         if is_wrong {
             self.wrong_argument(name, takes, arg, ty);

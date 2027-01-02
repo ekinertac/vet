@@ -122,6 +122,8 @@ fn names_in_exprs<'a>(ast: &'a Ast, mut exprs: Vec<ExprId>, out: &mut Vec<&'a st
             ExprKind::Part { base, from, to } => exprs.extend([base, from, to]),
             ExprKind::Call { callee, args } => {
                 out.push(&callee.name);
+                // `Month.from(n)` shows the type.
+                out.extend(callee.name.rsplit_once('.').map(|(ty, _)| ty));
                 exprs.extend(args);
             }
             ExprKind::Catch { call: value, arms } | ExprKind::Match { scrutinee: value, arms } => {
@@ -181,7 +183,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The `use` line of this file whose names begin with `prefix`.
-    fn use_of(&self, prefix: &str) -> Option<&crate::files::Use> {
+    pub(crate) fn use_of(&self, prefix: &str) -> Option<&crate::files::Use> {
         self.p.files[self.p.viewer as usize].uses.iter().find(|u| u.prefix == prefix)
     }
 

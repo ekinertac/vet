@@ -67,7 +67,7 @@ use crate::files::{alone, Near, Use};
 use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
-use crate::limits::EXAMPLE;
+use crate::limits::{is_inside, is_of_limit, right_call, EXAMPLE, FROM};
 use crate::report::Report;
 use crate::types::{contains_in, foreign_type};
 use crate::uses::{chain, file_in_chain, right_line, wrong_line, wrong_pub, InChain, Wrong};
@@ -780,9 +780,9 @@ impl<'a> Parser<'a> {
         let is_declared = |name: &str, has_kind: fn(&T) -> bool| {
             self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
-        if let (NamePlace::Value, [.., ty, _], Some((value, _))) = (place, &names[..], self.in_parentheses(n)) {
-            if self.is_limit(ty) {
-                return Err(c001("Vet has no `::`".to_string(), at, Some(format!("write `{ty}({value})`"))));
+        if let (NamePlace::Value, [.., ty, name], Some((value, _))) = (place, &names[..], self.in_parentheses(n)) {
+            if self.is_limit(ty) || ty.contains('.') && is_upper(ty) && is_of_limit(name) {
+                return Err(c001("Vet has no `::`".to_string(), at, Some(right_call(ty, name, value, true))));
             }
         }
         let has_variants = |name: &str| is_declared(name, |k| matches!(k, T::Enum | T::Error));
@@ -3519,9 +3519,20 @@ impl<'a> Parser<'a> {
     }
 
     /// Called behind the sides of a comparison, where `in` cannot stand: the report for
-    /// `key in m` and `key not in m` of Python.
+    /// `key in m` and `key not in m` of Python, and for `n is Month` and `n in Month`.
     fn no_in(&mut self, key: ExprId) -> R<()> {
         let is_not = self.at_word("not") && self.peek_at(1) == Some(&T::In);
+        let word = usize::from(is_not || self.at_word("is") && self.peek_at(1) == Some(&T::Ident("not".to_string())));
+        // No map has a name such as `Month`.
+        let limit = match self.peek_at(word + 1) {
+            Some(T::Ident(ty)) if (is_not || self.at(&T::In) || self.at_word("is")) && (self.is_limit(ty) || ty.contains('.') && is_upper(ty) && !is_const_name(own_part(ty))) => Some(ty.clone()),
+            _ => None,
+        };
+        if let Some(ty) = limit {
+            let message = if self.at_word("is") { "Vet has no `is`" } else { "`in` stands only in a `for`" };
+            let fix = format!("write `{}`", is_inside(&ty, self.expr_text(key), word == 0, false));
+            return Err(c001(message.to_string(), self.here(), Some(fix)));
+        }
         if !is_not && !self.at(&T::In) {
             return Ok(());
         }
@@ -3694,9 +3705,9 @@ impl<'a> Parser<'a> {
             let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < start).map(|t| &t.kind);
             let is_compared = |k: Option<&T>| matches!(k, Some(T::EqEq | T::NotEq));
             let is_operand = before == Some(&T::Bang) || is_compared(before) || is_compared(self.peek());
-            // `Month.new(n)` and `Month.from(n)`.
+            // `Month.new(n)` and `Month.is_valid(n)`.
             let fix = match args[..] {
-                [n] if self.is_limit(self.expr_text(base)) => Some(format!("write `{}({})`", self.expr_text(base), self.expr_text(n))),
+                [n] if self.is_limit(self.expr_text(base)) => Some(right_call(self.expr_text(base), &name, self.expr_text(n), is_operand)),
                 _ => self.function_for(&name, base, &args, is_operand),
             };
             return Ok(c001(message, at, fix));
@@ -3808,6 +3819,13 @@ impl<'a> Parser<'a> {
         self.at(&T::Dot) && matches!(self.peek_at(1), Some(T::Ident(n)) if n == "rev") && self.peek_at(2) == Some(&T::LParen) && self.peek_at(3) == Some(&T::RParen)
     }
 
+    /// Whether the callee is `Month.from`, or `dates.Month.try_from`, for which the type checker has the
+    /// fix: only it knows the types of other files. All other names are in `bad_callee`.
+    fn is_type_call(&self, callee: ExprId) -> bool {
+        let ExprKind::Field { base, name } = &self.ast.exprs[callee as usize].kind else { return false };
+        matches!(&self.ast.exprs[*base as usize].kind, ExprKind::Name(ty) if is_upper(ty) && (name.name == FROM || ty.contains('.') && is_of_limit(&name.name)))
+    }
+
     /// `a.b.c` as one text. `None` if the expression is not made of names only.
     fn dotted(&self, e: ExprId) -> Option<String> {
         match &self.ast.exprs[e as usize].kind {
@@ -3840,7 +3858,7 @@ impl<'a> Parser<'a> {
                     let callee = match &self.ast.exprs[e as usize] {
                         Expr { kind: ExprKind::Name(n), span } => Ident { name: n.clone(), span: *span },
                         // As for `println!`, see `name`.
-                        Expr { span, .. } => match self.dotted(e).filter(|n| form(n).is_some()) {
+                        Expr { span, .. } => match self.dotted(e).filter(|n| form(n).is_some() || self.is_type_call(e)) {
                             Some(name) => Ident { name, span: *span },
                             None => return Err(self.bad_callee(e)?),
                         },

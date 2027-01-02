@@ -549,6 +549,9 @@ pub enum Builtin {
     /// Moves the value of a key out of a map, as an `Option`. The key ends. The others keep their
     /// order.
     MapRemove,
+    /// `Month.from(n)`: the Int as a value of the limited type, as an `Option`: `None` if it is
+    /// outside. Never a bug. The type of the expression says which limit, see `asked_limit`.
+    From,
 }
 
 impl Builtin {
@@ -904,6 +907,11 @@ impl Program {
             Some(Ty::Map { key, value }) => Some((*key, *value)),
             _ => None,
         }
+    }
+
+    /// The limit that a `Builtin::From` with this type asks about.
+    pub(crate) fn asked_limit(&self, option: TyId) -> &LimitDef {
+        self.copy_of(option).and_then(|c| self.limit(c.args[0])).expect("`from` gives an `Option` of a limited type")
     }
 
     /// The limit of this type, if it is a limited one.

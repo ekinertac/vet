@@ -1947,6 +1947,18 @@ impl<'a> Emitter<'a> {
                         let text = self.to_text(ty, &v, e.span);
                         self.owned_temp(TEXT, &text)
                     }
+                    Builtin::From => {
+                        let (holds, name) = p.asked_limit(e.ty).holds_to_c();
+                        if self.limits.insert(name.clone()) {
+                            self.data.push_str(&holds);
+                        }
+                        let option = self.temp(e.ty, "{0}");
+                        self.open(&format!("if ({name}({v})) {{"));
+                        self.line(&format!("{option}.tag = 1;"));
+                        self.line(&format!("{option}.u.v_Some.v_value = {v};"));
+                        self.close("}");
+                        option
+                    }
                     // Never a path, see the top of this file.
                     Builtin::Len if ty == TEXT => self.temp(INT, &format!("vet_len_text({v})")),
                     Builtin::Print(to) => {

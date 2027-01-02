@@ -2,18 +2,18 @@
 // a small tree, the only place that decides whether a number is inside, its range, and the C text
 // of the same test.
 //
-// It also has the conversions between an `Int` and a limited type in the type checker, and the
-// fixes for the places where there is none.
+// It also has the conversions between an `Int` and a limited type in the type checker, the question
+// `Month.from(n)`, and the fixes for the places where there is no conversion.
 //
-// Called by: `types.rs` (`declare_limits`, `fit`, `limit_call`, the fixes), the interpreter and
-// `inputs.rs` (`holds`, `near`), `emit_c.rs` (`to_c`, `stored`), `parts.rs` (`stored`), and everything
-// that shows a limit.
+// Called by: `types.rs` (`declare_limits`, `fit`, `limit_call`, the fixes), `parser.rs` (`right_call`),
+// the interpreter and `inputs.rs` (`holds`, `near`), `emit_c.rs` (`to_c`, `holds_to_c`, `stored`),
+// `parts.rs` (`stored`), and everything that shows a limit.
 // Depends on: `ast.rs` (the condition as written), `consts.rs` (the values of constants), `types.rs`
 // (`Checker`) and `typed.rs`.
 //
 // Constraints:
-// - `LimitDef::holds` is the meaning of a limit. The C text of `to_c` must decide the same for each
-//   number, and `tests/limits.rs` compares both.
+// - `LimitDef::holds` is the meaning of a limit. The C text of `test_in_c` must decide the same for
+//   each number, and `tests/limits.rs` compares both.
 // - The constants of the condition are numbers in the tree. So a change of a constant changes the
 //   tree, its C text and its name there, also if the constant stands in another file.
 // - An overflow or a division by zero means that the number is outside, as the condition has no
@@ -26,6 +26,7 @@
 use crate::ast::{BinOp, Else, ExprArm, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
 use crate::consts::type_of;
 use crate::emit_c::int_text;
+use crate::infer::OPTION;
 use crate::lexer::Span;
 use crate::types::{place_name, similar, Checker, Part, Sym};
 use crate::typed::*;
@@ -348,10 +349,9 @@ impl LimitDef {
         &self.samples
     }
 
-    /// The C text of a function `NAME(self, site)` that gives the number back or stops with the
-    /// report of the site, and its name. Equal conditions have equal names, and the name has no
-    /// number of a type, so `parts.rs` leaves it as it is.
-    pub(crate) fn to_c(&self) -> (String, String) {
+    /// The C statements before the test of the number `self`, and the test itself. A limit that is
+    /// exact needs no statements.
+    fn test_in_c(&self) -> (String, String) {
         let mut out = String::new();
         let test = if self.is_exact {
             let sides: Vec<String> = self.ranges.iter().map(|(low, high)| match (*low > i64::MIN, *high < i64::MAX) {
@@ -363,17 +363,59 @@ impl LimitDef {
             }).collect();
             sides.join(" || ")
         } else {
-            let mut next = 0;
-            let result = test_to_c(&self.test, &mut next, &mut out);
-            out.push_str(&format!("  return {result};\n}}\n"));
-            "NAME_holds(self)".to_string()
+            test_to_c(&self.test, &mut 0, &mut out)
         };
-        let text = format!("static inline int64_t NAME(int64_t self, const vet_site *site) {{\n  if (VET_RARE(!({test}))) vet_bug_index(site, self);\n  return self;\n}}\n");
-        let text = if out.is_empty() { text } else { format!("static inline bool NAME_holds(int64_t self) {{\n{out}{text}") };
-        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-        let name = format!("lim_x{hash:016x}");
-        (text.replace("NAME", &name), name)
+        (out, test)
     }
+
+    /// The C text of a function `NAME(self, site)` that gives the number back or stops with the
+    /// report of the site, and its name. Equal conditions have equal names, and the name has no
+    /// number of a type, so `parts.rs` leaves it as it is.
+    pub(crate) fn to_c(&self) -> (String, String) {
+        let (before, test) = self.test_in_c();
+        let (start, test) = if self.is_exact { (String::new(), test) } else { (format!("static inline bool NAME_holds(int64_t self) {{\n{before}  return {test};\n}}\n"), "NAME_holds(self)".to_string()) };
+        named("lim_x", format!("{start}static inline int64_t NAME(int64_t self, const vet_site *site) {{\n  if (VET_RARE(!({test}))) vet_bug_index(site, self);\n  return self;\n}}\n"))
+    }
+
+    /// The same for a function `NAME(self)` that only answers, for `Month.from(n)`.
+    pub(crate) fn holds_to_c(&self) -> (String, String) {
+        let (before, test) = self.test_in_c();
+        named("lim_holds_x", format!("static inline bool NAME(int64_t self) {{\n{before}  return {test};\n}}\n"))
+    }
+}
+
+/// Puts a name with the hash of the text into it. So another condition has another name.
+fn named(start: &str, text: String) -> (String, String) {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    let name = format!("{start}{hash:016x}");
+    (text.replace("NAME", &name), name)
+}
+
+/// The word behind the type in `Month.from(n)`. It is no reserved word.
+pub(crate) const FROM: &str = "from";
+
+/// Names of other languages for `Month.from`, and for the question whether a number is inside.
+const MAKES: [&str; 8] = ["try_from", "tryFrom", "try", "try_new", "parse", "of", "from_int", "checked"];
+const ASKS: [&str; 9] = ["is_valid", "isValid", "valid", "contains", "includes", "has", "holds", "accepts", "check"];
+
+/// Whether an agent can mean a type with a limit by `Month.name(n)`.
+pub(crate) fn is_of_limit(name: &str) -> bool {
+    name == FROM || name == "new" || MAKES.contains(&name) || ASKS.contains(&name)
+}
+
+/// The fix for `Month.name(n)` with the `name` of another language.
+pub(crate) fn right_call(ty: &str, name: &str, n: &str, is_operand: bool) -> String {
+    match name {
+        _ if name == FROM || MAKES.contains(&name) => format!("write `{ty}.{FROM}({n})`"),
+        _ if ASKS.contains(&name) => format!("write `{}`", is_inside(ty, n, true, is_operand)),
+        _ => format!("write `{ty}({n})`, or `{ty}.{FROM}({n})` if the number can be outside the limit"),
+    }
+}
+
+/// The Bool for the question whether `n` is inside, or outside.
+pub(crate) fn is_inside(ty: &str, n: &str, wanted: bool, is_operand: bool) -> String {
+    let (open, close) = if is_operand { ("(", ")") } else { ("", "") };
+    format!("{open}{ty}.{FROM}({n}) {} Option.None{close}", if wanted { "!=" } else { "==" })
 }
 
 /// What a report says about a number outside the limit of `ty`, for the reader of the file `viewer`.
@@ -692,7 +734,7 @@ impl<'a> Checker<'a> {
     /// a number, so a value without a type of its own, such as `Option.None`, has its report here.
     /// It keeps its type for `limit_call`.
     pub(crate) fn limit_arguments(&mut self, callee: &Ident, args: &[ExprId]) -> Vec<(ExprId, TyId)> {
-        let is_conversion = callee.name == "Int" || matches!(self.sym(&callee.name), Some(Sym::Limit(_)));
+        let is_conversion = callee.name == "Int" || matches!(self.sym(&callee.name), Some(Sym::Limit(_))) || self.asked_limit(&callee.name).is_some();
         match args {
             [arg] if is_conversion => vec![self.as_is(*arg, Some(INT))],
             // Nobody knows which argument is meant for which parameter.
@@ -711,13 +753,50 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `Month(x)` for an `Int` or a limited value, and `Int(m)` for a limited value. `None` for
-    /// any other call. `values` comes from `limit_arguments`.
+    /// The limited type of the callee `Month.from` or `dates.Month.from`. No function has such a
+    /// name, because no file and no type have the same name.
+    fn asked_limit(&self, callee: &str) -> Option<TyId> {
+        let ty = callee.strip_suffix(FROM)?.strip_suffix('.')?;
+        if let Some(Sym::Limit(i)) = self.sym(ty) { Some(self.p.limits[i as usize].ty) } else { None }
+    }
+
+    /// The report for `Type.name(..)` that is no `Month.from(n)`. The parser lets it through,
+    /// because it does not know the types of other files. `false` for any other call.
+    pub(crate) fn no_call_of_type(&mut self, callee: &Ident, args: &[ExprId], values: &[(ExprId, TyId)], at: Span) -> bool {
+        let Some((ty, name)) = callee.name.rsplit_once('.').filter(|(ty, name)| is_of_limit(name) && self.use_of(ty).is_none()) else { return false };
+        let fix = match (self.type_sym(ty), args, values) {
+            (Some(Sym::Limit(_)), [n], _) => Some(right_call(ty, name, &self.source(*n), self.is_operand(at))),
+            (Some(Sym::Limit(_)), ..) => Some(format!("write `{ty}.{FROM}(x)` with one number")),
+            (Some(_), ..) => None,
+            _ if self.is_type_param(ty) || self.is_local(ty) => None,
+            (None, [arg], [(_, got)]) if ["Int", "Float", "Text"].contains(&ty) => {
+                let want = if ty == "Int" { INT } else if ty == "Float" { FLOAT } else { TEXT };
+                self.convert(*arg, *got, want)
+            }
+            _ if self.built_in(ty).is_some() => None,
+            _ => {
+                self.unknown_type(ty, callee.span);
+                return true;
+            }
+        };
+        self.report("C001", "only a function name can be called".to_string(), callee.span, fix);
+        true
+    }
+
+    /// `Month(x)` for an `Int` or a limited value, `Int(m)` for a limited value, and
+    /// `Month.from(x)` for both. `None` for any other call. `values` comes from `limit_arguments`.
     pub(crate) fn limit_call(&mut self, callee: &Ident, args: &[ExprId], values: &[(ExprId, TyId)], at: Span) -> Option<ExprId> {
         let name = &callee.name;
         let to_int = name == "Int";
-        let want = match self.sym(name) {
-            Some(Sym::Limit(i)) => self.p.limits[i as usize].ty,
+        let asked = self.asked_limit(name);
+        let want = match (self.sym(name), asked) {
+            (Some(Sym::Limit(i)), _) => self.p.limits[i as usize].ty,
+            // The type of the whole call. A hole has it too, so a mistake in the argument gives no
+            // second report around it.
+            (_, Some(ty)) => {
+                let option = self.copy_of(OPTION, &[ty], at);
+                self.sized(option, at)
+            }
             _ if to_int => INT,
             _ => return None,
         };
@@ -754,6 +833,14 @@ impl<'a> Checker<'a> {
             self.expect(arg, got, INT);
             return Some(self.hole(want, at, inside()));
         }
+        if asked.is_some() {
+            if want == UNKNOWN {
+                return Some(self.hole(want, at, inside()));
+            }
+            // No check: a literal outside the limit has the answer `Option.None` too.
+            self.read_as_int(e, got);
+            return Some(self.add(TExprKind::Builtin { func: Builtin::From, args: vec![e] }, want, at));
+        }
         if got != want {
             self.read_as_int(e, got);
             if want != INT {
@@ -768,7 +855,7 @@ impl<'a> Checker<'a> {
     pub(crate) fn no_error_of_limit(&self, id: ExprId, word: &str) -> Option<String> {
         let ExprKind::Call { callee, args } = &self.ast.exprs[id as usize].kind else { return None };
         match self.sym(&callee.name) {
-            Some(Sym::Limit(_)) => Some(format!("remove the `{word}`, and check `{}` with an `if` before: `{}` cannot fail, and a number outside the limit is a bug", self.source(*args.first()?), self.source(id))),
+            Some(Sym::Limit(_)) => Some(format!("write `{}`: `{}` cannot fail, and a number outside the limit is a bug", self.value_or(&format!("{}.{FROM}({})", callee.name, self.source(*args.first()?))), self.source(id))),
             _ if callee.name == "Int" => Some(format!("remove the `{word}`")),
             _ => None,
         }

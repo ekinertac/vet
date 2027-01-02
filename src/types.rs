@@ -469,7 +469,7 @@ impl<'a> Checker<'a> {
         self.unknown.insert(format!("{} {key}", self.p.viewer))
     }
 
-    fn unknown_type(&mut self, name: &str, at: Span) {
+    pub(crate) fn unknown_type(&mut self, name: &str, at: Span) {
         if self.is_name_of_files(name, "type", at) {
             return;
         }
@@ -508,7 +508,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `sym` where a type can stand: then it knows `Option` too.
-    fn type_sym(&self, name: &str) -> Option<Sym> {
+    pub(crate) fn type_sym(&self, name: &str) -> Option<Sym> {
         if name == "Option" { Some(Sym::Generic(OPTION)) } else { self.sym(name) }
     }
 
@@ -2886,15 +2886,22 @@ impl<'a> Checker<'a> {
                 return format!("write `{open}{value}{close}`{declare}");
             }
         }
+        if !self.p.is_owned(inner) {
+            return format!("write `{}`", self.value_or(&self.source(id)));
+        }
         let name = self.name_for("value");
-        let value = if !self.p.is_owned(inner) {
-            name.clone()
-        } else if place_name(self.ast, id) || self.part != Part::Body {
+        let value = if place_name(self.ast, id) || self.part != Part::Body {
             format!("copy({name})")
         } else {
             format!("take {name}")
         };
         format!("write `match {} {{ Option.Some {{ {} }} => {value}, Option.None => .. }}`", self.source(id), bound("value", &name))
+    }
+
+    /// A `match` that takes the plain value out of the `Option` with this source.
+    pub(crate) fn value_or(&self, option: &str) -> String {
+        let name = self.name_for("value");
+        format!("match {option} {{ Option.Some {{ {} }} => {name}, Option.None => .. }}", bound("value", &name))
     }
 
     /// What in a signature gives the position of the expression its type, also through the
@@ -2938,11 +2945,12 @@ impl<'a> Checker<'a> {
 
     /// Whether the expression at `at` is a side of an operator or a matched value, where a
     /// literal with braces can need parentheses. The tree does not show where they are.
-    fn is_operand(&self, at: Span) -> bool {
+    pub(crate) fn is_operand(&self, at: Span) -> bool {
         let is_it = |id: typed::ExprId| self.span(id) == at;
         self.ast.stmts.iter().any(|s| matches!(s.kind, StmtKind::Match { scrutinee, .. } if is_it(scrutinee)))
             || self.ast.exprs.iter().any(|e| match e.kind {
                 ExprKind::Binary { lhs, rhs, .. } => is_it(lhs) || is_it(rhs),
+                ExprKind::Unary { operand, .. } => is_it(operand),
                 ExprKind::Match { scrutinee, .. } => is_it(scrutinee),
                 _ => false,
             })
@@ -3459,12 +3467,18 @@ impl<'a> Checker<'a> {
     fn can_handle(&mut self, id: typed::ExprId, checked: typed::ExprId, word: &str, at: Span) -> bool {
         match (&self.ast.exprs[id as usize].kind, &self.p.exprs[checked as usize].kind) {
             (ExprKind::Call { .. }, TExprKind::Call { .. }) => true,
-            (ExprKind::Call { callee, .. }, TExprKind::Builtin { .. }) => {
+            (ExprKind::Call { callee, .. }, TExprKind::Builtin { func, .. }) => {
+                let is_from = *func == Builtin::From;
                 let message = format!("`{}` cannot fail, so `{word}` has nothing to handle", callee.name);
-                // In Rust, `?` takes the value out of an `Option` such as that of `pop`.
-                let inner = self.inside_option(self.ty(checked)).filter(|_| word == "?");
+                // In Rust, `?` takes the value out of an `Option` such as that of `pop`. A `catch` behind
+                // `Month.from(n)` is for the numbers outside the limit, so it has the same answer.
+                let inner = self.inside_option(self.ty(checked)).filter(|_| word == "?" || is_from);
                 let fix = inner.map_or_else(|| format!("remove the `{word}`"), |inner| self.unwrapped(id, inner));
                 self.report("C003", message, at, Some(fix));
+                if is_from {
+                    // The fix gives the value, so the `Option` is no second mistake for what is around it.
+                    self.p.exprs[checked as usize].ty = UNKNOWN;
+                }
                 false
             }
             // A mistake that has its report.
@@ -3987,6 +4001,9 @@ impl<'a> Checker<'a> {
         };
         if let Some(e) = self.limit_call(callee, args, &values, at) {
             return e;
+        }
+        if func.is_none() && self.no_call_of_type(callee, args, &values, at) {
+            return self.hole(UNKNOWN, at, values.into_iter().map(|(e, _)| e).collect());
         }
         let Some(Sym::Func(f)) = self.sym(name) else {
             match self.sym(name) {
