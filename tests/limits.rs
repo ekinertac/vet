@@ -440,6 +440,330 @@ fn the_check_runs_in_its_turn() {
     assert_eq!(out, "5035\n5\n");
 }
 
+// ---------------------------------------------------------------- random programs
+
+/// A limit and what it means, written a second time in another language.
+const KINDS: [(&str, fn(i64) -> bool); 8] = [
+    ("self >= 1 && self <= 12", |n| (1..=12).contains(&n)),
+    ("self >= -50 && self < 50", |n| (-50..50).contains(&n)),
+    ("self % 3 == 0", |n| n % 3 == 0),
+    ("self != 0", |n| n != 0),
+    ("self > 0", |n| n > 0),
+    ("self == 1 || self == 5 || self >= 100", |n| n == 1 || n == 5 || n >= 100),
+    ("self * self <= 400", |n| n * n <= 400),
+    ("!(self > -7 && self < 7) || self == 2", |n| !(-6..=6).contains(&n) || n == 2),
+];
+
+/// The values of the program, and its text so far. `T0`, `T1` and `T2` are three of `KINDS`. The
+/// writer knows each value, so it can choose numbers that mostly fit.
+struct World {
+    rng: vet::inputs::Rng,
+    kinds: [usize; 3],
+    n: [i64; 3],
+    v: [i64; 3],
+    /// A struct with a `T0` and a `T1`.
+    s: [i64; 2],
+    list: Vec<i64>,
+    array: [i64; 3],
+    map: Vec<(i64, i64)>,
+    option: Option<i64>,
+    code: String,
+    out: String,
+    /// How many checks passed, and the number and type of the one that did not.
+    checks: u64,
+    bug: Option<(i64, usize)>,
+}
+
+impl World {
+    fn below(&mut self, n: usize) -> usize {
+        self.rng.below(n as u64) as usize
+    }
+
+    fn holds(&self, t: usize, n: i64) -> bool {
+        KINDS[self.kinds[t]].1(n)
+    }
+
+    fn near(&self, t: usize, n: i64) -> i64 {
+        (0..5000).flat_map(|d| [n + d, n - d]).find(|n| self.holds(t, *n)).expect("a number close to it")
+    }
+
+    /// A place to read a number, with a limit or without.
+    fn leaf(&mut self) -> (String, i64) {
+        let i = self.below(3);
+        match self.below(9) {
+            0 | 1 => (format!("n{i}"), self.n[i]),
+            2 => (format!("v{i}"), self.v[i]),
+            3 => (format!("Int(v{i})"), self.v[i]),
+            4 => if i == 0 { ("s.a".to_string(), self.s[0]) } else { ("s.b".to_string(), self.s[1]) },
+            5 if !self.list.is_empty() => {
+                let i = self.below(self.list.len());
+                (format!("list_0[{i}]"), self.list[i])
+            }
+            6 => (format!("array[{i}]"), self.array[i]),
+            7 => ("match option { Option.Some { value } => Int(value), Option.None => 7 }".to_string(), self.option.unwrap_or(7)),
+            _ => ("len(list_0)".to_string(), self.list.len() as i64),
+        }
+    }
+
+    fn number(&mut self, depth: u32) -> (String, i64) {
+        let (a, x) = self.leaf();
+        if depth == 0 {
+            return (a, x);
+        }
+        let (b, y) = if self.below(3) == 0 { (format!("{}", x.abs() % 9 + 1), x.abs() % 9 + 1) } else { self.number(depth - 1) };
+        let (text, n) = match self.below(4) {
+            0 => (format!("({a} + {b})"), x + y),
+            1 => (format!("({a} - {b})"), x - y),
+            2 => (format!("({a} * {b})"), x * y),
+            _ => (format!("({b} % 11 + {a})"), y % 11 + x),
+        };
+        if n.abs() > 2000 { (format!("({text} % 1000)"), n % 1000) } else { (text, n) }
+    }
+
+    /// An `Int` that is stored as a `T`: it fits, but for one of 400.
+    fn stored(&mut self, t: usize) -> (String, i64) {
+        let (text, n) = self.number(2);
+        let right = self.near(t, n);
+        let (text, n) = match right - n {
+            0 => (text, n),
+            _ if self.below(400) == 0 => (text, n),
+            d if d < 0 => (format!("{text} - {}", -d), right),
+            d => (format!("{text} + {d}"), right),
+        };
+        self.check(t, n);
+        (text, n)
+    }
+
+    fn check(&mut self, t: usize, n: i64) {
+        if self.bug.is_none() {
+            if self.holds(t, n) {
+                self.checks += 1;
+            } else {
+                self.bug = Some((n, t));
+            }
+        }
+    }
+
+    fn line(&mut self, text: String) {
+        self.code += &format!("  {text}\n");
+    }
+
+    fn print(&mut self, n: impl std::fmt::Display) {
+        if self.bug.is_none() {
+            self.out += &format!("{n}\n");
+        }
+    }
+
+    /// A variable, field or element with the type `T`, to change it.
+    fn place(&mut self, t: usize) -> (String, usize) {
+        let i = self.below(3);
+        match (t, self.below(3)) {
+            (0, 1) => ("s.a".to_string(), 10),
+            (0, 2) if !self.list.is_empty() => {
+                let i = self.below(self.list.len());
+                (format!("list_0[{i}]"), 100 + i)
+            }
+            (1, 1) => ("s.b".to_string(), 11),
+            (1, 2) => (format!("array[{i}]"), 20 + i),
+            _ => (format!("v{t}"), t),
+        }
+    }
+
+    fn set(&mut self, place: usize, n: i64) {
+        match place {
+            0..=2 => self.v[place] = n,
+            10 | 11 => self.s[place - 10] = n,
+            20..=22 => self.array[place - 20] = n,
+            _ => self.list[place - 100] = n,
+        }
+    }
+
+    fn statement(&mut self) {
+        let (i, t) = (self.below(3), self.below(3));
+        match self.below(21) {
+            0 | 1 => {
+                let (e, n) = self.number(3);
+                self.line(format!("n{i} = {e};"));
+                self.n[i] = n;
+            }
+            2..=4 => {
+                let (e, n) = self.stored(t);
+                let (place, at) = self.place(t);
+                self.line(format!("{place} = {e};"));
+                self.set(at, n);
+            }
+            5 | 6 => {
+                let (e, n) = self.stored(0);
+                if self.list.len() < 9 {
+                    self.line(format!("push(edit list_0, {e});"));
+                    self.list.push(n);
+                } else {
+                    self.line(format!("list_0 = list [{e}, v0, list_0[3]];"));
+                    self.list = vec![n, self.v[0], self.list[3]];
+                }
+            }
+            7 | 8 => {
+                let ((k, key), (v, value)) = (self.stored(1), self.stored(2));
+                self.line(format!("insert(edit map_0, {k}, {v});"));
+                match self.map.iter_mut().find(|(k, _)| *k == key) {
+                    Some(entry) => entry.1 = value,
+                    None => self.map.push((key, value)),
+                }
+            }
+            9 => {
+                let (e, n) = self.stored(2);
+                let is_none = self.below(4) == 0;
+                self.line(if is_none { format!("print(take_2({e})); option = Option.None;") } else { format!("option = Option.Some {{ value: {e} }};") });
+                if is_none {
+                    self.print(n * 2);
+                }
+                self.option = (!is_none).then_some(n);
+            }
+            10 => {
+                let (e, n) = self.stored(t);
+                self.line(format!("print(take_{t}({e}));"));
+                self.print(n * 2);
+            }
+            11 => {
+                let (e, n) = self.stored(t);
+                self.line(format!("v{t} = give_{t}({e});"));
+                self.v[t] = n;
+            }
+            12 | 13 => {
+                let (e, n) = self.stored(t);
+                let (place, at) = self.place(t);
+                // The number is calculated before the call has the place.
+                self.line(format!("n{i} = {e}; set_{t}(edit {place}, n{i});"));
+                self.n[i] = n;
+                self.set(at, n);
+            }
+            14 => {
+                let ((a, x), (b, y)) = (self.stored(0), self.stored(1));
+                self.line(format!("s = S {{ a: {a}, b: {b} }};"));
+                self.s = [x, y];
+            }
+            15 => {
+                let (e, n) = self.stored(t);
+                self.line(format!("v{t} = same(v{t}, {e});"));
+                self.v[t] = n;
+            }
+            16 => {
+                let n = self.v[i];
+                if self.holds(t, n) || self.below(20) == 0 {
+                    if t != i {
+                        self.check(t, n);
+                    }
+                    self.line(format!("v{t} = T{t}(v{i});"));
+                    self.v[t] = n;
+                }
+            }
+            17 => {
+                self.line("for key in map_0 { print(key * 1000 + map_0[key]); }".to_string());
+                for (k, v) in self.map.clone() {
+                    self.print(k * 1000 + v);
+                }
+                self.line("for item in list_0 { n0 = (n0 + item) % 1000; }".to_string());
+                self.n[0] = self.list.iter().fold(self.n[0], |sum, n| (sum + n) % 1000);
+            }
+            18 => {
+                let (e, key) = self.stored(1);
+                self.line(format!("match remove(edit map_0, {e}) {{ Option.Some {{ value }} => {{ v2 = value; print(value); }} Option.None => {{ print(\"none\"); }} }}"));
+                match self.map.iter().position(|(k, _)| *k == key) {
+                    Some(at) => {
+                        self.v[2] = self.map.remove(at).1;
+                        self.print(self.v[2]);
+                    }
+                    None => self.print("none"),
+                }
+            }
+            19 => {
+                // Only the arm that runs has a check, so the other one can have any number.
+                let (limit, is_true) = (self.below(20) as i64, self.n[i]);
+                let is_true = is_true > limit;
+                let ((other, _), (e, n)) = (self.number(1), self.stored(t));
+                let (yes, no) = if is_true { (e, other) } else { (other, e) };
+                self.line(format!("v{t} = match n{i} > {limit} {{ true => {yes}, false => {no} }};"));
+                self.v[t] = n;
+            }
+            _ => {
+                let (e, n) = self.number(1);
+                let fails = n % 2 == 0;
+                // Too many programs would end here.
+                if !fails && !self.holds(t, n) && self.below(20) > 0 {
+                    return;
+                }
+                let (caught, c) = if fails { self.stored(t) } else { self.number(1) };
+                if !fails {
+                    self.check(t, n);
+                }
+                self.line(format!("v{t} = may_{t}({e}) catch {{ Bad.Even => {caught} }};"));
+                self.v[t] = if fails { c } else { n };
+            }
+        }
+        if self.below(3) == 0 {
+            let (e, n) = self.leaf();
+            self.line(format!("print({e});"));
+            self.print(n);
+        }
+    }
+
+    fn all(&mut self) {
+        for i in 0..3 {
+            self.line(format!("print(n{i}); print(v{i}); print(array[{i}]);"));
+            for n in [self.n[i], self.v[i], self.array[i]] {
+                self.print(n);
+            }
+        }
+        self.line("print(s.a); print(s.b); print(option == Option.None); for item in list_0 { print(item); } for key in map_0 { print(key); print(map_0[key]); }".to_string());
+        let all: Vec<i64> = self.s.to_vec();
+        all.iter().for_each(|n| self.print(n));
+        self.print(self.option.is_none());
+        self.list.clone().iter().for_each(|n| self.print(n));
+        self.map.clone().iter().for_each(|(k, v)| {
+            self.print(k);
+            self.print(v);
+        });
+    }
+}
+
+/// Both engines against the model: the same output up to the first number that does not fit, and
+/// then the report with this number. So no number outside its limit is ever printed or used.
+#[test]
+fn random_limits() {
+    let seeds: u64 = std::env::var("VET_LIMIT_SEEDS").map_or(24, |n| n.parse().expect("a number"));
+    let (checks, bugs) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+    for some in (0..seeds).collect::<Vec<_>>().chunks(64) {
+        for_all(some, |seed| {
+            let mut rng = vet::inputs::Rng::new(*seed);
+            let kinds = [0; 3].map(|_| rng.below(KINDS.len() as u64) as usize);
+            let mut w = World { rng, kinds, n: [3, 40, -9], v: [0; 3], s: [0; 2], list: vec![], array: [0; 3], map: vec![], option: None, code: String::new(), out: String::new(), checks: 0, bug: None };
+            let first: Vec<i64> = (0..3).map(|t| w.near(t, 0)).collect();
+            (w.v, w.s, w.array) = ([first[0], first[1], first[2]], [first[0], first[1]], [first[1]; 3]);
+            for _ in 0..150 {
+                w.statement();
+            }
+            w.all();
+            let mut code = "error Bad {\n  Even,\n}\n\nstruct S {\n  a: T0,\n  b: T1,\n}\n\nfn same<T>(read one: T, take two: T) -> T {\n  return two;\n}\n\nfn number(n: Int) -> Int {\n  return n;\n}\n".to_string();
+            for t in 0..3 {
+                code += &format!("\ntype T{t} = Int where {};\n\nfn take_{t}(m: T{t}) -> Int {{\n  return m * 2;\n}}\n\nfn give_{t}(n: Int) -> T{t} {{\n  return n;\n}}\n\nfn set_{t}(edit m: T{t}, n: Int) {{\n  m = n;\n}}\n\nfn may_{t}(n: Int) -> T{t}\n  errors Bad\n{{\n  if n % 2 == 0 {{\n    fail Bad.Even;\n  }}\n  return n;\n}}\n", KINDS[w.kinds[t]].0);
+            }
+            code += &format!("\n{}", main_with(&format!("  var n0 = number(3); var n1 = number(40); var n2 = number(-9);\n  var v0 = T0({0}); var v1 = T1({1}); var v2 = T2({2});\n  var s = S {{ a: {0}, b: {1} }}; var array = [T1({1}); 3];\n  var list_0 = list<T0> []; var map_0 = map<T1, T2> []; var option = Option<T2>.None;\n{3}", first[0], first[1], first[2], w.code)));
+            let (out, err) = assert_same(&format!("random-{seed}"), &code);
+            let same = out.lines().zip(w.out.lines()).take_while(|(a, b)| a == b).count();
+            assert!(out == w.out, "{code}\nseed {seed}: after {same} lines, the engines print {:?} and the model {:?}\n{err}{:?}", out.lines().nth(same), w.out.lines().nth(same), w.bug);
+            match w.bug {
+                None => assert_eq!(err, "", "seed {seed}\n{code}"),
+                Some((n, t)) => assert!(err.starts_with(&format!("error R019: {n} is outside the limit of `T{t}`: {}\n", KINDS[w.kinds[t]].0)), "seed {seed}: {n}, T{t}\n{err}\n{code}"),
+            }
+            checks.fetch_add(w.checks, std::sync::atomic::Ordering::Relaxed);
+            bugs.fetch_add(u64::from(w.bug.is_some()), std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let (checks, bugs) = (checks.into_inner(), bugs.into_inner());
+    println!("{checks} numbers inside, {bugs} of {seeds} programs ended with one outside");
+    assert!(checks > seeds * 60 && bugs * 10 > seeds && bugs < seeds, "{checks} {bugs}");
+}
+
 // ---------------------------------------------------------------- generated inputs
 
 /// What `vet check` prints for a program with one seed, without the `replay` lines.
