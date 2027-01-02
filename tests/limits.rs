@@ -785,6 +785,13 @@ fn a_fix_without_code() {
     for body in ["while g(edit m) > 2 { }", "if m > 3 && g(edit m) > 2 { }", "if m > 3 { } else if g(edit m) > 2 { }","let r = match m { 1 => g(edit m), _ => 3 };"] {
         mistake(&format!("fn g(edit n: Int) -> Int {{ return n; }}\nfn f(edit m: Month) {{ {body} }}"), "expected `Int`, found `Month`", moved);
     }
+    for body in ["g(edit m)?;", "return g(edit m)?;"] {
+        mistake(
+            &format!("error Bad {{ Large }}\nfn g(edit n: Int) -> Int errors Bad {{ n = n + 1; if n > 9 {{ fail Bad.Large; }} return n; }}\nfn f(edit m: Month) -> Int errors Bad {{ {body} {} }}", if body.starts_with('g') { "return 1;" } else { "" }),
+            "expected `Int`, found `Month`",
+            "first handle the error of this call with `catch` and not with `?`, because the change must come back also after an error",
+        );
+    }
     // Two fixes in one function do not declare the same name.
     let r = check(&format!("{MONTH}fn g(edit n: Int) {{ }}\nfn f(edit a: Month, edit b: Month) {{ g(edit a); g(edit b); }}"));
     let fixes: Vec<&str> = r.iter().map(|r| r.fix.as_deref().unwrap_or("")).collect();

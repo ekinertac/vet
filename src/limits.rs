@@ -759,6 +759,10 @@ impl<'a> Checker<'a> {
     /// The fix for a limited type where `Int` or another limited type is expected, or the other
     /// way round, also inside another type. `fit` has done all that needs no fix.
     pub(crate) fn convert_limited(&self, id: ExprId, got: TyId, want: TyId) -> Option<String> {
+        // `push(edit text, c)` asks for each right character, and the search for the call is slow.
+        if got == want {
+            return None;
+        }
         let is_limited = |ty: TyId| self.limit_of(ty).is_some();
         let (x, has_edit) = match self.ast.exprs[id as usize].kind {
             ExprKind::Edit(x) => (x, true),
@@ -950,9 +954,13 @@ impl<'a> Checker<'a> {
     /// variable `name` as the argument, and the code that brings the change `back`.
     fn around_call(&self, id: ExprId, before: &str, name: &str, back: &str) -> String {
         let is_call = |e: ExprId| matches!(&self.ast.exprs[e as usize].kind, ExprKind::Call { args, .. } if args.contains(&id));
+        // With an error, the function would end before the change is back.
+        if self.ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Try(call) if is_call(call))) {
+            return "first handle the error of this call with `catch` and not with `?`, because the change must come back also after an error".to_string();
+        }
         let is_alone = self.ast.stmts.iter().any(|s| match s.kind {
             StmtKind::Expr(e) | StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } => match self.ast.exprs[e as usize].kind {
-                ExprKind::Try(call) | ExprKind::Catch { call, .. } => is_call(call),
+                ExprKind::Catch { call, .. } => is_call(call),
                 _ => is_call(e),
             },
             _ => false,
