@@ -48,7 +48,7 @@ target/release/vet check programs/bugs/06_win_rate.vet
 - **No garbage collector and no lifetimes.** `read` looks, `edit` changes the value of the caller, `take` becomes the owner.
 - **One layout.** `vet fmt` has no options.
 
-[docs/reference.md](docs/reference.md) is the complete language in about 4,800 words, written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
+[docs/reference.md](docs/reference.md) is the complete language in about 4,900 words, written for an agent that has never seen Vet. A test runs each sample in it through the real tool.
 
 ## After a change
 

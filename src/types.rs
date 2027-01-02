@@ -3567,7 +3567,7 @@ impl<'a> Checker<'a> {
     }
 
     /// How to write a value of the declared type `name`.
-    fn form_of(&self, name: &str, sym: Sym) -> Option<String> {
+    pub(crate) fn form_of(&self, name: &str, sym: Sym) -> Option<String> {
         let first = match sym {
             Sym::Struct(i) => return Some(format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields))),
             Sym::Generic(g) => self.generics[g as usize].variants.first()?,
@@ -3872,6 +3872,9 @@ impl<'a> Checker<'a> {
                 _ if equality && self.inside_option(rt) == Some(lt) => Some(self.wrapped(lhs, lt, true)),
                 _ if self.inside_option(lt) == Some(rt) => Some(self.unwrapped(lhs, rt)),
                 _ if self.inside_option(rt) == Some(lt) => Some(self.unwrapped(rhs, lt)),
+                // `Month.from(n) + 1`: the limited value inside is a number here.
+                (_, INT) if !equality && self.inside_option(lt).is_some_and(|inner| self.limit_of(inner).is_some()) => Some(self.unwrapped(lhs, INT)),
+                (INT, _) if !equality && self.inside_option(rt).is_some_and(|inner| self.limit_of(inner).is_some()) => Some(self.unwrapped(rhs, INT)),
                 _ if compares && (is_left_param || is_right_param) => {
                     let param = self.p.type_name(if is_left_param { lt } else { rt });
                     Some(format!("`{param}` can be any type: compare with another `{param}`, such as a parameter `read other: {param}`"))

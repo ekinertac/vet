@@ -122,8 +122,8 @@ fn names_in_exprs<'a>(ast: &'a Ast, mut exprs: Vec<ExprId>, out: &mut Vec<&'a st
             ExprKind::Part { base, from, to } => exprs.extend([base, from, to]),
             ExprKind::Call { callee, args } => {
                 out.push(&callee.name);
-                // `Month.from(n)` shows the type.
-                out.extend(callee.name.rsplit_once('.').map(|(ty, _)| ty));
+                // `Month.from(n)` shows the type. A name with `::` always has its own report.
+                out.extend(callee.name.rsplit_once('.').filter(|_| !callee.name.contains("::")).map(|(ty, _)| ty));
                 exprs.extend(args);
             }
             ExprKind::Catch { call: value, arms } | ExprKind::Match { scrutinee: value, arms } => {

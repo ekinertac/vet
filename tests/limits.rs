@@ -232,8 +232,10 @@ fn values_with_limited_values_inside_are_not_converted() {
     after("fn g(read xs: List<Int>) { }\nfn f(read ms: List<Month>) { var items = list<Int> []; for x in ms { push(edit items, Int(x)); } g(items); }");
     mistake("fn g(a: [Month; 3]) { }\nfn f(a: [Int; 3]) { g(a); }", "expected `[Month; 3]`, found `[Int; 3]`", "copy each number: write `var items = [Month(a[0]); 3];` and `for i in 0..3 { items[i] = Month(a[i]); }` before it, and use `items`");
     after("fn g(a: [Month; 3]) { }\nfn f(a: [Int; 3]) { var items = [Month(a[0]); 3]; for i in 0..3 { items[i] = Month(a[i]); } g(items); }");
-    mistake("fn f(o: Option<Int>) -> Option<Month> { return o; }", "expected `Option<Month>`, found `Option<Int>`", "write `match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }`");
-    after("fn f(o: Option<Int>) -> Option<Month> { return match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }; }");
+    mistake("fn f(o: Option<Int>) -> Option<Month> { return o; }", "expected `Option<Month>`, found `Option<Int>`", "write `match o { Option.Some { value: v } => Month.from(v), Option.None => Option<Month>.None }`");
+    after("fn f(o: Option<Int>) -> Option<Month> { return match o { Option.Some { value: v } => Month.from(v), Option.None => Option<Month>.None }; }");
+    // A number that goes back after the call keeps its check, because `Option.None` would lose it.
+    mistake("fn g(edit o: Option<Month>) { }\nfn f(edit o: Option<Int>) { g(edit o); }", "expected `Option<Month>`, found `Option<Int>`", "write `var option = match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None };` before it, `edit option` here, and `o = match option { Option.Some { value: v } => Option.Some { value: Int(v) }, Option.None => Option<Int>.None };` after it");
     mistake("fn g(read m: Map<Month, Int>) { }\nfn f(read m: Map<Int, Int>) { g(m); }", "expected `Map<Month, Int>`, found `Map<Int, Int>`", "copy each key and value: write `var items = map<Month, Int> [];` and `for key in m { insert(edit items, Month(key), m[key]); }` before it, and use `items`");
 }
 
@@ -254,7 +256,10 @@ fn conversions_with_mistakes() {
     mistake("fn f(x: Float) -> Int { return Int(x); }", "`Int` is not a function", "write `to_int(..)`");
     mistake("fn f(m: Month) -> Text { return m; }", "expected `Text`, found `Month`", "write `to_text(m)`");
     mistake("fn f(m: Month) -> Float { return m; }", "expected `Float`, found `Month`", "write `to_float(m)`");
-    mistake("fn f(n: Int) -> Option<Month> { return n; }", "expected `Option<Month>`, found `Int`", "write `Option.Some { value: Month(n) }`");
+    mistake("fn f(n: Int) -> Option<Month> { return n; }", "expected `Option<Month>`, found `Int`", "write `Month.from(n)`");
+    mistake("fn f() -> Option<Month> { return 3; }", "expected `Option<Month>`, found `Int`", "write `Option.Some { value: Month(3) }`");
+    mistake("fn f(d: Day) -> Option<Month> { return d; }", "expected `Option<Month>`, found `Day`", "write `Month.from(d)`");
+    mistake("fn f(m: Month) -> Option<Int> { return m; }", "expected `Option<Int>`, found `Month`", "write `Option.Some { value: Int(m) }`");
     mistake("fn f() -> Month { return Month(1, 2); }", "`Month(..)` takes 1 argument, found 2", "write `Month(x)` with one number");
     mistake("fn f() -> Int { return len(Month); }", "`Month` is a type, not a value", "write `Month(..)` with the number");
     mistake("fn f() -> Month { return Month { value: 1 }; }", "`Month` is not a struct", "write `Month(..)` with the number");
@@ -1043,8 +1048,8 @@ fn a_comparison_with_another_type() {
     mistake("fn f(x: Float, m: Month) -> Bool { return m == x; }", &message("Month", "Float"), "write `to_float(m)`");
     mistake("fn f(read ms: List<Month>) -> Bool { return list [1, 2] == ms; }", &message("List<Int>", "List<Month>"), "write `ms == list [1, 2]`, so that the numbers have the type of `ms`");
     right(&format!("{MONTH}fn f(read ms: List<Month>) -> Bool {{ return ms == list [1, 2]; }}"));
-    mistake("fn f(o: Option<Int>, p: Option<Month>) -> Bool { return p == o; }", &message("Option<Month>", "Option<Int>"), "write `match o { Option.Some { value: v } => Option.Some { value: Month(v) }, Option.None => Option<Month>.None }`");
-    right(&format!("{MONTH}fn f(o: Option<Int>, p: Option<Month>) -> Bool {{ return p == match o {{ Option.Some {{ value: v }} => Option.Some {{ value: Month(v) }}, Option.None => Option<Month>.None }}; }}"));
+    mistake("fn f(o: Option<Int>, p: Option<Month>) -> Bool { return p == o; }", &message("Option<Month>", "Option<Int>"), "write `match o { Option.Some { value: v } => Month.from(v), Option.None => Option<Month>.None }`");
+    right(&format!("{MONTH}fn f(o: Option<Int>, p: Option<Month>) -> Bool {{ return p == match o {{ Option.Some {{ value: v }} => Month.from(v), Option.None => Option<Month>.None }}; }}"));
     mistake("fn f(read ms: List<Month>, read ns: List<Int>) -> Bool { return ms == ns; }", &message("List<Month>", "List<Int>"), "copy each number: write `var items = list<Month> [];` and `for x in ns { push(edit items, Month(x)); }` before it, and use `items`");
 }
 

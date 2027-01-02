@@ -763,10 +763,13 @@ impl<'a> Checker<'a> {
     /// The report for `Type.name(..)` that is no `Month.from(n)`. The parser lets it through,
     /// because it does not know the types of other files. `false` for any other call.
     pub(crate) fn no_call_of_type(&mut self, callee: &Ident, args: &[ExprId], values: &[(ExprId, TyId)], at: Span) -> bool {
-        let Some((ty, name)) = callee.name.rsplit_once('.').filter(|(ty, name)| is_of_limit(name) && self.use_of(ty).is_none()) else { return false };
+        // `geo.Point::new`, see `name` in `parser.rs`.
+        let colons = callee.name.split_once("::");
+        let Some((ty, name)) = colons.or_else(|| callee.name.rsplit_once('.')).filter(|(ty, name)| is_of_limit(name) && self.use_of(ty).is_none()) else { return false };
         let fix = match (self.type_sym(ty), args, values) {
             (Some(Sym::Limit(_)), [n], _) => Some(right_call(ty, name, &self.source(*n), self.is_operand(at))),
             (Some(Sym::Limit(_)), ..) => Some(format!("write `{ty}.{FROM}(x)` with one number")),
+            (Some(sym @ Sym::Struct(_)), ..) => self.form_of(ty, sym),
             (Some(_), ..) => None,
             _ if self.is_type_param(ty) || self.is_local(ty) => None,
             (None, [arg], [(_, got)]) if ["Int", "Float", "Text"].contains(&ty) => {
@@ -779,7 +782,8 @@ impl<'a> Checker<'a> {
                 return true;
             }
         };
-        self.report("C001", "only a function name can be called".to_string(), callee.span, fix);
+        let message = if colons.is_some() { "Vet has no `::`" } else { "only a function name can be called" };
+        self.report("C001", message.to_string(), callee.span, fix);
         true
     }
 
@@ -887,7 +891,6 @@ impl<'a> Checker<'a> {
             ExprKind::Take(x) => (x, false),
             _ => (id, false),
         };
-        let source = self.source(x);
         if self.is_number(got) && self.is_number(want) {
             return Some(self.convert_number(id, x, got, want));
         }
@@ -899,15 +902,32 @@ impl<'a> Checker<'a> {
             let inner = |ty: TyId| self.inside_option(ty).filter(|inner| self.is_number(*inner));
             return match (inner(got), inner(want)) {
                 (Some(_), _) => Some(self.unwrapped(id, want)),
-                (_, Some(inner)) => Some(format!("write `Option.Some {{ value: {}({source}) }}`", self.p.type_name(inner))),
+                (_, Some(inner)) => Some(self.option_of_number(id, x, inner)),
                 _ if is_limited(want) => self.convert(id, got, INT),
                 _ => self.convert(id, INT, want),
             };
         }
         if let Some(inner) = self.inside_option(want).filter(|inner| got == INT && is_limited(*inner) && !has_edit) {
-            return Some(format!("write `Option.Some {{ value: {}({source}) }}`", self.p.type_name(inner)));
+            return Some(self.option_of_number(id, x, inner));
         }
         self.convert_values(id, got, want, false)
+    }
+
+    /// The fix for the number `x` where an `Option` of `inner` is expected. Nobody knows whether a
+    /// number is inside the limit, and `Month.from` has an answer for both. A literal is known, so it
+    /// keeps its check. `id` is `x` with its `take`.
+    fn option_of_number(&self, id: ExprId, x: ExprId, inner: TyId) -> String {
+        let (source, ty) = (self.source(x), self.p.type_name(inner));
+        let is_literal = match self.ast.exprs[x as usize].kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Unary { op: UnOp::Neg, operand } => matches!(self.ast.exprs[operand as usize].kind, ExprKind::Int(_)),
+            _ => false,
+        };
+        if self.limit_of(inner).is_some() && !is_literal {
+            return format!("write `{ty}.{FROM}({source})`");
+        }
+        let (open, close) = if self.is_operand(self.span(id)) { ("(", ")") } else { ("", "") };
+        format!("write `{open}Option.Some {{ value: {ty}({source}) }}{close}`")
     }
 
     fn convert_number(&self, id: ExprId, x: ExprId, got: TyId, want: TyId) -> String {
@@ -953,8 +973,12 @@ impl<'a> Checker<'a> {
             if self.is_number(a) && self.is_number(b) && (is_body || !changes) {
                 let v = self.new_name("v");
                 let made = |of: &str, inner: TyId| {
+                    // A number of the one type can be outside the limit of the other. If the number goes
+                    // back after the call, `Option.None` would lose it without a word, so that keeps its check.
+                    let asks = self.limit_of(inner).is_some() && !changes;
                     let inner = self.p.type_name(inner);
-                    format!("match {of} {{ Option.Some {{ value: {v} }} => Option.Some {{ value: {inner}({v}) }}, Option.None => Option<{inner}>.None }}")
+                    let value = if asks { format!("{inner}.{FROM}({v})") } else { format!("Option.Some {{ value: {inner}({v}) }}") };
+                    format!("match {of} {{ Option.Some {{ value: {v} }} => {value}, Option.None => Option<{inner}>.None }}")
                 };
                 if !changes {
                     return Some(format!("write `{}`", made(&source, b)));

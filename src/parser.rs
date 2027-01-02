@@ -781,7 +781,7 @@ impl<'a> Parser<'a> {
             self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
         if let (NamePlace::Value, [.., ty, name], Some((value, _))) = (place, &names[..], self.in_parentheses(n)) {
-            if self.is_limit(ty) || ty.contains('.') && is_upper(ty) && is_of_limit(name) {
+            if self.is_limit(ty) {
                 return Err(c001("Vet has no `::`".to_string(), at, Some(right_call(ty, name, value, true))));
             }
         }
@@ -3528,9 +3528,15 @@ impl<'a> Parser<'a> {
             Some(T::Ident(ty)) if (is_not || self.at(&T::In) || self.at_word("is")) && (self.is_limit(ty) || ty.contains('.') && is_upper(ty) && !is_const_name(own_part(ty))) => Some(ty.clone()),
             _ => None,
         };
-        if let Some(ty) = limit {
+        // `k is geo.Kind.A` names a variant, so the type has no limit.
+        if let Some(ty) = limit.filter(|_| self.peek_at(word + 2) != Some(&T::Dot)) {
             let message = if self.at_word("is") { "Vet has no `is`" } else { "`in` stands only in a `for`" };
-            let fix = format!("write `{}`", is_inside(&ty, self.expr_text(key), word == 0, false));
+            // In Python, `!` and `not` at the start are for the whole question.
+            let (key, wanted) = match self.ast.exprs[key as usize].kind {
+                ExprKind::Unary { op: UnOp::Not, operand } => (operand, word != 0),
+                _ => (key, word == 0),
+            };
+            let fix = format!("write `{}`", is_inside(&ty, self.expr_text(key), wanted, false));
             return Err(c001(message.to_string(), self.here(), Some(fix)));
         }
         if !is_not && !self.at(&T::In) {
@@ -3569,6 +3575,15 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos += 1;
+        if let (true, Some(T::Ident(word)), Some(T::LParen)) = (name.contains('.') && is_upper(&name) && self.is_double(0, &T::Colon), self.peek_at(2), self.peek_at(3)) {
+            if is_of_limit(word) {
+                // Only the type checker knows whether `geo.Point` is a limit or a struct. The name
+                // keeps its `::`, so it is never the one of a right call.
+                let name = format!("{name}::{word}");
+                self.pos += 3;
+                return self.mk(ExprKind::Name(name), self.span_from(span.start), &[]);
+            }
+        }
         self.no_double_colon(NamePlace::Value)?;
         if name == "vec" && self.at(&T::Bang) && matches!(self.peek_at(1), Some(T::LBracket | T::LParen)) {
             return Err(self.vec_macro(span.start)?);

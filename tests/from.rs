@@ -316,6 +316,30 @@ fn a_type_of_another_file() {
     f("match dates.Month(n)? { 1 => true, _ => false }", &["error C003", "fix       write `match dates.Month.from(n) { Option.Some { value } => value, Option.None => .. }`"]);
 }
 
+/// The parser sees `geo.Point::new(1)` and does not know whether the type is a limit, a struct or an
+/// enum. So no fix may speak of a limit before the type checker has looked.
+#[test]
+fn another_type_of_another_file_gets_no_fix_for_a_limit() {
+    let dir = folder("other-types");
+    std::fs::write(dir.join("geo.vet"), "pub struct Point {\n  x: Int,\n}\n\npub enum Kind {\n  A,\n  B,\n}\n\npub type Month = Int where self >= 1 && self <= 12;\n").expect("writable");
+    for (body, message, fix) in [
+        ("let p = geo.Point::new(1);", "Vet has no `::`", "write `geo.Point { x: .. }`"),
+        ("let p = geo.Point::from(1);", "Vet has no `::`", "write `geo.Point { x: .. }`"),
+        ("let p = geo.Point.from(1);", "only a function name can be called", "write `geo.Point { x: .. }`"),
+        ("let p = geo.Kind::parse(n);", "Vet has no `::`", ""),
+        ("let p = geo.Month::new(n);", "Vet has no `::`", "write `geo.Month(n)`, or `geo.Month.from(n)` if the number can be outside the limit"),
+        ("let p = geo.Month::try_from(n);", "Vet has no `::`", "write `geo.Month.from(n)`"),
+        ("let p = !geo.Month::is_valid(n);", "Vet has no `::`", "write `(geo.Month.from(n) != Option.None)`"),
+        ("let p = k is geo.Kind.A;", "", ""),
+    ] {
+        std::fs::write(dir.join("t.vet"), format!("use geo;\n\nfn f(n: Int, k: geo.Kind) -> Int {{\n  {body}\n  return n;\n}}\n")).expect("writable");
+        let out = vet(&dir, &["check", "t.vet"]);
+        let out = text(&out.stdout) + &text(&out.stderr);
+        assert!(out.matches("error C").count() == 1 && out.contains(&format!("error C001: {message}")), "{body}\n{out}");
+        assert!(if fix.is_empty() { !out.contains("  fix ") } else { out.contains(&format!("  fix       {fix}\n")) }, "{body}\n{out}");
+    }
+}
+
 #[test]
 fn it_has_one_form() {
     for (written, want) in [
@@ -336,7 +360,7 @@ fn it_has_one_form() {
 /// What an agent writes, the message, the fix, and the output for 12 and 13 after the code of the fix
 /// stands in its place. `..` in a fix is for the author, who writes 7 here. The value is printed by
 /// the template `print(@)`, or by another one that has `@`.
-const FIXES: [(&str, &str, &str, &str, &str); 31] = [
+const FIXES: [(&str, &str, &str, &str, &str); 37] = [
     (SHOWN, "Month.try_from(n)", "only a function name can be called", "write `Month.from(n)`", "12 7"),
     (SHOWN, "Month.try(n)", "only a function name can be called", "write `Month.from(n)`", "12 7"),
     (SHOWN, "Month.parse(n)", "only a function name can be called", "write `Month.from(n)`", "12 7"),
@@ -359,11 +383,17 @@ const FIXES: [(&str, &str, &str, &str, &str); 31] = [
     ("print(@);", "Month.from(n)?", "`Month.from` cannot fail, so `?` has nothing to handle", "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`", "12 7"),
     ("print(@);", "Month.from(n) catch { _ => 7 }", "`Month.from` cannot fail, so `catch` has nothing to handle", "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`", "12 7"),
     ("print(given(@));", "Month.from(n)", "expected `Month`, found `Option<Month>`", "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`", "12 7"),
-    ("print(@ + 1);", "Month.from(n)", "`+` needs the same type on both sides, found `Option<Month>` and `Int`", "", ""),
+    ("print(@ + 1);", "Month.from(n)", "`+` needs the same type on both sides, found `Option<Month>` and `Int`", "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`", "13 8"),
+    ("print(1 < @);", "Month.from(n)", "`<` needs the same type on both sides, found `Int` and `Option<Month>`", "write `match Month.from(n) { Option.Some { value } => value, Option.None => .. }`", "true true"),
+    ("if Month.from(n) == @ { print(1); } else { print(0); }", "3", "`==` needs the same type on both sides, found `Option<Month>` and `Int`", "write `(Option.Some { value: Month(3) })`", "0 0"),
+    ("print(Month.from(12) == @);", "k", "`==` needs the same type on both sides, found `Option<Month>` and `Int`", "write `Month.from(k)`", "true false"),
+    ("print(months(@));", "Day.from(n)", "expected `Option<Month>`, found `Option<Day>`", "write `match Day.from(n) { Option.Some { value: v } => Month.from(v), Option.None => Option<Month>.None }`", "12 7"),
+    ("if @ { print(1); } else { print(0); }", "!n in Month", "`in` stands only in a `for`", "write `Month.from(n) == Option.None`", "0 1"),
+    ("if @ { print(1); } else { print(0); }", "!n is not Month", "Vet has no `is`", "write `Month.from(n) != Option.None`", "1 0"),
     ("print(@);", "Month.from(n).is_some()", "only a function name can be called", "write `Month.from(n) != Option.None`", "true false"),
     ("print(@);", "Month.from(n).unwrap_or(7)", "only a function name can be called", "write `match Month.from(n) { Option.Some { value } => value, Option.None => 7 }`, and for an owned value write `take value`", "12 7"),
     ("print(ints(@));", "Month.from(n)", "expected `Option<Int>`, found `Option<Month>`", "write `match Month.from(n) { Option.Some { value: v } => Option.Some { value: Int(v) }, Option.None => Option<Int>.None }`", "12 7"),
-    ("print(Month.from(@) == Option.None);", "to_float(n)", "expected `Int`, found `Float`", "", ""),
+    ("print(Month.from(@) == Option.None);", "to_float(n)", "expected `Int`, found `Float`", "write `to_int(..)`", ""),
     ("print(@);", "Int.from(Month(3))", "only a function name can be called", "write `Int(Month(3))`", "3 3"),
     ("print(@);", "Text.from(n)", "only a function name can be called", "write `to_text(n)`", "12 13"),
     ("print(@);", "Float.from(n) > 12.5", "only a function name can be called", "write `to_float(n)`", ""),
@@ -376,23 +406,41 @@ const SHOWN: &str = "print(match @ { Option.Some { value } => Int(value), Option
 fn each_fix_runs_right() {
     let program = |template: &str, x: &str| {
         let line = template.replace('@', x);
-        format!("{MONTH}fn given(m: Month) -> Int {{\n  return m;\n}}\n\nfn ints(o: Option<Int>) -> Int {{\n  return match o {{ Option.Some {{ value }} => value, Option.None => 7 }};\n}}\n\nfn show(k: Int)\n  effects Console\n{{\n  var n = k;\n  n = n + 0;\n  {line}\n}}\n\n{}", main_with("  show(12);\n  show(13);"))
+        format!("{MONTH}type Day = Int where self >= 1 && self <= 31;\n\nfn months(o: Option<Month>) -> Int {{\n  return match o {{ Option.Some {{ value }} => value, Option.None => 7 }};\n}}\n\nfn given(m: Month) -> Int {{\n  return m;\n}}\n\nfn ints(o: Option<Int>) -> Int {{\n  return match o {{ Option.Some {{ value }} => value, Option.None => 7 }};\n}}\n\nfn show(k: Int)\n  effects Console\n{{\n  var n = k;\n  n = n + 0;\n  {line}\n}}\n\n{}", main_with("  show(12);\n  show(13);"))
     };
     for_all(&FIXES.iter().enumerate().collect::<Vec<_>>(), |(i, (template, written, message, fix, want))| {
         let text = program(template, written);
         let r = check(&text);
         assert!(r.len() == 1 && r[0].message == *message, "{r:#?}\n{text}");
         let found = r[0].fix.as_deref().unwrap_or("");
+        assert_eq!(found, *fix, "{text}");
         if want.is_empty() {
             // Not one piece of code in the place of the whole text.
-            assert!(fix.is_empty() || found == *fix, "{found}\n{text}");
             return;
         }
-        assert_eq!(found, *fix, "{text}");
         let code = found.strip_prefix("write `").and_then(|f| f.split('`').next()).expect("code").replace("..", "7");
         let (out, err) = assert_same(&format!("fix-{i}"), &program(template, &code));
         assert_eq!((out.trim_end().replace('\n', " ").as_str(), err.as_str()), (*want, ""), "{code}");
     });
+}
+
+/// The website shows a program with a limit beside its real report.
+#[test]
+fn the_website_shows_the_report_of_today() {
+    let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("site/index.html")).expect("the page");
+    let section = page.split("<section id=\"limits\">").nth(1).and_then(|s| s.split("</section>").next()).expect("the section");
+    let plain = |html: &str| {
+        let text: String = html.split('<').enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once('>').expect("a tag").1 }).collect();
+        text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    };
+    let boxes: Vec<String> = section.split("<pre ").skip(1).map(|p| plain(&format!("<pre {}", p.split("</pre>").next().expect("its end")))).collect();
+    let [code, report] = &boxes[..] else { panic!("a program and its report: {boxes:?}") };
+    let dir = folder("website");
+    std::fs::write(dir.join("months.vet"), format!("{code}\n")).expect("writable");
+    let out = text(&vet(&dir, &["check", "months.vet"]).stdout);
+    // The page sets the labels with a style and not with spaces.
+    let without_spaces = |s: &str| s.split_whitespace().collect::<String>();
+    assert_eq!(without_spaces(report), without_spaces(&out));
 }
 
 /// Both ways are right after `new`, and only the author knows whether the number can be outside.
@@ -416,7 +464,7 @@ fn mistakes_in_the_call() {
     mistake("let m = Month.from(\"3\");", "C003", "expected `Int`, found `Text`", "write `'3'`");
     mistake("let m = Month.from(what);", "C002", "unknown name `what`", "");
     mistake("let m = Mont.from(n);", "C002", "unknown type `Mont`", "did you mean `Month`?");
-    mistake("let m = Point.from(n);", "C001", "only a function name can be called", "");
+    mistake("let m = Point.from(n);", "C001", "only a function name can be called", "write `Point { x: .. }`");
     mistake("let m = Kind.from(n);", "C001", "only a function name can be called", "");
     mistake("let m = Bool.from(n);", "C001", "only a function name can be called", "");
     mistake("let m = Month.from(Option.None);", "C003", "expected `Int`, found `Option.None`", "if this can be missing, give it the type `Option<Int>` and write `Option.None`");
