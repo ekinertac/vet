@@ -10,8 +10,7 @@
 #   python3 bench/files.py run [LINES...]          default 10000 100000 1000000
 #   python3 bench/files.py rust [--run] [LINES...] default 10000 100000
 #   BLOOD=PATH python3 bench/files.py blood [check|test|run...] [LINES...]
-#                                                  default all three, 10000 100000 1000000, and `test`
-#                                                  above TEST_LIMIT lines only if it is named
+#                                                  default all three, 10000 100000 1000000
 #   python3 bench/files.py write vet|crate|crates|package|packages LINES FOLDER
 # Depends on: `edit.py` (the templates of the functions), `files_blood.py` (the same for Blood),
 # target/release/vet, `cargo` for Rust, the compiler of Blood in the variable BLOOD, which needs
@@ -75,7 +74,6 @@ INDENT = ("  ", "    ", "    ")
 END = (";", ";", "")
 FORMS = ("vet", "crate", "crates", "package", "packages")
 BLOOD_WORDS = ["check", "test", "run"]
-TEST_LIMIT = 200_000
 
 
 def for_other_files(text):
@@ -613,8 +611,7 @@ def main():
         "blood": lambda t: t.language == "blood" and (not words or t.word in words),
     }[what[0]]
     for size in [int(a) for a in sizes] or ([10_000, 100_000] if what == ["rust"] else [10_000, 100_000, 1_000_000]):
-        # `blood test` only takes part in the largest program if somebody asks for it by name.
-        measure(size, [t for t in all_tools() if wanted(t) and (t.word != "test" or size <= TEST_LIMIT or "test" in words)])
+        measure(size, [t for t in all_tools() if wanted(t)])
 
 
 if __name__ == "__main__":
