@@ -161,6 +161,14 @@ fn passing(n: Int, is_bad: Bool) -> N
   return failing(n, is_bad)?;
 }
 
+fn again(n: Int, other: Int) -> N
+  errors Bad
+{
+  var x = failing(n, false)?;
+  store(edit x, other);
+  return x;
+}
+
 pub fn kept(edit x: N, n: Int) -> N
   requires x == x && n == n
   ensures result == old(x) && x == n
@@ -173,7 +181,11 @@ pub fn kept(edit x: N, n: Int) -> N
 
 /// A body with the numbers `v` and `w`, and what it prints: `v`, `w`, or a word as it is. `A` and `B`
 /// are the two numbers as literals.
-const ROWS: [(&str, &str); 52] = [
+const ROWS: [(&str, &str); 55] = [
+    // Each way to make the first value of a small variable.
+    ("let b = v == w; var x = match b { true => N(w), false => v }; print(store(edit x, w)); print(x); var y = failing(v, false) catch { _ => w }; print(store(edit y, w)); print(y); var z = failing(v, true) catch { Bad.Wrong { a, on } => a, _ => w }; print(store(edit z, w)); print(z);", "v w v w v w"),
+    ("print(again(v, w) catch { _ => v });", "w"),
+    ("for i in 0..2 { var x = wide(v, w).a; print(store(edit x, w)); print(x); var y = list<N> [v, w][1]; through(edit y, v); print(y); }", "v w v v w v"),
     ("let s = wide(v, w); print(s.a); print(s.b); print(s.c); print(s.big); print(middle(s));", "v w v 77 w"),
     ("var s = wide(v, v); s.b = w; print(s.a); print(s.b); print(s.c); print(s.on);", "v w v true"),
     ("let s = Two { a: v, on: false, b: w }; print(s.a); print(s.on); print(s.b); print(two(s));", "v false w w"),
@@ -296,6 +308,46 @@ fn each_size_keeps_each_number() {
             assert_eq!(end(&vet(&dir, args)), (String::new(), String::new(), 0), "{args:?}");
             assert_eq!(end(&Command::new(dir.join("t")).output().expect("it starts")), (want.clone(), String::new(), 0), "{args:?}");
         }
+    });
+}
+
+/// C calculates with `uint32_t` without a sign: -1 would be larger than each of them, and 1 - 2 would
+/// be a large number. So stored numbers stand directly beside each other and beside literals here.
+#[test]
+fn stored_numbers_calculate_with_a_sign() {
+    type Row = (&'static str, fn(i64, i64) -> String);
+    const SUMS: [Row; 18] = [
+        ("s.a > -1", |a, _| (a > -1).to_string()),
+        ("-1 < s.a", |a, _| (-1 < a).to_string()),
+        ("s.a == -1", |a, _| (a == -1).to_string()),
+        ("s.a != -1", |a, _| (a != -1).to_string()),
+        ("s.a >= -5 && s.b <= -1", |a, b| (a >= -5 && b <= -1).to_string()),
+        ("s.a < s.b", |a, b| (a < b).to_string()),
+        ("s.a == s.b", |a, b| (a == b).to_string()),
+        ("s.a - s.b", |a, b| (a - b).to_string()),
+        ("s.a + s.b", |a, b| (a + b).to_string()),
+        ("s.a + 1", |a, _| (a + 1).to_string()),
+        ("s.a - 1", |a, _| (a - 1).to_string()),
+        ("-s.a", |a, _| (-a).to_string()),
+        ("s.a * 2", |a, _| (a * 2).to_string()),
+        ("s.a * -3 + s.b", |a, b| (a * -3 + b).to_string()),
+        ("s.a / -2", |a, _| (a / -2).to_string()),
+        ("s.a % -7", |a, _| (a % -7).to_string()),
+        ("(s.a - s.b) / 2", |a, b| ((a - b) / 2).to_string()),
+        ("xs[0] - s.b < xs[1] - s.a", |a, b| (a - b < b - a).to_string()),
+    ];
+    let small: Vec<_> = RANGES.iter().filter(|r| r.2 <= 4).collect();
+    for_all(&small, |(low, high, _)| {
+        let (mut calls, mut want) = (String::new(), String::new());
+        for (a, b) in [(*low, *high), (*high, *low), (*low, *low), (*high, *high)] {
+            let _ = writeln!(calls, "  all(wide(number({a}), number({b})), list<N> [number({a}), number({b})]);");
+            for (_, sum) in SUMS {
+                let _ = writeln!(want, "{}", sum(a, b));
+            }
+        }
+        let prints: String = SUMS.iter().map(|(text, _)| format!("  print({text});\n")).collect();
+        let code = format!("type N = Int where self >= {low} && self <= {high};\n\n{WORLD}\nfn all(s: Wide, read xs: List<N>)\n  effects Console\n{{\n{prints}}}\n\n{}", main_with(&calls));
+        assert_eq!(assert_same(&format!("sums-{low}-{high}"), &code), (want, String::new()), "{low} {high}");
     });
 }
 
