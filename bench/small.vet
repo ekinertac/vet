@@ -1,0 +1,128 @@
+// Speed and memory test: numbers with a limit, in a large list and in the fields of structs.
+// Measures reads and writes of small numbers, and the memory of the lists. The Rust version is
+// small.rs, and run.py compares both.
+//
+// Each round starts from other numbers, so no round can use the result of an earlier one.
+const PIXELS = 16000000;
+const RECORDS = 1000000;
+const SENSORS = 5000;
+
+type Byte = Int where self >= 0 && self <= 255;
+
+type Hour = Int where self >= 0 && self < 24;
+
+type Minute = Int where self >= 0 && self < 60;
+
+type Sensor = Int where self >= 0 && self < SENSORS;
+
+// Tenths of a degree.
+type Warmth = Int where self >= -500 && self <= 600;
+
+enum State {
+  Good,
+  Old,
+  Broken,
+}
+
+struct Record {
+  state: State,
+  time: Int,
+  hour: Hour,
+  minute: Minute,
+  sensor: Sensor,
+  warmth: Warmth,
+}
+
+// The next number of a simple random formula, from 0 to 2147483647.
+fn next_random(edit seed: Int) -> Int
+  requires seed >= 0 && seed < 2147483648
+{
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed;
+}
+
+// Each pixel becomes the mean of itself and its two neighbours.
+fn blur(edit image: List<Byte>) {
+  var before = 0;
+  for i in 1..len(image) - 1 {
+    let here = Int(image[i]);
+    image[i] = (before + here + image[i + 1]) / 3;
+    before = here;
+  }
+}
+
+fn sum_of(read image: List<Byte>) -> Int {
+  var sum = 0;
+  for pixel in image {
+    sum = sum + pixel;
+  }
+  return sum;
+}
+
+fn record_of(time: Int, n: Int) -> Record
+  requires time >= 0 && n >= 0
+{
+  let state = match n % 16 {
+    0 => State.Broken,
+    1 | 2 => State.Old,
+    _ => State.Good,
+  };
+  return Record {
+    state: state,
+    time: time,
+    hour: time / 60 % 24,
+    minute: time % 60,
+    sensor: n / 16 % SENSORS,
+    warmth: n / 1024 % 1101 - 500,
+  };
+}
+
+// The sum of the good values in the morning.
+fn morning(read records: List<Record>) -> Int {
+  var sum = 0;
+  for r in records {
+    if r.state == State.Good && r.hour >= 6 && r.hour < 12 {
+      sum = sum + r.warmth * (r.minute + 1);
+    }
+  }
+  return sum;
+}
+
+// How many records are not good, for each sensor.
+fn problems(read records: List<Record>) -> List<Int> {
+  var counts = list [0; SENSORS];
+  for r in records {
+    if r.state != State.Good {
+      counts[r.sensor] = counts[r.sensor] + 1;
+    }
+  }
+  return counts;
+}
+
+pub fn main()
+  effects Console
+{
+  var seed = 1;
+  var image = list<Byte> [0; PIXELS];
+  for round in 0..3 {
+    for i in 0..len(image) {
+      image[i] = (i * (round + 7) + i / 1000) % 256;
+    }
+    blur(edit image);
+    print(sum_of(image));
+    print(image[PIXELS / 3]);
+  }
+  for round in 0..3 {
+    var records = list<Record> [];
+    for i in 0..RECORDS {
+      push(edit records, record_of(i * 7, next_random(edit seed)));
+    }
+    for again in 0..10 {
+      print(morning(records));
+      records[again].hour = again;
+    }
+    let counts = problems(records);
+    print(counts[round] + counts[SENSORS - 1]);
+    print(records[RECORDS - 1].time);
+  }
+}

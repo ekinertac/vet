@@ -48,7 +48,7 @@ import files_blood
 
 # The highest ratio for each program. The programs with lists, texts and maps have more room,
 # because each language has its own code for them.
-TARGETS = {"fib": 1.10, "sieve": 1.10, "nbody": 1.10, "mandelbrot": 1.10, "sort": 1.25, "words": 1.25, "lexer": 1.25, "mapwords": 1.25, "mapnumbers": 1.25}
+TARGETS = {"fib": 1.10, "sieve": 1.10, "nbody": 1.10, "mandelbrot": 1.10, "sort": 1.25, "words": 1.25, "lexer": 1.25, "mapwords": 1.25, "mapnumbers": 1.25, "small": 1.25}
 RUNS = 10
 NOISY = 1.15
 RUST_FLAGS = ["-C", "opt-level=3"]
@@ -143,7 +143,8 @@ def row(name, side, found, load):
 
 
 def main():
-    names = sys.argv[1:] or list(TARGETS)
+    # Not each program has a version in Blood.
+    names = sys.argv[1:] or [n for n in TARGETS if not BLOOD or (ROOT / "bench" / f"{n}.blood").exists()]
     if any(n not in TARGETS for n in names):
         sys.exit(f"usage: run.py [NAME...], with names from: {' '.join(TARGETS)}")
     if sys.platform != "darwin":
