@@ -32,6 +32,20 @@ A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is fas
 - **Vet is faster because of its hash and not because of its map.** The `HashMap` of the library uses SipHash 1-3, which is made to resist somebody who chooses keys with equal hashes. Vet uses a faster hash, a multiplication of 64 by 64 bits, with a random start for each run. Nobody has proved as much about it. We tried the Rust programs with a hash like the one of Vet, but with a fixed start. Then `mapwords` is equal (786 million cycles on both sides), and in `mapnumbers` Rust is much faster: 600 million cycles, and Vet 965, as the median of 10 runs. A search in Vet reads a slot and then an entry, which are two places in memory, and the `HashMap` of Rust has both close together. This is the price for the order of the keys, and it only counts for maps that are larger than the fast memory.
 - A Vet program writes `if has(m, k) { m[k] = m[k] + 1; }`, which has three searches, and Rust has one with `get_mut`. Clang knows that a search changes nothing, so it does only the first one. Without that, the lowest cycles of `mapwords` were 899 million, not 796, in two measurements one after the other on a busy computer.
 
+## Small numbers
+
+2027-01-02. `small` has a list of 16,000,000 numbers from 0 to 255 and a list of 1,000,000 structs with limited fields, three rounds of each. The compiler before and after each of three changes, 12 to 14 runs of each in turns, `MallocLargeCache=0`, load average 5 to 9.
+
+| Compiler | Lowest cycles in millions | Median cycles in millions | Memory in MB |
+| --- | --- | --- | --- |
+| each number with 8 bytes | 464.8 | 478.9 | 177 |
+| a number with the bytes that its limit needs | 274.8 | 279.1 | 41 |
+| and a variant with one byte | 272.5 | 277.5 | 41 |
+| and the fields of a struct sorted in memory | 261.4 | 264.3 | 33 |
+
+- In one run of `bench/run.py`, Vet needs 0.070 s and Rust 0.061 s, which is 1.15. Before, it was 2.04. There both have 42 MB, because macOS also keeps a large block that is free.
+- The nine other programs have no limits. Eight of them have exactly the same machine code as before. The lexer has other code, because its enums are smaller, and the same speed: 0.998 of the lowest and 1.004 of the median cycles in 30 runs. Its memory is equal too.
+
 ## The three programs with lists and texts
 
 - **sort:** quicksort in place of 2,000,000 numbers, three times, with a generic function and parts. The inner loops of both have the same instructions, with one index check for the second index of `swap`. So 0.97 means equal. The loop `for i in 0..len(items)` over a `read` list has no index check and no overflow check left.

@@ -142,6 +142,7 @@ fn next(month: Month) -> Month {
 - After `var m = month;`, `m = m + 1` is checked. To calculate freely: `var n = Int(month);`.
 - For another limited type, write `Month(day)`. `month == day` is an error: write `Int(month) == Int(day)`. An `edit` parameter takes only its own type. `List<Month>` is no `List<Int>`: copy it in a loop.
 - `vet check` generates only values inside the limit.
+- The limit decides the memory: as a field, element, key or value of a map, it needs 1, 2, 4 or 8 bytes. A `List` of numbers from 0 to 255 needs one byte for each.
 
 ## Types with type parameters
 

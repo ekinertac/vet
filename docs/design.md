@@ -174,7 +174,7 @@ Each milestone is a separate plan and must work before the next one starts.
 
 Added on 2026-12-29:
 
-- **Value limits as types (2):** a rule such as "a month is 1 to 12" is written once in a type, and generated inputs follow it. Works since 2027-01-02, see [milestone-2.md](milestone-2.md).
+- **Value limits as types (2):** a rule such as "a month is 1 to 12" is written once in a type, and generated inputs follow it. The limit also decides how many bytes a stored number has, so a list of numbers from 0 to 255 is as small as in C. Works since 2027-01-02, see [milestone-2.md](milestone-2.md).
 - **Simple code generation (4):** for example, reading and writing a struct as JSON, without general macros.
 - **Model checking (5):** tries every state that a small model can reach, and shows the shortest way to a broken rule. It uses the interpreter.
 - **SIMD (5):** fast processor instructions for many values at once, in safe code only. It starts when a real program shows the need.

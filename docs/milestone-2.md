@@ -104,6 +104,7 @@ type Month = Int where self >= 1 && self <= 12;
 - A variable keeps the type of its first value. After `var m = date.month;`, `m = m + 1` is checked, and the report says why. `var m = Int(date.month);` has no limit.
 - The blame is as for a contract: the caller for an argument, and the function that stores the value for all else.
 - Generated inputs always follow the limit, so fewer `requires` are needed. They have the ends of the range, the numbers next to them, the literals of the function and random numbers inside.
+- The range decides the memory. A field, an element, and a key or value of a map have the smallest of 1, 2, 4 and 8 bytes that holds the lowest and the highest number, with a sign only if the lowest is below 0. Variables, parameters and results keep 64 bits. No program can see the size. The number of a variant has one byte up to 256 variants, and the fields of a struct are sorted in memory so that there are no gaps between them.
 - Without `where`, `type Id = Int;` is refused. It would check nothing, and a reader would expect that it does.
 
 ## Several files
