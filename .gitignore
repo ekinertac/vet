@@ -5,6 +5,7 @@
 __pycache__
 
 # mkdown artifacts (auto-managed)
+bench/BLOOD.html
 docs/plan.html
 docs/bugs.html
 docs/plan-ownership.html

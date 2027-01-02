@@ -1,5 +1,7 @@
 # Speed of Vet compared with Rust
 
+The newest numbers are in [BLOOD.md](BLOOD.md): all nine programs and the times after a change, for Vet, Blood and Rust in one run. The README and the website show those. This file has the earlier measurements, with the reasons for the differences and the history.
+
 A ratio is Vet divided by Rust, both with overflow checks: below 1.00 Vet is faster. The target is at most 1.10 for the first four programs and at most 1.25 for the three with lists and texts. **All seven reach it, and the two with maps do too, but the lexer is close to the limit: 1.18 in wall time, and 1.24 in the time of the program alone, without the work of the system.** Rust is also faster in the sieve (1.04).
 
 ## Result

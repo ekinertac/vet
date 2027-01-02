@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!-- The website of Vet: light, serif, fine guilloche lines as on a certificate, a page like a well-set manual. No script.
 .github/workflows/pages.yml puts this folder on GitHub Pages after each change on master. preview.png is the picture for links.
-The reports are real output of `vet check`, and the speed numbers are those of bench/RESULTS.md: change them together. -->
+The reports are real output of `vet check`, and the speed numbers are those of bench/BLOOD.md: change them together. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -90,8 +90,7 @@ section > p { margin-top: 18px; }
 table { border-collapse: collapse; width: 100%; margin-top: 30px; font-size: 18px; line-height: 1.4; border-top: 1px solid var(--ink); }
 th, td { text-align: left; font-weight: 400; vertical-align: top; padding: 12px 18px 12px 0; border-bottom: 1px solid var(--line); }
 thead th { color: var(--dim); } td b { font-weight: 500; }
-.num td { font: 15px "IBM Plex Mono", monospace; }
-.gauge { width: 42%; } .gauge i { display: block; height: 10px; margin-top: 6px; background: repeating-linear-gradient(90deg, var(--blue) 0 1.5px, transparent 1.5px 4px); } .gauge .slow { background: repeating-linear-gradient(90deg, #b3202c 0 1.5px, transparent 1.5px 4px); }
+#change td { white-space: nowrap; }
 .scroll { overflow-x: auto; }
 .road { margin-top: 28px; columns: 2; column-gap: 48px; }
 .road li { break-inside: avoid; padding: 14px 0 18px; border-top: 1px solid var(--ink); }
@@ -114,7 +113,6 @@ footer ul { display: flex; flex-wrap: wrap; gap: 8px 24px; }
   section { padding-top: 76px; }
   .sig > div, .words > div { grid-template-columns: minmax(0, 1fr); }
   .road { columns: 1; }
-  .num :is(th, td):nth-child(n+4) { display: none; }
   footer ul { border-radius: 8px; }
   .box { padding: 18px 16px; }
   pre { font-size: 12.8px; }
@@ -276,27 +274,35 @@ checked 8 functions with 2000 inputs: no problems</pre>
 <section id="change">
   <h2>A million lines, one change, an answer in 0.1 seconds.</h2>
   <p>An agent changes code hundreds of times a day and waits each time. So Vet reads, checks and builds only what a change reaches. This is the time after a change in one function that ten others use.</p>
-  <div class="scroll"><table><thead><tr><th>Lines</th><th>vet check</th><th>cargo check</th><th>vet run</th><th>cargo run</th></tr></thead><tbody>
-    <tr><th>10,000</th><td><b>49 ms</b></td><td>103 ms</td><td><b>31 ms</b></td><td>399 ms</td></tr>
-    <tr><th>100,000</th><td><b>70 ms</b></td><td>704 ms</td><td><b>34 ms</b></td><td>1,243 ms</td></tr>
-    <tr><th>1,000,000</th><td><b>99 ms</b></td><td>7,381 ms</td><td><b>57 ms</b></td><td>9,544 ms</td></tr>
+  <div class="scroll"><table><thead><tr><th>A million lines</th><th>Vet</th><th>Blood</th><th>Rust</th></tr></thead><tbody>
+    <tr><th>Find compile errors</th><td>119 ms</td><td><b>63 ms</b></td><td>9,187 ms</td></tr>
+    <tr><th>Test what the change reaches</th><td><b>119 ms</b></td><td>6,515 ms</td><td>not measured</td></tr>
+    <tr><th>Start the program</th><td><b>69 ms</b></td><td>1,659 ms</td><td>10,136 ms</td></tr>
   </tbody></table></div>
-  <p><code>cargo check</code> only looks for compile errors. <code>vet check</code> also runs the changed functions, and all that use them, with generated inputs. A mistake that does not compile shows after 39 ms in the largest program.</p>
-  <p>The programs are generated, with the same functions in both languages. Rust is one crate or many, and the table has the faster one. About 170 ms of each <code>cargo run</code> are macOS, which looks for malware in the new file. The first <code>vet run</code> of a million lines takes 32 seconds, and a first <code>cargo run</code> 39. A change that much of the program depends on takes longer in both.</p>
+  <div class="scroll"><table><thead><tr><th>10,000 lines</th><th>Vet</th><th>Blood</th><th>Rust</th></tr></thead><tbody>
+    <tr><th>Find compile errors</th><td>60 ms</td><td><b>32 ms</b></td><td>129 ms</td></tr>
+    <tr><th>Test what the change reaches</th><td><b>60 ms</b></td><td>427 ms</td><td>not measured</td></tr>
+    <tr><th>Start the program</th><td><b>35 ms</b></td><td>388 ms</td><td>438 ms</td></tr>
+  </tbody></table></div>
+  <p><a href="https://github.com/anomalyco/blood">Blood</a> is a young language with similar aims, and it finds compile errors faster. <code>vet check</code> has one time in two rows, because it always does both: it finds compile errors and runs the changed functions, and all that use them, with generated inputs.</p>
+  <p>The programs are generated, with the same functions in each language. Some slow values come from one or two runs. The first <code>vet run</code> of a million lines takes 33 seconds. A change that much of the program depends on takes longer in all three. <a href="https://github.com/ekinertac/vet/blob/master/bench/BLOOD.md">All numbers and limits.</a></p>
 </section>
 
 <section id="speed">
-  <h2>Six of seven programs are within 3% of Rust, or faster.</h2>
-  <p>Both compilers have overflow checks on. Rust is faster in two: a little in the sieve, and clearly in the lexer, where Vet has more checks. Mac mini with Apple M4, median of 10 runs.</p>
-  <table class="num"><thead><tr><th>Program</th><th class="gauge">Vet / Rust</th><th></th><th>Vet</th><th>Rust</th></tr></thead><tbody>
-    <tr><th>nbody</th><td class="gauge"><i style="width:81%"></i></td><td>0.95</td><td>0.238 s</td><td>0.250 s</td></tr>
-    <tr><th>fib</th><td class="gauge"><i style="width:82%"></i></td><td>0.97</td><td>0.352 s</td><td>0.363 s</td></tr>
-    <tr><th>sort</th><td class="gauge"><i style="width:82%"></i></td><td>0.97</td><td>0.347 s</td><td>0.356 s</td></tr>
-    <tr><th>words</th><td class="gauge"><i style="width:84%"></i></td><td>0.99</td><td>0.321 s</td><td>0.325 s</td></tr>
-    <tr><th>mandelbrot</th><td class="gauge"><i style="width:84%"></i></td><td>0.99</td><td>0.305 s</td><td>0.307 s</td></tr>
-    <tr><th>sieve</th><td class="gauge"><i class="slow" style="width:87%"></i></td><td>1.03</td><td>0.165 s</td><td>0.160 s</td></tr>
-    <tr><th>lexer</th><td class="gauge"><i class="slow" style="width:100%"></i></td><td>1.18</td><td>0.317 s</td><td>0.269 s</td></tr>
-  </tbody></table>
+  <h2>Seven of nine programs are as fast as Rust, or faster.</h2>
+  <p>All three languages have overflow checks on. Rust is faster than Vet in the sieve and in the lexer, where Vet has more checks. Blood is faster than Vet in five. Mac mini with Apple M4, median of 10 runs in seconds.</p>
+  <div class="scroll"><table><thead><tr><th>Program</th><th>Vet</th><th>Blood</th><th>Rust</th></tr></thead><tbody>
+    <tr><th>nbody</th><td>0.245</td><td><b>0.233</b></td><td>0.259</td></tr>
+    <tr><th>fib</th><td>0.390</td><td>0.399</td><td>0.401</td></tr>
+    <tr><th>sort</th><td><b>0.355</b></td><td>0.374</td><td>0.367</td></tr>
+    <tr><th>words</th><td><b>0.326</b></td><td>0.339</td><td>0.329</td></tr>
+    <tr><th>mandelbrot</th><td>0.326</td><td>0.328</td><td>0.329</td></tr>
+    <tr><th>sieve</th><td>0.176</td><td><b>0.129</b></td><td>0.168</td></tr>
+    <tr><th>lexer</th><td>0.350</td><td>0.315</td><td><b>0.307</b></td></tr>
+    <tr><th>Map of words</th><td>0.184</td><td><b>0.180</b></td><td>0.214</td></tr>
+    <tr><th>Map of numbers</th><td>0.203</td><td><b>0.149</b></td><td>0.237</td></tr>
+  </tbody></table></div>
+  <p>Rust is slower with maps mainly because its normal hash is slower, and safer against chosen keys.</p>
   <p>On 95 MB of text, <code>wc.vet</code> needs 0.10 seconds and the <code>wc</code> of macOS 0.19 seconds, with the same results. The macOS tool can do more. <code>vet check</code> needs about 0.2 seconds for 1,000 functions with 10 cores.</p>
 </section>
 

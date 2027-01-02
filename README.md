@@ -53,25 +53,20 @@ target/release/vet check programs/bugs/06_win_rate.vet
 
 An agent changes code all day and waits after each change. Vet reads, checks and builds only what the change reaches.
 
-<img src="docs/images/after-a-change.png" alt="One change in a million lines: vet check 0.10 seconds, cargo check 7.38, vet run 0.06, cargo run 9.54" width="100%">
+<img src="docs/images/after-a-change.png" alt="One change in a million lines. Compile errors: Vet 0.12 seconds, Blood 0.06, Rust 9.19. Tests: Vet 0.12, Blood 6.51. Start of the program: Vet 0.07, Blood 1.66, Rust 10.14" width="100%">
 
-| Lines | `vet check` | `cargo check` | `vet run` | `cargo run` |
-| --- | --- | --- | --- | --- |
-| 10,000 | 49 ms | 103 ms | 31 ms | 399 ms |
-| 100,000 | 70 ms | 704 ms | 34 ms | 1,243 ms |
-| 1,000,000 | 99 ms | 7,381 ms | 57 ms | 9,544 ms |
-
-Median time after a change in one function that 10 others use, on an Apple M4. The programs are generated, with the same functions in both languages, and Cargo has the faster of one crate and many crates. `cargo check` only looks for compile errors, and `vet check` also runs what the change reaches with generated inputs. The first `vet run` of a million lines takes 32 seconds.
+Median time after a change in one function that 10 others use, on an Apple M4, next to Rust and [Blood](https://github.com/anomalyco/blood), a young language with similar aims. Blood finds compile errors faster. `vet check` always does two things: it finds compile errors and runs what the change reaches with generated inputs. The programs are generated, with the same functions in each language. The first `vet run` of a million lines takes 33 seconds. All sizes, other changes and limits: [bench/BLOOD.md](bench/BLOOD.md).
 
 ## Speed of programs
 
-Time of Vet divided by the time of Rust, both with overflow checks. Less than 1 means that Vet is faster.
+Time divided by the time of Rust, all with overflow checks. Less than 1 is faster than Rust.
 
-| nbody | fib | sort | words | mandelbrot | sieve | lexer |
-| --- | --- | --- | --- | --- | --- | --- |
-| 0.95 | 0.97 | 0.97 | 0.99 | 0.99 | 1.03 | 1.18 |
+| | nbody | fib | sort | words | mandelbrot | sieve | lexer | map of words | map of numbers |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Vet | 0.95 | 0.97 | 0.97 | 0.99 | 0.99 | 1.04 | 1.14 | 0.86 | 0.86 |
+| Blood | 0.90 | 1.00 | 1.02 | 1.03 | 1.00 | 0.77 | 1.03 | 0.84 | 0.63 |
 
-Rust is faster in two programs. In the lexer, Vet has more checks. In the sieve, it has one more instruction for each element. The method and all limits are in [bench/RESULTS.md](bench/RESULTS.md).
+Rust is faster than Vet in the lexer, where Vet has more checks, and in the sieve. Blood is faster than Vet in five programs. Rust is slower with maps because its normal hash is slower and safer. The times are in [bench/BLOOD.md](bench/BLOOD.md), and the reasons in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Programs in Vet
 
