@@ -269,6 +269,8 @@ fn from_stays_a_name() {
     let start = "type Month = Int where self >= 1 && self <= 12;\n\nstruct Trip {\n  from: Int,\n  to: Int,\n}\n\n";
     let function = "fn from(n: Int) -> Int {\n  return n + 1;\n}\n\n";
     prints("name-function", &format!("{start}{function}{}", main_with("  let trip = Trip { from: 3, to: 4 };\n  print(from(trip.from));\n  print(Month.from(from(trip.to)) == Option.None);")), "4\nfalse\n");
+    let variant = "enum Side {\n  from,\n  to,\n}\n\nfn is_from(side: Side) -> Bool {\n  return side == Side.from;\n}\n\n";
+    prints("name-variant", &format!("{start}{variant}{}", main_with("  print(is_from(Side.from));\n  print(is_from(Side.to));\n  print(Month.from(13) == Option.None);")), "true\nfalse\ntrue\n");
     let parameter = "fn later(from: Int) -> Option<Month> {\n  return Month.from(from + 1);\n}\n\n";
     prints("name-variable", &format!("{start}{parameter}{}", main_with("  let trip = Trip { from: 12, to: 4 };\n  let from = Month.from(trip.from);\n  print(from == Option.None);\n  print(later(trip.from) == Option.None);")), "false\ntrue\n");
 }
@@ -295,6 +297,8 @@ fn a_type_of_another_file() {
         let out = text(&out.stdout) + &text(&out.stderr);
         assert!(wanted.iter().all(|w| out.contains(w)) && out.matches("error").count() == 1, "{body}\n{out}");
     };
+    write("short.vet", "use dates as d;\n\npub fn main()\n  effects Console\n{\n  print(d.Month.from(d.from(6)) != Option.None);\n  print(d.Month.from(d.from(7)) != Option.None);\n}\n");
+    assert_eq!(end(&vet(&dir, &["run", "short.vet"])), ("true\nfalse\n".to_string(), String::new(), 0));
     // A `use` line that only this call needs is used.
     write("user.vet", "use dates;\n\nfn f(n: Int) -> Bool {\n  return dates.Month.from(n) != Option.None;\n}\n");
     assert!(text(&vet(&dir, &["check", "user.vet"]).stdout).ends_with(": no problems\n"));
@@ -451,6 +455,36 @@ fn the_inputs_reach_both_answers() {
             }
         }
     });
+}
+
+/// The same where the function with the bug does not ask itself, and where the type is in another
+/// file. Nearly no number is inside, so only the literals of the limit lead there.
+#[test]
+fn the_inputs_reach_a_question_far_away() {
+    let limit = "pub type A = Int where self == 123456789;\n\npub fn given(n: Int) -> Int\n  requires A.from(n) == Option.None\n{\n  return 1;\n}\n";
+    for (i, (main, code)) in [
+        ("fn f(n: Int) -> Int {\n  return given(n);\n}\n", "R012"),
+        ("fn f(n: Int) -> Int\n  requires A.from(n) != Option.None\n{\n  return 1 / (n - n);\n}\n", "R002"),
+        ("fn f(n: Int) -> Int\n  ensures A.from(result) == Option.None\n{\n  return n;\n}\n", "R013"),
+        ("fn f(read all: List<Int>) -> Int {\n  for n in all {\n    if A.from(n) != Option.None {\n      return 1 / (n - n);\n    }\n  }\n  return 1;\n}\n", "R002"),
+    ].iter().enumerate() {
+        for seed in 0..8 {
+            let one = with_seed(&format!("far-{i}-{seed}"), &format!("{limit}\n{main}"), seed);
+            assert!(one.contains(&format!("error {code}")), "{main}seed {seed}: {one}");
+            let dir = folder(&format!("far-files-{i}-{seed}"));
+            std::fs::write(dir.join("unit.vet"), limit).expect("writable");
+            std::fs::write(dir.join("t.vet"), format!("use unit;\n\n{}", main.replace("given(", "unit.given(").replace("A.from", "unit.A.from"))).expect("writable");
+            let two = text(&vet(&dir, &["check", "t.vet", "--seed", &seed.to_string()]).stdout);
+            assert!(two.contains(&format!("error {code}")), "{main}seed {seed}: {two}");
+        }
+    }
+}
+
+/// Every number is inside, so the test in C does not look at it. Clang must not complain.
+#[test]
+fn a_limit_that_each_number_meets() {
+    let code = format!("type A = Int where self < 0 || self >= 0;\n\nfn number(n: Int) -> Int {{\n  return n;\n}}\n\n{}", main_with("  print(A.from(number(-5)) != Option.None);\n  print(A.from(number(5)) == (Option.Some { value: 5 }));"));
+    prints("each-number", &code, "true\ntrue\n");
 }
 
 /// No condition stops the program: `from` has no bug of its own.

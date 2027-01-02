@@ -316,13 +316,27 @@ fn words<'a>(p: &'a Program) -> Vec<Words<'a>> {
 fn limits(p: &Program) -> Vec<Vec<i64>> {
     let mut found = vec![vec![]; p.declared as usize];
     for e in &p.exprs {
-        let (TExprKind::Int(n), Some(func)) = (&e.kind, p.function_at(e.span)) else { continue };
+        let numbers = match e.kind {
+            TExprKind::Int(n) => vec![n],
+            TExprKind::Builtin { func: Builtin::From, .. } => numbers_of_question(p.asked_limit(e.ty)),
+            _ => continue,
+        };
+        let Some(func) = p.function_at(e.span) else { continue };
         let f = &p.funcs[func as usize];
         if f.requires.iter().chain(&f.ensures).any(|c| c.span.start <= e.span.start && e.span.end <= c.span.end) {
-            found[func as usize].push(*n);
+            found[func as usize].extend(numbers);
         }
     }
     found
+}
+
+/// The numbers of `Month.from(n)`, as both answers need an input. The literals of a condition such as
+/// `self % 1000 == self / 1000` can all be outside, so the known numbers that are inside come too,
+/// and the real ends.
+fn numbers_of_question(limit: &LimitDef) -> Vec<i64> {
+    let ends = [limit.low, limit.high].into_iter().filter(|n| ![i64::MIN, i64::MAX].contains(n));
+    let samples = limit.samples().iter().copied().step_by(limit.samples().len() / 4 + 1);
+    limit.literals().into_iter().chain(ends).chain(samples).collect()
 }
 
 impl<'a> Literals<'a> {
@@ -342,15 +356,7 @@ impl<'a> Literals<'a> {
                 TExprKind::Float(f) => add(e.span, None, Some(*f)),
                 // A number that goes into a limited type must reach both sides of each end.
                 TExprKind::Limit { of, .. } => p.limit(*of).into_iter().flat_map(LimitDef::literals).for_each(|n| add(e.span, Some(n), None)),
-                // The same for the question whether it can: both answers need an input. The numbers of a
-                // condition such as `self % 1000 == self / 1000` can all be outside, so the known ones
-                // that are inside come too, and the real ends.
-                TExprKind::Builtin { func: Builtin::From, .. } => {
-                    let limit = p.asked_limit(e.ty);
-                    let ends = [limit.low, limit.high].into_iter().filter(|n| ![i64::MIN, i64::MAX].contains(n));
-                    let samples = limit.samples().iter().copied().step_by(limit.samples().len() / 4 + 1);
-                    limit.literals().into_iter().chain(ends).chain(samples).for_each(|n| add(e.span, Some(n), None));
-                }
+                TExprKind::Builtin { func: Builtin::From, .. } => numbers_of_question(p.asked_limit(e.ty)).into_iter().for_each(|n| add(e.span, Some(n), None)),
                 // The first index that is too large is a number of the program too.
                 TExprKind::Index { base, .. } => add(e.span, array_len(*base), None),
                 TExprKind::Builtin { func: Builtin::Len, args } => add(e.span, array_len(args[0]), None),

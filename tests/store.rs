@@ -717,7 +717,8 @@ fn all(read names: List<Text>) -> Int {
 
 /// Types with a limit, also in functions that only get a value of one from somewhere else. `late`
 /// fails for one value of `Hour`, which comes from an example, and only `LAST` and `Hour` decide
-/// whether this argument and the value behind it exist.
+/// whether this argument and the value behind it exist. `asked` fails for 21, and its signature does
+/// not say that it depends on `Hour`.
 const CLOCK: &str = "\
 const LAST = 23;
 const STEP = 15;
