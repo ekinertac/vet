@@ -140,7 +140,7 @@ fn next(month: Month) -> Month {
 - The limit uses `self`, literals, constants and operators, no calls.
 - A `Month` is read as an `Int`, and a calculation gives an `Int`. An `Int` becomes a `Month` where one is stored, passed or returned, or with `Month(n)`. Outside the limit that is R019, and C003 for a literal.
 - After `var m = month;`, `m = m + 1` is checked. To calculate freely: `var n = Int(month);`.
-- For another limited type, write `Month(day)`. `List<Month>` is no `List<Int>`: copy it in a loop.
+- For another limited type, write `Month(day)`. `month == day` is an error: write `Int(month) == Int(day)`. An `edit` parameter takes only its own type. `List<Month>` is no `List<Int>`: copy it in a loop.
 - `vet check` generates only values inside the limit.
 
 ## Types with type parameters
@@ -284,7 +284,7 @@ fn count_words(read words: List<Text>) -> Map<Text, Int>
 }
 ```
 
-- A key is an `Int`, `Bool`, `Text`, enum without fields, or struct of these. A type parameter can only be the value.
+- A key is an `Int` (also with a limit), `Bool`, `Text`, enum without fields, or struct of these. A type parameter can only be the value.
 - A missing key is R018 in `m[key]`, also in `m[key] = 1`: use `insert`. Else `m[key]` works as `xs[i]`: `push(edit m[key], x)`.
 - `insert` keeps its key, so an owned one needs `copy(word)`. The others only look: `has(m, line[0..2])`.
 - An owned value from `get` only looks, and `m` cannot change meanwhile (C018). Otherwise: `match copy(get(m, key))`.
@@ -323,7 +323,7 @@ fn sorted<T>(read items: List<T>) -> List<T>
 - A call names no types: `first_or(words, "none")`. The arguments give them, so a parameter must use each type parameter.
 - In the body, `T` is always owned, also for an `Int`. So `x: T` needs `read`, `edit` or `take`, and a value needs `take` or `copy`.
 - The body can move, copy and drop a `T`, but not print it. To compare, write `where T: Equal` for `==`, or `where T: Order` for `<` and `==`. For two: `where K: Equal, V: Order`.
-- Each type has `Equal`. Only `Int`, `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
+- Each type has `Equal`. Only `Int` (also with a limit), `Float` and `Text` have `Order`. A caller with its own `T` needs the same `where` (C020).
 - An `example` uses real types. The generated inputs of `vet check` have `Int` for each type parameter.
 
 ## Expressions
