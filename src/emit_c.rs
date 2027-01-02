@@ -492,7 +492,7 @@ impl<'a> Emitter<'a> {
                 }
                 // C has no empty unions.
                 let union = if variants.is_empty() { String::new() } else { format!("  union {{\n{variants}  }} u;\n") };
-                format!("  uint32_t tag;\n{union}")
+                format!("  {} tag;\n{union}", tag(p.enums[e as usize].variants.len()).1)
             }
             _ => return,
         };
@@ -1601,8 +1601,13 @@ impl<'a> Emitter<'a> {
         self.indent += 1;
         // The tag of the result names the error type and the tag of the error names
         // the variant. All errors start with their tag, so C allows to read it
-        // through `e0` (C11 6.5.2.3, common initial sequence).
-        self.open(&format!("switch ((uint64_t){result}.tag << 32 | {result}.u.e0.tag) {{"));
+        // through `e0` (C11 6.5.2.3, common initial sequence), but only if the tags have one size.
+        let sizes: Vec<u64> = p.funcs[f as usize].errors.iter().map(|e| tag(p.enums[*e as usize].variants.len()).0).collect();
+        let number = match sizes.iter().all(|size| *size == sizes[0]) {
+            true => format!("{result}.u.e0.tag"),
+            false => (1..sizes.len()).fold(format!("{result}.u.e0.tag"), |other, n| format!("({result}.tag == {} ? {result}.u.e{n}.tag : {other})", n + 1)),
+        };
+        self.open(&format!("switch ((uint64_t){result}.tag << 32 | {number}) {{"));
         for (i, a) in arms.iter().enumerate() {
             let mut keys = vec![];
             let mut place = String::new();

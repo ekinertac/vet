@@ -397,6 +397,31 @@ fn sizes(name: &str, code: &str) -> Vec<(String, u64)> {
     found
 }
 
+/// The number of a variant has one byte up to 256 variants and then four. One function can fail with
+/// errors of both kinds, and a `catch` must read the right one.
+#[test]
+fn many_variants() {
+    for count in [1, 2, 255, 256, 257, 300] {
+        let last = count - 1;
+        let variants = |own: &str| (0..count - 1).map(|i| format!("  V{i},\n")).collect::<String>() + own;
+        let code = format!(
+            "type N = Int where self >= 0 && self <= 9;\n\nenum Plain {{\n{}}}\n\nenum Held {{\n{}}}\n\nerror Large {{\n{}}}\n\nerror Small {{\n  Zero,\n  One {{ n: N }},\n}}\n\nstruct Both {{\n  on: Bool,\n  plain: Plain,\n  held: Held,\n}}\n\nfn risky(n: Int) -> Int\n  errors Small, Large\n{{\n  if n == 1 {{\n    fail Small.One {{ n: 7 }};\n  }}\n  if n == 2 {{\n    fail Large.V{last} {{ n: 8 }};\n  }}\n  if n == 3 {{\n    fail Small.Zero;\n  }}\n  return n;\n}}\n\nfn turned(n: Int) -> Int\n  errors Large, Small\n{{\n  return risky(n)?;\n}}\n\nfn number(p: Plain) -> Int {{\n  return match p {{\n    Plain.V{last} => {last},\n    _ => 1000,\n  }};\n}}\n\n{}",
+            variants(&format!("  V{last},\n")),
+            variants(&format!("  V{last} {{ n: N }},\n")),
+            variants(&format!("  V{last} {{ n: N }},\n")),
+            main_with(&format!("  for i in 0..4 {{\n    print(risky(i) catch {{\n      Large.V{last} {{ n }} => 100 + n,\n      Small.One {{ n }} => 200 + n,\n      Small.Zero => 300,\n      _ => 400,\n    }});\n    print(turned(i) catch {{\n      Small.One {{ n }} => 200 + n,\n      Small.Zero => 300,\n      Large.V{last} {{ n }} => 100 + n,\n      _ => 400,\n    }});\n  }}\n  let a = Both {{ on: true, plain: Plain.V{last}, held: Held.V{last} {{ n: 5 }} }};\n  let m = map<Plain, Int> [Plain.V{last}: 6];\n  print(a == a);\n  print(number(a.plain));\n  print(m[a.plain]);\n  print(match a.held {{\n    Held.V{last} {{ n }} => Int(n),\n    _ => 1000,\n  }});\n  print((Option.Some {{ value: a.plain }}) == Option.None);"))
+        );
+        // With one variant, a case for the others is an error.
+        let code = if count == 1 { code.replace("      _ => 400,\n", "").replace("    _ => 1000,\n", "") } else { code };
+        let (out, err) = assert_same(&format!("variants-{count}"), &code);
+        assert_eq!((out.as_str(), err.as_str()), (format!("0\n0\n207\n207\n108\n108\n300\n300\ntrue\n{last}\n6\n5\nfalse\n").as_str(), ""));
+        let found = sizes(&format!("variants-sizes-{count}"), &code);
+        let size = |name: &str| found.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
+        let want = if count > 256 { (4, 8, 8, 2, 16) } else { (1, 2, 2, 2, 4) };
+        assert_eq!((size("Plain"), size("Held"), size("Large"), size("Small"), size("Both")), want, "{count}");
+    }
+}
+
 #[test]
 fn c_has_the_sizes_of_the_checker() {
     for (i, (low, high, bytes)) in RANGES.iter().enumerate() {

@@ -1095,9 +1095,10 @@ impl<'a> Checker<'a> {
             Decl::Generic(g) => self.generics[g as usize].is_struct,
             Decl::Type(ty) => matches!(self.p.types[ty as usize], Ty::Struct(_)),
         };
-        // An enum begins with the 4-byte number of its variant.
-        let mut all = Layout { size: 0, align: if is_struct { 1 } else { 4 }, levels: 1, largest: 0 };
-        for fields in self.fields_of(decl) {
+        let parts = self.fields_of(decl);
+        // An enum begins with the number of its variant.
+        let mut all = Layout { size: 0, align: if is_struct { 1 } else { tag(parts.len()).0 }, levels: 1, largest: 0 };
+        for fields in parts {
             // One after another.
             let mut size = 0u64;
             for f in fields {

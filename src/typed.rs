@@ -206,6 +206,12 @@ pub struct EnumDef {
     pub variants: Vec<VariantDef>,
 }
 
+/// How the number of a variant is stored: the bytes and the C type. The size of an enum and its C
+/// text must agree, so both ask here.
+pub fn tag(variants: usize) -> (u64, &'static str) {
+    if variants <= 256 { (1, "uint8_t") } else { (4, "uint32_t") }
+}
+
 impl StructDef {
     /// The name without types, as a report writes a value.
     pub fn plain_name(&self) -> &str {
