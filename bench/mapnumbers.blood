@@ -1,0 +1,52 @@
+// Speed test: counts 2,000,000 numbers in a `Map` with about 490,000 keys, removes half of the keys,
+// and adds up the rest. Measures a map that is larger than the fast memory of the processor: its
+// growth, updates, `insert`, `remove` and a loop over the entries. The Vet version is
+// mapnumbers.vet, the Rust version is mapnumbers.rs, and run.py compares all three.
+//
+// - `Map` is the usual map of the library. Its hash for a number is one multiplication of 64 bits
+//   and a rotation. It has no random start, so somebody who chooses the keys can make it slow. The
+//   hash of Rust (SipHash) is slower and safer, and `SecureMap` has it here too.
+// - The order of the entries is the same in each run: the order of `insert`, but `remove` moves the
+//   last entry to the free place. The output does not depend on it.
+// - Each round has other numbers, so no round can use the result of an earlier one.
+namespace bench.mapnumbers
+
+const NUMBERS: u64 = 2000000
+const KEYS: i64 = 500000
+
+/// The next number of a simple random formula, from 0 to 32767. The low bits of the seed
+/// repeat too soon, so they are not used.
+fn next_random(mut seed: i64) -> i64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 65536
+}
+
+fn count_numbers(mut seed: i64) -> Map<i64, i64> {
+    let counts: Map<i64, i64> = Map.new()
+    for _ in 0..NUMBERS {
+        let high = next_random(mut seed) * 32768
+        let n = (high + next_random(mut seed)) % KEYS * 1000003
+        let _ = counts.update_or_insert(n, || 1, |mut count: i64| { count = count + 1 })
+    }
+    counts
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let seed: i64 = 1
+        for _ in 0..5u64 {
+            let counts = count_numbers(mut seed)
+            std.sys.Stdio.write_out("${counts.len()}\n")?
+            let removed: i64 = 0
+            for i in 0..KEYS / 2 {
+                if counts.remove(i * 2 * 1000003) is .Some(count) { removed = removed + count }
+            }
+            std.sys.Stdio.write_out("$removed\n")?
+            let sum: i64 = 0
+            let numbers = counts.keys_view()
+            let times = counts.values_view()
+            for i in 0..numbers.len() { sum = sum + numbers[i] / 1000003 * times[i] }
+            std.sys.Stdio.write_out("$sum\n")?
+        }
+    }
+}

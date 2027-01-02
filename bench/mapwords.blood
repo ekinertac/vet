@@ -1,0 +1,96 @@
+// Speed test: counts the words of a text of 4 MB in a `Map`, and shows the most frequent ones.
+// Measures updates, `insert` and `remove` with keys that are parts of a text, and a loop over the
+// entries. The Vet version is mapwords.vet, the Rust version is mapwords.rs, and run.py compares
+// all three.
+//
+// - `Map` is the usual map of the library. Its hash for a text folds 8 bytes at a time with a
+//   multiplication of 64 by 64 bits. It has no random start, so somebody who chooses the keys can
+//   make it slow. The hash of Rust (SipHash) is slower and safer, and `SecureMap` has it here too.
+// - The order of the entries is the same in each run: the order of `insert`, but `remove` moves the
+//   last entry to the free place. The output does not depend on it.
+// - Each round makes another text, so no round can use the result of an earlier one.
+// - A `str` of at most 23 bytes is stored without its own memory block, so no word here needs one.
+namespace bench.mapwords
+
+const WORDS: u64 = 5000
+const SIZE: u64 = 4000000
+
+/// The next number of a simple random formula, from 0 to 32767. The low bits of the seed
+/// repeat too soon, so they are not used.
+fn next_random(mut seed: i64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 65536).to_u64()
+}
+
+fn make_words(mut seed: i64) -> Vec<str> {
+    let words: Vec<str> = []
+    for _ in 0..WORDS {
+        let word = ""
+        for _ in 0..2 + next_random(mut seed) % 9 {
+            word.push_byte('a' + (next_random(mut seed) % 26).to_u8())
+        }
+        words.push(word)
+    }
+    words
+}
+
+/// The product of two random numbers makes the first words more frequent than the last ones,
+/// as in a real text.
+fn make_text(words: [str], mut seed: i64) -> str {
+    let text = ""
+    while text.len() < SIZE {
+        let a = next_random(mut seed) % WORDS
+        let b = next_random(mut seed) % WORDS
+        text.push(words[a * b / WORDS])
+        text.push(" ")
+    }
+    text
+}
+
+/// One search for both cases, and a copy of the word only for a new one.
+fn add(mut counts: Map<str, i64>, word: view str) {
+    let _ = counts.update_or_insert_str(word, || 1, |mut n: i64| { n = n + 1 })
+}
+
+/// Each word of `text` ends with a space.
+fn count_words(text: str) -> Map<str, i64> {
+    let counts: Map<str, i64> = Map.new()
+    // One view of the bytes, because `text.byte(i)` looks again where the text is stored.
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == ' ' {
+            add(mut counts, text[start..i])
+            start = i + 1
+        }
+    }
+    counts
+}
+
+/// The most frequent word, and the first one in the alphabet if several are equal.
+fn most_frequent(counts: Map<str, i64>) -> str {
+    let words = counts.keys_view()
+    let times = counts.values_view()
+    let best: u64 = 0
+    for i in 0..words.len() {
+        if times[i] > times[best] || times[i] == times[best] && words[i] < words[best] { best = i }
+    }
+    words[best].clone()
+}
+
+pub fn main() fails { std.sys.IoError, std.NotFound } {
+    provide { std.sys.Host } {
+        let seed: i64 = 1
+        for _ in 0..10u64 {
+            let words = make_words(mut seed)
+            let text = make_text(words, mut seed)
+            let counts = count_words(text)
+            std.sys.Stdio.write_out("${counts.len()}\n")?
+            for _ in 0..20u64 {
+                let word = most_frequent(counts)
+                std.sys.Stdio.write_out("$word ${counts.get(word)?}\n")?
+                let _ = counts.remove(word)
+            }
+        }
+    }
+}
