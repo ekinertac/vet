@@ -125,6 +125,9 @@ pub struct Program {
     /// The bytes of a value of each type in a native program, by `TyId`. 0 for `UNIT` and
     /// for a type that holds a `Ty::Param`: no value has them.
     pub sizes: Vec<u64>,
+    /// What the address of such a value is a multiple of, also by `TyId`. It gives the order of the
+    /// fields in memory.
+    pub aligns: Vec<u64>,
     /// Whether a value of the type has memory of its own, by `TyId`. See `is_owned`.
     pub owned: Vec<bool>,
     pub structs: Vec<StructDef>,

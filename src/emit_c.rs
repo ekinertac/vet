@@ -83,6 +83,7 @@ use crate::own::{changes, place_of};
 use crate::rules::{children, has_edit, uses_local};
 use crate::typed::*;
 use crate::value::{SHOWN, SHOWN_NUMBERS};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -459,6 +460,15 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    /// The fields in their order in C: first those that need the largest alignment, so that there are no
+    /// gaps between them. Only the definition of a type uses it. A value is made, compared and shown
+    /// in the order of the source.
+    fn in_memory<'f>(&self, fields: &'f [FieldDef]) -> Vec<&'f FieldDef> {
+        let mut sorted: Vec<&FieldDef> = fields.iter().collect();
+        sorted.sort_by_key(|f| Reverse(self.p.aligns[f.ty as usize]));
+        sorted
+    }
+
     fn define(&self, ty: TyId, done: &mut [bool], out: &mut String) {
         if std::mem::replace(&mut done[ty as usize], true) {
             return;
@@ -466,7 +476,7 @@ impl<'a> Emitter<'a> {
         let p = self.p;
         let fields = |fields: &[FieldDef], space: &str, done: &mut [bool], out: &mut String| {
             fields.iter().for_each(|f| self.define(f.ty, done, out));
-            fields.iter().map(|f| format!("{space}{} v_{};\n", self.stored_name(f.ty), f.name)).collect::<String>()
+            self.in_memory(fields).iter().map(|f| format!("{space}{} v_{};\n", self.stored_name(f.ty), f.name)).collect::<String>()
         };
         let body = match p.types[ty as usize] {
             Ty::Array { elem, len } => {

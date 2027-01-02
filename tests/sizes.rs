@@ -397,6 +397,24 @@ fn sizes(name: &str, code: &str) -> Vec<(String, u64)> {
     found
 }
 
+/// Fields are sorted in memory, and everything that a program or a report shows has the order of the
+/// source. The fields of `Mixed` are the worst order for C, and the sides of `==` and the literals
+/// still run from left to right.
+#[test]
+fn sorted_fields_keep_their_order_for_everyone() {
+    let code = format!("type Byte = Int where self >= 0 && self <= 255;\n\ntype Half = Int where self >= -20000 && self <= 20000;\n\nstruct Mixed {{\n  on: Bool,\n  big: Int,\n  small: Byte,\n  half: Half,\n  off: Bool,\n  part: Float,\n  last: Byte,\n}}\n\nenum Event {{\n  Key {{ on: Bool, big: Int, code: Half, last: Bool }},\n  Two {{ a: Byte, b: Half, c: Byte }},\n  Done,\n}}\n\nstruct Nested {{\n  on: Bool,\n  event: Event,\n  small: Byte,\n  name: Text,\n  last: Half,\n}}\n\nfn said(n: Int) -> Int\n  effects Console\n{{\n  print(n);\n  return n;\n}}\n\nfn mixed(n: Int) -> Mixed {{\n  return Mixed {{ on: true, big: n, small: 7, half: -300, off: false, part: 1.5, last: 9 }};\n}}\n\npub fn wrong(read all: Nested, read other: Nested, m: Mixed, key: Event) -> Bool\n  ensures all == other && m == old(m) && key == Event.Done\n{{\n  return true;\n}}\n\nstruct Order {{\n  a: Byte,\n  b: Int,\n  c: Half,\n}}\n\nfn inside(read all: Map<Order, Int>, key: Order) -> Int {{\n  return all[key];\n}}\n\n{}",
+        main_with("  let o = Order { a: said(1), b: said(2), c: said(3) };\n  print(o == (Order { a: 1, b: 2, c: 3 }));\n  print(inside(map<Order, Int> [o: 4], o));\n  let n = Nested { on: true, event: Event.Key { on: true, big: 5, code: -6, last: false }, small: 200, name: \"x\", last: -20000 };\n  let copied = copy(n);\n  print(n == copied);\n  print(wrong(copied, n, mixed(8), Event.Two { a: 1, b: -2, c: 3 }));"));
+    let (out, err) = assert_same("sorted", &code);
+    assert_eq!(out, "1\n2\n3\ntrue\n4\ntrue\n");
+    for shown in ["Nested { on: true, event: Event.Key { on: true, big: 5, code: -6, last: false }, small: 200, name: \"x\", last: -20000 }", "Mixed { on: true, big: 8, small: 7, half: -300, off: false, part: 1.5, last: 9 }", "Event.Two { a: 1, b: -2, c: 3 }"] {
+        assert!(err.contains(shown), "{err}");
+    }
+    let found = sizes("sorted-sizes", &code);
+    let size = |name: &str| found.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
+    // In the order of the source: 40, 32, 80 and 24.
+    assert_eq!((size("Mixed"), size("Event"), size("Nested"), size("Order")), (24, 24, 56, 16));
+}
+
 /// The number of a variant has one byte up to 256 variants and then four. One function can fail with
 /// errors of both kinds, and a `catch` must read the right one.
 #[test]

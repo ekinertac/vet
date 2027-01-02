@@ -65,6 +65,7 @@ use crate::rules::{check_rules, children, find_waiting, uses_local};
 use crate::typed::{self, *};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 /// The most bytes one type can use. `docs/reference.md` names it.
@@ -320,7 +321,7 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut [u32; 2]) -> Resul
         assert!(c.reports.iter().all(|r| r.code == "C013"), "a mistake of the compiler in a copy: {:?}", c.reports);
         return Err(c.reports);
     }
-    c.p.sizes = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).filter(|_| !c.open[ty as usize]).map_or(0, |l| l.size)).collect();
+    (c.p.sizes, c.p.aligns) = (0..c.p.types.len() as TyId).map(|ty| c.layout(ty).filter(|_| !c.open[ty as usize]).map_or((0, 0), |l| (l.size, l.align))).unzip();
     debug_assert_eq!(c.p.types.len(), c.p.owned.len());
     let Checker { mut p, mut reports, open, .. } = c;
     find_waiting(&mut p);
@@ -1099,10 +1100,11 @@ impl<'a> Checker<'a> {
         // An enum begins with the number of its variant.
         let mut all = Layout { size: 0, align: if is_struct { 1 } else { tag(parts.len()).0 }, levels: 1, largest: 0 };
         for fields in parts {
-            // One after another.
+            // One after another, as `in_memory` in `emit_c.rs` sorts them.
             let mut size = 0u64;
-            for f in fields {
-                let field = self.layout(f.ty)?;
+            let mut fields = fields.iter().map(|f| self.layout(f.ty)).collect::<Option<Vec<_>>>()?;
+            fields.sort_by_key(|f| Reverse(f.align));
+            for field in fields {
                 size = size.next_multiple_of(field.align) + field.size;
                 all.align = all.align.max(field.align);
                 all.levels = all.levels.max(field.levels + 1);
