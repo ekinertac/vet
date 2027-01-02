@@ -252,7 +252,7 @@ impl<'a> Checker<'a> {
             let (func, shown) = (&self.p.funcs[f as usize], self.p.type_name(*ty));
             let (name, param) = (self.p.name_for(self.p.viewer, func.span, &func.name), func.type_params[place].clone());
             let mut message = format!("`{name}` needs `{}` for `{param}`", needed.word());
-            if needed == Ability::Order && !matches!(self.p.types[*ty as usize], Ty::Int | Ty::Float | Ty::Text | Ty::Param(_)) {
+            if needed == Ability::Order && !matches!(self.p.types[*ty as usize], Ty::Int | Ty::Float | Ty::Text | Ty::Param(_) | Ty::Limited(_)) {
                 message.push_str(&format!(", but `{shown}` has none"));
                 let how = match self.field_with_order(*ty) {
                     Some(field) => format!("compare a field there, such as `{field}`"),
@@ -274,7 +274,7 @@ impl<'a> Checker<'a> {
 
     fn field_with_order(&self, ty: TyId) -> Option<&str> {
         let Ty::Struct(s) = self.p.types[ty as usize] else { return None };
-        self.p.structs[s as usize].fields.iter().find(|f| matches!(f.ty, INT | FLOAT | TEXT)).map(|f| f.name.as_str())
+        self.p.structs[s as usize].fields.iter().find(|f| matches!(f.ty, INT | FLOAT | TEXT) || self.p.limit(f.ty).is_some()).map(|f| f.name.as_str())
     }
 
     /// C020 at the end of the function `f`. Each type parameter has one report, at the first

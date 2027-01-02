@@ -162,6 +162,8 @@ impl Checker<'_> {
         if func == Builtin::Copy && self.is_plain_copy(ty) {
             return e;
         }
+        let limited = self.limit_of(ty).is_some();
+        let ty = if func == Builtin::Copy { ty } else { self.read_as_int(e, ty) };
         let is_wrong = match func {
             Builtin::Print(_) => {
                 let is_wrong = !matches!(ty, INT | FLOAT | BOOL | TEXT | UNKNOWN);
@@ -186,6 +188,11 @@ impl Checker<'_> {
                     let text = self.source(arg);
                     self.report("C021", format!("`{text}` is plain, so it is copied"), at, Some("remove `copy`".to_string()));
                 }
+                false
+            }
+            Builtin::ToInt if limited => {
+                let text = self.source(arg);
+                self.report("C003", format!("`{name}` takes {takes}, and `{text}` is a whole number already"), self.span(arg), Some(format!("write `Int({text})`")));
                 false
             }
             Builtin::ToFloat | Builtin::ToInt | Builtin::ToText if ty == ret => {

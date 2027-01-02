@@ -693,7 +693,7 @@ fn constants_of_other_languages_have_a_fix() {
         fixed(&format!("const NAME: {ty} = \"x\";\nfn f() -> Int {{\n  return 1;\n}}\n"), "const NAME");
     }
     let (_, _, message, _) = wrong("limit = 1;\n");
-    assert!(message.contains("`error` or `const`"), "{message}");
+    assert!(message.contains("`type` or `const`"), "{message}");
     let (code, at, _, fix) = wrong(&format!("#define LIMIT 1\n{rest}"));
     assert_eq!((code, at.as_str(), fix.as_str()), ("C001", "#", "write a constant as `const NAME = value;`"));
     // Inside a function.

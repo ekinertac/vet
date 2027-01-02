@@ -53,6 +53,7 @@ use crate::foreign::{form, Refused};
 use crate::format::{char_lit, float_text, text_lit};
 use crate::infer::{matches, Generic, MAX_NAME, OPTION};
 use crate::lexer::{one_line, Span};
+use crate::limits::LimitDef;
 use crate::names::{Declared, Hidden, Names};
 use crate::own::{changes, check_owned};
 use crate::parser::{bound, foreign_generic, is_variant, other_name, own_part, second_match, ARGS_OF_MAIN, BYTES_OF_INPUT, CODE_OF_MAIN, INPUT_OF_MAIN, NULLS, TEXT_IN_QUOTES};
@@ -96,6 +97,8 @@ pub(crate) enum Sym {
     Enum(u32),
     /// A struct or an enum with type parameters: an index into `Checker::generics`.
     Generic(u32),
+    /// A limited type: an index into `Program::limits`.
+    Limit(u32),
 }
 
 /// A declared struct, enum or error.
@@ -296,6 +299,7 @@ fn check_round(ast: &Ast, is_second_round: bool, copies: &mut [u32; 2]) -> Resul
     c.declare_names();
     c.find_hidden();
     c.declare_consts();
+    c.declare_limits();
     c.declare_fields();
     c.find_owned();
     c.check_layouts();
@@ -485,7 +489,8 @@ impl<'a> Checker<'a> {
                 let structs = self.p.structs.iter().filter(|s| s.copy_of.is_none() && self.is_own(s.span)).map(|s| s.name.as_str());
                 let enums = self.p.enums.iter().filter(|e| e.copy_of.is_none() && self.is_own(e.span)).map(|e| e.name.as_str());
                 let generics = self.generics.iter().enumerate().filter(|(n, g)| *n == OPTION as usize || self.is_own(g.span)).map(|(_, g)| g.name.as_str()).chain(self.type_params.iter().map(|(name, _)| *name));
-                similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(structs).chain(enums).chain(generics))
+                let limits = self.p.limits.iter().filter(|l| self.is_own(l.span)).map(|l| l.name.as_str());
+                similar(name, ["Int", "Float", "Bool", "Text"].into_iter().chain(structs).chain(enums).chain(limits).chain(generics))
             }
         };
         self.unknown(format!("type {name}"), format!("unknown type `{name}`"), at, fix);
@@ -564,6 +569,12 @@ impl<'a> Checker<'a> {
                     self.declare(&c.name, Sym::Const(consts), c.is_pub);
                     consts += 1;
                 }
+                Item::Limit(l) => {
+                    let id = self.p.limits.len() as u32;
+                    let ty = self.new_type(Ty::Limited(id), false, false);
+                    self.p.limits.push(LimitDef::open(&l.name.name, l.name.span, ty));
+                    self.declare(&l.name, Sym::Limit(id), l.is_pub);
+                }
                 Item::Struct(s) if s.type_params.is_empty() => {
                     let id = self.p.structs.len() as u32;
                     // `find_owned` knows whether it is owned when the fields are there.
@@ -615,7 +626,7 @@ impl<'a> Checker<'a> {
     fn declare_fields(&mut self) {
         let mut decls = self.decls.clone().into_iter();
         for item in &self.ast.items {
-            let decl = if matches!(item, Item::Fn(_) | Item::Const(_) | Item::Use(_)) { None } else { decls.next() };
+            let decl = if matches!(item, Item::Fn(_) | Item::Const(_) | Item::Limit(_) | Item::Use(_)) { None } else { decls.next() };
             let Some(decl) = decl else { continue };
             self.enter(item.span());
             let mut variants = vec![];
@@ -632,7 +643,7 @@ impl<'a> Checker<'a> {
                         variants.push(VariantDef { name: v.name.name.clone(), span: v.name.span, fields });
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Use(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Limit(_) | Item::Use(_) => {}
             }
             match decl {
                 Decl::Generic(g) => self.generics[g as usize].variants = variants,
@@ -785,6 +796,7 @@ impl<'a> Checker<'a> {
                         Some(Sym::Generic(g)) => return self.generic_type(g, args, t.span),
                         Some(Sym::Struct(i)) => self.p.structs[i as usize].ty,
                         Some(Sym::Enum(i)) => self.p.enums[i as usize].ty,
+                        Some(Sym::Limit(i)) => self.p.limits[i as usize].ty,
                         Some(sym @ (Sym::Func(_) | Sym::Const(_))) => {
                             let what = if let Sym::Const(_) = sym { "constant" } else { "function" };
                             self.report("C003", format!("`{n}` is a {what}, not a type"), t.span, None);
@@ -990,7 +1002,7 @@ impl<'a> Checker<'a> {
     /// must be in `layouts` already.
     fn layout(&self, ty: TyId) -> Option<Layout> {
         match self.p.types.get(ty as usize)? {
-            Ty::Int | Ty::Float => Some(Layout::new(8, 8)),
+            Ty::Int | Ty::Float | Ty::Limited(_) => Some(Layout::new(8, 8)),
             Ty::Bool => Some(Layout::new(1, 1)),
             // `vet_text`: a pointer and two numbers.
             Ty::Text => Some(Layout::new(24, 8)),
@@ -1732,6 +1744,7 @@ impl<'a> Checker<'a> {
 
     fn condition(&mut self, id: typed::ExprId) -> typed::ExprId {
         let (e, ty) = self.value(id, Some(BOOL));
+        let ty = self.read_as_int(e, ty);
         if ty == INT {
             let fix = format!("compare it, for example `{} != 0`", self.label(id));
             self.report("C003", "a condition must be a `Bool`, found `Int`".to_string(), self.span(id), Some(fix));
@@ -2220,6 +2233,7 @@ impl<'a> Checker<'a> {
 
     fn scrutinee(&mut self, id: typed::ExprId) -> (typed::ExprId, TyId) {
         let (e, ty) = self.value(id, None);
+        let ty = self.read_as_int(e, ty);
         if ty == UNKNOWN || matches!(self.p.types[ty as usize], Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Error(_)) {
             return (e, ty);
         }
@@ -2505,7 +2519,9 @@ impl<'a> Checker<'a> {
     }
 
     /// An expression whose value is used, so it cannot be a call without result.
-    /// `want` as in `expr`.
+    /// `want` as in `expr`. Between an `Int` and a limited type it also decides what the value
+    /// becomes (`fit`). The caller still compares the types, so a wish that was only a guess cannot
+    /// hide a mistake.
     pub(crate) fn value(&mut self, id: typed::ExprId, want: Option<TyId>) -> (typed::ExprId, TyId) {
         let e = self.expr(id, want);
         let ty = self.ty(e);
@@ -2513,7 +2529,7 @@ impl<'a> Checker<'a> {
             self.report("C003", "this gives no value, because the function has no result type".to_string(), self.span(id), None);
             return (e, UNKNOWN);
         }
-        (e, ty)
+        (e, self.fit(e, ty, want))
     }
 
     /// A value that must have the type `want`.
@@ -2568,6 +2584,7 @@ impl<'a> Checker<'a> {
     /// `expect_kept` for an argument. `looks` is for a `read` parameter, which needs only a
     /// part of an array and no copy.
     pub(crate) fn expect_argument(&mut self, id: typed::ExprId, e: typed::ExprId, got: TyId, want: TyId, looks: bool) {
+        self.note_argument(e);
         match self.between_array_and_list(id, got, want, true).filter(|_| looks && got != UNKNOWN) {
             Some(fix) => self.expect_with(id, got, want, Some(fix)),
             None => self.expect_kept(id, e, got, want),
@@ -2714,6 +2731,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn convert(&self, id: typed::ExprId, got: TyId, want: TyId) -> Option<String> {
         // The name of a number stays in the fix, and `to_float(LIMIT)` is right for it.
         let kind = Some(self.meant(id)).filter(|k| matches!(**k, ExprKind::Text(_))).unwrap_or(Cow::Borrowed(&self.ast.exprs[id as usize].kind));
+        if let Some(fix) = self.convert_limited(id, got, want) {
+            return Some(fix);
+        }
         match (got, want, &*kind) {
             // `to_int(2.5)` and `'a'` would compile, but nobody asked for an `Int`: only an
             // earlier value has this type.
@@ -3385,7 +3405,7 @@ impl<'a> Checker<'a> {
             }
             let value = self.expr(a.value, want);
             self.scope.truncate(mark);
-            let got = self.ty(value);
+            let got = self.fit(value, self.ty(value), want);
             if must.is_none() && ty == UNKNOWN {
                 // With an `Option` too much or too few, this case is wrong and not the later ones.
                 ty = want.filter(|w| self.inside_option(*w) == Some(got) || self.inside_option(got) == Some(*w)).unwrap_or(got);
@@ -3502,7 +3522,7 @@ impl<'a> Checker<'a> {
         match sym {
             Sym::Struct(_) => true,
             Sym::Generic(g) => self.generics[g as usize].is_struct,
-            Sym::Func(_) | Sym::Enum(_) | Sym::Const(_) => false,
+            Sym::Func(_) | Sym::Enum(_) | Sym::Const(_) | Sym::Limit(_) => false,
         }
     }
 
@@ -3512,6 +3532,7 @@ impl<'a> Checker<'a> {
             Sym::Struct(i) => return Some(format!("write `{name} {}`", braces(&self.p.structs[i as usize].fields))),
             Sym::Generic(g) => self.generics[g as usize].variants.first()?,
             Sym::Enum(i) => self.p.enums[i as usize].variants.first()?,
+            Sym::Limit(_) => return Some(format!("write `{name}(..)` with the number")),
             Sym::Func(_) | Sym::Const(_) => return None,
         };
         Some(if self.is_struct(sym) { format!("write `{name} {}`", braces(&first.fields)) } else { format!("name a variant, for example `{name}.{}`", first.name) })
@@ -3577,7 +3598,7 @@ impl<'a> Checker<'a> {
         if self.is_type_param(&name.name) {
             let message = format!("`{}` can be any type, so no literal makes a value of it", name.name);
             self.report("C003", message, name.span, Some("take the value as a parameter".to_string()));
-        } else if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_))) = sym.filter(|_| name.name != "Option") {
+        } else if let Some(sym @ (Sym::Enum(_) | Sym::Generic(_) | Sym::Limit(_))) =sym.filter(|_| name.name != "Option") {
             self.report("C003", format!("`{}` is not a struct", name.name), name.span, self.form_of(&name.name, sym));
         } else if self.taken(&name.name).is_some() || self.is_local(&name.name) {
             let fix = (name.name == "Option").then(|| OPTION_FORMS.to_string());
@@ -3734,6 +3755,7 @@ impl<'a> Checker<'a> {
             };
         }
         let (e, ty) = self.value(operand, (op == UnOp::Not).then_some(BOOL));
+        let ty = self.read_as_int(e, ty);
         let result = match op {
             UnOp::Not if self.inside_option(ty).is_some_and(|inner| inner != BOOL) => {
                 let message = format!("expected `Bool`, found `{}`", self.p.type_name(ty));
@@ -3760,8 +3782,14 @@ impl<'a> Checker<'a> {
     fn binary(&mut self, op: BinOp, lhs: typed::ExprId, rhs: typed::ExprId, at: Span) -> typed::ExprId {
         let is_logic = matches!(op, BinOp::And | BinOp::Or);
         let (l, lt) = self.value(lhs, is_logic.then_some(BOOL));
-        let (r, rt) = self.value(rhs, Some(if is_logic { BOOL } else { lt }));
+        // A limited left side wants nothing: an `Int` beside it stays one, and another limited type
+        // must still show that it is one.
+        let (r, rt) = self.value(rhs, if is_logic { Some(BOOL) } else { Some(lt).filter(|lt| self.limit_of(*lt).is_none()) });
         let kind = TExprKind::Binary { op, lhs: l, rhs: r, frees: vec![] };
+        if !is_logic && self.compares_two_limits(op, [lhs, rhs], [lt, rt], at) {
+            return self.hole(BOOL, at, vec![l, r]);
+        }
+        let (lt, rt) = (self.read_as_int(l, lt), self.read_as_int(r, rt));
         if is_logic {
             self.expect(lhs, lt, BOOL);
             self.expect(rhs, rt, BOOL);
@@ -3929,6 +3957,9 @@ impl<'a> Checker<'a> {
             // Nobody knows which argument is meant for which parameter.
             None => args.iter().map(|a| self.value(*a, Some(UNKNOWN))).collect(),
         };
+        if let Some(e) = self.limit_call(callee, args, &values, at) {
+            return e;
+        }
         let Some(Sym::Func(f)) = self.sym(name) else {
             match self.sym(name) {
                 Some(sym) if self.is_struct(sym) => {

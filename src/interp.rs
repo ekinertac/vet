@@ -63,6 +63,7 @@
 use crate::ast::{BinOp, UnOp, PRINTS, PRINTS_ERROR};
 use crate::keys::Keys;
 use crate::lexer::{one_line, Span};
+use crate::limits::outside;
 use crate::map::Entries;
 use crate::output::{differences, first_error, wrong_starts};
 use crate::report::{Created, Report};
@@ -1316,7 +1317,11 @@ impl<'a> Machine<'a, '_> {
                 self.tasks.push(Task::Apply(id));
                 self.eval_all([*elem, *count].into_iter());
             }
-            TExprKind::Repeat { elem: operand, .. } | TExprKind::Unary { operand, .. } => {
+            TExprKind::Limit { value, .. } if self.is_simple(*value) => {
+                self.eval(*value)?;
+                return self.apply(id);
+            }
+            TExprKind::Repeat { elem: operand, .. } | TExprKind::Unary { operand, .. } | TExprKind::Limit { value: operand, .. } => {
                 self.tasks.push(Task::Apply(id));
                 self.tasks.push(Task::Eval(*operand));
             }
@@ -1430,6 +1435,16 @@ impl<'a> Machine<'a, '_> {
                 },
                 (_, other) => unreachable!("the checker allows no such operand: {other:?}"),
             },
+            // The number keeps its origin: a report shows where it was made, not where it got its
+            // type.
+            TExprKind::Limit { value, of, is_argument } => {
+                let given = self.pop();
+                let Value::Int(n, _) = given else { unreachable!("only an Int can have a limit") };
+                if !self.p.limit(*of).expect("only a limited type has a check").holds(n) {
+                    return Err(self.outside_limit(id, (*value, given), *of, *is_argument));
+                }
+                given
+            }
             TExprKind::Binary { op, lhs, rhs, .. } => {
                 let b = self.pop();
                 let a = self.pop();
@@ -1974,6 +1989,21 @@ impl<'a> Machine<'a, '_> {
         let span = self.expr(id).span;
         let (values, origin) = self.operands(operands);
         self.bug("R001", format!("overflow: the result of {} does not fit in an Int", self.text(span)), span, values, origin)
+    }
+
+    /// R019. An argument is the mistake of the caller, as for `requires`, and the call stands in
+    /// this function.
+    #[cold]
+    fn outside_limit(&self, id: ExprId, (value, given): (ExprId, Value), of: TyId, is_argument: bool) -> Box<Outcome> {
+        let e = self.expr(id);
+        let Value::Int(n, _) = given else { unreachable!("only an Int can have a limit") };
+        let message = outside(self.p, self.p.file_at(self.func().span.start), of, &n.to_string());
+        let (values, origin) = self.operands(&[(value, given)]);
+        let mut end = self.bug("R019", message, e.span, values, origin);
+        if let (Outcome::Bug(report), true) = (&mut *end, is_argument) {
+            report.blame = Some("caller".to_string());
+        }
+        end
     }
 
     fn text(&self, span: Span) -> String {

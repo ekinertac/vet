@@ -55,6 +55,7 @@ use crate::ast::{BinOp, Output, UnOp};
 use crate::files::File;
 use crate::infer::MAX_NAME;
 use crate::lexer::Span;
+use crate::limits::LimitDef;
 use crate::uses::{add_line, AT_THE_TOP};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -99,6 +100,10 @@ pub enum Ty {
     Error(u32),
     /// Index into `Program::params`.
     Param(u32),
+    /// An `Int` with a limit: an index into `Program::limits`. Only a literal inside the limit, a
+    /// `TExprKind::Limit` and what stores the value of one have this type. An expression whose
+    /// value is only read as a number has the type `INT`, also if it is a variable with this type.
+    Limited(u32),
 }
 
 /// A name such as `T` in a declaration. Two declarations with the same name in the same
@@ -125,6 +130,8 @@ pub struct Program {
     pub structs: Vec<StructDef>,
     /// Enums and errors.
     pub enums: Vec<EnumDef>,
+    /// The limited types in source order.
+    pub limits: Vec<LimitDef>,
     /// First the declared ones in source order, then the other copies.
     pub funcs: Vec<Func>,
     /// How many of `funcs` are declared ones.
@@ -580,6 +587,10 @@ pub enum TExprKind {
     /// An enum or error value. `id` is an index into `Program::enums`.
     Variant { id: u32, variant: u32, fields: Vec<FieldValue> },
     Unary { op: UnOp, operand: ExprId },
+    /// The Int `value` as a value of the limited type `of`. R019 if it is outside. The type of
+    /// this expression is `Int` where the checked number is read as one: `Month(n) + 1`.
+    /// `is_argument`: the value goes to a parameter, and nobody wrote the name of the type here.
+    Limit { value: ExprId, of: TyId, is_argument: bool },
     /// Both sides have the same type. `&&` and `||` skip the right side when
     /// the left side decides. `frees` is for the way that skips: what the right side
     /// takes is gone after both ways.
@@ -886,10 +897,18 @@ impl Program {
         }
     }
 
+    /// The limit of this type, if it is a limited one.
+    pub fn limit(&self, ty: TyId) -> Option<&LimitDef> {
+        match self.types.get(ty as usize) {
+            Some(Ty::Limited(i)) => Some(&self.limits[*i as usize]),
+            _ => None,
+        }
+    }
+
     /// Whether a map can have keys of this type.
     pub fn is_key(&self, ty: TyId) -> bool {
         match self.types.get(ty as usize) {
-            Some(Ty::Int | Ty::Bool | Ty::Text) => true,
+            Some(Ty::Int | Ty::Bool | Ty::Text | Ty::Limited(_)) => true,
             Some(Ty::Enum(e)) => self.enums[*e as usize].variants.iter().all(|v| v.fields.is_empty()),
             Some(Ty::Struct(s)) => self.structs[*s as usize].fields.iter().all(|f| self.is_key(f.ty)),
             _ => false,
@@ -1019,6 +1038,7 @@ impl Program {
             }
             Some(Ty::Struct(i)) => (self.structs[*i as usize].plain_name(), self.structs[*i as usize].span),
             Some(Ty::Enum(i) | Ty::Error(i)) => (self.enums[*i as usize].plain_name(), self.enums[*i as usize].span),
+            Some(Ty::Limited(i)) => (&self.limits[*i as usize].name[..], self.limits[*i as usize].span),
             _ => return out.push_str(&self.stored_type_name(ty)),
         };
         let name = self.name_for(self.viewer, span, name);
@@ -1052,6 +1072,7 @@ impl Program {
             Some(Ty::Struct(i)) => self.structs[*i as usize].name.clone(),
             Some(Ty::Enum(i)) | Some(Ty::Error(i)) => self.enums[*i as usize].name.clone(),
             Some(Ty::Param(i)) => self.params[*i as usize].name.clone(),
+            Some(Ty::Limited(i)) => self.limits[*i as usize].name.clone(),
         }
     }
 }

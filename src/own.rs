@@ -1395,7 +1395,7 @@ impl Owner<'_> {
                 self.walk(*count);
             }
             TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().for_each(|f| self.give(f.value)),
-            TExprKind::Unary { operand, .. } => self.walk(*operand),
+            TExprKind::Unary { operand, .. } | TExprKind::Limit { value: operand, .. } => self.walk(*operand),
             TExprKind::Binary { op: BinOp::And | BinOp::Or, lhs, rhs, frees } => {
                 self.walk(*lhs);
                 let skips = self.state.clone();

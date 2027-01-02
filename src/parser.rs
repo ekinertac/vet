@@ -66,6 +66,7 @@ use crate::files::{alone, Near, Use};
 use crate::foreign::form;
 use crate::format::{output_texts, text_lit};
 use crate::lexer::{lex, one_line, Comment, Source, Span, Token, TokenKind as T};
+use crate::limits::EXAMPLE;
 use crate::report::Report;
 use crate::types::{contains_in, foreign_type};
 use crate::uses::{chain, file_in_chain, right_line, wrong_line, wrong_pub, InChain, Wrong};
@@ -329,6 +330,13 @@ fn is_type_name(name: &str) -> bool {
     let small = name.to_ascii_lowercase();
     let known = ["int", "uint", "float", "bool", "text", "char", "byte", "rune", "short"];
     foreign_type(name).is_some() || known.contains(&small.trim_end_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// `Int` and the names of other languages for it, such as `i32` and `uint8_t`.
+fn is_whole_number(ty: &str) -> bool {
+    let small = ty.to_ascii_lowercase();
+    let word = small.trim_end_matches("_t").trim_end_matches(|c: char| c.is_ascii_digit());
+    ["int", "uint", "integer", "number", "i", "u", "usize", "isize", "long", "short", "byte"].contains(&word)
 }
 
 /// What a constant can be, and what to do with any other value.
@@ -771,6 +779,11 @@ impl<'a> Parser<'a> {
         let is_declared = |name: &str, has_kind: fn(&T) -> bool| {
             self.toks.windows(2).any(|t| has_kind(&t[0].kind) && matches!(&t[1].kind, T::Ident(n) if n == name))
         };
+        if let (NamePlace::Value, [.., ty, _], Some((value, _))) = (place, &names[..], self.in_parentheses(n)) {
+            if self.is_limit(ty) {
+                return Err(c001("Vet has no `::`".to_string(), at, Some(format!("write `{ty}({value})`"))));
+            }
+        }
         let has_variants = |name: &str| is_declared(name, |k| matches!(k, T::Enum | T::Error));
         // `crate::lexer::lex` and `lexer::lex`.
         let path = match &names[..] {
@@ -1019,7 +1032,7 @@ impl<'a> Parser<'a> {
         self.no_struct = false;
         self.in_example = false;
         self.pos = self.pos.max(item_start + 1);
-        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) && !self.is_const_line() && !self.is_use_line() {
+        while self.pos < self.toks.len() && !is_item_start(&self.toks[self.pos].kind) && !self.is_line_with("const") && !self.is_line_with("type") && !self.is_use_line() {
             self.pos += 1;
         }
     }
@@ -1100,10 +1113,10 @@ impl<'a> Parser<'a> {
         Ok(Some(UseDecl { path: line.path, alias: line.alias, span }))
     }
 
-    /// Whether a `const` stands at the start of a line, as none in a body does.
-    fn is_const_line(&self) -> bool {
+    /// Whether `const` or `type` stands at the start of a line, as none in a body does.
+    fn is_line_with(&self, word: &str) -> bool {
         let start = self.start() as usize;
-        self.at_word("const") && self.is_name(1) && (start == 0 || self.ast.text.as_bytes()[start - 1] == b'\n')
+        self.at_word(word) && self.is_name(1) && (start == 0 || self.ast.text.as_bytes()[start - 1] == b'\n')
     }
 
     // ------------------------------------------------------------ limits
@@ -1227,6 +1240,150 @@ impl<'a> Parser<'a> {
         Err(c001(message.to_string(), at, Some(format!("write `{word}const {}`", right_const_name(name)))))
     }
 
+    /// Whether this file declares a limited type with this name.
+    fn is_limit(&self, name: &str) -> bool {
+        self.toks.windows(3).any(|t| matches!((&t[0].kind, &t[1].kind, &t[2].kind), (T::Ident(word), T::Ident(n), T::Eq) if word == "type" && n == name))
+    }
+
+    /// `type Month = Int where self >= 1 && self <= 12;`. `None` if no type with one value
+    /// inside starts here, as other languages write it.
+    fn limit_decl(&mut self) -> R<Option<LimitDecl>> {
+        let start = self.start();
+        let is_pub = self.at(&T::Pub);
+        let word = usize::from(is_pub);
+        // A look at more tokens than needed would hide an error at the end of the file.
+        let first = match self.peek_at(word) {
+            Some(T::Struct) => "struct",
+            Some(T::Ident(w)) => w,
+            _ => return Ok(None),
+        };
+        if !["type", "struct", "newtype", "typedef", "subtype", "alias", "typealias"].contains(&first) {
+            return Ok(None);
+        }
+        let Some(T::Ident(name)) = self.peek_at(word + 1) else { return Ok(None) };
+        let name = name.clone();
+        let behind = self.peek_at(word + 2);
+        let pub_word = if is_pub { "pub " } else { "" };
+        let right = |limit: &str| format!("write `{pub_word}type {name} = Int where {limit};`");
+        let example = right(EXAMPLE) + " with the right limit";
+        match first {
+            "type" => {}
+            // `struct Month(Int);` and `newtype Month = Int;`
+            "struct" if behind == Some(&T::LParen) => {
+                let end = self.toks[self.pos..].iter().position(|t| matches!(t.kind, T::RParen | T::Semi | T::LBrace)).unwrap_or(word + 3);
+                let inside = self.text_of(&self.toks[self.pos + word + 3..self.pos + end.max(word + 3)]);
+                let inside = inside.trim_start_matches("pub ");
+                let fix = match inside {
+                    "" => None,
+                    _ if inside.contains(',') => Some(format!("give each field a name, as in `{pub_word}struct {name} {{ value: Int, .. }}`")),
+                    _ if is_whole_number(inside) => Some(example),
+                    _ => Some(format!("write `{pub_word}struct {name} {{ value: {inside} }}`")),
+                };
+                let at = self.toks[self.pos + word + 2].span;
+                // A `struct` or `pub` before the end would start the next item.
+                self.pos += end;
+                return Err(c001("each field of a struct has a name".to_string(), at, fix));
+            }
+            "struct" => return Ok(None),
+            _ => return Err(c001(format!("Vet has no `{first}`"), self.toks[self.pos + word].span, Some(example))),
+        }
+        match behind {
+            Some(kind) if matches!(kind, T::Struct | T::LBrace) || *kind == T::Eq && matches!(self.peek_at(word + 3), Some(T::Struct | T::LBrace)) => {
+                let at = self.toks[self.pos + word].span;
+                // The `struct` in the middle would start the next item.
+                self.pos += word + 4;
+                return Err(c001("`type` is only for an `Int` with a limit".to_string(), at, Some(format!("write `{pub_word}struct {name} {{`"))));
+            }
+            Some(T::Lt) => {
+                return Err(c001("a type with a limit has no type parameters".to_string(), self.toks[self.pos + word + 2].span, Some(example)));
+            }
+            _ => {}
+        }
+        self.pos += word + 1;
+        let name = self.ident()?;
+        if !self.eat(&T::Eq) {
+            let mut r = self.expected("`=`");
+            r.fix = Some(example);
+            return Err(r);
+        }
+        // `type Month = 1..12;`
+        let behind = self.toks[self.pos..].iter().take_while(|t| t.kind != T::Semi).count();
+        if let Some(limit) = self.limit_of_range(&self.toks[self.pos..self.pos + behind], "<=") {
+            let at = Span { start: self.start(), end: self.toks[self.pos + behind - 1].span.end };
+            return Err(c001("the type of a number is `Int`, and its limit is a condition".to_string(), at, Some(right(&limit))));
+        }
+        let base = self.ty()?;
+        if !self.at_word("where") {
+            let found = self.text(self.ast.types[base as usize].span).to_string();
+            let mut r = self.expected("`where`");
+            if self.at(&T::Semi) {
+                r = c001(format!("another name for `{found}` checks nothing, so Vet has none"), self.span_from(start), None);
+            }
+            let other = if self.at(&T::Semi) { format!(", or write `{found}` where you use `{}`", name.name) } else { String::new() };
+            r.fix = Some(if is_whole_number(&found) { example + &other } else { format!("write `{found}` where you use `{}`: only an `Int` can have a limit", name.name) });
+            return Err(r);
+        }
+        self.pos += 1;
+        if self.at_word("self") && self.peek_at(1) == Some(&T::In) {
+            let behind = self.toks[self.pos + 2..].iter().take_while(|t| t.kind != T::Semi).count();
+            if let Some(limit) = self.limit_of_range(&self.toks[self.pos + 2..self.pos + 2 + behind], "<") {
+                return Err(c001("`in` stands only in a `for`".to_string(), self.toks[self.pos + 1].span, Some(right(&limit))));
+            }
+        }
+        let condition = self.expr()?;
+        self.expect(&T::Semi)?;
+        Ok(Some(LimitDecl { is_pub, name, base, condition, span: self.span_from(start) }))
+    }
+
+    /// The condition for `1..12` and `1..=12`. `below` is the operator for the first one: behind
+    /// `in` the end is outside, as in a loop, but as a whole type it is mostly meant as a part of it.
+    fn limit_of_range(&self, tokens: &[Token], mut below: &'static str) -> Option<String> {
+        let dots = tokens.iter().position(|t| t.kind == T::DotDot)?;
+        let (low, mut high) = (&tokens[..dots], &tokens[dots + 1..]);
+        if let [Token { kind: T::Eq, .. }, rest @ ..] = high {
+            (high, below) = (rest, "<=");
+        }
+        let is_number = |side: &[Token]| matches!(side, [Token { kind: T::Int(_) | T::Ident(_), .. }] | [Token { kind: T::Minus, .. }, Token { kind: T::Int(_), .. }]);
+        (is_number(low) && is_number(high)).then(|| format!("self >= {} && self {below} {}", self.text_of(low), self.text_of(high)))
+    }
+
+    /// The text of the tokens with another name for a value.
+    fn renamed(&self, tokens: &[Token], from: &str, to: &str) -> String {
+        let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else { return String::new() };
+        let (mut out, mut at) = (String::new(), first.span.start);
+        for t in tokens.iter().filter(|t| matches!(&t.kind, T::Ident(n) if n == from)) {
+            out.push_str(self.text(Span { start: at, end: t.span.start }));
+            out.push_str(to);
+            at = t.span.end;
+        }
+        out + self.text(Span { start: at, end: last.span.end })
+    }
+
+    /// The report for `month: Int where self <= 12`, behind the type. `where` is there.
+    /// `clause` is what a parameter and a result can have in the signature.
+    fn limit_at_type(&self, name: &str, clause: Option<&str>) -> Box<Report> {
+        let mut level = 0;
+        let is_inside = |t: &&Token| {
+            match t.kind {
+                T::LParen => level += 1,
+                T::RParen => level -= 1,
+                _ => {}
+            }
+            level >= 0 && !(level == 0 && matches!(t.kind, T::Comma | T::RBrace | T::LBrace | T::Requires | T::Ensures | T::Example | T::Effects | T::Errors))
+        };
+        let count = self.toks[self.pos + 1..].iter().take_while(is_inside).count();
+        let tokens = &self.toks[self.pos + 1..self.pos + 1 + count];
+        let condition = self.renamed(tokens, name, "self");
+        // `first_month` gives `FirstMonth`.
+        let type_name: String = name.split('_').flat_map(|part| part.chars().take(1).flat_map(char::to_uppercase).chain(part.chars().skip(1))).collect();
+        let what = if name == "result" { "-> " } else { &format!("{name}: ") };
+        let mut fix = format!("declare `type {type_name} = Int where {condition};` and write `{what}{type_name}`");
+        if let Some(clause) = clause {
+            fix += &format!(", or write `{clause} {}` in the signature", self.renamed(tokens, "self", name));
+        }
+        c001("a limit belongs to a declared type".to_string(), self.here(), Some(fix))
+    }
+
     fn item(&mut self) -> R<Item> {
         if let Some(u) = self.use_line()? {
             return Ok(Item::Use(u));
@@ -1235,6 +1392,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         if let Some(c) = self.const_decl()? {
             return Ok(Item::Const(c));
+        }
+        if let Some(l) = self.limit_decl()? {
+            return Ok(Item::Limit(l));
         }
         let is_pub = self.at(&T::Pub);
         let kind = self.peek_at(usize::from(is_pub));
@@ -1276,13 +1436,13 @@ impl<'a> Parser<'a> {
                 Ok(if is_error { Item::Error(decl) } else { Item::Enum(decl) })
             }
             Some(T::Fn) => self.fn_decl(is_pub, start).map(Item::Fn),
-            _ if is_pub => Err(self.expected("`fn`, `struct`, `enum`, `error` or `const` after `pub`")),
+            _ if is_pub => Err(self.expected("`fn`, `struct`, `enum`, `error`, `type` or `const` after `pub`")),
             _ => {
                 if self.at_word("const") && self.is_name(1) {
                     self.pos += 2;
                     return Err(self.expected("`=`"));
                 }
-                let mut r = self.expected("`fn`, `struct`, `enum`, `error` or `const`");
+                let mut r = self.expected("`fn`, `struct`, `enum`, `error`, `type` or `const`");
                 if self.at_word("impl") {
                     r.fix = Some("Vet has no `impl`: write each function at the top level, with the value as a parameter".to_string());
                 }
@@ -1497,7 +1657,10 @@ impl<'a> Parser<'a> {
         let name = self.ident()?;
         self.expect(&T::Colon)?;
         let ty = self.ty()?;
-        Ok(FieldDecl { name, ty, span: self.span_from(start) })
+        if self.at_word("where") {
+            return Err(self.limit_at_type(&name.name, None));
+        }
+        Ok(FieldDecl {name, ty, span: self.span_from(start) })
     }
 
     fn variant_decl(&mut self) -> R<VariantDecl> {
@@ -1558,6 +1721,10 @@ impl<'a> Parser<'a> {
         self.expect(&T::LParen)?;
         let params = self.delimited(&T::RParen, |p| p.param())?;
         let ret = if self.eat(&T::Arrow) { Some(self.ty()?) } else { None };
+        // `where` stands here for type parameters too.
+        if self.at_word("where") && matches!(self.peek_at(1), Some(T::Ident(n)) if n == "self" || n == "result") {
+            return Err(self.limit_at_type("result", Some("ensures")));
+        }
         Ok((params, ret))
     }
 
@@ -1582,7 +1749,10 @@ impl<'a> Parser<'a> {
         self.expect(&T::Colon)?;
         self.run_at = (mode == Mode::Edit).then_some(self.pos);
         let ty = self.ty()?;
-        Ok(Param { mode, name, ty, span: self.span_from(start) })
+        if self.at_word("where") {
+            return Err(self.limit_at_type(&name.name, Some("requires")));
+        }
+        Ok(Param {mode, name, ty, span: self.span_from(start) })
     }
 
     fn clauses(&mut self) -> R<Vec<Clause>> {
@@ -2077,6 +2247,17 @@ impl<'a> Parser<'a> {
                 }
                 self.pos += 1;
                 let name = self.ident()?;
+                // Not with `peek_at`: the report below is right without the tokens behind the `:`.
+                if let Some([Token { kind: T::Colon, span: at }, Token { kind: T::Ident(ty), .. }, Token { kind: T::Eq, .. }]) = self.toks.get(self.pos..self.pos + 3) {
+                    let (at, ty) = (*at, ty.clone());
+                    if self.is_limit(&ty) {
+                        self.pos += 3;
+                        let init = self.expr()?;
+                        let word = if is_var { "var" } else { "let" };
+                        let fix = format!("write `{word} {} = {ty}({});`", name.name, self.expr_text(init));
+                        return Err(c001("a local has no type annotation, its type is inferred".to_string(), at, Some(fix)));
+                    }
+                }
                 if self.at(&T::Colon) {
                     return Err(c001(
                         "a local has no type annotation, its type is inferred".to_string(),
@@ -3507,7 +3688,11 @@ impl<'a> Parser<'a> {
             let before = self.toks[..self.pos].iter().rfind(|t| t.span.start < start).map(|t| &t.kind);
             let is_compared = |k: Option<&T>| matches!(k, Some(T::EqEq | T::NotEq));
             let is_operand = before == Some(&T::Bang) || is_compared(before) || is_compared(self.peek());
-            let fix = self.function_for(&name, base, &args, is_operand);
+            // `Month.new(n)` and `Month.from(n)`.
+            let fix = match args[..] {
+                [n] if self.is_limit(self.expr_text(base)) => Some(format!("write `{}({})`", self.expr_text(base), self.expr_text(n))),
+                _ => self.function_for(&name, base, &args, is_operand),
+            };
             return Ok(c001(message, at, fix));
         }
         let name = self.expr_text(e);
@@ -3680,6 +3865,18 @@ impl<'a> Parser<'a> {
                     };
                     let span = self.span_from(start);
                     e = self.mk(ExprKind::Field { base: e, name }, span, &[e])?;
+                }
+                Some(T::Ident(word)) if word == "as" => {
+                    let Some(T::Ident(ty)) = self.peek_at(1) else { break };
+                    let x = self.expr_text(e);
+                    let fix = match ty.as_str() {
+                        ty if is_whole_number(ty) => Some(format!("write `Int({x})` for a value with a limit, and `to_int({x})` for a `Float`")),
+                        "Float" | "f32" | "f64" | "float" | "double" => Some(format!("write `to_float({x})`")),
+                        "Text" | "String" | "str" | "string" => Some(format!("write `to_text({x})`")),
+                        ty if is_upper(ty) => Some(format!("write `{ty}({x})`")),
+                        _ => None,
+                    };
+                    return Err(c001("Vet has no `as` for a value".to_string(), self.here(), fix));
                 }
                 Some(T::Question) => {
                     self.pos += 1;
@@ -4019,6 +4216,7 @@ pub fn dump(ast: &Ast) -> String {
                 out.push_str(&format!("({}struct {}{}{fields})\n", pub_str(s.is_pub), s.name.name, type_params_str(&s.type_params)));
             }
             Item::Const(c) => out.push_str(&format!("({}const {} {})\n", pub_str(c.is_pub), c.name.name, expr_str(ast, c.value))),
+            Item::Limit(l) => out.push_str(&format!("({}type {} {} {})\n", pub_str(l.is_pub), l.name.name, ty_str(ast, l.base), expr_str(ast, l.condition))),
             Item::Use(u) => out.push_str(&format!("(use {}{})\n", u.path, u.alias.as_ref().map_or(String::new(), |a| format!(" as {a}")))),
             Item::Enum(d) => out.push_str(&enum_str(ast, "enum", d)),
             Item::Error(d) => out.push_str(&enum_str(ast, "error", d)),

@@ -188,7 +188,7 @@ pub(crate) fn children(p: &Program, id: ExprId) -> Vec<ExprId> {
         TExprKind::Repeat { elem, .. } => vec![*elem],
         TExprKind::ListRepeat { elem, count } => vec![*elem, *count],
         TExprKind::Struct { fields, .. } | TExprKind::Variant { fields, .. } => fields.iter().map(|f| f.value).collect(),
-        TExprKind::Unary { operand, .. } => vec![*operand],
+        TExprKind::Unary { operand, .. } | TExprKind::Limit { value: operand, .. } => vec![*operand],
         TExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
         TExprKind::Field { base, .. } => vec![*base],
         TExprKind::Index { base, index } | TExprKind::Key { base, key: index } => vec![*base, *index],

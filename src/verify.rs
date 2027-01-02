@@ -47,7 +47,7 @@
 use crate::advice::{self, gets_whole, is_seen, runs_before};
 use crate::ast::{BinOp, PRINTS, PRINTS_ERROR};
 use crate::format::char_lit;
-use crate::inputs::{decode, encode, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
+use crate::inputs::{decode, encode, fits, has_limits, has_owned_input, is_wide, seed_for, shrink, Inputs, Literals, Range, Rng};
 use crate::interp::{call_counted, entered_by, example_text, source_text, watch_example, Limits, Outcome, Run, Seen, MAX_DEPTH, MAX_EXIT_CODE};
 use crate::keys;
 use crate::lexer::{lex, one_line, Source, Span, TokenKind};
@@ -514,7 +514,7 @@ impl Checker<'_> {
     /// warning becomes an error when an input inside 32 bits shows it.
     fn add_bug(&self, func: u32, args: Vec<Value>, bug: &Report, bugs: &mut Vec<Report>) {
         let known = bugs.iter().position(|b| b.code == bug.code && b.at == bug.at);
-        if known.is_some_and(|i| bugs[i].severity == Severity::Error || args.iter().any(is_wide)) {
+        if known.is_some_and(|i| bugs[i].severity == Severity::Error || is_wide(self.p, func, &args)) {
             return;
         }
         let mut left = SHRINK_WORK;
@@ -545,7 +545,7 @@ impl Checker<'_> {
         let (input, matters) = if own { (self.named(func, args), self.matters(func, args, &report)) } else { (vec![], vec![]) };
         report.fix = fix(self.p, &report, &input, &matters);
         report.types = types_of(std::slice::from_ref(self.func(func))).map(|types| format!("checked with {types}"));
-        if report.code == "R001" && args.iter().any(is_wide) {
+        if report.code == "R001" && is_wide(self.p, func, args) {
             report.severity = Severity::Warning;
             report.message.push_str(", found only with a number beyond 32 bits");
         }
@@ -586,6 +586,7 @@ impl Checker<'_> {
             TExprKind::Int(n) => Some(n),
             _ => None,
         }).collect();
+        let has_limits = has_limits(self.p, func);
         self.func(func).params.iter().enumerate().map(|(i, l)| {
             let (mut ran, mut left) = (false, MOST_EXPERIMENTS);
             // No experiment gives a map another key, so the same bug each time does not clear it.
@@ -599,6 +600,9 @@ impl Checker<'_> {
                     left -= 1;
                     let mut changed = args.to_vec();
                     changed[i] = with_leaf(&args[i], n, &new);
+                    if has_limits && !fits(self.p, func, &changed) {
+                        continue;
+                    }
                     match self.run(func, &changed).outcome {
                         Outcome::Skipped | Outcome::NotFinished => {}
                         Outcome::Bug(ref b) if same_bug(b, bug) => ran = true,
@@ -1031,8 +1035,13 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
             if indexes.into_iter().any(|e| !changes(p, e, false).is_empty()) {
                 return Some(format!("{start}store the key in a `let` first. Then add it with `insert(edit {map}, ..)` if `has` does not find it"));
             }
+            let number;
             let first = match p.map_parts(map_ty).map(|(_, value)| &p.types[value as usize])? {
                 Ty::Int => "0",
+                Ty::Limited(l) => {
+                    number = p.limits[*l as usize].near(0).to_string();
+                    &number
+                }
                 Ty::Float => "0.0",
                 Ty::Bool => "false",
                 Ty::Text => "\"\"",
@@ -1178,6 +1187,38 @@ fn advice(p: &Program, report: &Report, input: &[(String, String)], matters: &[O
             Some(match is_constant(p, code) {
                 true => format!("return a number from 0 to {MAX_EXIT_CODE}"),
                 false => format!("check `{}` before this `return`, and return a number from 0 to {MAX_EXIT_CODE} in each case", text(code)),
+            })
+        }
+        "R019" => {
+            let (id, value, ty) = p.exprs_near(report.at).find_map(|(id, e)| match e.kind {
+                TExprKind::Limit { value, of, .. } if e.span == report.at => Some((id, value, of)),
+                _ => None,
+            })?;
+            let limit = p.limit(ty)?;
+            let (shown, number) = (p.name_for(p.file_at(report.at.start), limit.span, &limit.name), text(value));
+            // The type of the variable is nowhere in the source, so the report must say where it
+            // comes from.
+            let variable = p.stmts_near(report.at).find_map(|(_, s)| match &s.kind {
+                TStmtKind::Assign { place, value, .. } if *value == id && place.steps.is_empty() => Some(place.local),
+                _ => None,
+            });
+            if let Some(l) = variable.filter(|l| *l as usize >= func.params.len()) {
+                let var = &func.locals[l as usize].name;
+                return Some(format!("`{var}` is a `{shown}`, because its first value is one. If it must hold other numbers, start it with `var {var} = Int(..)`. If not, check the number before this assignment"));
+            }
+            if let Some(text) = disagree(&[value], &format!("that is outside the limit of `{shown}`"), "correct the number") {
+                return Some(text);
+            }
+            let store = to_store(p, &[value]);
+            if !store.is_empty() {
+                let what = if store.len() > 1 { "the number" } else { "it" };
+                return Some(advise(&store, &[value], quoted(&store), format!("check {what} before it gets the type `{shown}`"), format!("check `{number}`")));
+            }
+            Some(match p.exprs[value as usize].kind {
+                TExprKind::Local(l) if is_fixed_param(func, l) && may_help(&[value]) => format!("declare the parameter as `{number}: {shown}`, so that the caller has the check, or check `{number}` before this"),
+                _ if from_params(p, func, value) && may_help(&[value]) => format!("check `{number}` before it gets the type `{shown}`, or add a `requires` to `{name}` that keeps it inside the limit"),
+                _ if is_constant(p, value) => format!("write a number inside the limit of `{shown}`"),
+                _ => format!("check `{number}` before it gets the type `{shown}`"),
             })
         }
         "R014" => {

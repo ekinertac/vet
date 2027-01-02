@@ -60,7 +60,7 @@ impl Emitter<'_> {
     fn hash_parts(&mut self, ty: TyId, key: &str) {
         let p = self.p;
         match p.types[ty as usize] {
-            Ty::Int => self.line(&format!("h = vet_hash_int(h, (uint64_t){key});")),
+            Ty::Int | Ty::Limited(_) => self.line(&format!("h = vet_hash_int(h, (uint64_t){key});")),
             Ty::Bool => self.line(&format!("h = vet_hash_int(h, {key} ? 1 : 0);")),
             Ty::Text => self.line(&format!("h = vet_hash_text(h, {key});")),
             Ty::Enum(_) => self.line(&format!("h = vet_hash_int(h, {key}.tag);")),

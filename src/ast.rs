@@ -94,6 +94,8 @@ pub enum Item {
     Error(EnumDecl),
     Fn(FnDecl),
     Const(ConstDecl),
+    /// `type Month = Int where ..;`
+    Limit(LimitDecl),
     Use(UseDecl),
 }
 
@@ -103,6 +105,7 @@ impl Item {
         match self {
             Item::Use(_) => None,
             Item::Const(c) => Some(&c.name.name),
+            Item::Limit(l) => Some(&l.name.name),
             Item::Struct(s) => Some(&s.name.name),
             Item::Enum(e) | Item::Error(e) => Some(&e.name.name),
             Item::Fn(f) => Some(&f.name.name),
@@ -114,6 +117,7 @@ impl Item {
         match self {
             Item::Use(u) => u.span,
             Item::Const(c) => c.span,
+            Item::Limit(l) => l.span,
             Item::Struct(s) => s.span,
             Item::Enum(e) | Item::Error(e) => e.span,
             Item::Fn(f) => f.span,
@@ -136,6 +140,17 @@ pub struct ConstDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub value: ExprId,
+    pub span: Span,
+}
+
+/// `type Month = Int where self >= 1 && self <= 12;`. The condition can be any expression here, with
+/// `self` as a name, and the base any type: `limits.rs` checks both.
+#[derive(Clone, Debug)]
+pub struct LimitDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub base: TypeId,
+    pub condition: ExprId,
     pub span: Span,
 }
 

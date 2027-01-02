@@ -333,12 +333,12 @@ impl<'a> Fmt<'a> {
         let ast = self.ast;
         for (i, item) in ast.items.iter().enumerate() {
             let limit = ast.items.get(i + 1).map_or(u32::MAX, |n| n.span().start);
-            // Constants stand in one block, and so do `use` lines. `put` keeps a blank line
+            // Constants stand in one block, and so do limited types and `use` lines. `put` keeps a blank line
             // between them. The order of the `use` lines stays, because the order of the reports
             // depends on it.
             let mut is_in_block = false;
             if i > 0 {
-                is_in_block = matches!((&ast.items[i - 1], item), (Item::Const(_), Item::Const(_)) | (Item::Use(_), Item::Use(_)));
+                is_in_block = matches!((&ast.items[i - 1], item), (Item::Const(_), Item::Const(_)) | (Item::Limit(_), Item::Limit(_)) | (Item::Use(_), Item::Use(_)));
             }
             if !is_in_block {
                 self.sep();
@@ -361,6 +361,15 @@ impl<'a> Fmt<'a> {
                     head.push_str(&c.name.name);
                     head.push_str(" = ");
                     self.leaf_with(0, c.span, &head, c.value);
+                }
+                Item::Limit(l) => {
+                    let mut head = pub_word(l.is_pub).to_string();
+                    head.push_str("type ");
+                    head.push_str(&l.name.name);
+                    head.push_str(" = ");
+                    head.push_str(&self.ty(l.base));
+                    head.push_str(" where ");
+                    self.leaf_with(0, l.span, &head, l.condition);
                 }
                 Item::Struct(s) => {
                     let members = s.fields.iter().map(|f| (self.field_text(f), f.span)).collect();

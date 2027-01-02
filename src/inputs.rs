@@ -45,6 +45,10 @@
 //   inputs with a right form, and a part of the inputs are variants of them (`varied`).
 // - `verify.rs` asks for related numbers in half of the rounds (`Inputs::args`).
 //   `draw` never relates them.
+// - A number of a limited type is inside its limit in each input: in a new one (`limited`, `repair`),
+//   in a smaller one (`Shrinker::still_fails`) and in one from a token (`Reader::value`). `fits` asks
+//   the same for a whole input. The limit comes from the program when a number is drawn and is in
+//   no list of literals, so only functions with a limited type have other inputs because of it.
 // - The functions here recurse over types, which have at most 200 levels.
 
 use std::cmp::Ordering;
@@ -53,6 +57,7 @@ use std::sync::Arc;
 
 use crate::keys;
 use crate::lexer::Span;
+use crate::limits::LimitDef;
 use crate::map::Entries;
 use crate::remember::{self, write_small};
 use crate::typed::*;
@@ -133,11 +138,57 @@ fn is_small(n: i64) -> bool {
     i32::try_from(n).is_ok()
 }
 
-/// True when a value holds an Int outside the 32-bit range (ruling P20).
-pub fn is_wide(v: &Value) -> bool {
-    match v {
-        Value::Int(n, _) => !is_small(*n),
-        _ => v.parts().iter().any(is_wide),
+/// Whether `is_right` holds for each Int of a value of this type, with its limit if it has one.
+/// `UNKNOWN` is for a value without a type, such as the keys of a run.
+fn all_ints(p: &Program, ty: TyId, v: &Value, is_right: &dyn Fn(i64, Option<&LimitDef>) -> bool) -> bool {
+    let fields = |fields: &[FieldDef]| fields.iter().zip(v.parts()).all(|(f, v)| all_ints(p, f.ty, v, is_right));
+    match (v, p.types.get(ty as usize)) {
+        (Value::Int(n, _), _) => is_right(*n, p.limit(ty)),
+        (Value::Map(map, _), Some(Ty::Map { key, value })) => map.iter().all(|(k, v)| all_ints(p, *key, k, is_right) && all_ints(p, *value, v, is_right)),
+        (_, Some(Ty::List { elem } | Ty::Array { elem, .. })) => v.parts().iter().all(|v| all_ints(p, *elem, v, is_right)),
+        (_, Some(Ty::Struct(s))) => fields(&p.structs[*s as usize].fields),
+        (Value::Enum { variant, .. }, Some(Ty::Enum(e) | Ty::Error(e))) => fields(&p.enums[*e as usize].variants[*variant as usize].fields),
+        _ => v.parts().iter().all(|v| all_ints(p, UNKNOWN, v, is_right)),
+    }
+}
+
+fn all_ints_of(p: &Program, func: u32, args: &[Value], is_right: &dyn Fn(i64, Option<&LimitDef>) -> bool) -> bool {
+    let params = &p.funcs[func as usize].params;
+    args.iter().enumerate().all(|(i, v)| all_ints(p, params.get(i).map_or(UNKNOWN, |l| l.ty), v, is_right))
+}
+
+/// True when the arguments hold an Int outside the 32-bit range (ruling P20). A number of a type
+/// with two limits does not count: who wrote the limits says that such a number comes.
+pub fn is_wide(p: &Program, func: u32, args: &[Value]) -> bool {
+    !all_ints_of(p, func, args, &|n, limit| is_small(n) || limit.is_some_and(|l| l.low > i64::MIN && l.high < i64::MAX))
+}
+
+/// Whether each number is inside the limit of its type. Nothing may run a function with other
+/// arguments: no check in the program would find them.
+pub fn fits(p: &Program, func: u32, args: &[Value]) -> bool {
+    all_ints_of(p, func, args, &|n, limit| limit.is_none_or(|l| l.holds(n)))
+}
+
+/// Whether a parameter is or holds a limited value, so that `fits` has something to do.
+pub fn has_limits(p: &Program, func: u32) -> bool {
+    !p.limits.is_empty() && p.funcs[func as usize].params.iter().any(|l| holds_limit(p, l.ty))
+}
+
+fn holds_limit(p: &Program, ty: TyId) -> bool {
+    !p.limits.is_empty() && p.inside(ty).into_iter().any(|ty| p.limit(ty).is_some())
+}
+
+/// Puts the closest number inside its limit in place of each other one.
+fn repair(p: &Program, ty: TyId, v: &mut Value) {
+    match (v, p.types[ty as usize]) {
+        (Value::Int(n, _), Ty::Limited(l)) => *n = p.limits[l as usize].near(*n),
+        (Value::Array(parts), Ty::Array { elem, .. }) => parts.iter_mut().for_each(|v| repair(p, elem, v)),
+        (Value::Struct(parts), Ty::Struct(s)) => parts.iter_mut().zip(&p.structs[s as usize].fields).for_each(|(v, f)| repair(p, f.ty, v)),
+        (Value::Enum { variant, fields }, Ty::Enum(e) | Ty::Error(e)) => {
+            fields.iter_mut().zip(&p.enums[e as usize].variants[*variant as usize].fields).for_each(|(v, f)| repair(p, f.ty, v));
+        }
+        // `ints_of` changes nothing in lists and maps.
+        _ => {}
     }
 }
 
@@ -287,6 +338,8 @@ impl<'a> Literals<'a> {
             match &e.kind {
                 TExprKind::Int(n) => add(e.span, Some(*n), None),
                 TExprKind::Float(f) => add(e.span, None, Some(*f)),
+                // A number that goes into a limited type must reach both sides of each end.
+                TExprKind::Limit { of, .. } => p.limit(*of).into_iter().flat_map(LimitDef::literals).for_each(|n| add(e.span, Some(n), None)),
                 // The first index that is too large is a number of the program too.
                 TExprKind::Index { base, .. } => add(e.span, array_len(*base), None),
                 TExprKind::Builtin { func: Builtin::Len, args } => add(e.span, array_len(args[0]), None),
@@ -588,6 +641,39 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    /// A number inside the limit: an end, a number beside an end or beside a number of the
+    /// condition, any number between the ends, or one that `number` gives for any Int, which knows
+    /// the literals of the function.
+    fn limited(&mut self, limit: &LimitDef, range: Range) -> i64 {
+        // A type such as `self >= 0` has numbers of 64 bits, but the small inputs must have none.
+        let most = match range {
+            Range::Full => i64::MAX,
+            Range::Small => i32::MAX as i64,
+            Range::Tiny => TINY,
+        };
+        let (mut low, mut high) = (limit.low.max(-most - 1), limit.high.min(most));
+        if low > high {
+            (low, high) = (limit.low, limit.high);
+        }
+        let n = match self.rng.below(8) {
+            _ if self.is_related && !self.earlier.is_empty() && self.rng.below(2) == 0 => self.rng.pick(&self.earlier),
+            0 | 1 => self.rng.pick(&[low, high]),
+            2 => self.rng.pick(&[low.saturating_add(1), high.saturating_sub(1)]),
+            3 if !limit.samples().is_empty() => self.rng.pick(limit.samples()),
+            3 => {
+                let numbers = limit.literals();
+                self.rng.pick(&numbers).saturating_add(self.rng.between(-1, 1))
+            }
+            4 | 5 => self.rng.between(low, high),
+            _ => self.number(range),
+        };
+        let n = limit.near(n.clamp(low, high));
+        if self.is_related {
+            self.earlier.push(n);
+        }
+        n
+    }
+
     // ------------------------------------------------------------ variants of examples
 
     /// The next arguments of an example with one or two changes.
@@ -645,6 +731,14 @@ impl<'a> Inputs<'a> {
         let mut parts = v.parts().to_vec();
         let at = self.rng.below(parts.len().max(1) as u64) as usize;
         match (v, self.p.types[ty as usize]) {
+            (Value::Int(n, _), Ty::Limited(l)) => {
+                let limit = &self.p.limits[l as usize];
+                int(match self.rng.below(4) {
+                    0 => limit.near(n.saturating_add(1)),
+                    1 => limit.near(n.saturating_sub(1)),
+                    _ => self.limited(limit, range),
+                })
+            }
             (Value::Int(n, _), _) => match self.rng.below(4) {
                 0 => int(n.saturating_add(1)),
                 1 => int(n.saturating_sub(1)),
@@ -727,6 +821,7 @@ impl<'a> Inputs<'a> {
                 int(n)
             }
             Ty::Int => int(self.number(range)),
+            Ty::Limited(l) => int(self.limited(&self.p.limits[l as usize], range)),
             Ty::Float => float(self.float(range)),
             Ty::Bool => bool_value(self.rng.below(2) == 1),
             Ty::Array { elem, len } => Value::Array(self.array(elem, len, range)),
@@ -809,6 +904,11 @@ impl<'a> Inputs<'a> {
             Ty::Int => {
                 let fits = |n: &i64| range == Range::Full || if range == Range::Tiny { n.unsigned_abs() <= TINY as u64 } else { is_small(*n) };
                 let own: Vec<i64> = self.own.ints.iter().copied().filter(fits).collect();
+                (!own.is_empty()).then(|| int(self.rng.pick(&own)))
+            }
+            Ty::Limited(l) => {
+                let limit = &self.p.limits[l as usize];
+                let own: Vec<i64> = self.own.ints.iter().copied().filter(|n| limit.holds(*n)).collect();
                 (!own.is_empty()).then(|| int(self.rng.pick(&own)))
             }
             _ => None,
@@ -1027,7 +1127,7 @@ impl<'a> Inputs<'a> {
             items.push(self.value(elem, range));
         }
         if shape == 1 || shape == 2 {
-            if shape == 1 || matches!(elem, INT | FLOAT | TEXT) {
+            if shape == 1 || matches!(elem, INT | FLOAT | TEXT) || self.p.limit(elem).is_some() {
                 items.sort_by(order);
             } else {
                 let mut places = vec![];
@@ -1039,6 +1139,9 @@ impl<'a> Inputs<'a> {
                 sorted.sort_unstable();
                 for (i, (place, n)) in places.into_iter().zip(sorted).enumerate() {
                     *place = if is_strict { n.saturating_add(i as i64) } else { n };
+                }
+                if holds_limit(self.p, elem) {
+                    items.iter_mut().for_each(|v| repair(self.p, elem, v));
                 }
             }
             // `a < b` between neighbours is as common a rule as `a <= b`.
@@ -1067,7 +1170,7 @@ impl<'a> Inputs<'a> {
                 }
                 return std::iter::once(one).chain((1..len).map(|_| self.value(elem, range))).collect();
             }
-            1 | 2 if matches!(elem, INT | FLOAT) => {
+            1 | 2 if matches!(elem, INT | FLOAT) || self.p.limit(elem).is_some() => {
                 let mut items: Vec<Value> = (0..len).map(|_| self.value(elem, range)).collect();
                 items.sort_by(|a, b| match (a, b) {
                     (Value::Int(a, _), Value::Int(b, _)) => a.cmp(b),
@@ -1177,11 +1280,12 @@ impl<'a> Inputs<'a> {
 
 // ---------------------------------------------------------------- shrinking
 
-/// The simplest value of a type. In a token it takes no space.
+/// The simplest value of a type. In a token it takes no space, unless a limit has no 0 inside.
 fn zero(p: &Program, ty: TyId) -> Value {
     let fields = |defs: &[FieldDef]| defs.iter().map(|f| zero(p, f.ty)).collect();
     match p.types[ty as usize] {
         Ty::Int => int(0),
+        Ty::Limited(l) => int(p.limits[l as usize].near(0)),
         Ty::Float => float(0.0),
         Ty::Bool => bool_value(false),
         Ty::Array { elem, len } => Value::Array(vec![zero(p, elem); len as usize]),
@@ -1228,7 +1332,8 @@ pub fn shrink(p: &Program, func: u32, mut args: Vec<Value>, fails: &mut dyn FnMu
 
 fn shrink_arguments(p: &Program, func: u32, args: Vec<Value>, fails: &mut dyn FnMut(&[Value]) -> bool) -> Vec<Value> {
     let params = &p.funcs[func as usize].params;
-    let mut s = Shrinker { p, args, fails, left: ATTEMPTS, changed: false, is_in_key: false };
+    let has_limits = has_limits(p, func);
+    let mut s = Shrinker { p, func, args, fails, left: ATTEMPTS, changed: false, is_in_key: false, has_limits };
     // A smaller second argument can allow a smaller first one, so go round again.
     loop {
         s.changed = false;
@@ -1353,12 +1458,15 @@ fn cut(v: &Value, at: usize, count: usize) -> Option<(Value, i64, i64)> {
 
 struct Shrinker<'a, 'f> {
     p: &'a Program,
+    func: u32,
     args: Vec<Value>,
     fails: &'f mut dyn FnMut(&[Value]) -> bool,
     left: u32,
     changed: bool,
     /// The value that gets smaller is a key of a map, or a part of one.
     is_in_key: bool,
+    /// See the function with this name.
+    has_limits: bool,
 }
 
 impl Shrinker<'_, '_> {
@@ -1377,8 +1485,10 @@ impl Shrinker<'_, '_> {
         parts_mut(path[1..].iter().fold(&mut self.args[path[0]], |v, i| &mut parts_mut(v)[*i]))
     }
 
+    /// Every change comes here before it counts, so this is the one place that keeps the numbers
+    /// inside their limits.
     fn still_fails(&mut self) -> bool {
-        if self.left == 0 {
+        if self.left == 0 || self.has_limits && !fits(self.p, self.func, &self.args) {
             return false;
         }
         self.left -= 1;
@@ -1419,8 +1529,17 @@ impl Shrinker<'_, '_> {
         fails
     }
 
+    /// Whether nothing of this type is simpler. With a limit that can be another value than zero, and
+    /// `is_zero` alone would find something to do in each round.
+    fn is_simplest(&self, v: &Value, ty: TyId) -> bool {
+        is_zero(v) || self.has_limits && order(v, &zero(self.p, ty)).is_eq()
+    }
+
     fn value(&mut self, path: &mut Vec<usize>, ty: TyId) {
-        if self.left == 0 || is_zero(self.at(path)) {
+        if self.left == 0 || self.is_simplest(self.at(path), ty) {
+            return;
+        }
+        if self.p.limit(ty).is_some() && self.attempt(path, zero(self.p, ty)) {
             return;
         }
         match *self.at(path) {
@@ -1597,10 +1716,11 @@ impl Shrinker<'_, '_> {
                 return;
             }
             let zero = zero(self.p, elem);
-            let items = self.parts_at(path);
-            if half.iter().all(|i| is_zero(&items[*i])) {
+            let parts = self.at(path).parts();
+            if half.iter().all(|i| self.is_simplest(&parts[*i], elem)) {
                 continue;
             }
+            let items = self.parts_at(path);
             if half.len() > 1 {
                 let old: Vec<Value> = half.iter().map(|i| std::mem::replace(&mut items[*i], zero.clone())).collect();
                 if self.still_fails() {
@@ -1782,6 +1902,8 @@ fn describe(p: &Program, ty: TyId, seen: &mut Vec<TyId>, out: &mut String) {
                 _ => {}
             }
         }
+        // With another limit, a token can mean arguments that no call can pass any more.
+        Ty::Limited(l) => out.push_str(&format!("{}({})", p.stored_type_name(ty), p.limits[l as usize].key())),
         _ => out.push_str(&p.stored_type_name(ty)),
     }
 }
@@ -1972,6 +2094,13 @@ impl Reader<'_> {
 
     fn value(&mut self, ty: TyId) -> Result<Value, String> {
         Ok(match self.p.types[ty as usize] {
+            Ty::Limited(l) => {
+                let limit = &self.p.limits[l as usize];
+                match self.value(INT)? {
+                    Value::Int(n, _) if !limit.holds(n) => return Err(format!("it holds {n}, which is outside the limit of `{}`", limit.name)),
+                    n => n,
+                }
+            }
             Ty::Int if self.zero()? => int(0),
             Ty::Int => {
                 let n = self.varint()?;

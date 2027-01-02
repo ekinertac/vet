@@ -211,7 +211,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn fitting(&mut self, n: Option<i64>, at: Span) -> Option<i64> {
+    pub(crate) fn fitting(&mut self, n: Option<i64>, at: Span) -> Option<i64> {
         if n.is_none() {
             self.report("C003", "overflow: this does not fit in an `Int`".to_string(), at, None);
         }

@@ -548,6 +548,7 @@ pub fn wrong_pub(text: &str, start: usize) -> Option<Wrong> {
     let (kind, name, at) = match first {
         "fn" | "function" | "func" | "def" => named("fn"),
         "struct" | "enum" | "error" | "const" => named(first),
+        "type" if behind.contains('=') && !behind.contains('{') => named("type"),
         "class" | "interface" | "type" | "record" => named("struct"),
         // `int f(` of Java and C#.
         _ => {

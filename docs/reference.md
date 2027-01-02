@@ -123,6 +123,26 @@ total
 - A literal names every field with its value: `Point { x: x }`, never `Point { x }`. A variant without fields has no braces.
 - `Option.None`, `list []` and `map []` get their type from their parameter, result, field, variable or the left side of `==`. Elsewhere, write `Option<Int>.None` or `list<Int> []`.
 
+## Int with a limit
+
+```vet
+type Month = Int where self >= 1 && self <= 12;
+
+fn next(month: Month) -> Month {
+  let n = month + 1;
+  return match n {
+    13 => 1,
+    _ => n,
+  };
+}
+```
+
+- The limit uses `self`, literals, constants and operators, no calls.
+- A `Month` is read as an `Int`, and a calculation gives an `Int`. An `Int` becomes a `Month` where one is stored, passed or returned, or with `Month(n)`. Outside the limit that is R019, and C003 for a literal.
+- After `var m = month;`, `m = m + 1` is checked. To calculate freely: `var n = Int(month);`.
+- For another limited type, write `Month(day)`. `List<Month>` is no `List<Int>`: copy it in a loop.
+- `vet check` generates only values inside the limit.
+
 ## Types with type parameters
 
 ```vet
@@ -572,6 +592,7 @@ Exit codes: 0 success (also with warnings and notes), 1 problems, 2 wrong usage.
 | R015 | Exit code outside 0 to 255 |
 | R016 | Argument or input not UTF-8 |
 | R017 | `wait_byte` with `left` below 0 |
+| R019 | Number outside the limit of its type |
 | N001 | Input did not finish. Correct, limit or ignore the loop. |
 | N002 | Most inputs broke `requires`. Add an `example`. |
 | N003 | Slow function, so fewer inputs ran. Ignore it. |

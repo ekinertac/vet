@@ -478,7 +478,7 @@ impl Emitter<'_> {
     /// is read now: later the value can be gone.
     pub(crate) fn settled(&mut self, id: ExprId, path: String) -> String {
         let ty = self.p.exprs[id as usize].ty;
-        if matches!(ty, INT | FLOAT | BOOL) && self.is_inside_owned(id) { self.temp(ty, &path) } else { path }
+        if (matches!(ty, INT | FLOAT | BOOL) || self.p.limit(ty).is_some()) && self.is_inside_owned(id) { self.temp(ty, &path) } else { path }
     }
 
     // ------------------------------------------------------------ temporaries

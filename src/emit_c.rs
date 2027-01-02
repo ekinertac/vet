@@ -77,6 +77,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::interp::{is_listed, source_text, MAX_EXIT_CODE};
 use crate::lexer::{Source, Span};
+use crate::limits::outside;
 use crate::report::{to_text, to_text_at, visible, Report};
 use crate::own::{changes, place_of};
 use crate::rules::{children, has_edit, uses_local};
@@ -176,6 +177,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) alive: Vec<(TyId, String)>,
     /// The `show5_1` that are in `data`: file and type.
     shown: HashSet<(u32, TyId)>,
+    /// The checks of limits that are in `data`, by name.
+    limits: HashSet<String>,
 }
 
 struct OpenLoop {
@@ -223,7 +226,7 @@ pub(crate) fn sized(s: &str) -> String {
     format!("{}, {}", quoted(s), s.len())
 }
 
-fn int_text(n: i64) -> String {
+pub(crate) fn int_text(n: i64) -> String {
     match n {
         // C has no literal for this one, only for its positive form minus one.
         i64::MIN => "INT64_MIN".to_string(),
@@ -255,7 +258,7 @@ pub(crate) fn value_line(name: &str) -> String {
 
 impl<'a> Emitter<'a> {
     pub(crate) fn new(p: &'a Program, src: &'a Source, names: Option<&'a Names>) -> Emitter<'a> {
-        Emitter { p, src, names, owner: 0, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new() }
+        Emitter { p, src, names, owner: 0, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new(), limits: HashSet::new() }
     }
 
     /// Whether the type has functions of its own. A type with a parameter has the size 0, and no
@@ -372,7 +375,7 @@ impl<'a> Emitter<'a> {
 
     pub(crate) fn type_name(&self, ty: TyId) -> String {
         match self.p.types[ty as usize] {
-            Ty::Int => "int64_t".to_string(),
+            Ty::Int | Ty::Limited(_) => "int64_t".to_string(),
             Ty::Float => "double".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Text => "vet_text".to_string(),
@@ -391,7 +394,7 @@ impl<'a> Emitter<'a> {
     /// True for a type that is passed as it is and has no `eqN` and `showN`: the runtime
     /// has everything for it.
     fn is_simple(&self, ty: TyId) -> bool {
-        matches!(self.p.types[ty as usize], Ty::Int | Ty::Float | Ty::Bool | Ty::Unit | Ty::Text)
+        matches!(self.p.types[ty as usize], Ty::Int | Ty::Limited(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Text)
     }
 
     /// True for a type whose values are passed as a pointer. Two registers hold the
@@ -552,7 +555,7 @@ impl<'a> Emitter<'a> {
     /// `look` or `look_at`.
     pub(crate) fn show(&mut self, ty: TyId, value: &str, left: &str) -> String {
         match self.p.types[ty as usize] {
-            Ty::Int => format!("vet_err_int({value}); vet_shown({left});"),
+            Ty::Int | Ty::Limited(_) => format!("vet_err_int({value}); vet_shown({left});"),
             Ty::Float => format!("vet_err_float({value}); vet_shown({left});"),
             Ty::Bool => format!("vet_err_bool({value}); vet_shown({left});"),
             Ty::Text => format!("vet_err_quoted({value}); vet_shown({left});"),
@@ -1783,6 +1786,20 @@ impl<'a> Emitter<'a> {
                 let place = self.value(*x);
                 self.alive.push((e.ty, place.clone()));
                 place
+            }
+            // Always a temporary: what reads the result must not see a later change of the variable
+            // behind `value`, and rule O10 finds no variable for this node.
+            TExprKind::Limit { value, of, is_argument } => {
+                let v = self.value(*value);
+                let (check, name) = p.limit(*of).expect("only a limited type has a check").to_c();
+                if self.limits.insert(name.clone()) {
+                    self.data.push_str(&check);
+                }
+                let head = self.head("R019", outside(p, self.viewer(), *of, &NUMBER.to_string()), e.span);
+                let blame = if *is_argument { "  blame     caller\n".to_string() } else { self.blame() };
+                let line = self.operand_line(*value);
+                let site = self.site(&head, [&line, ""], &blame);
+                self.temp(e.ty, &format!("{name}({v}, {site})"))
             }
             TExprKind::Unary { op, operand } => {
                 let v = self.value(*operand);

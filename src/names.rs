@@ -143,6 +143,8 @@ fn shown_by<'a>(ast: &'a Ast, item: &'a Item) -> Option<(u32, Vec<&'a str>)> {
         Item::Use(_) => return None,
         // A user gets only its value.
         Item::Const(c) => &c.name,
+        // A report shows the condition, but a user of the type writes none of its constants.
+        Item::Limit(l) => &l.name,
         Item::Struct(s) => {
             names_in_types(ast, s.fields.iter().map(|f| f.ty).collect(), &mut out);
             &s.name
@@ -316,6 +318,7 @@ impl<'a> Checker<'a> {
         match sym {
             Sym::Const(_) => "const",
             Sym::Func(_) => "fn",
+            Sym::Limit(_) => "type",
             Sym::Struct(_) => "struct",
             Sym::Enum(e) if self.p.enums[e as usize].is_error => "error",
             Sym::Enum(_) => "enum",
