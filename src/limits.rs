@@ -966,7 +966,7 @@ impl<'a> Checker<'a> {
             _ => false,
         });
         if is_alone {
-            return format!("{before} before it, `edit {name}` here, and {back} after it");
+            return self.apart_first(id).unwrap_or_else(|| format!("{before} before it, `edit {name}` here, and {back} after it"));
         }
         // Where the call runs not once but never or many times, its new place must be one that the
         // author chooses. Then the next report has the code.
@@ -987,7 +987,43 @@ impl<'a> Checker<'a> {
             return "first move this call into a statement of its own, such as `let result = ..;`".to_string();
         }
         // Behind `return g(edit n);` no code would run.
-        format!("{before} before it, and store the result of the call with `edit {name}` in a `let`. Then write {back}, and use the result")
+        self.apart_first(id).unwrap_or_else(|| format!("{before} before it, and store the result of the call with `edit {name}` in a `let`. Then write {back}, and use the result"))
+    }
+
+    /// The fix where the copies of `around_call` would change the result, because they move the time of
+    /// the change or the place that gets it back: the statement uses the variable in another place,
+    /// changes the index, or has a call in the place, which would run twice.
+    fn apart_first(&self, id: ExprId) -> Option<String> {
+        let x = if let ExprKind::Edit(x) = self.ast.exprs[id as usize].kind { x } else { id };
+        let source = self.source(x);
+        let is_in = |inner: Span, outer: Span| outer.start <= inner.start && inner.end <= outer.end;
+        let place = self.span(x);
+        if self.ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { .. }) && is_in(e.span, place)) {
+            return Some(format!("first store the index in a `let`, because the call in `{source}` must run only once"));
+        }
+        // Without the blocks of the statement: they run after the change is back.
+        let values: Vec<ExprId> = self.ast.stmts.iter().map(|s| match &s.kind {
+            StmtKind::Let { init: e, .. } | StmtKind::Expr(e) | StmtKind::Fail(e) | StmtKind::Return(Some(e)) => vec![*e],
+            StmtKind::If { cond: e, .. } | StmtKind::While { cond: e, .. } | StmtKind::ForEach { items: e, .. } | StmtKind::Match { scrutinee: e, .. } => vec![*e],
+            StmtKind::Assign { target: a, value: b } | StmtKind::For { start: a, end: b, .. } => vec![*a, *b],
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => vec![],
+        }).find(|values| values.iter().any(|e| is_in(place, self.span(*e))))?;
+        // The names in the place. The first one is the variable, and the others are in an index.
+        let names = |at: Span| self.ast.exprs.iter().filter_map(move |e| match &e.kind {
+            ExprKind::Name(name) if is_in(e.span, at) => Some((&name[..], e.span)),
+            _ => None,
+        });
+        let first = |at: Span| names(at).min_by_key(|(_, at)| at.start).map(|(name, _)| name);
+        let variable = first(place)?;
+        let is_used = values.iter().flat_map(|e| names(self.span(*e))).any(|(name, at)| name == variable && !is_in(at, place));
+        // What the statement changes besides the place: its target and each other `edit`.
+        let targets = self.ast.stmts.iter().filter_map(|s| if let StmtKind::Assign { target, .. } = s.kind { Some(target) } else { None });
+        let edits = self.ast.exprs.iter().filter_map(|e| if let ExprKind::Edit(x) = e.kind { Some(x) } else { None });
+        let changed: Vec<&str> = targets.chain(edits).map(|e| self.span(e)).filter(|at| !is_in(*at, place) && values.iter().any(|e| is_in(*at, self.span(*e)))).filter_map(first).collect();
+        if !is_used && !names(place).any(|(name, _)| changed.contains(&name)) {
+            return None;
+        }
+        Some(format!("first store the other values of this statement and the result of this call in a `let` each, in the order in which they run, because the statement also uses or changes a name in `{source}`"))
     }
 
     /// Whether `id` is an argument that the function changes for its caller, also if the word
