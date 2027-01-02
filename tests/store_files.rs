@@ -590,6 +590,10 @@ const LIMIT_CHANGES: &[(&str, &[(&str, &str, &str)], &str)] = &[
     ("a constant of a third file", &[("base.vet", "MOST = 9", "MOST = 8")], "error R019: 9 is outside the limit of `unit.Low`: self >= LEAST && self <= base.MOST"),
     ("a larger constant of a third file", &[("base.vet", "MOST = 9", "MOST = 11")], "18"),
     ("a constant that nobody else sees", &[("unit.vet", "LEAST = 0", "LEAST = 3")], "18"),
+    // Another size in memory. `main.vet` stays, and its code must use the new one.
+    ("a limit for two bytes", &[("unit.vet", "self <= base.MOST", "self <= base.MOST + 300")], "18"),
+    ("a limit for four bytes with a sign", &[("unit.vet", "self >= LEAST", "self >= LEAST - 70000")], "18"),
+    ("a constant for eight bytes", &[("base.vet", "MOST = 9", "MOST = 5000000000")], "18"),
 ];
 
 #[test]
@@ -1429,7 +1433,7 @@ fn random_shop() -> Texts {
         // The copy of `same` for `box.Box` is in the code of `main.vet`, with the names of this file.
         ("way/same.vet", "pub fn same<T>(read item: T, read other: T) -> T\n  where T: Equal\n  ensures result == other\n{\n  return copy(item);\n}\n\nfn own() -> Int {\n  return 7;\n}\n"),
         // `grid` and `main.vet` have values with a limit, and neither says so.
-        ("way/unit.vet", "pub const TOP = 9;\n\nconst END = TOP + 2;\n\npub type Low = Int where self >= 0 && self <= TOP;\n\npub type Odd = Int where self % 2 == 1 && self < END;\n\npub struct Cell {\n  at: Low,\n  size: Odd,\n}\n\npub fn cell(n: Int) -> Cell\n  requires n >= 0 && n < 10\n{\n  return Cell { at: n, size: n % 3 * 2 + 1 };\n}\n\npub fn low(n: Low) -> Low {\n  return (n + 3) % 10;\n}\n"),
+        ("way/unit.vet", "pub const TOP = 9;\n\nconst END = TOP + 2;\n\npub type Low = Int where self >= 0 && self <= TOP;\n\npub type Odd = Int where self % 2 == 1 && self < END;\n\npub struct Cell {\n  at: Low,\n  size: Odd,\n  last: Low,\n}\n\npub fn cell(n: Int) -> Cell\n  requires n >= 0 && n < 10\n{\n  return Cell { at: n, size: n % 3 * 2 + 1, last: 9 - n };\n}\n\npub fn low(n: Low) -> Low {\n  return (n + 3) % 10;\n}\n"),
         ("way/grid.vet", "use unit;\n\npub fn moved(cell: unit.Cell) -> Int {\n  var at = cell.at;\n  at = at + 1;\n  return at;\n}\n\npub fn sized(n: Int) -> Int\n  requires n >= 0 && n < 10\n{\n  var size = unit.cell(n).size;\n  size = size + 2;\n  return size;\n}\n\npub fn total(read cells: List<unit.Cell>) -> Int {\n  var all = 0;\n  for cell in cells {\n    all = all + unit.low(cell.at) * cell.size % 50;\n  }\n  return 10 / (all - 31);\n}\n"),
         ("way/ask.vet", "use key;\n\npub fn asked(n: Int) -> Int\n  effects Console\n{\n  return key.key(n);\n}\n"),
         ("way/f.vet", "use old as p;\n\npub fn made(n: Int) -> p.Item {\n  return p.Item { n: n % 5 };\n}\n"),
@@ -1536,7 +1540,8 @@ impl Changes {
                 // A limit, or a constant in one. The files with its values stay as they are.
                 let mut files = files.clone();
                 let text = files.get_mut("way/unit.vet")?;
-                let changes = [("self >= 0", "self >= 1"), ("self <= TOP", "self < TOP"), ("self < END", "self <= END"), ("self % 2 == 1", "self % 2 != 0"), ("self <= TOP;", "self <= TOP && self != 4;"), ("at: Low", "at: Int"), ("size: Odd", "size: Low")];
+                // The last four change the size in memory, and with it how C passes a `Cell`.
+                let changes = [("self >= 0", "self >= 1"), ("self <= TOP;", "self <= TOP + 300;"), ("self <= TOP;", "self <= TOP + 5000000000;"), ("self < END;", "self < END * 9000;"), ("self < END;", "self != END;"), ("self <= TOP", "self < TOP"), ("self < END", "self <= END"), ("self % 2 == 1", "self % 2 != 0"), ("self <= TOP;", "self <= TOP && self != 4;"), ("at: Low", "at: Int"), ("size: Odd", "size: Low")];
                 if self.below(3) == 0 {
                     let all: Vec<Decl> = decls(text).into_iter().filter(|d| !d.1 && !text[d.2..d.3].contains('{')).collect();
                     let (_, _, from, to) = self.pick(&all)?;

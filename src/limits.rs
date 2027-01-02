@@ -6,7 +6,8 @@
 // fixes for the places where there is none.
 //
 // Called by: `types.rs` (`declare_limits`, `fit`, `limit_call`, the fixes), the interpreter and
-// `inputs.rs` (`holds`, `near`), `emit_c.rs` (`to_c`), and everything that shows a limit.
+// `inputs.rs` (`holds`, `near`), `emit_c.rs` (`to_c`, `stored`), `parts.rs` (`stored`), and everything
+// that shows a limit.
 // Depends on: `ast.rs` (the condition as written), `consts.rs` (the values of constants), `types.rs`
 // (`Checker`) and `typed.rs`.
 //
@@ -19,8 +20,8 @@
 //   value then. `&&` and `||` skip the right side as in every other place of Vet.
 // - The range is calculated only here (`ranges`, `low`, `high`). It is exact for comparisons of
 //   `self` with constants. For anything else, such as `self % 2 == 0`, it can have numbers that are
-//   outside, but it never misses one that is inside. The size of a value in memory may depend on
-//   it, so this must stay true.
+//   outside, but it never misses one that is inside. The size of a value in memory (`stored`)
+//   depends on it, so this must stay true: a number that is missed would be cut.
 
 use crate::ast::{BinOp, Else, ExprId, ExprKind, Ident, Item, LimitDecl, StmtKind, TypeKind, UnOp};
 use crate::consts::type_of;
@@ -295,6 +296,22 @@ impl LimitDef {
         (self.low, self.high) = (ranges[0].0, ranges[ranges.len() - 1].1);
         (self.test, self.ranges, self.is_exact, self.samples) = (test, ranges, is_exact, samples);
         Ok(())
+    }
+
+    /// How a number of this type is stored in a field, an element or an entry of a map: the bytes
+    /// and the C type. Each number of the range fits. Only this function decides it, because the
+    /// size of a type, its C text and the hash of its name must agree.
+    pub fn stored(&self) -> (u64, &'static str) {
+        let fits = |low: i64, high: i64| low <= self.low && self.high <= high;
+        match () {
+            _ if fits(0, u8::MAX.into()) => (1, "uint8_t"),
+            _ if fits(i8::MIN.into(), i8::MAX.into()) => (1, "int8_t"),
+            _ if fits(0, u16::MAX.into()) => (2, "uint16_t"),
+            _ if fits(i16::MIN.into(), i16::MAX.into()) => (2, "int16_t"),
+            _ if fits(0, u32::MAX.into()) => (4, "uint32_t"),
+            _ if fits(i32::MIN.into(), i32::MAX.into()) => (4, "int32_t"),
+            _ => (8, "int64_t"),
+        }
     }
 
     /// Whether the number is inside the limit.

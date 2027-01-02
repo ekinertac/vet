@@ -18,7 +18,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const FLAGS: [&str; 9] = [
+const FLAGS: [&str; 11] = [
     "-std=c11",
     "-O3",
     // Twice the normal limit for the code of a loop with a small fixed count that Clang
@@ -33,6 +33,10 @@ const FLAGS: [&str; 9] = [
     "-fno-finite-loops",
     "-Wall",
     "-Werror=return-type",
+    // A pointer to a number of another size would change the memory beside it. The emitter never
+    // makes one, and with a mistake there, no program is better than a wrong one.
+    "-Werror=incompatible-pointer-types",
+    "-Werror=pointer-sign",
     // Vet allows 200 levels of blocks, and one level can be several in C. The normal
     // limit is 256.
     "-fbracket-depth=4096",

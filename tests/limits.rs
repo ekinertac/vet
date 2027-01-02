@@ -898,16 +898,30 @@ fn the_check_runs_in_its_turn() {
 // ---------------------------------------------------------------- random programs
 
 /// A limit and what it means, written a second time in another language.
-const KINDS: [(&str, fn(i64) -> bool); 8] = [
+const KINDS: [(&str, fn(i64) -> bool); 18] = [
     ("self >= 1 && self <= 12", |n| (1..=12).contains(&n)),
     ("self >= -50 && self < 50", |n| (-50..50).contains(&n)),
     ("self % 3 == 0", |n| n % 3 == 0),
     ("self != 0", |n| n != 0),
     ("self > 0", |n| n > 0),
     ("self == 1 || self == 5 || self >= 100", |n| n == 1 || n == 5 || n >= 100),
-    ("self * self <= 400", |n| n * n <= 400),
+    ("self * self <= 400", |n| n.checked_mul(n).is_some_and(|n| n <= 400)),
     ("!(self > -7 && self < 7) || self == 2", |n| !(-6..=6).contains(&n) || n == 2),
+    // One for each size in memory, with and without sign, and some that are one number too wide.
+    ("self >= 0 && self <= 255", |n| (0..=255).contains(&n)),
+    ("self >= -128 && self <= 127", |n| (-128..=127).contains(&n)),
+    ("self >= -128 && self <= 128", |n| (-128..=128).contains(&n)),
+    ("self >= 0 && self <= 65535 && self % 5 != 1", |n| (0..=65535).contains(&n) && n % 5 != 1),
+    ("self >= -32768 && self <= 32767", |n| (-32768..=32767).contains(&n)),
+    ("self >= 0 && self <= 65536", |n| (0..=65536).contains(&n)),
+    ("self >= 0 && self <= 4294967295", |n| (0..=4294967295).contains(&n)),
+    ("self >= -2147483648 && self <= 2147483647", |n| (-2147483648..=2147483647).contains(&n)),
+    ("self >= -1 && self <= 4294967295", |n| (-1..=4294967295).contains(&n)),
+    ("self >= 200 && self < 256", |n| (200..256).contains(&n)),
 ];
+
+/// Numbers at the ends of each size in memory. A store that cuts them gives another number.
+const ENDS: [i64; 16] = [-2147483648, -2147483647, -32768, -32767, -129, -128, -1, 127, 128, 255, 256, 32767, 65535, 65536, 2147483647, 4294967295];
 
 /// The values of the program, and its text so far. `T0`, `T1` and `T2` are three of `KINDS`. The
 /// writer knows each value, so it can choose numbers that mostly fit.
@@ -942,6 +956,13 @@ impl World {
         (0..5000).flat_map(|d| [n + d, n - d]).find(|n| self.holds(t, *n)).expect("a number close to it")
     }
 
+    /// A place to read a number, for a calculation. A large one becomes small, so that no product
+    /// overflows.
+    fn small_leaf(&mut self) -> (String, i64) {
+        let (text, n) = self.leaf();
+        if n.abs() > 2000 { (format!("({text} % 1000)"), n % 1000) } else { (text, n) }
+    }
+
     /// A place to read a number, with a limit or without.
     fn leaf(&mut self) -> (String, i64) {
         let i = self.below(3);
@@ -961,7 +982,7 @@ impl World {
     }
 
     fn number(&mut self, depth: u32) -> (String, i64) {
-        let (a, x) = self.leaf();
+        let (a, x) = self.small_leaf();
         if depth == 0 {
             return (a, x);
         }
@@ -977,6 +998,13 @@ impl World {
 
     /// An `Int` that is stored as a `T`: it fits, but for one of 400.
     fn stored(&mut self, t: usize) -> (String, i64) {
+        let ends: Vec<i64> = ENDS.into_iter().filter(|n| self.holds(t, *n)).collect();
+        if !ends.is_empty() && self.below(4) == 0 {
+            let n = ends[self.below(ends.len())];
+            self.check(t, n);
+            // Not a literal, which would need no check.
+            return (format!("number({n})"), n);
+        }
         let (text, n) = self.number(2);
         let right = self.near(t, n);
         let (text, n) = match right - n {

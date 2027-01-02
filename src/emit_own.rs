@@ -251,7 +251,7 @@ impl Emitter<'_> {
         }
         let site = self.memory_site(at);
         let (count, elem) = (items.len(), self.p.list_elem(ty).expect("the type of a list"));
-        let item = self.type_name(elem);
+        let item = self.stored_name(elem);
         let list = self.owned_temp(ty, &format!("{{.cap = {count}, .a = vet_alloc({count} * sizeof({item}), {site}), .len = 0}}"));
         if let Some(numbers) = self.constants(items) {
             let table = self.table(|name| format!("{item} {name}[{count}]"), &format!("{{{numbers}}}"));
@@ -274,7 +274,9 @@ impl Emitter<'_> {
         let head = self.head("R009", format!("a list cannot have the length {NUMBER}"), e.span);
         let (line, blame) = (self.operand_line(count), self.blame());
         let (site, memory) = (self.site(&head, [&line, ""], &blame), self.memory_site(e.span));
-        let list = self.owned_temp(e.ty, &format!("{{.cap = {n}, .a = vet_alloc_list({n}, sizeof({}), {site}, {memory}), .len = {n}}}", self.type_name(self.p.exprs[elem as usize].ty)));
+        // The type of the list and not of `x`, which can be an `Int` with a check.
+        let item = self.stored_name(self.p.list_elem(e.ty).expect("the type of a list"));
+        let list = self.owned_temp(e.ty, &format!("{{.cap = {n}, .a = vet_alloc_list({n}, sizeof({item}), {site}, {memory}), .len = {n}}}"));
         self.line(&format!("for (int64_t i = 0; i < {n}; i++) {list}.a[i] = {x};"));
         list
     }

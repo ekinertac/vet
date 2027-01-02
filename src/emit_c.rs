@@ -179,6 +179,8 @@ pub(crate) struct Emitter<'a> {
     shown: HashSet<(u32, TyId)>,
     /// The checks of limits that are in `data`, by name.
     limits: HashSet<String>,
+    /// The variables of the current function of which an `edit` changes at least a part.
+    edited: HashSet<LocalId>,
 }
 
 struct OpenLoop {
@@ -258,7 +260,7 @@ pub(crate) fn value_line(name: &str) -> String {
 
 impl<'a> Emitter<'a> {
     pub(crate) fn new(p: &'a Program, src: &'a Source, names: Option<&'a Names>) -> Emitter<'a> {
-        Emitter { p, src, names, owner: 0, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new(), limits: HashSet::new() }
+        Emitter { p, src, names, owner: 0, data: String::new(), code: String::new(), indent: 0, next: 0, func: 0, loops: vec![], bound: vec![], calls: vec![], alive: vec![], shown: HashSet::new(), limits: HashSet::new(), edited: HashSet::new() }
     }
 
     /// Whether the type has functions of its own. A type with a parameter has the size 0, and no
@@ -307,6 +309,8 @@ impl<'a> Emitter<'a> {
     /// The function `f` and the one that checks its `requires`.
     pub(crate) fn func_code(&mut self, f: u32) {
         self.func = f;
+        let range = &self.p.funcs[f as usize].exprs;
+        self.edited = self.p.exprs[range.start as usize..range.end as usize].iter().filter_map(|e| if let TExprKind::Edit { place, .. } = &e.kind { Some(place.local) } else { None }).collect();
         if self.has_requires(f) {
             self.requires(f);
         }
@@ -391,6 +395,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The type of a field, an element, a key or a value of a map, and of what an `edit` parameter
+    /// points to. A number with a limit has only the bytes that it needs there. Everywhere else it
+    /// is an `int64_t`, because small variables would only need more instructions. C converts
+    /// between both by itself, and the value fits, because each store has its check.
+    pub(crate) fn stored_name(&self, ty: TyId) -> String {
+        self.p.limit(ty).map_or_else(|| self.type_name(ty), |limit| limit.stored().1.to_string())
+    }
+
+    /// The type of the variable `l`. If the address of a number goes to an `edit` parameter, it is
+    /// small like a field, because the function gets the address of both.
+    fn local_type(&self, l: LocalId) -> String {
+        let ty = self.p.funcs[self.func as usize].locals[l as usize].ty;
+        if self.edited.contains(&l) { self.stored_name(ty) } else { self.type_name(ty) }
+    }
+
     /// True for a type that is passed as it is and has no `eqN` and `showN`: the runtime
     /// has everything for it.
     fn is_simple(&self, ty: TyId) -> bool {
@@ -447,18 +466,18 @@ impl<'a> Emitter<'a> {
         let p = self.p;
         let fields = |fields: &[FieldDef], space: &str, done: &mut [bool], out: &mut String| {
             fields.iter().for_each(|f| self.define(f.ty, done, out));
-            fields.iter().map(|f| format!("{space}{} v_{};\n", self.type_name(f.ty), f.name)).collect::<String>()
+            fields.iter().map(|f| format!("{space}{} v_{};\n", self.stored_name(f.ty), f.name)).collect::<String>()
         };
         let body = match p.types[ty as usize] {
             Ty::Array { elem, len } => {
                 self.define(elem, done, out);
-                format!("  {} a[{len}];\n", self.type_name(elem))
+                format!("  {} a[{len}];\n", self.stored_name(elem))
             }
             Ty::List { elem } => {
                 self.define(elem, done, out);
-                let _ = writeln!(out, "typedef struct {{\n  {} *a;\n  int64_t len;\n}} V{elem};", self.type_name(elem));
+                let _ = writeln!(out, "typedef struct {{\n  {} *a;\n  int64_t len;\n}} V{elem};", self.stored_name(elem));
                 // In the order of `vet_text`, which the runtime explains.
-                format!("  int64_t cap;\n  {} *a;\n  int64_t len;\n", self.type_name(elem))
+                format!("  int64_t cap;\n  {} *a;\n  int64_t len;\n", self.stored_name(elem))
             }
             Ty::Map { key, value } => {
                 self.define(key, done, out);
@@ -806,7 +825,7 @@ impl<'a> Emitter<'a> {
         let part = format!("t{}", self.number());
         // The cast is for an array that came as a `const` pointer. Nobody writes to a look, and
         // an `edit` cannot have such an array.
-        let item = self.type_name(elem);
+        let item = self.stored_name(elem);
         self.line(&format!("V{elem} {part} = {{({item} *){place}.a + {first}, {end} - {first}}};"));
         part
     }
@@ -947,7 +966,7 @@ impl<'a> Emitter<'a> {
                 Hold::Look => self.look_param(l.ty, &name),
                 Hold::Own => self.param(l.ty, &name),
                 // `restrict` is true because of rule O8 and the copies in `call`.
-                Hold::Edit => format!("{} *restrict {name}", self.type_name(l.ty)),
+                Hold::Edit => format!("{} *restrict {name}", self.stored_name(l.ty)),
                 // The function changes the elements and never the length, so it needs no way
                 // back to the list of the caller.
                 Hold::EditRun => self.look_param(l.ty, &name),
@@ -1008,8 +1027,7 @@ impl<'a> Emitter<'a> {
     /// Declares a variable with the value of an expression.
     fn keep(&mut self, local: LocalId, init: ExprId) {
         let alive = self.alive.len();
-        let ty = self.type_name(self.p.exprs[init as usize].ty);
-        let name = self.local(local);
+        let (ty, name) = (self.local_type(local), self.local(local));
         self.line(&format!("{ty} {name};"));
         self.scoped(|e| {
             e.into(init, &name);
@@ -1476,7 +1494,8 @@ impl<'a> Emitter<'a> {
             return self.close("}");
         }
         let on = match ty {
-            INT => value.to_string(),
+            // A case can have a number that a small field cannot hold.
+            INT => format!("(int64_t){value}"),
             TEXT => self.text_case(value, owned.take().is_some(), arms.iter().map(|a| a.0)),
             _ => format!("{value}.tag"),
         };

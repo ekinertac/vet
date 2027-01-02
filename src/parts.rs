@@ -51,6 +51,8 @@ const BEGINS: u64 = 12;
 const PRELUDE: &str = "\
 typedef __INT8_TYPE__ int8_t;
 typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
 typedef __INT32_TYPE__ int32_t;
 typedef __UINT32_TYPE__ uint32_t;
 typedef __INT64_TYPE__ int64_t;
@@ -226,6 +228,9 @@ impl Stable {
             Ty::Map { key, value } => format!("Map<{}, {}>", part(key), part(value)),
             Ty::Struct(s) => declared(p.structs[s as usize].plain_name(), p.structs[s as usize].span),
             Ty::Enum(e) | Ty::Error(e) => declared(p.enums[e as usize].plain_name(), p.enums[e as usize].span),
+            // The limit decides the size. With equal names, two lists of one part that have elements of
+            // another size would be one type in C.
+            Ty::Limited(l) => format!("{} {}", declared(&p.limits[l as usize].name, p.limits[l as usize].span), p.limits[l as usize].stored().1),
             _ => p.stored_type_name(ty),
         };
         let args = p.copy_of(ty).map_or(&[][..], |copy| &copy.args);

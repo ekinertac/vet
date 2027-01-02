@@ -1005,7 +1005,11 @@ impl<'a> Checker<'a> {
     /// must be in `layouts` already.
     fn layout(&self, ty: TyId) -> Option<Layout> {
         match self.p.types.get(ty as usize)? {
-            Ty::Int | Ty::Float | Ty::Limited(_) => Some(Layout::new(8, 8)),
+            Ty::Int | Ty::Float => Some(Layout::new(8, 8)),
+            Ty::Limited(i) => {
+                let (size, _) = self.p.limits[*i as usize].stored();
+                Some(Layout::new(size, size))
+            }
             Ty::Bool => Some(Layout::new(1, 1)),
             // `vet_text`: a pointer and two numbers.
             Ty::Text => Some(Layout::new(24, 8)),

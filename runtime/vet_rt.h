@@ -790,7 +790,7 @@ static uint64_t vet_map_mask(int64_t len) {
 
 // Memory for a map with entries of `size` bytes. Returns the place of the entries.
 // shortcut: a slot has 32 bits for the number of the entry, so a map has at most 3,221,225,472
-// entries, which need more than 48 GB. A program that wants more stops with R008.
+// entries, which need more than 40 GB. A program that wants more stops with R008.
 static void *vet_alloc_map(uint64_t mask, size_t size, const vet_site *site) {
   size_t words = vet_hole_words(mask) + (size_t)mask + 1;
   bool is_possible = mask <= UINT32_MAX;

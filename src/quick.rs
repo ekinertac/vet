@@ -50,7 +50,7 @@ use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-const FLAGS: [&str; 8] = [
+const FLAGS: [&str; 10] = [
     "-std=c11",
     // A variable without a value is a normal one, and not one that several parts can define.
     "-fno-common",
@@ -60,6 +60,9 @@ const FLAGS: [&str; 8] = [
     "-fbracket-depth=4096",
     "-Wall",
     "-Werror=return-type",
+    // These two also as in `native.rs`.
+    "-Werror=incompatible-pointer-types",
+    "-Werror=pointer-sign",
     "-c",
 ];
 

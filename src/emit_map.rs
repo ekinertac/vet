@@ -42,7 +42,7 @@ impl Emitter<'_> {
     /// The parts of the definition of a map type, without its first and last line.
     pub(crate) fn map_body(&self, ty: TyId, out: &mut String) -> String {
         let (key, value) = self.p.map_parts(ty).expect("a map");
-        let _ = writeln!(out, "typedef struct {{\n  {} k;\n  {} v;\n}} E{ty};", self.type_name(key), self.type_name(value));
+        let _ = writeln!(out, "typedef struct {{\n  {} k;\n  {} v;\n}} E{ty};", self.stored_name(key), self.stored_name(value));
         format!("  int64_t cap;\n  E{ty} *a;\n  int64_t first;\n  int64_t used;\n  int64_t len;\n  uint64_t mask;\n")
     }
 
@@ -165,7 +165,9 @@ impl Emitter<'_> {
         self.line("m->len += 1;");
         self.close("}");
 
-        self.open(&format!("static bool remove{ty}(M{ty} *restrict m, {look}, {value_name} *restrict out) {{"));
+        // `out` is the field of an `Option`.
+        let stored = self.stored_name(value);
+        self.open(&format!("static bool remove{ty}(M{ty} *restrict m, {look}, {stored} *restrict out) {{"));
         self.line(&format!("uint32_t hash = hash{ty}({passed});"));
         self.line(&format!("int64_t entry = find{ty}(m, {passed}, hash);"));
         self.line("if (entry < 0) return false;");
