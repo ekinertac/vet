@@ -394,7 +394,7 @@ fn write_option(text: Option<&str>, out: &mut Vec<u8>) {
 
 /// All codes that a run with a generated input can give. A report holds a text that lives
 /// forever, and this is where it comes from.
-const CODES: [&str; 18] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "R017", "R018", "R019","N001", "N002", "N003"];
+const CODES: [&str; 18] = ["R001", "R002", "R003", "R004", "R006", "R007", "R009", "R010", "R012", "R013", "R014", "R015", "R017", "R018", "R019", "N001", "N002", "N003"];
 
 const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Note];
 

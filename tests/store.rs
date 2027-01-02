@@ -958,7 +958,7 @@ impl Changes {
                     }
                 }
             }
-            _ => ("older text",self.pick(&self.history.clone())?.clone()),
+            _ => ("older text", self.pick(&self.history.clone())?.clone()),
         })
     }
 }
@@ -1014,7 +1014,7 @@ fn random_changes_print_the_same() {
     });
     let (kinds, ran) = (kinds.into_inner().expect("no panic"), ran.into_inner().expect("no panic"));
     println!("{} changes, {} of {} functions ran: {kinds:?}", ran[0], ran[1], ran[2]);
-    assert!(kinds.len() == 15 &&ran[1] * 2 < ran[2] && ran[1] > ran[0] / 2, "{kinds:?} {ran:?}");
+    assert!(kinds.len() == 15 && ran[1] * 2 < ran[2] && ran[1] > ran[0] / 2, "{kinds:?} {ran:?}");
 }
 
 /// The version comes from the source of the compiler (`build.rs`). A number that a person must
