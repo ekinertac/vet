@@ -4,11 +4,14 @@
 # for it in the language Blood. For `run`, it is the time until the program writes its first line.
 #
 # Called by: a person, with
+#   BLOOD=PATH python3 bench/files.py all [LINES...]   default 10000 100000 1000000
+#                                                  one table with all tools, without BLOOD only Vet and Rust
 #   python3 bench/files.py check [LINES...]        default 10000 100000 1000000
 #   python3 bench/files.py run [LINES...]          default 10000 100000 1000000
 #   python3 bench/files.py rust [--run] [LINES...] default 10000 100000
 #   BLOOD=PATH python3 bench/files.py blood [check|test|run...] [LINES...]
-#                                                  default all three, 10000 100000 1000000
+#                                                  default all three, 10000 100000 1000000, and `test`
+#                                                  above TEST_LIMIT lines only if it is named
 #   python3 bench/files.py write vet|crate|crates|package|packages LINES FOLDER
 # Depends on: `edit.py` (the templates of the functions), `files_blood.py` (the same for Blood),
 # target/release/vet, `cargo` for Rust, the compiler of Blood in the variable BLOOD, which needs
@@ -29,9 +32,16 @@
 #   adds a parameter to a function that 20 others call, in about 20 files. `line` adds a line
 #   above a function. `mistake` puts a number of the wrong type into the same function as `body`.
 #   `none` changes nothing. Each run has a new number, so no result fits.
-# - Only the files that change are written, because both tools look at the times of files.
+# - Only the files that change are written, because the tools look at the times of files.
+# - The first runs, and after the changes all `check` commands, take turns, and the one that starts
+#   changes each time. So they have about the same load. After the changes, each `run` and each
+#   `test` is measured alone, and `measure` says why.
+# - `first` is a run with an empty cache: 5 times for a small program, 3 times above 50,000 lines and
+#   once above 500,000. Each tool has its own cache, also `cargo check` and `cargo run`.
 # - The first round of each kind only warms up, except when one alone takes longer than `ENOUGH`.
-#   After each kind, the output is compared with that of a check without a store.
+# - Outside of the measured time, each result is checked in the same way for all languages: a
+#   mistake must fail and all else must pass. After each kind, the output of each `check` is
+#   compared with that of a check with an empty cache, and each program with the one in Vet.
 # - Everything is in one temporary folder that is deleted at the end.
 #
 # Exit code: 1 if a program does not work or an output is wrong, and 0 for each result.
@@ -39,6 +49,7 @@
 import os
 import pty
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -64,6 +75,7 @@ INDENT = ("  ", "    ", "    ")
 END = (";", ";", "")
 FORMS = ("vet", "crate", "crates", "package", "packages")
 BLOOD_WORDS = ["check", "test", "run"]
+TEST_LIMIT = 200_000
 
 
 def for_other_files(text):
@@ -306,6 +318,8 @@ class Program:
         one = form == "package"
         yield "shared/point.blood", "namespace shared\n\n" + files_blood.SHARED
         yield "shared/scale.blood", "namespace shared\n\n" + self.scale(2)
+        yield "shared/point_tests.blood", "namespace shared\n\n" + files_blood.POINT_TESTS
+        yield "shared/scale_tests.blood", "namespace shared\n\n" + files_blood.scale_test(self.params)
         main, needs = [], {}
         for k, groups in enumerate(self.groups):
             here = f"p{k:02}"
@@ -321,6 +335,7 @@ class Program:
                 texts.append(f"pub fn group_{i}(seed: i64) -> i64\n    requires seed >= 0 && seed < 1000000\n{{\n    let sum: i64 = 0\n{calls}    sum\n}}\n")
                 main.append(f'        std.sys.Stdio.write_out("${{{here}.area.group_{i}({i})}}\\n")?\n')
             yield f"{here}/area.blood", f"namespace {here}.area\n\n" + "\n".join(texts)
+            yield f"{here}/area_tests.blood", f"namespace {here}.area\n\n" + files_blood.group_tests(len(groups))
         yield ("" if one else "files/") + "main.blood", "namespace files\n\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n" + "".join(main) + "    }\n}\n"
         package = lambda name, more="", uses=(): f'Package {{\n    name: "{name}"\n{more}' + ("    deps: [" + ", ".join(f'Dep {{ name: "{u}" }}' for u in uses) + "]\n" if uses else "") + "}\n"
         entry = '    entry: "files.main"\n'
@@ -388,169 +403,218 @@ def until_start(command, folder, env):
     return first, subprocess.CompletedProcess(command, process.wait(), output, b"")
 
 
-def show(kind, times, more=""):
-    print(f"  {kind:12}{len(times):4}{min(times):9.0f}{median(times):9.0f}{more}", flush=True)
-
-
 def load():
     print(f"load {' '.join(f'{n:.1f}' for n in os.getloadavg())}, milliseconds: runs, best, median", flush=True)
 
 
-def check(sizes, base):
-    for size in sizes:
-        folder, program = base / f"vet{size}", Program(size)
-        files, lines = program.write("vet", folder)
-        print(f"{lines} lines in {files} files, {program.users(program.changed)} functions reach the changed body")
-        store = {"VET_CACHE": str(folder / "cache")}
-        command = [VET, "check", "main.vet"]
-        first, done = timed(command, folder, store)
-        if done.returncode != 0:
-            sys.exit(f"the program has mistakes\n{done.stdout.decode()[:3000]}")
-        show("first", [first])
+class Tool:
+    """One command in one form of the program. `settings` makes its environment for a cache folder."""
+
+    def __init__(self, language, word, form, command, settings):
+        self.language, self.word, self.form, self.command, self.settings = language, word, form, command, settings
+        self.cache = None
+        self.times = {}
+
+    def name(self, program):
+        several = f", {len(program.folders) + 2} {self.form}"
+        return f"{self.language} {self.word}" + {"vet": "", "crate": ", 1 crate", "package": ", 1 package"}.get(self.form, several)
+
+    def run(self, folder, env=None):
+        clock = until_start if self.word == "run" else timed
+        return clock(self.command, folder, env or self.settings(self.cache))
+
+
+def all_tools():
+    """`blood check` finds mistakes in types and ownership and runs nothing, as `cargo check`. `blood test`
+    also runs the tests that a change can reach, which is the nearest to `vet check`. `blood run` is
+    an unoptimized build and then the program, as `cargo run`. Each looks at the complete program."""
+    vet = lambda cache: {"VET_CACHE": str(cache)}
+    cargo = lambda cache: {"CARGO_TARGET_DIR": str(cache), "CARGO_INCREMENTAL": "1"}
+    tools = [Tool("vet", word, "vet", [VET, word, "main.vet"], vet) for word in ("check", "run")]
+    tools += [Tool("cargo", word, form, ["cargo", word, "--quiet", "--offline"], cargo) for word in ("check", "run") for form in ("crate", "crates")]
+    if os.environ.get("BLOOD"):
+        compiler = Path(os.environ["BLOOD"]).resolve()
+        for word in BLOOD_WORDS:
+            command = [compiler, word] + (["files.main"] if word == "run" else [])
+            tools += [Tool("blood", word, form, command, files_blood.settings) for form in ("package", "packages")]
+    return tools
+
+
+class Measurement:
+    """All times for one size. All tools use the same program with the same kinds of change."""
+
+    def __init__(self, size, tools, base):
+        self.tools, self.base, self.program = tools, base, Program(size)
+        self.forms = list(dict.fromkeys(t.form for t in tools))
+        self.size = size
+        self.stale = set()
+        for form in self.forms:
+            files, lines = self.program.write(form, base / form)
+            tests = sum(path.read_text().count("\n") for path in (base / form).glob("*/*_tests.blood"))
+            print(f"{form}: {lines - tests} lines" + (f" and {tests} lines of tests" if tests else "") + f" in {files} files")
+        print(f"{self.program.users(self.program.changed)} functions reach the changed body, with `main`\n")
+
+    def write(self, tools):
+        for form in self.forms:
+            if any(t.form == form for t in tools):
+                self.program.write(form, self.base / form)
+
+    def round(self, tools, turn, kind):
+        """Each tool once. Returns the times, and stops the program if a result is wrong."""
+        start = turn % len(tools)
+        times = {}
+        for tool in [*tools[start:], *tools[:start]]:
+            times[tool], done = tool.run(self.base / tool.form)
+            self.look_at(tool, done, kind)
+        self.stale = (self.stale | set(self.tools)) - set(tools) if kind != "first" else self.stale
+        return times
+
+    def look_at(self, tool, done, kind):
+        what = f"{tool.name(self.program)} after `{kind}`"
+        text = (done.stdout + done.stderr).decode(errors="replace")
+        if (done.returncode != 0) != self.program.is_wrong:
+            sys.exit(f"{what}: exit code {done.returncode}\n{text[-3000:]}")
+        if tool.word == "test" and kind in ("first", "body"):
+            picked, executed = [int(re.search(rf"{name}=(\d+)", text)[1]) for name in ("picked", "executed")]
+            # `vet check` also runs these, without `main`, and `users` counts `main` but not `step_..`.
+            expected = picked if kind == "first" else self.program.users(self.program.changed)
+            if executed != expected:
+                sys.exit(f"{what}: {executed} tests ran and not {expected}")
+
+    def first(self):
+        """The first run with an empty cache, in turns. The last cache stays for the changes."""
+        count = 5 if self.size < 50_000 else 3 if self.size < 500_000 else 1
+        for turn in range(count):
+            for tool in self.tools:
+                if tool.cache:
+                    shutil.rmtree(tool.cache)
+                tool.cache = self.base / f"cache-{self.tools.index(tool)}-{turn}"
+            start = turn % len(self.tools)
+            for tool in [*self.tools[start:], *self.tools[:start]]:
+                tool.times.setdefault("first", []).append(self.round([tool], 0, "first")[tool])
+                if tool.word == "test":
+                    self.wait_for_workers()
+        for tool in self.tools:
+            self.show(tool, "first")
+
+    def wait_for_workers(self):
+        """`blood test` leaves workers that wait about 30 seconds for the next test. A user has them too,
+        so they stay between two tests. Other measurements and the end of a cache wait for them."""
+        for _ in range(600):
+            commands = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True).stdout
+            if self.base.name not in commands:
+                return
+            time.sleep(0.5)
+        sys.exit("a worker of `blood test` did not end in 5 minutes")
+
+    def changes(self, tools):
         for kind in KINDS:
-            times = []
-            while len(times) < RUNS + 1 and sum(times) < ENOUGH:
-                program.alter(kind)
-                program.write("vet", folder)
-                times.append(timed(command, folder, store)[0])
-            show(kind, times[1:] or times)
-            with_store, (time_without, without) = timed(command, folder, store)[1], timed(command, folder, {"VET_CACHE": ""})
-            if (with_store.returncode, with_store.stdout, with_store.stderr) != (without.returncode, without.stdout, without.stderr):
-                sys.exit(f"the output with remembered results differs after `{kind}`")
-        show("no store", [time_without])
-        print(f"  {done.stdout.decode().splitlines()[-1]}")
-        shutil.rmtree(folder)
+            # Nobody starts with changes of the kind before, or that it has not seen.
+            if self.program.is_wrong or self.stale & set(tools):
+                self.program.alter("none")
+                self.write(tools)
+                self.round(tools, 0, "settle")
+            times = {t: [] for t in tools}
+            turn = 0
+            while active := [t for t in tools if len(times[t]) < RUNS + 1 and sum(times[t]) < ENOUGH]:
+                self.program.alter(kind)
+                self.write(active)
+                for tool, value in self.round(active, turn, kind).items():
+                    times[tool].append(value)
+                turn += 1
+            for tool in tools:
+                tool.times[kind] = times[tool][1:] or times[tool]
+                self.show(tool, kind)
+            for tool in tools:
+                self.compare(tool, kind)
+
+    def compare(self, tool, kind):
+        """The same checks for all languages. What a `check` remembers must not change what it prints,
+        and after each change the programs of `run` must print the same in all languages. For `test`,
+        `look_at` counts the tests, because one with an empty cache takes most of a minute."""
+        name, folder = tool.name(self.program), self.base / tool.form
+        if tool.word == "run" and tool.language != "vet" and not self.program.is_wrong:
+            # Vet with its own cache, which no measurement uses.
+            self.program.write("vet", self.base / "vet")
+            vet = Tool("vet", "run", "vet", [VET, "run", "main.vet"], lambda cache: {"VET_CACHE": str(cache)})
+            vet.cache = self.base / "other-vet"
+            done, expected = tool.run(folder)[1], vet.run(self.base / "vet")[1]
+            if (done.returncode, done.stdout) != (expected.returncode, expected.stdout):
+                sys.exit(f"{name} and `vet run` print different numbers after `{kind}`")
+        # `vet run` has no other language above that checks it. A complete build of the largest program
+        # takes most of a minute, so there it is compared only once.
+        if tool.word == "check" or tool.language == "vet" and (self.size < 500_000 or kind == KINDS[-1]):
+            empty = self.base / "empty"
+            with_cache, without = tool.run(folder)[1], tool.run(folder, tool.settings(empty))[1]
+            shutil.rmtree(empty, ignore_errors=True)
+            if (with_cache.returncode, with_cache.stdout, with_cache.stderr) != (without.returncode, without.stdout, without.stderr):
+                sys.exit(f"{name}: the output with a cache differs after `{kind}`")
+
+    def show(self, tool, kind):
+        times = tool.times[kind]
+        print(f"  {tool.name(self.program):26}{kind:12}{len(times):4}{min(times):9.0f}{median(times):9.0f}", flush=True)
+
+    def table(self):
+        kinds = ["first", *KINDS]
+        head = f"| {self.size} lines | " + " | ".join(kinds) + " |\n|" + " --- |" * (len(kinds) + 1)
+        few = lambda times: f" ({len(times)} run{'s' * (len(times) > 1)})" if len(times) < 3 else ""
+        for title, cell in (
+            ("Median in milliseconds. `run` is the time until the first line of the program, the others until the command ends", lambda t: f"{median(t):.0f}{few(t)}"),
+            ("Lowest to highest", lambda t: f"{min(t):.0f} to {max(t):.0f}"),
+        ):
+            print(f"\n{title}:\n\n{head}")
+            for tool in self.tools:
+                print(f"| {tool.name(self.program)} | " + " | ".join(cell(tool.times[kind]) for kind in kinds) + " |")
+        print(flush=True)
 
 
-def run(sizes, base):
-    for size in sizes:
-        folder, program = base / f"run{size}", Program(size)
-        files, lines = program.write("vet", folder)
-        print(f"{lines} lines in {files} files, until the first line of output")
-        store = {"VET_CACHE": str(folder / "cache")}
-        command = [VET, "run", "main.vet"]
-        first, done = until_start(command, folder, store)
-        if done.returncode != 0:
-            sys.exit(f"the program has mistakes\n{done.stdout.decode()[:3000]}")
-        show("first", [first])
-        for kind in KINDS:
-            times = []
-            while len(times) < RUNS + 1 and sum(times) < ENOUGH:
-                program.alter(kind)
-                program.write("vet", folder)
-                times.append(until_start(command, folder, store)[0])
-            show(kind, times[1:] or times)
-            # A build of everything takes most of a minute for the largest program, so there only once.
-            if lines < 500_000 or kind == KINDS[-1]:
-                with_cache, without = [until_start(command, folder, env)[1] for env in (store, {"VET_CACHE": ""})]
-                if (with_cache.returncode, with_cache.stdout) != (without.returncode, without.stdout):
-                    sys.exit(f"the output with a cache differs after `{kind}`")
-        shutil.rmtree(folder)
-
-
-def rust(sizes, base, runs_it):
-    for size in sizes:
-        for form in ("crate", "crates"):
-            folder, program = base / f"{form}{size}", Program(size)
-            files, lines = program.write(form, folder)
-            print(f"{lines} lines of Rust in {files} files, {'one crate' if form == 'crate' else f'{len(program.folders) + 2} crates'}")
-            env = {"CARGO_TARGET_DIR": str(folder / "target"), "CARGO_INCREMENTAL": "1"}
-            for word in ["check", "run"] if runs_it else ["check"]:
-                command = ["cargo", word, "--quiet", "--offline"]
-                timed_by = until_start if word == "run" else timed
-                first, done = timed_by(command, folder, env)
-                if done.returncode != 0:
-                    sys.exit(f"cargo {word} failed\n{done.stderr.decode()[:3000]}")
-                show(f"{word} first", [first])
-                for kind in KINDS:
-                    times = []
-                    while len(times) < RUNS + 1 and sum(times) < ENOUGH:
-                        program.alter(kind)
-                        program.write(form, folder)
-                        times.append(timed_by(command, folder, env)[0])
-                    show(f"{word} {kind}", times[1:] or times)
-            shutil.rmtree(folder)
-
-
-def blood_settings(cache):
-    """Settings of Blood: everything that it writes goes to `cache` or next to it, and it uses no network."""
-    return {"BLOOD_CACHE_DIR": str(cache), "TMPDIR": str(cache.parent), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
-
-
-def blood(sizes, base, words):
-    """`check` finds mistakes in types and ownership and runs nothing, as `cargo check`. `test` also runs
-    the tests that a change can reach, which is the nearest to `vet check`. `run` is an unoptimized
-    build and then the program, as `cargo run`. All three look at the complete program."""
-    compiler = os.environ.get("BLOOD")
-    if not compiler:
-        sys.exit("set BLOOD to the path of the compiler of Blood")
-    for size in sizes:
-        for form in ("package", "packages"):
-            # Each command gets its own cache, or the first `test` and `run` would use the results of
-            # `check`. Blood refuses a cache inside the folder of the program.
-            for word in words:
-                folder, cache, program = base / f"{form}{size}", base / f"{form}{size}-cache", Program(size)
-                files, lines = program.write(form, folder)
-                if word == words[0]:
-                    tests = sum(path.read_text().count("\n") for path in folder.glob("*/*_tests.blood"))
-                    print(f"{lines - tests} lines of Blood and {tests} lines of tests in {files} files, {'one package' if form == 'package' else f'{len(program.folders) + 2} packages'}")
-                env = blood_settings(cache)
-                command = [compiler, word] + (["files.main"] if word == "run" else [])
-                timed_by = until_start if word == "run" else timed
-                first, done = timed_by(command, folder, env)
-                if done.returncode != 0:
-                    sys.exit(f"blood {word} failed\n{done.stdout.decode()[-3000:]}{done.stderr.decode()[:3000]}")
-                show(f"{word} first", [first])
-                for kind in KINDS:
-                    times = []
-                    while len(times) < RUNS + 1 and sum(times) < ENOUGH:
-                        program.alter(kind)
-                        program.write(form, folder)
-                        time_of_it, done = timed_by(command, folder, env)
-                        times.append(time_of_it)
-                        if (done.returncode != 0) != (kind == "mistake"):
-                            sys.exit(f"blood {word} gave {done.returncode} after `{kind}`\n{done.stdout.decode()[-3000:]}{done.stderr.decode()[:3000]}")
-                    show(f"{word} {kind}", times[1:] or times)
-                    if word == "check":
-                        fresh = base / "fresh"
-                        with_cache, without = [timed(command, folder, e)[1] for e in (env, blood_settings(fresh))]
-                        shutil.rmtree(fresh, ignore_errors=True)
-                        if (with_cache.returncode, with_cache.stdout, with_cache.stderr) != (without.returncode, without.stdout, without.stderr):
-                            sys.exit(f"the output of blood with a cache differs after `{kind}`")
-                if word == "run":
-                    # The program with all changes must still do the same as the one in Vet.
-                    program.write("vet", base / "pair")
-                    pair = until_start([VET, "run", "main.vet"], base / "pair", {"VET_CACHE": ""})[1]
-                    shutil.rmtree(base / "pair")
-                    if done.stdout != pair.stdout:
-                        sys.exit("the programs in Blood and Vet print different numbers")
-                shutil.rmtree(folder)
-                shutil.rmtree(cache)
+def measure(size, tools):
+    base = Path(tempfile.mkdtemp(prefix="vet-files-"))
+    measurement = None
+    begin = time.perf_counter()
+    load()
+    try:
+        measurement = Measurement(size, tools, base)
+        measurement.first()
+        # Each `run` is alone. `cargo run` and `blood run` write a new program file each time, and
+        # macOS looks for malware in it. In turns, they waited much longer than a user does, probably
+        # for the files of each other. Each `test` is alone because its workers stay.
+        checks = [t for t in tools if t.word == "check"]
+        for group in [checks, *([t] for t in tools if t.word != "check")]:
+            if group:
+                measurement.changes(group)
+                measurement.wait_for_workers()
+    finally:
+        if measurement:
+            measurement.wait_for_workers()
+        shutil.rmtree(base, ignore_errors=True)
+    measurement.table()
+    load()
+    print(f"{size} lines took {(time.perf_counter() - begin) / 60:.0f} minutes\n", flush=True)
 
 
 def main():
     args = sys.argv[1:]
-    if args[:1] == ["write"] and len(args) == 4 and args[1] in FORMS:
+    if args[:1] == ["write"] and len(args) == 4 and args[1] in FORMS and args[2].isdigit():
         print(*Program(int(args[2])).write(args[1], Path(args[3])))
         return
-    if args[:1] not in (["check"], ["run"], ["rust"], ["blood"]):
-        sys.exit(f"usage: files.py check [LINES...] | run [LINES...] | rust [--run] [LINES...] | blood [check|test|run...] [LINES...] | write {'|'.join(FORMS)} LINES FOLDER")
-    words = [a for a in args[1:] if args[0] == "blood" and a in BLOOD_WORDS]
-    sizes = [int(a) for a in args[1:] if a != "--run" and a not in words]
-    base = Path(tempfile.mkdtemp(prefix="vet-files-"))
-    load()
-    try:
-        if args[0] == "check":
-            check(sizes or [10_000, 100_000, 1_000_000], base)
-        elif args[0] == "run":
-            run(sizes or [10_000, 100_000, 1_000_000], base)
-        elif args[0] == "blood":
-            blood(sizes or [10_000, 100_000, 1_000_000], base, words or BLOOD_WORDS)
-        else:
-            rust(sizes or [10_000, 100_000], base, "--run" in args)
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
-    load()
+    what, rest = args[:1], args[1:]
+    words = [a for a in rest if what == ["blood"] and a in BLOOD_WORDS or what == ["rust"] and a == "--run"]
+    sizes = [a for a in rest if a not in words]
+    if what not in (["all"], ["check"], ["run"], ["rust"], ["blood"]) or not all(a.isdigit() for a in sizes):
+        sys.exit(f"usage: files.py all [LINES...] | check [LINES...] | run [LINES...] | rust [--run] [LINES...] | blood [check|test|run...] [LINES...] | write {'|'.join(FORMS)} LINES FOLDER")
+    if what == ["blood"] and not os.environ.get("BLOOD"):
+        sys.exit("set BLOOD to the path of the compiler of Blood")
+    wanted = {
+        "all": lambda t: True,
+        "check": lambda t: t.language == "vet" and t.word == "check",
+        "run": lambda t: t.language == "vet" and t.word == "run",
+        "rust": lambda t: t.language == "cargo" and (t.word == "check" or "--run" in words),
+        "blood": lambda t: t.language == "blood" and (not words or t.word in words),
+    }[what[0]]
+    for size in [int(a) for a in sizes] or ([10_000, 100_000] if what == ["rust"] else [10_000, 100_000, 1_000_000]):
+        # `blood test` only takes part in the largest program if somebody asks for it by name.
+        measure(size, [t for t in all_tools() if wanted(t) and (t.word != "test" or size <= TEST_LIMIT or "test" in words)])
 
 
 if __name__ == "__main__":

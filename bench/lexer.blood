@@ -3,7 +3,8 @@
 // version is lexer.rs, and run.py compares all three.
 //
 // A token holds positions and no text. Each round starts at another place of the source, so no
-// round can use the result of an earlier one.
+// round can use the result of an earlier one. Other forms, with `is_ascii_alnum` of the library in
+// `is_word` or with `match` on the keywords, needed about the same time.
 namespace bench.lexer
 
 const SIZE: u64 = 8000000

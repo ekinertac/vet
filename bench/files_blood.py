@@ -1,7 +1,8 @@
 # The program of `files.py` in the language Blood: the third form of each template of `edit.py`, and
-# the tests, which Blood needs because its `check` runs no code.
+# the tests, which Blood needs because its `check` runs no code. Also the settings of its compiler.
 #
-# Called by: `files.py`, which chooses the templates and the numbers and writes the files.
+# Called by: `files.py`, which chooses the templates and the numbers and writes the files, and
+# `run.py` for the settings.
 # Depends on: nothing. Read it next to `edit.py`, because each text here must do the same as the
 # template with the same place there. `files.py` compares the output of the programs.
 #
@@ -221,14 +222,19 @@ pub fn distance(a: Point, b: Point) -> i64 {
 
 
 
-def test(function, *lines):
-    """One test of `blood test`. It runs with 8 seeds and 32 inputs for each, so 256 in all, and
-    `vet check` uses about 250.
+def case(name, *lines):
+    """One test of `blood test`, with 256 inputs. `vet check` uses about 250.
 
-    The library can also make the inputs itself (`std.Tape`) and then makes a wrong one small, as
-    Vet does. Those tests run in an interpreter and were much slower, so this is the fast form."""
+    It is one case with a loop. A test with a parameter `seed: u64` is 8 cases, and each one costs a
+    new process. With the same number of inputs, the first `blood test` then took about seven
+    times as long. The library can also make the inputs itself (`std.Tape`) and then makes a wrong
+    one small, as Vet does, but those tests run in an interpreter and were much slower."""
     body = "".join(f"        {line}\n" for line in lines)
-    return f'test "inputs of {function}_@n" (seed: u64) {{\n    let r = std.rand.seeded(seed)\n    for _ in 0..32u64 {{\n{body}    }}\n}}\n'
+    return f'test "inputs of {name}" {{\n    let r = std.rand.seeded(1)\n    for _ in 0..256u64 {{\n{body}    }}\n}}\n'
+
+
+def test(function, *lines):
+    return case(function + "_@n", *lines)
 
 
 # A record with any values that the contracts permit, and one test for each function of `BASE`
@@ -281,3 +287,25 @@ MORE_TESTS = ["\n".join(tests) for tests in [
         test("far", "let _ = far_@n(number_@n(mut r)).black_box()"),
     ],
 ]]
+
+NUMBER = "r.range_i64(-1000000, 1000000)"
+POINT_TESTS = "\n".join([
+    case("origin", "assert origin().x == 0"),
+    case("distance", f"let a = Point {{ x: {NUMBER}, y: {NUMBER} }}", f"let b = Point {{ x: {NUMBER}, y: {NUMBER} }}", "assert distance(a, b) >= 0"),
+])
+
+
+def scale_test(params):
+    """`scale` gets one more parameter with each change of the signature, and its test too."""
+    numbers = [f"let n{i} = {NUMBER}" for i in range(params + 1)]
+    return case("scale", *numbers, f"let _ = scale({', '.join(f'n{i}' for i in range(params + 1))}).black_box()")
+
+
+def group_tests(count):
+    return "\n".join(case(f"group_{i}", f"let _ = group_{i}(r.range_i64(0, 999999)).black_box()") for i in range(count))
+
+
+def settings(cache):
+    """The environment for the compiler, also for `run.py`: everything that it writes goes to `cache`
+    or next to it, and it uses no network."""
+    return {"BLOOD_CACHE_DIR": str(cache), "TMPDIR": str(cache.parent), "BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}

@@ -4,27 +4,31 @@
 #
 # Called by: a person, with `python3 bench/run.py [NAME...]`, for example `fib`. With Blood:
 # `BLOOD=PATH python3 bench/run.py [NAME...]`, where PATH is its compiler.
-# Depends on: `cargo`, `rustc` and `clang` in PATH, `/usr/bin/time` of macOS, which counts
-# cycles, and only the standard library. RESULTS.md holds the numbers of the runs that count.
+# Depends on: `files_blood.py` (the settings of Blood), `cargo`, `rustc` and `clang` in PATH,
+# `/usr/bin/time` of macOS, which counts cycles, and only the standard library. RESULTS.md holds the numbers of the runs that count.
 #
 # How it measures:
 # - Each program runs once to warm up, and this run also gives the output to compare.
 # - Then all programs run RUNS times. The one that starts changes each time, so a
 #   slow moment of the machine does not always hit the same one.
-# - A ratio is Vet or Blood divided by Rust: below 1.00 Rust is slower. The first table has four:
+# - A ratio (`/R`) is a program divided by `Rust`: below 1.00 Rust is slower. There are four:
 #   of the median wall time and user time, and of the lowest and median cycles. The target must
 #   hold for the wall time and the lowest cycles of Vet. The lowest cycles are the most stable
 #   number on a computer that also does other work, and the wall time is what a person waits for.
 #   It has about one millisecond for the start of `time` in it, for each language. The user time
-#   leaves out the work of the system, such as giving memory, which is the same for each language.
+#   leaves out the work of the system, such as giving memory.
 # - `spread` is the longest wall time divided by the shortest. A program with a large spread is
 #   measured again, at most twice, and the last measurement counts. Each measurement
 #   is printed, so a bad one is not hidden.
 # - `load` is how many programs wanted a processor in the last minute, before the programs ran.
-# - The second table has the peak memory: the largest part of the program that was in memory at
-#   one time, as the median of the same runs. It includes the code of the system libraries.
-# - Each language has its normal optimized build with overflow checks and index checks, for the
-#   same processor, the Apple M1, which is the default of all three. Blood uses Clang with -O3.
+# - The memory is the lowest and the highest peak of the memory footprint, in MB. The resident size
+#   also counts freed pages that macOS has not taken back yet, so it says less about the program.
+#   The footprint can have some of them too: for the lexer, which frees large lists, the highest
+#   was up to five times the lowest. Compare the lowest, and show both.
+# - `Rust` is the optimized build with overflow checks, because Vet and Blood always have them.
+#   `Rust wrap` is the normal release build of Rust, where a number that is too large wraps
+#   around. All have index checks and use the same processor, the Apple M1, which is the default
+#   of all compilers. Blood uses Clang with -O3. No build asks for optimization at link time.
 #
 # Exit code: 0 also if a ratio is over its target. 1 if a build fails, a build has a
 # warning, a program fails or the outputs differ.
@@ -40,15 +44,18 @@ import time
 from pathlib import Path
 from statistics import median
 
+import files_blood
+
 # The highest ratio for each program. The programs with lists, texts and maps have more room,
 # because each language has its own code for them.
 TARGETS = {"fib": 1.10, "sieve": 1.10, "nbody": 1.10, "mandelbrot": 1.10, "sort": 1.25, "words": 1.25, "lexer": 1.25, "mapwords": 1.25, "mapnumbers": 1.25}
 RUNS = 10
 NOISY = 1.15
-RUST_FLAGS = ["-C", "opt-level=3", "-C", "overflow-checks=on"]
-BLOOD = os.environ.get("BLOOD")
-LANGUAGES = ["Vet", "Rust"] + (["Blood"] if BLOOD else [])
-RUST = LANGUAGES.index("Rust")
+RUST_FLAGS = ["-C", "opt-level=3"]
+# The compiler runs in another folder, so its path must be a full one.
+BLOOD = Path(os.environ["BLOOD"]).resolve() if os.environ.get("BLOOD") else None
+LANGUAGES = ["Vet", "Rust", "Rust wrap"] + (["Blood"] if BLOOD else [])
+VET, RUST = LANGUAGES.index("Vet"), LANGUAGES.index("Rust")
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "bench"
@@ -78,8 +85,7 @@ def build_blood(names):
         package = base / "package"
         package.mkdir()
         (package / "package.blood").write_text('Package { name: "bench" }\n')
-        # All that it writes goes to this folder, and it uses no network.
-        env = {"BLOOD_CACHE_DIR": str(base / "cache"), "TMPDIR": str(base),"BLOOD_CALLS": "off", "BLOOD_TOOLCHAIN": "local", "BLOOD_OFFLINE": "1"}
+        env = files_blood.settings(base / "cache")
         for name in names:
             shutil.copy(ROOT / "bench" / f"{name}.blood", package)
         for name in names:
@@ -89,10 +95,11 @@ def build_blood(names):
 
 
 def build(vet_compiler, name):
-    vet, rust = OUT / f"{name}-vet", OUT / f"{name}-rust"
+    vet, rust, wrap = OUT / f"{name}-vet", OUT / f"{name}-rust", OUT / f"{name}-rust-wrap"
     command([vet_compiler, "build", f"bench/{name}.vet", "-o", vet])
-    command(["rustc", *RUST_FLAGS, "-o", rust, f"bench/{name}.rs"])
-    return [vet, rust] + ([OUT / f"{name}-blood"] if BLOOD else [])
+    command(["rustc", *RUST_FLAGS, "-C", "overflow-checks=on", "-o", rust, f"bench/{name}.rs"])
+    command(["rustc", *RUST_FLAGS, "-o", wrap, f"bench/{name}.rs"])
+    return [vet, rust, wrap] + ([OUT / f"{name}-blood"] if BLOOD else [])
 
 
 def run(program):
@@ -102,7 +109,7 @@ def run(program):
     wall = time.perf_counter() - start
     user = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
     number = lambda what: [int(line.split()[0]) for line in done.stderr.splitlines() if line.endswith(what)]
-    cycles, memory = number("cycles elapsed"), number("maximum resident set size")
+    cycles, memory = number("cycles elapsed"), number("peak memory footprint")
     if done.returncode != 0 or not cycles or not memory:
         sys.exit(f"failed: {program}\n{done.stderr}")
     return wall, user, cycles[0] / 1e6, memory[0] / 1e6
@@ -119,16 +126,20 @@ def measure(programs):
     return found
 
 
-def columns(values, digits):
-    """The number of each language, and the ratio of each other one to Rust."""
-    others = [v / values[RUST] for i, v in enumerate(values) if i != RUST]
-    return "".join(f"{v:9.{digits}f}" for v in values) + "".join(f"{r:7.2f}" for r in others)
+HEADING = (
+    f"{'':20}{'median wall':>16}{'median user':>16}{'lowest cycles':>17}{'median cycles':>17}{'':8}{'footprint':>16}\n"
+    f"{'program':11}{'language':9}" + f"{'s':>9}{'/R':>7}" * 2 + f"{'M':>10}{'/R':>7}" * 2 + f"{'spread':>8}{'MB':>8}{'to':>8}{'load':>7}"
+)
 
 
-def heading(titles, first=""):
-    """Two lines: the titles, and below each one the languages and the ratios."""
-    names = "".join(f"{n:>9}" for n in LANGUAGES) + ("".join(f"{n + '/R':>7}" for n in ("V", "B")) if BLOOD else f"{'ratio':>7}")
-    return f"{'':10}" + "".join(f"{t:^{len(names)}}" for t in titles), f"{first:10}" + names * len(titles)
+def row(name, side, found, load):
+    """The numbers of one language, and after each time and cycle count its ratio to Rust."""
+    wall, user, cycles, memory = found
+    line = f"{name:11}{LANGUAGES[side]:9}"
+    for lists, pick, width, digits in ((wall, median, 9, 3), (user, median, 9, 3), (cycles, min, 10, 1), (cycles, median, 10, 1)):
+        value = pick(lists[side])
+        line += f"{value:{width}.{digits}f}{value / pick(lists[RUST]):7.2f}"
+    return line + f"{max(wall[side]) / min(wall[side]):8.2f}{min(memory[side]):8.1f}{max(memory[side]):8.1f}{load:7.1f}"
 
 
 def main():
@@ -144,10 +155,8 @@ def main():
         build_blood(names)
     programs = {n: build(vet_compiler, n) for n in names}
 
-    titles, line = heading(["median wall, s", "median user, s", "lowest cycles, M", "median cycles, M"], "program")
-    print(f"{titles}{'spread':^{7 * len(LANGUAGES)}}")
-    print(line + "".join(f"{n:>7}" for n in LANGUAGES) + f"{'load':>7}")
-    over, memories = [], {}
+    print(HEADING)
+    over = []
     for name, versions in programs.items():
         outputs = [command([p]) for p in versions]
         for language, output in zip(LANGUAGES, outputs):
@@ -155,26 +164,15 @@ def main():
                 sys.exit(f"{name}: the outputs differ\n{language}:\n{output}Rust:\n{outputs[RUST]}")
         for attempt in range(3):
             load = os.getloadavg()[0]
-            wall, user, cycles, memory = measure(versions)
-            w, lowest = [median(t) for t in wall], [min(c) for c in cycles]
-            spread = [max(t) / min(t) for t in wall]
-            noisy = max(spread) > NOISY
-            print(
-                f"{name:10}{columns(w, 3)}{columns([median(u) for u in user], 3)}"
-                f"{columns(lowest, 1)}{columns([median(c) for c in cycles], 1)}"
-                f"{''.join(f'{s:7.2f}' for s in spread)}{load:7.1f}{'  noisy' if noisy else ''}",
-                flush=True,
-            )
+            found = measure(versions)
+            wall, cycles = found[0], found[2]
+            noisy = max(max(t) / min(t) for t in wall) > NOISY
+            for side in range(len(versions)):
+                print(row(name, side, found, load) + ("  noisy" if noisy else ""), flush=True)
             if not noisy:
                 break
-        memories[name] = [median(m) for m in memory]
-        vet = LANGUAGES.index("Vet")
-        if max(w[vet] / w[RUST], lowest[vet] / lowest[RUST]) > TARGETS[name]:
+        if max(median(wall[VET]) / median(wall[RUST]), min(cycles[VET]) / min(cycles[RUST])) > TARGETS[name]:
             over.append(f"{name} (target {TARGETS[name]:.2f})")
-    print()
-    print("\n".join(heading(["median peak memory, MB"], "program")))
-    for name, memory in memories.items():
-        print(f"{name:10}{columns(memory, 1)}")
     print(f"over the target: {', '.join(over) or 'none'}. Total {time.perf_counter() - begin:.0f} seconds.")
 
 
